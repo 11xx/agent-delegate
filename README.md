@@ -128,6 +128,14 @@ Wait for a run and print its final report or log tail:
 agent-delegate wait implement-20260828T120000Z-01ab --timeout 3600
 ```
 
+Add `--follow` to stream the retained log while waiting. It stops when the
+retained exit record appears and then prints the final report when one exists;
+when no report exists, the streamed log is already the output:
+
+```sh
+agent-delegate wait implement-20260828T120000Z-01ab --follow
+```
+
 It prints the Codex report when one exists, otherwise a log tail. Terminal
 usage-limit and authentication errors are printed on stderr. The detector
 requires a non-zero child exit and reads only backend error channels: Codex's

@@ -162,6 +162,8 @@ struct StatusArgs {
 #[derive(Debug, Args)]
 struct WaitArgs {
     handle: String,
+    #[arg(long)]
+    follow: bool,
     #[arg(long, value_name = "SECS")]
     timeout: Option<u64>,
     #[arg(long, value_name = "SECS")]
@@ -822,15 +824,19 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
     let meta = paths.read_meta()?;
     let started_waiting = Instant::now();
     let overall_timeout = args.timeout.map(Duration::from_secs);
+    let mut log_offset = 0;
     let first_output_deadline = args
         .first_output_timeout
         .map(|seconds| deadline_from(meta.start_timestamp, seconds))
         .unwrap_or(meta.first_output_deadline);
 
     loop {
+        if args.follow {
+            stream_log_delta(&paths, &mut log_offset)?;
+        }
         if let Some(exit) = paths.read_exit()? {
             maybe_record_arc_end(&paths, &exit);
-            print_final_output(&paths, &exit)?;
+            print_final_output(&paths, &exit, args.follow)?;
             return Ok(Some(exit.status));
         }
         if observe_first_artifact(&store, &paths.handle)?.is_none()
@@ -848,7 +854,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
                 StallAction::Kill => {
                     let exit = kill_stalled_run(&paths, &meta)?;
                     maybe_record_arc_end(&paths, &exit);
-                    print_final_output(&paths, &exit)?;
+                    print_final_output(&paths, &exit, args.follow)?;
                     return Ok(Some(exit.status));
                 }
             }
@@ -864,7 +870,43 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
     }
 }
 
-fn print_final_output(paths: &RunPaths, exit: &ExitRecord) -> Result<()> {
+fn stream_log_delta(paths: &RunPaths, offset: &mut usize) -> Result<()> {
+    let log = fs::read(&paths.log)
+        .with_context(|| format!("read followed log {}", paths.log.display()))?;
+    let delta = log_delta(&log, offset);
+    if !delta.is_empty() {
+        io::stdout()
+            .write_all(delta)
+            .context("write followed log")?;
+        io::stdout().flush().context("flush followed log")?;
+    }
+    Ok(())
+}
+
+fn log_delta<'a>(log: &'a [u8], offset: &mut usize) -> &'a [u8] {
+    if log.len() < *offset {
+        *offset = 0;
+    }
+    let start = *offset;
+    *offset = log.len();
+    &log[start..]
+}
+
+#[cfg(test)]
+mod wait_follow_tests {
+    use super::log_delta;
+
+    #[test]
+    fn log_delta_emits_only_new_bytes_and_handles_truncation() {
+        let mut offset = 0;
+        assert_eq!(log_delta(b"first\n", &mut offset), b"first\n");
+        assert_eq!(log_delta(b"first\nsecond\n", &mut offset), b"second\n");
+        assert_eq!(log_delta(b"reset\n", &mut offset), b"reset\n");
+        assert_eq!(offset, 6);
+    }
+}
+
+fn print_final_output(paths: &RunPaths, exit: &ExitRecord, log_followed: bool) -> Result<()> {
     if let Some(reason) = &exit.reason {
         eprintln!("terminal error: {reason}");
     }
@@ -879,7 +921,7 @@ fn print_final_output(paths: &RunPaths, exit: &ExitRecord) -> Result<()> {
         io::stdout()
             .write_all(&report)
             .context("write backend report")?;
-    } else {
+    } else if !log_followed {
         println!("log tail:");
         let log =
             fs::read(&paths.log).with_context(|| format!("read log {}", paths.log.display()))?;
