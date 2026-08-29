@@ -1,0 +1,801 @@
+use anyhow::{bail, Result};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use crate::Route;
+
+/// A backend executable and its fully constructed child-process invocation.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct Invocation {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub stdin: StdinSource,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum StdinSource {
+    Null,
+    Prompt(String),
+}
+
+impl Invocation {
+    fn from_stdin_prompt(
+        program: impl Into<String>,
+        args: Vec<String>,
+        cwd: Option<PathBuf>,
+        prompt: String,
+    ) -> Result<Self> {
+        let invocation = Self {
+            program: program.into(),
+            args,
+            cwd,
+            stdin: StdinSource::Prompt(prompt.clone()),
+        };
+        invocation.validate_prompt_channel(&prompt)?;
+        Ok(invocation)
+    }
+
+    fn from_argument_prompt(
+        program: impl Into<String>,
+        args: Vec<String>,
+        cwd: Option<PathBuf>,
+        prompt: String,
+    ) -> Result<Self> {
+        let invocation = Self {
+            program: program.into(),
+            args,
+            cwd,
+            stdin: StdinSource::Null,
+        };
+        invocation.validate_prompt_channel(&prompt)?;
+        Ok(invocation)
+    }
+
+    /// Check that `prompt` reaches this invocation through one channel only.
+    ///
+    /// A stdin prompt uses the final `-` marker accepted by Codex. An argument
+    /// prompt must be the final argument and must use a null child stdin.
+    pub fn validate_prompt_channel(&self, prompt: &str) -> Result<()> {
+        match (&self.stdin, self.args.last()) {
+            (StdinSource::Prompt(actual), Some(marker))
+                if actual == prompt
+                    && marker == "-"
+                    && !self.args[..self.args.len() - 1]
+                        .iter()
+                        .any(|argument| argument == prompt) =>
+            {
+                Ok(())
+            }
+            (StdinSource::Null, Some(argument)) if argument == prompt => Ok(()),
+            (StdinSource::Prompt(_), _) => {
+                bail!("prompt must be supplied by stdin with no prompt argument")
+            }
+            (StdinSource::Null, _) => {
+                bail!("prompt must be supplied by exactly one trailing argument")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Backend {
+    Codex,
+    Pi,
+    OpenCode,
+}
+
+impl Backend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Pi => "pi",
+            Self::OpenCode => "opencode",
+        }
+    }
+}
+
+impl fmt::Display for Backend {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Backend {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "codex" => Ok(Self::Codex),
+            "pi" => Ok(Self::Pi),
+            "opencode" => Ok(Self::OpenCode),
+            _ => Err(format!(
+                "unknown backend {value:?}; expected codex, pi, or opencode"
+            )),
+        }
+    }
+}
+
+fn ensure_backend(route: &Route, expected: Backend) -> Result<()> {
+    if route.backend == expected.as_str() {
+        return Ok(());
+    }
+    bail!(
+        "route is for backend {:?}, but the {} invocation builder was requested",
+        route.backend,
+        expected
+    )
+}
+
+fn path_argument(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn required_session_id(value: &str) -> Result<()> {
+    if value.is_empty() || value.chars().any(char::is_whitespace) {
+        bail!("session id must be non-empty and contain no whitespace")
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum CodexSandbox {
+    ReadOnly,
+    WorkspaceWrite,
+}
+
+impl CodexSandbox {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::WorkspaceWrite => "workspace-write",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum CodexSession {
+    Id(String),
+    Last,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum CodexMode {
+    Fresh,
+    Resume { session: CodexSession },
+    Fork { session_id: String },
+}
+
+/// Build a Codex invocation with its required OS sandbox and stdin prompt.
+pub fn build_codex_invocation(
+    route: &Route,
+    repo: &Path,
+    sandbox: CodexSandbox,
+    mode: CodexMode,
+    report_path: Option<&Path>,
+    prompt: impl Into<String>,
+) -> Result<Invocation> {
+    ensure_backend(route, Backend::Codex)?;
+    let prompt = prompt.into();
+    let mut args = vec![
+        "exec".to_owned(),
+        "-s".to_owned(),
+        sandbox.as_str().to_owned(),
+        "-C".to_owned(),
+        path_argument(repo),
+        "-m".to_owned(),
+        route.model.clone(),
+        "-c".to_owned(),
+        format!("model_reasoning_effort=\"{}\"", route.effort),
+    ];
+
+    if let Some(report_path) = report_path {
+        args.extend(["-o".to_owned(), path_argument(report_path)]);
+    }
+
+    match mode {
+        CodexMode::Fresh => args.push("-".to_owned()),
+        CodexMode::Resume { session } => {
+            args.push("resume".to_owned());
+            match session {
+                CodexSession::Id(session_id) => {
+                    required_session_id(&session_id)?;
+                    args.push(session_id);
+                }
+                CodexSession::Last => args.push("--last".to_owned()),
+            }
+            args.push("-".to_owned());
+        }
+        CodexMode::Fork { session_id } => {
+            required_session_id(&session_id)?;
+            args.extend(["fork".to_owned(), session_id, "-".to_owned()]);
+        }
+    }
+
+    Invocation::from_stdin_prompt("codex", args, None, prompt)
+}
+
+/// Extract a Codex session UUID from its human-readable header output.
+pub fn extract_codex_session_id(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("session id:")?.trim();
+        is_session_id(value).then(|| value.to_owned())
+    })
+}
+
+fn is_session_id(value: &str) -> bool {
+    if value.len() != 36 {
+        return false;
+    }
+    value.bytes().enumerate().all(|(index, byte)| {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            byte == b'-'
+        } else {
+            byte.is_ascii_hexdigit()
+        }
+    })
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum PiMode {
+    ReadOnly,
+    Write,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum PiContext {
+    Default,
+    CleanRoom,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct PiOperationOptions {
+    pub mode: PiMode,
+    pub context: PiContext,
+}
+
+impl PiOperationOptions {
+    pub const fn read_only() -> Self {
+        Self {
+            mode: PiMode::ReadOnly,
+            context: PiContext::Default,
+        }
+    }
+
+    pub const fn write() -> Self {
+        Self {
+            mode: PiMode::Write,
+            context: PiContext::Default,
+        }
+    }
+
+    pub const fn read_only_clean_room() -> Self {
+        Self {
+            mode: PiMode::ReadOnly,
+            context: PiContext::CleanRoom,
+        }
+    }
+
+    pub const fn write_clean_room() -> Self {
+        Self {
+            mode: PiMode::Write,
+            context: PiContext::CleanRoom,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum PiOperation {
+    Fresh { session_id: String },
+    Resume { session_id: String },
+    Fork { session_id: String },
+}
+
+/// Build a Pi invocation. The caller must select both access and context mode.
+pub fn build_pi_invocation(
+    route: &Route,
+    repo: &Path,
+    options: PiOperationOptions,
+    operation: PiOperation,
+    prompt: impl Into<String>,
+) -> Result<Invocation> {
+    ensure_backend(route, Backend::Pi)?;
+    let prompt = prompt.into();
+    let mut args = vec![
+        "-p".to_owned(),
+        "--provider".to_owned(),
+        route.provider.clone(),
+        "--model".to_owned(),
+        route.model.clone(),
+        "--thinking".to_owned(),
+        route.effort.clone(),
+    ];
+
+    match operation {
+        PiOperation::Fresh { session_id } => {
+            required_session_id(&session_id)?;
+            args.extend(["--session-id".to_owned(), session_id]);
+        }
+        PiOperation::Resume { session_id } => {
+            required_session_id(&session_id)?;
+            args.extend(["--session".to_owned(), session_id]);
+        }
+        PiOperation::Fork { session_id } => {
+            required_session_id(&session_id)?;
+            args.extend(["--fork".to_owned(), session_id]);
+        }
+    }
+
+    if options.mode == PiMode::ReadOnly {
+        args.extend(["--tools".to_owned(), "read,grep,find,ls".to_owned()]);
+    }
+    if options.context == PiContext::CleanRoom {
+        args.extend([
+            "--no-extensions".to_owned(),
+            "--no-skills".to_owned(),
+            "--no-context-files".to_owned(),
+        ]);
+    }
+    args.push(prompt.clone());
+
+    Invocation::from_argument_prompt("pi", args, Some(repo.to_path_buf()), prompt)
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum OpenCodeMode {
+    Fresh,
+    Resume { session_id: String },
+    Fork { session_id: String },
+}
+
+/// Build an OpenCode invocation. Its `--dir` flag owns the repository path.
+pub fn build_opencode_invocation(
+    route: &Route,
+    repo: &Path,
+    mode: OpenCodeMode,
+    prompt: impl Into<String>,
+) -> Result<Invocation> {
+    ensure_backend(route, Backend::OpenCode)?;
+    let prompt = prompt.into();
+    let mut args = vec![
+        "run".to_owned(),
+        "--dir".to_owned(),
+        path_argument(repo),
+        "-m".to_owned(),
+        format!("{}/{}", route.provider, route.model),
+        "--variant".to_owned(),
+        route.effort.clone(),
+    ];
+
+    match mode {
+        OpenCodeMode::Fresh => {}
+        OpenCodeMode::Resume { session_id } => {
+            required_session_id(&session_id)?;
+            args.extend(["--session".to_owned(), session_id]);
+        }
+        OpenCodeMode::Fork { session_id } => {
+            required_session_id(&session_id)?;
+            args.extend(["--session".to_owned(), session_id, "--fork".to_owned()]);
+        }
+    }
+    args.push(prompt.clone());
+
+    Invocation::from_argument_prompt("opencode", args, None, prompt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    use crate::route::{parse_route, route_command_args, RouteRequest};
+
+    fn route(backend: &str) -> Route {
+        Route {
+            backend: backend.to_owned(),
+            effort: "high".to_owned(),
+            model: "gpt-5.6-luna".to_owned(),
+            profile: "implement".to_owned(),
+            provider: "openai-codex".to_owned(),
+            route_version: "5bf2abc9a675".to_owned(),
+            stability: "stable".to_owned(),
+        }
+    }
+
+    fn assert_prompt(invocation: &Invocation, prompt: &str) {
+        invocation.validate_prompt_channel(prompt).unwrap();
+    }
+
+    #[test]
+    fn route_parser_reads_the_resolver_shape() {
+        let raw = r#"{"backend":"codex","effort":"low","model":"gpt-5.6-luna","profile":"extract","provider":"openai-codex","route_version":"5bf2abc9a675","stability":"stable"}"#;
+        let parsed = parse_route(raw).unwrap();
+
+        assert_eq!(parsed.backend, "codex");
+        assert_eq!(parsed.effort, "low");
+        assert_eq!(parsed.model, "gpt-5.6-luna");
+        assert_eq!(parsed.profile, "extract");
+        assert_eq!(parsed.provider, "openai-codex");
+        assert_eq!(parsed.route_version, "5bf2abc9a675");
+        assert_eq!(parsed.stability, "stable");
+    }
+
+    #[test]
+    fn route_command_args_keep_optional_policy_flags_explicit() {
+        let mut request = RouteRequest::new("extract", "opencode");
+        assert_eq!(
+            route_command_args(&request),
+            ["resolve", "extract", "--backend", "opencode", "--json"]
+        );
+
+        request.variant = Some("opencode-go".to_owned());
+        request.allow_experimental = true;
+        assert_eq!(
+            route_command_args(&request),
+            [
+                "resolve",
+                "extract",
+                "--backend",
+                "opencode",
+                "--variant",
+                "opencode-go",
+                "--allow-experimental",
+                "--json"
+            ]
+        );
+    }
+
+    #[test]
+    fn invocation_validator_rejects_both_or_neither_prompt_channels() {
+        let both = Invocation {
+            program: "pi".to_owned(),
+            args: vec!["brief".to_owned()],
+            cwd: None,
+            stdin: StdinSource::Prompt("brief".to_owned()),
+        };
+        assert!(both.validate_prompt_channel("brief").is_err());
+
+        let neither = Invocation {
+            program: "pi".to_owned(),
+            args: Vec::new(),
+            cwd: None,
+            stdin: StdinSource::Null,
+        };
+        assert!(neither.validate_prompt_channel("brief").is_err());
+    }
+
+    #[test]
+    fn codex_fresh_emits_each_required_sandbox_and_reads_stdin() {
+        for (sandbox, expected) in [
+            (CodexSandbox::ReadOnly, "read-only"),
+            (CodexSandbox::WorkspaceWrite, "workspace-write"),
+        ] {
+            let invocation = build_codex_invocation(
+                &route("codex"),
+                Path::new("/repo"),
+                sandbox,
+                CodexMode::Fresh,
+                None,
+                "brief",
+            )
+            .unwrap();
+
+            assert_eq!(invocation.program, "codex");
+            assert_eq!(invocation.cwd, None);
+            assert_eq!(invocation.args[0..3], ["exec", "-s", expected]);
+            assert_eq!(
+                invocation.args,
+                [
+                    "exec",
+                    "-s",
+                    expected,
+                    "-C",
+                    "/repo",
+                    "-m",
+                    "gpt-5.6-luna",
+                    "-c",
+                    "model_reasoning_effort=\"high\"",
+                    "-"
+                ]
+            );
+            assert_prompt(&invocation, "brief");
+            assert_eq!(invocation.stdin, StdinSource::Prompt("brief".to_owned()));
+        }
+    }
+
+    #[test]
+    fn codex_report_path_is_optional_and_precedes_prompt_marker() {
+        let invocation = build_codex_invocation(
+            &route("codex"),
+            Path::new("/repo"),
+            CodexSandbox::ReadOnly,
+            CodexMode::Fresh,
+            Some(Path::new("/home/user/report.txt")),
+            "brief",
+        )
+        .unwrap();
+
+        assert_eq!(
+            invocation.args,
+            [
+                "exec",
+                "-s",
+                "read-only",
+                "-C",
+                "/repo",
+                "-m",
+                "gpt-5.6-luna",
+                "-c",
+                "model_reasoning_effort=\"high\"",
+                "-o",
+                "/home/user/report.txt",
+                "-"
+            ]
+        );
+        assert_prompt(&invocation, "brief");
+    }
+
+    #[test]
+    fn codex_resume_and_fork_put_global_flags_before_subcommands() {
+        let resume = build_codex_invocation(
+            &route("codex"),
+            Path::new("/repo"),
+            CodexSandbox::ReadOnly,
+            CodexMode::Resume {
+                session: CodexSession::Id("session-123".to_owned()),
+            },
+            None,
+            "follow-up",
+        )
+        .unwrap();
+        let sandbox_position = resume.args.iter().position(|arg| arg == "-s").unwrap();
+        let resume_position = resume.args.iter().position(|arg| arg == "resume").unwrap();
+        assert!(resume_position > sandbox_position);
+        assert_eq!(resume.args.last(), Some(&"-".to_owned()));
+        assert!(resume
+            .args
+            .windows(2)
+            .any(|pair| pair == ["resume", "session-123"]));
+        assert_prompt(&resume, "follow-up");
+
+        let last = build_codex_invocation(
+            &route("codex"),
+            Path::new("/repo"),
+            CodexSandbox::WorkspaceWrite,
+            CodexMode::Resume {
+                session: CodexSession::Last,
+            },
+            None,
+            "last follow-up",
+        )
+        .unwrap();
+        assert!(last
+            .args
+            .windows(2)
+            .any(|pair| pair == ["resume", "--last"]));
+        assert_prompt(&last, "last follow-up");
+
+        let fork = build_codex_invocation(
+            &route("codex"),
+            Path::new("/repo"),
+            CodexSandbox::ReadOnly,
+            CodexMode::Fork {
+                session_id: "session-456".to_owned(),
+            },
+            None,
+            "fork brief",
+        )
+        .unwrap();
+        assert!(fork
+            .args
+            .windows(2)
+            .any(|pair| pair == ["fork", "session-456"]));
+        assert_prompt(&fork, "fork brief");
+    }
+
+    #[test]
+    fn codex_session_id_extraction_handles_header_and_missing_id() {
+        let header =
+            "OpenAI Codex\nversion: 1\nsession id: 01a04aeb-cc16-7be1-a0a6-70579d160267\nworking\n";
+        assert_eq!(
+            extract_codex_session_id(header),
+            Some("01a04aeb-cc16-7be1-a0a6-70579d160267".to_owned())
+        );
+        assert_eq!(extract_codex_session_id("OpenAI Codex\nworking\n"), None);
+    }
+
+    #[test]
+    fn pi_fresh_read_only_is_provider_explicit_and_not_clean_room_by_default() {
+        let invocation = build_pi_invocation(
+            &route("pi"),
+            Path::new("/repo"),
+            PiOperationOptions::read_only(),
+            PiOperation::Fresh {
+                session_id: "fixed-session-id".to_owned(),
+            },
+            "brief",
+        )
+        .unwrap();
+
+        assert_eq!(invocation.program, "pi");
+        assert_eq!(invocation.cwd, Some(Path::new("/repo").to_path_buf()));
+        assert_eq!(
+            invocation.args,
+            [
+                "-p",
+                "--provider",
+                "openai-codex",
+                "--model",
+                "gpt-5.6-luna",
+                "--thinking",
+                "high",
+                "--session-id",
+                "fixed-session-id",
+                "--tools",
+                "read,grep,find,ls",
+                "brief"
+            ]
+        );
+        assert!(!invocation.args.iter().any(|arg| arg == "--no-extensions"));
+        assert!(!invocation.args.iter().any(|arg| arg == "--no-skills"));
+        assert!(!invocation
+            .args
+            .iter()
+            .any(|arg| arg == "--no-context-files"));
+        assert_eq!(invocation.stdin, StdinSource::Null);
+        assert_prompt(&invocation, "brief");
+    }
+
+    #[test]
+    fn pi_write_mode_is_explicit_and_clean_room_is_opt_in() {
+        let write = build_pi_invocation(
+            &route("pi"),
+            Path::new("/repo"),
+            PiOperationOptions::write(),
+            PiOperation::Fresh {
+                session_id: "write-session".to_owned(),
+            },
+            "write brief",
+        )
+        .unwrap();
+        assert!(!write.args.iter().any(|arg| arg == "--tools"));
+        assert!(!write.args.iter().any(|arg| arg == "--no-extensions"));
+        assert_prompt(&write, "write brief");
+
+        let clean = build_pi_invocation(
+            &route("pi"),
+            Path::new("/repo"),
+            PiOperationOptions::read_only_clean_room(),
+            PiOperation::Fresh {
+                session_id: "clean-session".to_owned(),
+            },
+            "clean brief",
+        )
+        .unwrap();
+        assert!(clean
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--tools", "read,grep,find,ls"]));
+        for flag in ["--no-extensions", "--no-skills", "--no-context-files"] {
+            assert!(clean.args.iter().any(|arg| arg == flag));
+        }
+        assert_prompt(&clean, "clean brief");
+    }
+
+    #[test]
+    fn pi_resume_and_fork_keep_provider_and_cwd_for_each_operation() {
+        let operations = [
+            (
+                PiOperation::Resume {
+                    session_id: "resume-session".to_owned(),
+                },
+                ["--session", "resume-session"],
+            ),
+            (
+                PiOperation::Fork {
+                    session_id: "fork-session".to_owned(),
+                },
+                ["--fork", "fork-session"],
+            ),
+        ];
+
+        for (operation, marker) in operations {
+            let invocation = build_pi_invocation(
+                &route("pi"),
+                Path::new("/repo"),
+                PiOperationOptions::read_only(),
+                operation,
+                "follow-up",
+            )
+            .unwrap();
+            assert!(invocation.args.windows(2).any(|pair| pair == marker));
+            assert!(invocation
+                .args
+                .windows(2)
+                .any(|pair| pair == ["--provider", "openai-codex"]));
+            assert_eq!(invocation.cwd, Some(Path::new("/repo").to_path_buf()));
+            assert_prompt(&invocation, "follow-up");
+        }
+    }
+
+    #[test]
+    fn opencode_fresh_uses_dir_and_argument_prompt_without_cwd() {
+        let invocation = build_opencode_invocation(
+            &route("opencode"),
+            Path::new("/repo"),
+            OpenCodeMode::Fresh,
+            "brief",
+        )
+        .unwrap();
+
+        assert_eq!(invocation.program, "opencode");
+        assert_eq!(invocation.cwd, None);
+        assert_eq!(
+            invocation.args,
+            [
+                "run",
+                "--dir",
+                "/repo",
+                "-m",
+                "openai-codex/gpt-5.6-luna",
+                "--variant",
+                "high",
+                "brief"
+            ]
+        );
+        assert_eq!(invocation.stdin, StdinSource::Null);
+        assert_prompt(&invocation, "brief");
+    }
+
+    #[test]
+    fn opencode_resume_and_fork_use_the_documented_session_flags() {
+        let resume = build_opencode_invocation(
+            &route("opencode"),
+            Path::new("/repo"),
+            OpenCodeMode::Resume {
+                session_id: "resume-session".to_owned(),
+            },
+            "resume brief",
+        )
+        .unwrap();
+        assert!(resume
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--session", "resume-session"]));
+        assert_prompt(&resume, "resume brief");
+
+        let fork = build_opencode_invocation(
+            &route("opencode"),
+            Path::new("/repo"),
+            OpenCodeMode::Fork {
+                session_id: "fork-session".to_owned(),
+            },
+            "fork brief",
+        )
+        .unwrap();
+        assert!(fork
+            .args
+            .windows(3)
+            .any(|window| window == ["--session", "fork-session", "--fork"]));
+        assert_prompt(&fork, "fork brief");
+    }
+
+    #[test]
+    fn opencode_copies_an_unvalidated_variant_verbatim() {
+        let mut unusual_route = route("opencode");
+        unusual_route.effort = "typo-that-opencode-accepts".to_owned();
+        let invocation = build_opencode_invocation(
+            &unusual_route,
+            Path::new("/repo"),
+            OpenCodeMode::Fresh,
+            "brief",
+        )
+        .unwrap();
+        assert!(invocation
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--variant", "typo-that-opencode-accepts"]));
+        assert_prompt(&invocation, "brief");
+    }
+}
