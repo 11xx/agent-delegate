@@ -540,6 +540,7 @@ mod tests {
             provider: "openai-codex".to_owned(),
             route_version: "5bf2abc9a675".to_owned(),
             stability: "stable".to_owned(),
+            cross_pool: None,
         }
     }
 

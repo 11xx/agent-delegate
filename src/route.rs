@@ -12,6 +12,12 @@ pub struct Route {
     pub provider: String,
     pub route_version: String,
     pub stability: String,
+    /// The plan whose allowance this route spends on a model another
+    /// subscription already pays for. Present only when a caller crossed
+    /// pools deliberately, because whoever reads a spent allowance later is
+    /// looking for exactly that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_pool: Option<String>,
 }
 
 /// Inputs for one invocation of the central route resolver.
@@ -21,6 +27,7 @@ pub struct RouteRequest {
     pub backend: String,
     pub variant: Option<String>,
     pub allow_experimental: bool,
+    pub allow_cross_pool: bool,
 }
 
 impl RouteRequest {
@@ -30,6 +37,7 @@ impl RouteRequest {
             backend: backend.into(),
             variant: None,
             allow_experimental: false,
+            allow_cross_pool: false,
         }
     }
 }
@@ -49,8 +57,97 @@ pub fn route_command_args(request: &RouteRequest) -> Vec<String> {
     if request.allow_experimental {
         args.push("--allow-experimental".to_owned());
     }
+    if request.allow_cross_pool {
+        args.push("--allow-cross-pool".to_owned());
+    }
     args.push("--json".to_owned());
     args
+}
+
+/// A refusal the resolver declined a route with, as data rather than prose.
+///
+/// The resolver prints prose for a person and this payload alone on the final
+/// line of stderr. A caller that cannot tell one refusal from another works
+/// around it, and the work-around is a hand-written invocation — the thing
+/// this tool exists to remove.
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq)]
+pub struct Refusal {
+    pub kind: String,
+    pub message: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub alternative: Option<String>,
+    #[serde(default)]
+    pub override_flag: Option<String>,
+}
+
+const REFUSAL_SCHEMA: &str = "agent-routing-refusal/1";
+
+/// Read a refusal payload from the resolver's stderr, which carries it on the
+/// last line. Anything else is left to the prose.
+pub fn parse_refusal(stderr: &str) -> Option<Refusal> {
+    let line = stderr.lines().rev().find(|line| !line.trim().is_empty())?;
+    let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if value.get("schema").and_then(|schema| schema.as_str()) != Some(REFUSAL_SCHEMA) {
+        return None;
+    }
+    Some(Refusal {
+        kind: value.get("kind")?.as_str()?.to_owned(),
+        message: value.get("message")?.as_str()?.to_owned(),
+        model: field(&value, "model"),
+        plan: field(&value, "plan"),
+        alternative: field(&value, "alternative"),
+        override_flag: field(&value, "override"),
+    })
+}
+
+fn field(value: &serde_json::Value, key: &str) -> Option<String> {
+    value.get(key)?.as_str().map(str::to_owned)
+}
+
+/// Render a refusal as the thing a caller should do about it.
+pub fn describe_refusal(refusal: &Refusal) -> String {
+    match refusal.kind.as_str() {
+        "pool" => {
+            let model = refusal.model.as_deref().unwrap_or("that model");
+            let plan = refusal.plan.as_deref().unwrap_or("this pool");
+            let alternative = refusal
+                .alternative
+                .as_deref()
+                .unwrap_or("the subscription that covers it");
+            let flag = refusal
+                .override_flag
+                .as_deref()
+                .unwrap_or("--allow-cross-pool");
+            format!(
+                "refused by routing policy: {plan} does not serve {model}, which is paid for by {alternative}.                  Route it there, or pass {flag} to spend this pool's allowance deliberately."
+            )
+        }
+        "stability" => {
+            let flag = refusal
+                .override_flag
+                .as_deref()
+                .unwrap_or("--allow-experimental");
+            // The resolver's own message usually names the flag already;
+            // repeating it reads as two different instructions.
+            if refusal.message.contains(flag) {
+                format!("refused by routing policy: {}", refusal.message)
+            } else {
+                format!(
+                    "refused by routing policy: {}. Pass {flag} to opt in.",
+                    refusal.message
+                )
+            }
+        }
+        "unknown-profile" | "unknown-variant" | "unsupported-backend" => {
+            format!("no such route: {}", refusal.message)
+        }
+        "manifest-invalid" => format!("routing manifests are invalid: {}", refusal.message),
+        _ => format!("refused by routing policy: {}", refusal.message),
+    }
 }
 
 /// Parse the resolver's JSON output behind a pure seam used by the tests.
@@ -68,6 +165,9 @@ pub fn resolve_route(request: &RouteRequest) -> Result<Route> {
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if let Some(refusal) = parse_refusal(&stderr) {
+            bail!("{}", describe_refusal(&refusal));
+        }
         let detail = stderr.trim();
         if detail.is_empty() {
             bail!(
@@ -84,4 +184,96 @@ pub fn resolve_route(request: &RouteRequest) -> Result<Route> {
     let stdout =
         String::from_utf8(output.stdout).context("agent-routing returned non-UTF-8 JSON")?;
     parse_route(&stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The refusals a caller must act on differently, each rendered as what to
+    /// do rather than as a failed subprocess.
+    #[test]
+    fn a_pool_refusal_names_the_model_the_plan_and_the_alternative() {
+        let stderr = concat!(
+            "agent-routing: cannot resolve profile 'review' for backend 'pi': refused\n",
+            r#"{"schema":"agent-routing-refusal/1","kind":"pool","message":"m","model":"gpt-5.6-sol","plan":"GOAT, a small flat subscription","alternative":"openai-codex","override":"--allow-cross-pool"}"#,
+            "\n"
+        );
+        let refusal = parse_refusal(stderr).expect("payload on the last line");
+        assert_eq!(refusal.kind, "pool");
+        let rendered = describe_refusal(&refusal);
+        assert!(rendered.contains("gpt-5.6-sol"), "{rendered}");
+        assert!(
+            rendered.contains("GOAT, a small flat subscription"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("openai-codex"), "{rendered}");
+        assert!(rendered.contains("--allow-cross-pool"), "{rendered}");
+    }
+
+    #[test]
+    fn a_stability_refusal_names_the_flag_that_opts_in() {
+        let stderr = concat!(
+            "prose\n",
+            r#"{"schema":"agent-routing-refusal/1","kind":"stability","message":"profile 'generate' is experimental","override":"--allow-experimental"}"#,
+            "\n"
+        );
+        let rendered = describe_refusal(&parse_refusal(stderr).unwrap());
+        assert!(rendered.contains("--allow-experimental"), "{rendered}");
+        assert_eq!(
+            rendered.matches("--allow-experimental").count(),
+            1,
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_route_reads_as_a_caller_error() {
+        let stderr = concat!(
+            "prose\n",
+            r#"{"schema":"agent-routing-refusal/1","kind":"unknown-variant","message":"profile 'review' has no variant 'nope'"}"#,
+            "\n"
+        );
+        let rendered = describe_refusal(&parse_refusal(stderr).unwrap());
+        assert!(rendered.starts_with("no such route:"), "{rendered}");
+    }
+
+    #[test]
+    fn stderr_without_a_payload_is_left_to_its_prose() {
+        assert!(parse_refusal("agent-routing: something went wrong\n").is_none());
+        assert!(parse_refusal(r#"{"schema":"something-else/1","kind":"pool"}"#).is_none());
+        assert!(parse_refusal("").is_none());
+    }
+
+    /// The pool guard sits behind route resolution, so it can only be bypassed
+    /// by a dispatch that never resolves. None exists today: a request carries
+    /// a profile, a backend, and a variant, and nothing else reaches the
+    /// invocation builder. If a direct model or provider argument is ever
+    /// added, this fails and the guard question is raised at the point of the
+    /// change rather than discovered in a spent allowance.
+    #[test]
+    fn a_request_cannot_name_a_model_or_provider_directly() {
+        let request = RouteRequest::new("implement", "codex");
+        let rendered = format!("{:?}", route_command_args(&request));
+        assert!(
+            !rendered.contains("--model") && !rendered.contains("--provider"),
+            "a resolver request must not carry a model or provider: {rendered}"
+        );
+        let RouteRequest {
+            profile: _,
+            backend: _,
+            variant: _,
+            allow_experimental: _,
+            allow_cross_pool: _,
+        } = request;
+    }
+
+    #[test]
+    fn the_cross_pool_opt_in_reaches_the_resolver() {
+        let mut request = RouteRequest::new("review", "pi");
+        request.allow_cross_pool = true;
+        assert!(route_command_args(&request).contains(&"--allow-cross-pool".to_owned()));
+        assert!(!route_command_args(&RouteRequest::new("review", "pi"))
+            .contains(&"--allow-cross-pool".to_owned()));
+    }
 }

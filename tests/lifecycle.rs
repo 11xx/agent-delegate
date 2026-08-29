@@ -427,6 +427,7 @@ fn detached_supervisor_runs_a_local_command_and_records_exit() {
                 provider: "local".to_owned(),
                 route_version: "test".to_owned(),
                 stability: "stable".to_owned(),
+                cross_pool: None,
             },
             backend: "pi".to_owned(),
             mode: RunMode::Run,

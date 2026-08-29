@@ -503,6 +503,7 @@ mod tests {
             provider: "openai-codex".to_owned(),
             route_version: "route-v".to_owned(),
             stability: "stable".to_owned(),
+            cross_pool: None,
         }
     }
 

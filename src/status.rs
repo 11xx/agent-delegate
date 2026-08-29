@@ -756,6 +756,7 @@ mod tests {
                     provider: "provider".to_owned(),
                     route_version: "version".to_owned(),
                     stability: "stable".to_owned(),
+                    cross_pool: None,
                 },
                 backend: "pi".to_owned(),
                 mode: RunMode::Run,
