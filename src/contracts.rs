@@ -27,10 +27,15 @@ opencode
   Fresh: opencode run --dir <repo> -m <provider>/<model>
             --variant <effort> <prompt>
   --dir owns the repository path, so the child cwd remains unset. Resume uses
-  --session <id>; fork uses --session <id> --fork. --variant is copied without
-  validation, and an invalid value silently falls back to a default. The
-  OpenCode Go precondition is that `opencode auth list` contains OpenCode Go.
-  OpenCode has no OS sandbox; an unfenced write run has full user access.
+  --session <id>; fork uses --session <id> --fork. Effort is a variant, and a
+  variant a model does not declare is a hard error rather than a fallback:
+  measured on the v2 binary, every effort name is refused for a model whose
+  definition carries no variants, so such a model is reachable only at its
+  default effort and a route naming any other effort cannot be honoured here.
+  The v1 binary was not measured for this because its configuration currently
+  fails to parse. The OpenCode Go precondition is that `opencode auth list`
+  contains OpenCode Go. OpenCode has no OS sandbox; an unfenced write run has
+  full user access.
 
 cross-cutting
   Usage-limit and authentication failures are terminal: relay the error and

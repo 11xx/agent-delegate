@@ -230,7 +230,7 @@ eligible `rerun` operations.
 | --- | --- | --- | --- |
 | `codex` | `codex exec -s <sandbox> -C <repo> -m <model> -c model_reasoning_effort="<effort>" [-o <report>] -` | The sandbox is mandatory (`read-only` or `workspace-write`); the brief is on stdin through the final `-`. | Global flags precede `resume` or `fork`; resume accepts an ID or `--last`, fork accepts an ID; the session ID is printed in a `session id:` header. |
 | `pi` | `pi -p --provider <provider> --model <model> --thinking <effort> --session-id <caller-minted-id> [isolation flags] <prompt>` | The child cwd is the repository because Pi has no `-C`. Read-only mode uses `--tools read,grep,find,ls`; write mode has full user access and requires an explicit `--repo`; clean-room mode adds `--no-extensions`, `--no-skills`, and `--no-context-files`. | Resume uses `--session`; fork uses `--fork`; the provider is always explicit. |
-| `opencode` | `opencode run --dir <repo> -m <provider>/<model> --variant <effort> <prompt>` | `--dir` owns the repository path; OpenCode has no OS sandbox. The `OpenCode Go` auth entry is required before launch. | Resume uses `--session <id>`; fork uses `--session <id> --fork`; the variant is copied without validation. |
+| `opencode` | `opencode run --dir <repo> -m <provider>/<model> --variant <effort> <prompt>` | `--dir` owns the repository path; OpenCode has no OS sandbox. The `OpenCode Go` auth entry is required before launch. | Resume uses `--session <id>`; fork uses `--session <id> --fork`. Effort is a variant, and a variant a model does not declare is refused outright rather than falling back, so such a model is reachable only at its default effort. |
 
 ## Deliberate omissions
 
