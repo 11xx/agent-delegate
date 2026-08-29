@@ -17,11 +17,15 @@ pi
   Fresh: pi -p --provider <provider> --model <model> --thinking <effort>
         --session-id <caller-minted-id> [isolation flags] <prompt>
   Pi has no -C flag, so the child cwd is the repository. --provider is always
-  explicit because model names can be ambiguous across providers. Read-only
-  mode adds --tools read,grep,find,ls; write mode has full user access because
+  explicit because model names can be ambiguous across providers. When
+  --sandbox is omitted, implement and execute use write mode and every other
+  profile uses --tools read,grep,find,ls. An explicit --sandbox override wins;
+  a mismatch is warned before launch. Write mode has full user access because
   Pi has no OS sandbox. Clean-room mode is opt-in and adds --no-extensions,
   --no-skills, and --no-context-files. Resume uses --session; fork uses
-  --fork. The default loads extensions, skills, and context files.
+  --fork. Every invocation excludes the subagent tool with --exclude-tools
+  subagent while default extensions remain loaded for registry reporting. The
+  default also loads skills and context files.
 
 opencode
   Fresh: opencode run --dir <repo> -m <provider>/<model>
