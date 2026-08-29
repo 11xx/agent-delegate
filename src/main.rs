@@ -752,6 +752,14 @@ fn print_started(
             println!("arc dispatch event: {event_id}");
         }
     }
+    // A dispatch that names no way to follow it invites a hand-rolled poll
+    // loop, which is what callers write when the affordance is not in front
+    // of them: a fixed sleep, no stall deadline, and no idea what a healthy
+    // first artifact looks like. `wait` already carries all three.
+    println!();
+    println!("follow:  agent-delegate log {} --follow", paths.handle);
+    println!("wait:    agent-delegate wait {}", paths.handle);
+    println!("check:   agent-delegate status {}", paths.handle);
     Ok(())
 }
 
