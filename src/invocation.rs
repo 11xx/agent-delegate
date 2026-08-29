@@ -1,6 +1,8 @@
 use anyhow::{bail, Result};
 use std::fmt;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::str::FromStr;
 
 use crate::Route;
@@ -132,6 +134,90 @@ fn path_argument(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// Resolve the Git common directory that a linked worktree needs to write.
+///
+/// The probe is deliberately best effort: a non-Git repository keeps the
+/// existing invocation, while a successful result is canonical and validated
+/// before it is exposed to Codex as an additional writable root.
+fn linked_worktree_git_common_dir(repo: &Path) -> Option<PathBuf> {
+    let canonical_repo = fs::canonicalize(repo).ok()?;
+    if !canonical_repo.is_dir() {
+        return None;
+    }
+
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(&canonical_repo)
+        .args([
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    let mut lines = stdout.lines();
+    if lines.next()? != "true" {
+        return None;
+    }
+    let worktree_root = canonical_git_path(&canonical_repo, lines.next()?)?;
+    if !canonical_repo.starts_with(&worktree_root) {
+        return None;
+    }
+    let git_dir = canonical_git_path(&canonical_repo, lines.next()?)?;
+    let common_dir = canonical_git_path(&canonical_repo, lines.next()?)?;
+    if lines.next().is_some()
+        || git_dir == common_dir
+        || !git_dir.is_dir()
+        || !git_dir.starts_with(&common_dir)
+        || !is_git_common_dir(&common_dir)
+        || !linked_worktree_git_file_points_to(&worktree_root, &git_dir)
+    {
+        return None;
+    }
+
+    Some(common_dir)
+}
+
+fn is_git_common_dir(path: &Path) -> bool {
+    path.join("HEAD").is_file() && path.join("config").is_file() && path.join("objects").is_dir()
+}
+
+fn canonical_git_path(repo: &Path, reported: &str) -> Option<PathBuf> {
+    let reported = reported.trim();
+    if reported.is_empty() {
+        return None;
+    }
+    let reported = Path::new(reported);
+    let path = if reported.is_absolute() {
+        reported.to_path_buf()
+    } else {
+        repo.join(reported)
+    };
+    fs::canonicalize(path).ok()
+}
+
+fn linked_worktree_git_file_points_to(worktree_root: &Path, git_dir: &Path) -> bool {
+    let Ok(contents) = fs::read_to_string(worktree_root.join(".git")) else {
+        return false;
+    };
+    let Some(reported) = contents
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:").map(str::trim))
+    else {
+        return false;
+    };
+    canonical_git_path(worktree_root, reported).as_deref() == Some(git_dir)
+}
+
 fn required_session_id(value: &str) -> Result<()> {
     if value.is_empty() || value.chars().any(char::is_whitespace) {
         bail!("session id must be non-empty and contain no whitespace")
@@ -200,11 +286,20 @@ pub fn build_codex_invocation(
         sandbox.as_str().to_owned(),
         "-C".to_owned(),
         path_argument(repo),
+    ];
+
+    if sandbox == CodexSandbox::WorkspaceWrite {
+        if let Some(common_dir) = linked_worktree_git_common_dir(repo) {
+            args.extend(["--add-dir".to_owned(), path_argument(&common_dir)]);
+        }
+    }
+
+    args.extend([
         "-m".to_owned(),
         route.model.clone(),
         "-c".to_owned(),
         format!("model_reasoning_effort=\"{}\"", route.effort),
-    ];
+    ]);
 
     if let Some(report_path) = report_path {
         args.extend(["-o".to_owned(), path_argument(report_path)]);

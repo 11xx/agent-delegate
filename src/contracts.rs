@@ -5,13 +5,19 @@ policy, harness-status owns registry observations, and tapes owns transcript
 recovery.
 
 codex
-  Fresh: codex exec -s <sandbox> -C <repo> -m <model>
+  Fresh: codex exec -s <sandbox> -C <repo>
+         [--add-dir <git-common-dir>] -m <model>
          -c model_reasoning_effort="<effort>" [-o <report>] -
   The sandbox is mandatory: read-only or workspace-write. The repository is
   supplied with -C and the brief is supplied on stdin through the final '-'.
-  Global flags must precede resume or fork. Resume accepts an id or --last;
-  fork accepts an id. The effort value contains literal double quotes because
-  it is a TOML setting. The session id is printed in a 'session id:' header.
+  A workspace-write linked worktree receives exactly one canonical Git common
+  directory through --add-dir so Git refs, objects, locks, and Arc state remain
+  writable. Read-only runs and ordinary repositories whose Git directory is
+  inside the workspace receive no additional root. Global flags must precede
+  resume or fork. Resume accepts an id or --last; fork accepts an id. The
+  same root decision applies to fresh, raw-session, and stored-handle
+  follow-ups. The effort value contains literal double quotes because it is a
+  TOML setting. The session id is printed in a 'session id:' header.
 
 pi
   Fresh: pi -p --provider <provider> --model <model> --thinking <effort>
