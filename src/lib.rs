@@ -35,4 +35,4 @@ pub use store::{
     CODEX_FIRST_OUTPUT_TIMEOUT, DEFAULT_FIRST_OUTPUT_TIMEOUT, OPENCODE_FIRST_OUTPUT_TIMEOUT,
     PI_FIRST_OUTPUT_TIMEOUT,
 };
-pub use terminal::{detect_terminal_error, TerminalError};
+pub use terminal::{detect_backend_terminal_error, detect_terminal_error, TerminalError};

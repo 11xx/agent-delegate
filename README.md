@@ -129,7 +129,10 @@ agent-delegate wait implement-20260828T120000Z-01ab --timeout 3600
 ```
 
 It prints the Codex report when one exists, otherwise a log tail. Terminal
-usage-limit and authentication errors are printed on stderr. A wait timeout
+usage-limit and authentication errors are printed on stderr. The detector
+requires a non-zero child exit and reads only backend error channels: Codex's
+final report and error-bearing log, or the trailing merged log for Pi and
+OpenCode. Successful-run prose is never a terminal verdict. A wait timeout
 reports the deadline and does not kill the child. When no first artifact
 appears by its deadline, the default `--on-stall report` reports the stall
 without killing; `--on-stall kill` explicitly kills it. The first

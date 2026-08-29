@@ -6,7 +6,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 
 use crate::store::{ExitRecord, RunPaths};
-use crate::terminal::detect_terminal_error;
+use crate::terminal::detect_backend_terminal_error;
 use crate::{extract_codex_session_id, RunStore};
 use chrono::Utc;
 
@@ -135,10 +135,14 @@ fn finish_run(paths: &RunPaths, status: ExitStatus) -> Result<()> {
         .and_then(|path| fs::read(path).ok())
         .map(|output| String::from_utf8_lossy(&output).into_owned())
         .unwrap_or_default();
-    let terminal_output = format!("{log_output}\n{report_output}");
     let reason = meta.stall_reason.clone().or_else(|| {
-        detect_terminal_error(&terminal_output)
-            .map(|error| format!("terminal backend error: {}", error.reason()))
+        detect_backend_terminal_error(
+            &meta.backend,
+            exit_status_code(status),
+            &log_output,
+            &report_output,
+        )
+        .map(|error| format!("terminal backend error: {}", error.reason()))
     });
     paths.write_exit(&ExitRecord {
         status: exit_status_code(status),

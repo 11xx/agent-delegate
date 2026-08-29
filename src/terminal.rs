@@ -17,10 +17,18 @@ impl TerminalError {
     }
 }
 
-/// Detect usage-limit and authentication failures in backend output.
+/// Detect terminal markers in one backend error channel.
+///
+/// This parser is deliberately not a classifier for arbitrary model prose.
+/// Callers must first establish that the child failed and select the backend's
+/// error-bearing portion of its output.
 pub fn detect_terminal_error(output: &str) -> Option<TerminalError> {
     for (index, line) in output.lines().enumerate() {
-        let lower = line.to_ascii_lowercase();
+        let message = line.trim();
+        if message.is_empty() || !is_error_line(message) {
+            continue;
+        }
+        let lower = message.to_ascii_lowercase();
         let kind = if lower.contains("refresh_token_invalidated")
             || lower.contains("authentication failed")
             || lower.contains("authentication error")
@@ -28,11 +36,13 @@ pub fn detect_terminal_error(output: &str) -> Option<TerminalError> {
             || lower.contains("invalid api key")
             || lower.contains("invalid_api_key")
             || lower.contains("no api key")
-            || lower.contains("not authenticated")
-            || lower.contains("login required")
+            || lower.starts_with("not authenticated")
+            || lower.starts_with("login required")
             || lower.contains("token expired")
             || lower.contains("token has expired")
             || lower.contains("credential")
+            || lower.contains("401")
+            || lower.contains("403")
         {
             Some("authentication")
         } else if lower.contains("you've hit your usage limit")
@@ -41,6 +51,8 @@ pub fn detect_terminal_error(output: &str) -> Option<TerminalError> {
             || lower.contains("rate limit")
             || lower.contains("quota exceeded")
             || lower.contains("quota exhausted")
+            || lower.contains("too many requests")
+            || lower.contains("429")
         {
             Some("usage-limit")
         } else {
@@ -48,18 +60,12 @@ pub fn detect_terminal_error(output: &str) -> Option<TerminalError> {
         };
 
         let Some(kind) = kind else { continue };
-        let message = line.trim();
-        if message.is_empty() {
-            continue;
-        }
         let reset = output
             .lines()
             .enumerate()
-            .filter(|(candidate_index, candidate)| {
-                *candidate_index != index && is_reset_line(candidate)
-            })
+            .skip(index + 1)
             .map(|(_, candidate)| candidate.trim())
-            .find(|candidate| !candidate.is_empty())
+            .find(|candidate| !candidate.is_empty() && is_reset_line(candidate))
             .map(str::to_owned);
 
         return Some(TerminalError {
@@ -69,6 +75,72 @@ pub fn detect_terminal_error(output: &str) -> Option<TerminalError> {
         });
     }
     None
+}
+
+/// Detect a terminal failure using the exit status and each backend's error
+/// channel. Successful-run prose is never enough to produce a terminal error.
+pub fn detect_backend_terminal_error(
+    backend: &str,
+    status: i32,
+    log_output: &str,
+    report_output: &str,
+) -> Option<TerminalError> {
+    if status == 0 {
+        return None;
+    }
+
+    let output = match backend {
+        // Codex supplies a final-message report and its own error lines in the
+        // merged log. Keep the report and the log tail, but still require an
+        // error-shaped line in addition to the failed exit.
+        "codex" => format!("{report_output}\n{}", trailing_output(log_output)),
+        // Pi and OpenCode merge stdout and stderr in this store. Their
+        // non-interactive commands report failure with a non-zero exit and put
+        // the terminal error at the end of that stream.
+        "pi" | "opencode" => trailing_output(log_output),
+        _ => trailing_output(log_output),
+    };
+    detect_terminal_error(&output)
+}
+
+fn trailing_output(output: &str) -> String {
+    const MAX_LINES: usize = 64;
+    output
+        .lines()
+        .rev()
+        .take(MAX_LINES)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn is_error_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.starts_with("error")
+        || lower.starts_with("fatal")
+        || lower.starts_with("failed")
+        || lower.starts_with("authentication failed")
+        || lower.starts_with("authentication error")
+        || lower.starts_with("credential error")
+        || lower.starts_with("credentials error")
+        || lower.starts_with("unauthorized")
+        || lower.starts_with("invalid api key")
+        || lower.starts_with("no api key")
+        || lower.starts_with("not authenticated")
+        || lower.starts_with("login required")
+        || lower.starts_with("token expired")
+        || lower.starts_with("token has expired")
+        || lower.starts_with("refresh_token_invalidated")
+        || lower.starts_with("you've hit your usage limit")
+        || lower.starts_with("you have hit your usage limit")
+        || lower.starts_with("usage limit")
+        || lower.starts_with("rate limit")
+        || lower.starts_with("quota exceeded")
+        || lower.starts_with("quota exhausted")
+        || lower.starts_with("too many requests")
+        || lower.starts_with("{\"error\"")
 }
 
 fn is_reset_line(line: &str) -> bool {
@@ -95,6 +167,59 @@ mod tests {
         assert_eq!(
             error.reason(),
             "authentication: Error: refresh_token_invalidated"
+        );
+    }
+
+    #[test]
+    fn ignores_authentication_language_in_successful_run_output() {
+        let output = "I audited the authentication failure handling and credential scope.\n";
+        assert_eq!(
+            detect_backend_terminal_error("codex", 0, output, "completed the requested work\n"),
+            None
+        );
+        assert_eq!(
+            detect_backend_terminal_error("pi", 0, output, "completed the requested work\n"),
+            None
+        );
+        assert_eq!(
+            detect_backend_terminal_error("opencode", 0, output, "completed the requested work\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn detects_codex_usage_limit_from_a_failed_run() {
+        let error = detect_backend_terminal_error(
+            "codex",
+            1,
+            "OpenAI Codex\ncompleted with an error\n",
+            "You've hit your usage limit\nResets at 2026-08-29 01:00 UTC\n",
+        )
+        .unwrap();
+
+        assert_eq!(error.kind, "usage-limit");
+        assert_eq!(
+            error.reset.as_deref(),
+            Some("Resets at 2026-08-29 01:00 UTC")
+        );
+    }
+
+    #[test]
+    fn restricts_pi_and_opencode_to_trailing_error_lines() {
+        let prose = "The earlier notes mention authentication failed and usage limit.\n";
+        assert_eq!(
+            detect_backend_terminal_error("pi", 1, &format!("{prose}completed\n"), ""),
+            None
+        );
+        assert_eq!(
+            detect_backend_terminal_error(
+                "opencode",
+                1,
+                &format!("{prose}Error: authentication failed\n"),
+                ""
+            )
+            .map(|error| error.kind),
+            Some("authentication".to_owned())
         );
     }
 

@@ -43,8 +43,13 @@ opencode
 
 cross-cutting
   Usage-limit and authentication failures are terminal: relay the error and
-  stop without retrying or switching providers or models. CPU time and process
-  state are not liveness signals because healthy network-bound runs can idle;
+  stop without retrying or switching providers or models. Detection requires a
+  failed child exit plus a backend error channel, never arbitrary successful
+  run prose. Codex contributes its failed exit and final report/error lines;
+  Pi and OpenCode contribute their failed exit and trailing merged log lines
+  because their non-interactive output has no separate retained error channel.
+  CPU time and process state are not liveness signals because healthy
+  network-bound runs can idle;
   the first artifact is any log bytes, backend session file, or matching
   harness-status registry entry. Logs and scratch belong under $HOME, never
   /tmp, which is a shared 16 GiB tmpfs.
@@ -67,8 +72,11 @@ run lifecycle
   log, first-artifact, harness-status, backend-session, and exit signals
   separately, including the first artifact and its observation time or the
   silence against the deadline. A live process is not proof of progress.
-  `wait --on-stall report` is the default; `--on-stall kill` is an explicit
-  caller decision when no first artifact appears by the deadline.
+  Registry matches are typed: a session-ID match is reliable identity and a
+  cwd match is only a guess. `wait --on-stall report` is the default;
+  `--on-stall kill` is an explicit caller decision when no first artifact
+  appears by the deadline. `wait --follow` streams the retained log while the
+  dispatcher waits and stops when its exit record appears.
 
 rerouting
   A run with no first artifact by its deadline never started and may be killed
@@ -93,7 +101,9 @@ follow-ups
 terminal output
   Authentication and usage-limit markers, including Pi's
   `refresh_token_invalidated` and Codex's `You've hit your usage limit`, are
-  recorded as terminal reasons in `exit`. Reset information is retained when
+  recorded as terminal reasons in `exit` only after the child exits non-zero.
+  Codex is checked in its final report and trailing error log; Pi and OpenCode
+  are checked in their trailing merged log. Reset information is retained when
   the backend prints it. No terminal error causes a retry or route switch.
 "#
 }
