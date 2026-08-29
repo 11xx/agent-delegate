@@ -2,9 +2,22 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::process::{Command, Stdio};
 
+/// A witness that a route came from the resolver. It carries no data; its
+/// only job is to be unnameable outside this crate.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
+pub(crate) struct Resolved;
+
 /// The route selected by `agent-routing` for one task-shape profile.
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
 pub struct Route {
+    /// Present so a `Route` cannot be built outside this crate. Every field
+    /// below is public to read, and a caller that could also write them could
+    /// hand a model of its choosing straight to an invocation builder — which
+    /// is the pool guard bypassed, since the guard lives in resolution. A
+    /// route is therefore something the resolver returns, never something a
+    /// caller asserts.
+    #[serde(default, skip_serializing)]
+    pub(crate) resolved: Resolved,
     pub backend: String,
     pub effort: String,
     pub model: String,
@@ -122,8 +135,15 @@ pub fn describe_refusal(refusal: &Refusal) -> String {
                 .override_flag
                 .as_deref()
                 .unwrap_or("--allow-cross-pool");
+            // Name a command rather than a subscription. A caller told only
+            // where a model "belongs" cannot select a provider through this
+            // tool, so the literal reading is to hand-write the backend
+            // invocation — the workaround this wrapper exists to remove.
             format!(
-                "refused by routing policy: {plan} does not serve {model}, which is paid for by {alternative}.                  Route it there, or pass {flag} to spend this pool's allowance deliberately."
+                "refused by routing policy: {plan} does not serve {model}, which is paid for by \
+                 {alternative}. Re-run with a backend that reaches it — \
+                 `--backend codex` for the GPT tiers, `--backend claude` for the Claude models — \
+                 or keep this route and pass {flag} to spend this pool's allowance deliberately."
             )
         }
         "stability" => {
@@ -246,11 +266,15 @@ mod tests {
     }
 
     /// The pool guard sits behind route resolution, so it can only be bypassed
-    /// by a dispatch that never resolves. None exists today: a request carries
-    /// a profile, a backend, and a variant, and nothing else reaches the
-    /// invocation builder. If a direct model or provider argument is ever
-    /// added, this fails and the guard question is raised at the point of the
-    /// change rather than discovered in a spent allowance.
+    /// by a dispatch that never resolves. Two things prevent one. A request
+    /// carries a profile, a backend, and a variant, and nothing else reaches
+    /// the resolver — which this test asserts. And a `Route` cannot be built
+    /// outside this crate at all, because it carries a private witness, so a
+    /// caller cannot assemble one from strings of its own and hand it to an
+    /// invocation builder. That second half is a compile-time property rather
+    /// than something a test can execute: the proof is that the integration
+    /// test and the binary both had to obtain their routes through
+    /// `parse_route` once the witness existed.
     #[test]
     fn a_request_cannot_name_a_model_or_provider_directly() {
         let request = RouteRequest::new("implement", "codex");

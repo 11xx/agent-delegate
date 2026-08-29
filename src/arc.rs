@@ -241,6 +241,7 @@ mod tests {
 
     fn route() -> Route {
         Route {
+            resolved: Default::default(),
             backend: "codex".to_owned(),
             effort: "high".to_owned(),
             model: "example-model-1".to_owned(),

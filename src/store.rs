@@ -496,6 +496,7 @@ mod tests {
 
     fn route() -> Route {
         Route {
+            resolved: Default::default(),
             backend: "pi".to_owned(),
             effort: "low".to_owned(),
             model: "example-model-1".to_owned(),

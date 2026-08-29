@@ -1,6 +1,7 @@
 use agent_delegate::{
-    build_codex_invocation, deadline_from, spawn_detached_with_supervisor, CodexMode, CodexSandbox,
-    Route, RunMeta, RunMode, RunStore, StdinSource, DEFAULT_FIRST_OUTPUT_TIMEOUT,
+    build_codex_invocation, deadline_from, parse_route, spawn_detached_with_supervisor,
+    CodexMode, CodexSandbox, Route, RunMeta, RunMode, RunStore, StdinSource,
+    DEFAULT_FIRST_OUTPUT_TIMEOUT,
 };
 use chrono::Utc;
 use std::fs;
@@ -419,16 +420,14 @@ fn detached_supervisor_runs_a_local_command_and_records_exit() {
         .unwrap();
     paths
         .write_meta(&RunMeta {
-            route: Route {
-                backend: "pi".to_owned(),
-                effort: "low".to_owned(),
-                model: "local-test".to_owned(),
-                profile: "extract".to_owned(),
-                provider: "local".to_owned(),
-                route_version: "test".to_owned(),
-                stability: "stable".to_owned(),
-                cross_pool: None,
-            },
+            // A Route is what the resolver returns, so a test outside the
+            // crate obtains one the only way a caller can: by parsing
+            // resolver output.
+            route: parse_route(
+                r#"{"backend":"pi","effort":"low","model":"local-test","profile":"extract",
+                    "provider":"local","route_version":"test","stability":"stable"}"#,
+            )
+            .unwrap(),
             backend: "pi".to_owned(),
             mode: RunMode::Run,
             program: "/bin/echo".to_owned(),

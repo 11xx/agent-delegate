@@ -749,6 +749,7 @@ mod tests {
         paths
             .write_meta(&RunMeta {
                 route: Route {
+                    resolved: Default::default(),
                     backend: "pi".to_owned(),
                     effort: "low".to_owned(),
                     model: "model".to_owned(),

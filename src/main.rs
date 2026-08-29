@@ -1394,7 +1394,8 @@ fn tail_bytes(bytes: &[u8], lines: usize) -> Vec<u8> {
 mod tests {
     use super::*;
     use agent_delegate::{
-        detect_first_artifact, FirstArtifactObservation, HarnessObservation, SessionFileObservation,
+        detect_first_artifact, parse_route, FirstArtifactObservation, HarnessObservation,
+        SessionFileObservation,
     };
     use std::fs;
     use std::path::Path;
@@ -1441,16 +1442,13 @@ mod tests {
         let paths = store.create_run(Some("run"), "pi").unwrap();
         let start_timestamp = Utc::now() - Duration::from_secs(120);
         let meta = RunMeta {
-            route: Route {
-                backend: "pi".to_owned(),
-                effort: "low".to_owned(),
-                model: "model".to_owned(),
-                profile: "extract".to_owned(),
-                provider: "provider".to_owned(),
-                route_version: "version".to_owned(),
-                stability: "stable".to_owned(),
-                cross_pool: None,
-            },
+            // The binary consumes the library like any caller, so it obtains
+            // a route the only way a caller can: from resolver output.
+            route: parse_route(
+                r#"{"backend":"pi","effort":"low","model":"model","profile":"extract",
+                    "provider":"provider","route_version":"v","stability":"stable"}"#,
+            )
+            .unwrap(),
             backend: "pi".to_owned(),
             mode: RunMode::Run,
             program: "pi".to_owned(),
