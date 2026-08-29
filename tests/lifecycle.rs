@@ -53,6 +53,7 @@ fn detached_supervisor_runs_a_local_command_and_records_exit() {
             parent_handle: None,
             prompt_on_stdin: false,
             report_path: None,
+            arc: None,
         })
         .unwrap();
 

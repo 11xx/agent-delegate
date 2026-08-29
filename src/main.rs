@@ -9,12 +9,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use agent_delegate::{
-    backend_contracts, build_codex_invocation, build_opencode_invocation, build_pi_invocation,
-    deadline_from, inspect_status, is_process_alive, record_supervisor_failure, render_status,
-    resolve_route, run_supervisor, sanitize_label, spawn_detached, Backend, CodexMode,
-    CodexSandbox, CodexSession, ExitRecord, Invocation, OpenCodeMode, PiContext, PiMode,
-    PiOperation, PiOperationOptions, Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore,
-    StdinSource, DEFAULT_FIRST_OUTPUT_TIMEOUT,
+    arc_outcome, backend_contracts, build_codex_invocation, build_opencode_invocation,
+    build_pi_invocation, deadline_from, inspect_status, is_process_alive, record_dispatch,
+    record_end, record_supervisor_failure, render_status, resolve_route, run_supervisor,
+    sanitize_label, spawn_detached, ArcMeta, ArcOptions, Backend, CodexMode, CodexSandbox,
+    CodexSession, ExitRecord, Invocation, OpenCodeMode, PiContext, PiMode, PiOperation,
+    PiOperationOptions, Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource,
+    DEFAULT_FIRST_OUTPUT_TIMEOUT,
 };
 
 #[derive(Debug, Parser)]
@@ -97,6 +98,12 @@ struct LaunchOptions {
     clean_room: bool,
     #[arg(long, value_name = "SECS")]
     first_output_timeout: Option<u64>,
+    #[arg(long)]
+    arc: bool,
+    #[arg(long, requires = "arc")]
+    change: Option<String>,
+    #[arg(long = "on-behalf-of", requires = "arc")]
+    on_behalf_of: Option<String>,
 }
 
 #[derive(Debug, Args, Clone)]
@@ -119,6 +126,12 @@ struct FollowOptions {
     clean_room: bool,
     #[arg(long, value_name = "SECS")]
     first_output_timeout: Option<u64>,
+    #[arg(long)]
+    arc: bool,
+    #[arg(long, requires = "arc")]
+    change: Option<String>,
+    #[arg(long = "on-behalf-of", requires = "arc")]
+    on_behalf_of: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -169,6 +182,7 @@ struct LaunchPlan {
     label: String,
     parent_handle: Option<String>,
     first_output_timeout_secs: u64,
+    arc: Option<ArcOptions>,
 }
 
 #[derive(Debug, Clone)]
@@ -249,6 +263,11 @@ fn command_run(args: RunArgs) -> Result<()> {
     )?;
     let brief = read_brief(&args.brief)?;
     let label = effective_label(args.options.label.as_deref(), args.backend)?;
+    let arc = selected_arc_options(
+        args.options.arc,
+        args.options.change.clone(),
+        args.options.on_behalf_of.clone(),
+    );
     let plan = LaunchPlan {
         route,
         backend: args.backend,
@@ -263,6 +282,7 @@ fn command_run(args: RunArgs) -> Result<()> {
             .options
             .first_output_timeout
             .unwrap_or(DEFAULT_FIRST_OUTPUT_TIMEOUT),
+        arc,
     };
     start_plan(
         &store,
@@ -306,6 +326,11 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
             .or(Some(parent.label.as_str())),
         backend,
     )?;
+    let arc = selected_arc_options(
+        args.options.arc,
+        args.options.change.clone(),
+        args.options.on_behalf_of.clone(),
+    );
     let plan = LaunchPlan {
         route: parent.route.clone(),
         backend,
@@ -320,6 +345,7 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
             .options
             .first_output_timeout
             .unwrap_or(parent.first_output_timeout_secs),
+        arc,
     };
     start_plan(
         store,
@@ -361,6 +387,11 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
     };
     let brief = read_brief(&args.brief)?;
     let label = effective_label(args.options.label.as_deref(), backend)?;
+    let arc = selected_arc_options(
+        args.options.arc,
+        args.options.change.clone(),
+        args.options.on_behalf_of.clone(),
+    );
     let plan = LaunchPlan {
         route,
         backend,
@@ -375,6 +406,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
             .options
             .first_output_timeout
             .unwrap_or(DEFAULT_FIRST_OUTPUT_TIMEOUT),
+        arc,
     };
     start_plan(
         store,
@@ -430,15 +462,36 @@ fn start_plan(
         parent_handle: plan.parent_handle,
         prompt_on_stdin: matches!(invocation.stdin, StdinSource::Prompt(_)),
         report_path,
+        arc: plan.arc.as_ref().map(|options| ArcMeta {
+            change: options.change.clone(),
+            on_behalf_of: options.on_behalf_of.clone(),
+            dispatch_event_id: None,
+            end_recorded: false,
+        }),
     };
     paths.write_brief(&brief)?;
     paths.write_meta(&meta)?;
     paths.ensure_log()?;
     let child_pid = spawn_detached(&paths)?;
-    let mut recorded_meta = paths.read_meta()?;
-    if recorded_meta.child_pid.is_none() {
-        recorded_meta.child_pid = Some(child_pid);
-        paths.write_meta(&recorded_meta)?;
+    let mut recorded_meta = paths.modify_meta(|meta| {
+        if meta.child_pid.is_none() {
+            meta.child_pid = Some(child_pid);
+        }
+    })?;
+    if let Some(options) = plan.arc.as_ref() {
+        if let Some(event_id) = record_dispatch(&plan.route, &plan.repo, options, &paths.handle) {
+            match paths.modify_meta(|meta| {
+                if let Some(arc) = meta.arc.as_mut() {
+                    arc.dispatch_event_id = Some(event_id.clone());
+                }
+            }) {
+                Ok(meta) => recorded_meta = meta,
+                Err(error) => eprintln!(
+                    "warning: could not record Arc dispatch event in {}: {error:#}",
+                    paths.meta.display()
+                ),
+            }
+        }
     }
     print_started(&paths, &recorded_meta, &invocation, child_pid)
 }
@@ -527,6 +580,12 @@ fn print_started(
         "argv: {}",
         serde_json::to_string(&invocation.args).context("format exact argv")?
     );
+    if let Some(arc) = &meta.arc {
+        println!("arc: enabled");
+        if let Some(event_id) = &arc.dispatch_event_id {
+            println!("arc dispatch event: {event_id}");
+        }
+    }
     Ok(())
 }
 
@@ -546,7 +605,11 @@ fn command_status(args: StatusArgs) -> Result<()> {
         return Ok(());
     }
     for paths in paths {
-        match inspect_status(&store, &paths.handle) {
+        let inspection = inspect_status(&store, &paths.handle);
+        if let Ok(Some(exit)) = paths.read_exit() {
+            maybe_record_arc_end(&paths, &exit);
+        }
+        match inspection {
             Ok(signals) => print!("{}", render_status(&signals)),
             Err(error) => println!("handle: {}\nstatus: unavailable ({error:#})", paths.handle),
         }
@@ -567,6 +630,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
 
     loop {
         if let Some(exit) = paths.read_exit()? {
+            maybe_record_arc_end(&paths, &exit);
             print_final_output(&paths, &exit)?;
             return Ok(Some(exit.status));
         }
@@ -823,6 +887,75 @@ fn check_opencode_auth() -> Result<()> {
 
 fn effective_label(label: Option<&str>, backend: Backend) -> Result<String> {
     sanitize_label(label.unwrap_or(backend.as_str()))
+}
+
+fn selected_arc_options(
+    arc: bool,
+    change: Option<String>,
+    on_behalf_of: Option<String>,
+) -> Option<ArcOptions> {
+    arc.then_some(ArcOptions {
+        change,
+        on_behalf_of,
+    })
+}
+
+fn maybe_record_arc_end(paths: &RunPaths, exit: &ExitRecord) {
+    let meta = match paths.read_meta() {
+        Ok(meta) => meta,
+        Err(error) => {
+            eprintln!(
+                "warning: cannot inspect Arc metadata in {}: {error:#}",
+                paths.meta.display()
+            );
+            return;
+        }
+    };
+    let Some(arc) = meta.arc.as_ref() else {
+        return;
+    };
+    let Some(dispatch_event_id) = arc.dispatch_event_id.as_deref() else {
+        return;
+    };
+    if arc.end_recorded {
+        return;
+    }
+    match paths.claim_arc_end() {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            eprintln!(
+                "warning: cannot claim Arc end ceremony in {}: {error:#}",
+                paths.dir.display()
+            );
+            return;
+        }
+    }
+
+    let (outcome, note) = arc_outcome(exit);
+    let repo = if meta.repo.as_os_str().is_empty() {
+        meta.cwd.clone()
+    } else {
+        meta.repo.clone()
+    };
+    record_end(
+        &repo,
+        dispatch_event_id,
+        outcome,
+        note.as_deref(),
+        arc.on_behalf_of.as_deref(),
+    );
+
+    if let Err(error) = paths.modify_meta(|meta| {
+        if let Some(arc) = meta.arc.as_mut() {
+            arc.end_recorded = true;
+        }
+    }) {
+        eprintln!(
+            "warning: could not mark Arc end in {}: {error:#}",
+            paths.meta.display()
+        );
+    }
 }
 
 fn pi_options(

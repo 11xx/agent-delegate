@@ -1,0 +1,216 @@
+# agent-delegate
+
+`agent-delegate` runs a bounded task on another model through a coding-agent
+backend and reports what happened. It owns the mechanics of launching,
+detaching, retaining, and inspecting that run. A caller supplies the task
+profile and backend; the resolved route and the child invocation are retained
+as facts.
+
+## Boundaries
+
+The sibling tools have separate authorities because each answers a different
+question:
+
+- `agent-routing` decides which model, effort, provider, and backend a task
+  profile uses.
+- `harness-status` answers whether a native harness session is registered and
+  what state that authority reports.
+- `tapes` retrieves retained session transcripts.
+- `arc` records changes, reviews, and the lifecycle of an explicitly recorded
+  delegated run.
+
+`agent-delegate` shells out to sibling command-line tools at these boundaries
+and keeps their answers separate from its own process and log evidence. An
+absent or failing optional sibling becomes a warning or an explicit
+`unavailable` result; it does not change the backend invocation. Route
+resolution is a required launch precondition because a run cannot be built
+without a resolved route.
+
+The caller chooses the profile. `agent-delegate` never chooses a profile,
+classifies a task from prompt text, or decides whether to resume a session or
+start fresh. The caller makes those decisions from evidence; this tool reports
+the resulting facts.
+
+## Follow-up decisions
+
+There are three follow-up shapes:
+
+- Resume a session while its cache is warm.
+- Fork a session when two directions must run from one prefix.
+- Write a fresh, self-contained brief when the session has gone cold.
+
+A cold resume resends the whole history at full input price. One hour of
+inactivity is the only horizon worth planning against. Providers describe
+caching as best effort and do not commit to a cache duration.
+
+## Commands
+
+### `run`
+
+Start a new bounded task and return a handle immediately:
+
+```sh
+agent-delegate run --profile implement --backend codex \
+  --repo ./project --sandbox workspace-write --brief ./brief.md \
+  --arc --change change-123 --on-behalf-of lead
+```
+
+`--arc` is opt-in on `run`, `resume`, and `fork`; `--change` and
+`--on-behalf-of` are accepted only with it.
+
+It prints the handle, resolved route, log and retained-brief paths, child PID,
+program, and exact argument vector. An Arc-enabled run also prints its dispatch
+event when Arc returns one. The brief is copied into the run directory before
+the child is detached.
+
+### `resume`
+
+Continue a retained session with a new brief:
+
+```sh
+agent-delegate resume implement-20260828T120000Z-01ab \
+  --brief ./follow-up.md
+```
+
+It prints the same launch record as `run`, with `mode` retained as `resume` in
+`meta.json`. A stored handle supplies its original backend, route, repository,
+and isolation. A raw session ID additionally requires `--backend`, `--profile`,
+and the repository and isolation options required by that backend.
+
+### `fork`
+
+Start a branch from a retained session:
+
+```sh
+agent-delegate fork implement-20260828T120000Z-01ab \
+  --brief ./alternative.md --arc
+```
+
+It prints the new handle and exact child invocation. The new run records its
+parent handle when the target was a stored run. Forking does not alter the
+parent run.
+
+### `status`
+
+Inspect one run or all open runs:
+
+```sh
+agent-delegate status implement-20260828T120000Z-01ab
+```
+
+It prints process, log, first-output, `harness-status`, backend-session-file,
+and exit observations separately. A harness match says whether it matched by
+session ID or by cwd; a cwd match is weaker evidence. The three harness
+answers are explicit: `unavailable` means the command was missing or failed,
+a matched state reports the authority's state, and `not registered` means the
+authority answered without this session. Registration is per-backend: Codex
+and Pi report their non-interactive runs, and a backend that does not report
+never appears in the registry however healthy it is. `not registered` is
+therefore evidence about a run only for a backend known to report.
+
+When an Arc-enabled run has exited, the first `status` observation records its
+Arc end outcome. The call is best effort and never changes the status command's
+answer.
+
+### `wait`
+
+Wait for a run and print its final report or log tail:
+
+```sh
+agent-delegate wait implement-20260828T120000Z-01ab --timeout 3600
+```
+
+It prints the Codex report when one exists, otherwise a log tail. Terminal
+usage-limit and authentication errors are printed on stderr. A wait timeout or
+first-output timeout reports the deadline and never kills the child. The first
+`wait` observation of an Arc-enabled exit records the Arc end outcome.
+Arc maps a zero exit to `completed`, a detected usage-limit or authentication
+failure to `stopped` with the error as its note, and another non-zero exit to
+`unknown` with its status as the note.
+
+### `list`
+
+List retained runs:
+
+```sh
+agent-delegate list --all
+```
+
+It prints one line per run with handle, backend, model, mode, age, and the
+current process-derived state. Without `--all`, exited runs are omitted.
+
+### `log`
+
+Read or follow a run log:
+
+```sh
+agent-delegate log implement-20260828T120000Z-01ab --tail 80
+agent-delegate log implement-20260828T120000Z-01ab --follow
+```
+
+The first form prints the complete log or its requested tail. The follow form
+prints existing content, streams appended content, and stops after `exit` is
+recorded.
+
+### `backends`
+
+Print the complete backend invocation contract:
+
+```sh
+agent-delegate backends
+```
+
+This command is the authority for backend details. The short table below is a
+readable mirror of the same contract.
+
+## Run store
+
+Runs are stored under:
+
+```text
+${XDG_STATE_HOME:-$HOME/.local/state}/agent-delegate/runs/<handle>/
+```
+
+Each run directory contains:
+
+```text
+meta.json
+.meta.lock              # internal metadata-write lock
+log
+brief
+report                 # optional Codex report
+exit                   # written after the child exits
+.arc-end-claimed       # Arc-enabled runs only, after end recording is claimed
+```
+
+- `meta.json` records the resolved route, exact program and arguments, child
+  cwd, repository, brief provenance, session ID, child PID, timestamps,
+  isolation-related arguments, parent handle, and optional Arc change,
+  `on_behalf_of`, `dispatch_event_id`, and `end_recorded` state.
+- `.meta.lock` serializes metadata updates from the supervisor and the caller.
+- `log` contains merged backend stdout and stderr.
+- `brief` is the retained prompt sent to the backend.
+- `report` is the optional file supplied to Codex with `-o`.
+- `exit` records the numeric status, end timestamp, and detected terminal
+  reason.
+- `.arc-end-claimed` is a durable at-most-once marker for the Arc end
+  ceremony. It is not backend output.
+
+The store refuses `/tmp`, which is a shared temporary filesystem. Run files
+remain available for later `status`, `wait`, `log`, `resume`, and `fork`
+operations.
+
+## Backend contract
+
+| Backend | Fresh invocation | Repository and isolation | Follow-up and session facts |
+| --- | --- | --- | --- |
+| `codex` | `codex exec -s <sandbox> -C <repo> -m <model> -c model_reasoning_effort="<effort>" [-o <report>] -` | The sandbox is mandatory (`read-only` or `workspace-write`); the brief is on stdin through the final `-`. | Global flags precede `resume` or `fork`; resume accepts an ID or `--last`, fork accepts an ID; the session ID is printed in a `session id:` header. |
+| `pi` | `pi -p --provider <provider> --model <model> --thinking <effort> --session-id <caller-minted-id> [isolation flags] <prompt>` | The child cwd is the repository because Pi has no `-C`. Read-only mode uses `--tools read,grep,find,ls`; write mode has full user access and requires an explicit `--repo`; clean-room mode adds `--no-extensions`, `--no-skills`, and `--no-context-files`. | Resume uses `--session`; fork uses `--fork`; the provider is always explicit. |
+| `opencode` | `opencode run --dir <repo> -m <provider>/<model> --variant <effort> <prompt>` | `--dir` owns the repository path; OpenCode has no OS sandbox. The `OpenCode Go` auth entry is required before launch. | Resume uses `--session <id>`; fork uses `--session <id> --fork`; the variant is copied without validation. |
+
+## Deliberate omissions
+
+This tool does not retry a usage-limit or authentication failure, kill another
+agent's run when a wait times out, provide a queue or scheduler, or express an
+opinion about which model should do the work. Those decisions belong to the
+caller or to the sibling tool that owns them.

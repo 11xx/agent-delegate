@@ -1,13 +1,17 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use serde_json::Value;
+use serde::Deserialize;
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::extract_codex_session_id;
 use crate::store::{ExitRecord, RunMeta, RunPaths, RunStore};
+
+const HARNESS_STATUS_TIMEOUT: Duration = Duration::from_millis(250);
+const HARNESS_STATUS_GAP_NOTE: &str = "registration is per-backend: codex and pi report their non-interactive runs, and a backend that does not report never appears here however healthy it is; absence is evidence about a run only for a backend known to report";
 
 /// The result of querying the external harness-status registry.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -88,13 +92,19 @@ pub fn inspect_status_with_observations(
 
 /// Render the six independent status sources in a shell-readable form.
 pub fn render_status(signals: &StatusSignals) -> String {
+    let harness_status_note = if signals.harness_status == "not registered" {
+        format!("harness-status note: {HARNESS_STATUS_GAP_NOTE}\n")
+    } else {
+        String::new()
+    };
     format!(
-        "handle: {}\nprocess: {}\nlog: {}\nfirst output: {}\nharness-status: {}\nbackend session file: {}\nexit: {}\n",
+        "handle: {}\nprocess: {}\nlog: {}\nfirst output: {}\nharness-status: {}\n{}backend session file: {}\nexit: {}\n",
         signals.handle,
         signals.process,
         signals.log,
         signals.first_output,
         signals.harness_status,
+        harness_status_note,
         signals.backend_session_file,
         signals.exit,
     )
@@ -207,9 +217,14 @@ impl std::fmt::Display for SessionFileObservation {
 }
 
 fn query_harness_status(meta: &RunMeta) -> HarnessObservation {
-    let output = Command::new("harness-status").stdin(Stdio::null()).output();
-    let output = match output {
-        Ok(output) => output,
+    let started = Instant::now();
+    let mut child = match Command::new("harness-status")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return HarnessObservation::Unavailable {
                 detail: "command unavailable".to_owned(),
@@ -221,36 +236,95 @@ fn query_harness_status(meta: &RunMeta) -> HarnessObservation {
             }
         }
     };
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return HarnessObservation::Unavailable {
-            detail: if detail.is_empty() {
-                format!("command exited with {}", output.status)
-            } else {
-                format!("command exited with {}: {detail}", output.status)
-            },
-        };
-    }
 
-    let json = match serde_json::from_slice::<Value>(&output.stdout) {
-        Ok(json) => json,
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let output = match child.wait_with_output() {
+                    Ok(output) => output,
+                    Err(error) => {
+                        return HarnessObservation::Unavailable {
+                            detail: format!("command output could not be collected: {error}"),
+                        }
+                    }
+                };
+                if !output.status.success() {
+                    let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                    return HarnessObservation::Unavailable {
+                        detail: if detail.is_empty() {
+                            format!("command exited with {}", output.status)
+                        } else {
+                            format!("command exited with {}: {detail}", output.status)
+                        },
+                    };
+                }
+                let output = String::from_utf8_lossy(&output.stdout);
+                return parse_harness_status(&output, meta.session_id.as_deref(), &meta.cwd);
+            }
+            Ok(None) if started.elapsed() >= HARNESS_STATUS_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return HarnessObservation::Unavailable {
+                    detail: "command timed out after 250ms".to_owned(),
+                };
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(5)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return HarnessObservation::Unavailable {
+                    detail: format!("command status could not be read: {error}"),
+                };
+            }
+        }
+    }
+}
+
+/// Parse one fabricated or live `harness-status` JSON snapshot without
+/// consulting the command or any external process.
+pub fn parse_harness_status(
+    raw_json: &str,
+    session_id: Option<&str>,
+    cwd: &Path,
+) -> HarnessObservation {
+    let snapshot = match serde_json::from_str::<HarnessStatusSnapshot>(raw_json) {
+        Ok(snapshot) => snapshot,
         Err(error) => {
             return HarnessObservation::Unavailable {
                 detail: format!("invalid command output: {error}"),
             }
         }
     };
-    let session_match = meta
-        .session_id
-        .as_deref()
-        .and_then(|session_id| find_harness_entry(&json, Some(session_id), &meta.cwd));
-    if let Some((state, matched_by)) = session_match {
-        return harness_state(state, matched_by);
+
+    if let Some(session_id) = session_id {
+        if let Some(thread) = snapshot
+            .threads
+            .iter()
+            .find(|thread| thread.id == session_id)
+        {
+            return harness_state(thread.state.clone(), "session id");
+        }
     }
-    if let Some((state, matched_by)) = find_harness_entry(&json, None, &meta.cwd) {
-        return harness_state(state, matched_by);
+    if let Some(thread) = snapshot
+        .threads
+        .iter()
+        .find(|thread| Path::new(&thread.cwd) == cwd)
+    {
+        return harness_state(thread.state.clone(), "cwd");
     }
     HarnessObservation::NotRegistered
+}
+
+#[derive(Debug, Deserialize)]
+struct HarnessStatusSnapshot {
+    threads: Vec<HarnessThread>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HarnessThread {
+    id: String,
+    state: String,
+    cwd: String,
 }
 
 fn harness_state(state: String, matched_by: &'static str) -> HarnessObservation {
@@ -266,65 +340,6 @@ fn harness_state(state: String, matched_by: &'static str) -> HarnessObservation 
             matched_by: matched_by.to_owned(),
         },
     }
-}
-
-fn find_harness_entry(
-    value: &Value,
-    session_id: Option<&str>,
-    cwd: &Path,
-) -> Option<(String, &'static str)> {
-    match value {
-        Value::Object(object) => {
-            if let Some(session_id) = session_id {
-                if object_has_exact(
-                    object,
-                    &["session_id", "sessionId", "thread_id", "threadId", "id"],
-                    session_id,
-                ) {
-                    if let Some(state) = object_string(object, &["status", "state"]) {
-                        return Some((state, "session id"));
-                    }
-                }
-            } else if let Some(candidate_cwd) = object_string(
-                object,
-                &[
-                    "cwd",
-                    "workdir",
-                    "working_directory",
-                    "workingDirectory",
-                    "path",
-                ],
-            ) {
-                if Path::new(&candidate_cwd) == cwd {
-                    if let Some(state) = object_string(object, &["status", "state"]) {
-                        return Some((state, "cwd"));
-                    }
-                }
-            }
-            object
-                .values()
-                .find_map(|child| find_harness_entry(child, session_id, cwd))
-        }
-        Value::Array(array) => array
-            .iter()
-            .find_map(|child| find_harness_entry(child, session_id, cwd)),
-        _ => None,
-    }
-}
-
-fn object_has_exact(
-    object: &serde_json::Map<String, Value>,
-    keys: &[&str],
-    expected: &str,
-) -> bool {
-    keys.iter()
-        .filter_map(|key| object.get(*key))
-        .any(|value| value.as_str() == Some(expected))
-}
-
-fn object_string(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
-    keys.iter()
-        .find_map(|key| object.get(*key).and_then(Value::as_str).map(str::to_owned))
 }
 
 fn locate_session_file(meta: &RunMeta) -> SessionFileObservation {
@@ -555,6 +570,7 @@ mod tests {
                 parent_handle: None,
                 prompt_on_stdin: false,
                 report_path: None,
+                arc: None,
             })
             .unwrap();
         (store, paths)
@@ -580,9 +596,62 @@ mod tests {
         assert!(report.contains("log: "));
         assert!(report.contains("first output: written"));
         assert!(report.contains("harness-status: not registered"));
+        assert!(report.contains("harness-status note: registration is per-backend"));
         assert!(report.contains("backend session file: absent"));
         assert!(report.contains("exit: not recorded"));
 
         fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn harness_snapshot_prefers_session_id_over_cwd() {
+        let raw = r#"{"threads":[
+            {"id":"other","harness":"pi","state":"idle","cwd":"/repo","model":"other-model"},
+            {"id":"session-1","harness":"codex","state":"working","cwd":"/another-repo","model":"model"}
+        ]}"#;
+
+        assert_eq!(
+            parse_harness_status(raw, Some("session-1"), Path::new("/repo")),
+            HarnessObservation::Working {
+                matched_by: "session id".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn harness_snapshot_falls_back_to_cwd() {
+        let raw = r#"{"threads":[{"id":"other","harness":"pi","state":"idle","cwd":"/repo","model":"model"}]}"#;
+
+        assert_eq!(
+            parse_harness_status(raw, Some("missing"), Path::new("/repo")),
+            HarnessObservation::Idle {
+                matched_by: "cwd".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn harness_snapshot_reports_unavailable_and_not_registered_distinctly() {
+        assert!(matches!(
+            parse_harness_status("not json", None, Path::new("/repo")),
+            HarnessObservation::Unavailable { .. }
+        ));
+        assert!(matches!(
+            parse_harness_status(r#"{"threads":[]}"#, None, Path::new("/repo")),
+            HarnessObservation::NotRegistered
+        ));
+
+        let working = HarnessObservation::Working {
+            matched_by: "session id".to_owned(),
+        };
+        assert_eq!(working.to_string(), "working (matched session id)");
+        assert!(working.to_string().contains("matched session id"));
+        assert!(HarnessObservation::Unavailable {
+            detail: "command unavailable".to_owned()
+        }
+        .to_string()
+        .starts_with("unavailable ("));
+        let not_registered = HarnessObservation::NotRegistered.to_string();
+        assert_eq!(not_registered, "not registered");
     }
 }

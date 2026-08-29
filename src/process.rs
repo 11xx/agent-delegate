@@ -97,9 +97,7 @@ pub fn run_supervisor(run_dir: &Path) -> Result<()> {
     })?;
 
     let child_pid = child.id();
-    let mut announced_meta = initial_meta.clone();
-    announced_meta.child_pid = Some(child_pid);
-    paths.write_meta(&announced_meta)?;
+    paths.modify_meta(|meta| meta.child_pid = Some(child_pid))?;
     println!("child-pid:{child_pid}");
     std::io::stdout()
         .flush()
@@ -125,11 +123,11 @@ pub fn run_supervisor(run_dir: &Path) -> Result<()> {
 
 fn finish_run(paths: &RunPaths, status: ExitStatus) -> Result<()> {
     let log_output = read_log(&paths.log)?;
-    let mut meta = paths.read_meta()?;
-    if meta.session_id.is_none() {
-        meta.session_id = extract_backend_session_id(&meta.backend, &log_output);
-    }
-    paths.write_meta(&meta)?;
+    let meta = paths.modify_meta(|meta| {
+        if meta.session_id.is_none() {
+            meta.session_id = extract_backend_session_id(&meta.backend, &log_output);
+        }
+    })?;
 
     let report_output = meta
         .report_path

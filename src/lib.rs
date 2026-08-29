@@ -1,3 +1,4 @@
+mod arc;
 mod contracts;
 mod invocation;
 mod process;
@@ -6,6 +7,10 @@ mod status;
 mod store;
 mod terminal;
 
+pub use arc::{
+    arc_outcome, build_arc_dispatch_args, build_arc_end_args, parse_dispatch_event_id,
+    record_dispatch, record_end, ArcOptions, ArcOutcome,
+};
 pub use contracts::backend_contracts;
 pub use invocation::{
     build_codex_invocation, build_opencode_invocation, build_pi_invocation,
@@ -17,11 +22,11 @@ pub use process::{
 };
 pub use route::{parse_route, resolve_route, route_command_args, Route, RouteRequest};
 pub use status::{
-    inspect_status, inspect_status_with_observations, is_process_alive, render_status,
-    HarnessObservation, SessionFileObservation, StatusSignals,
+    inspect_status, inspect_status_with_observations, is_process_alive, parse_harness_status,
+    render_status, HarnessObservation, SessionFileObservation, StatusSignals,
 };
 pub use store::{
-    deadline_from, format_handle, sanitize_label, ExitRecord, RunMeta, RunMode, RunPaths, RunStore,
-    DEFAULT_FIRST_OUTPUT_TIMEOUT,
+    deadline_from, format_handle, sanitize_label, ArcMeta, ExitRecord, RunMeta, RunMode, RunPaths,
+    RunStore, DEFAULT_FIRST_OUTPUT_TIMEOUT,
 };
 pub use terminal::{detect_terminal_error, TerminalError};

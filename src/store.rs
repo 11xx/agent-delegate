@@ -40,6 +40,19 @@ pub enum RunMode {
     Fork,
 }
 
+/// Optional Arc lifecycle data for a delegated run.
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct ArcMeta {
+    #[serde(default)]
+    pub change: Option<String>,
+    #[serde(default)]
+    pub on_behalf_of: Option<String>,
+    #[serde(default)]
+    pub dispatch_event_id: Option<String>,
+    #[serde(default)]
+    pub end_recorded: bool,
+}
+
 /// The durable record of the exact child invocation.
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
 pub struct RunMeta {
@@ -73,6 +86,8 @@ pub struct RunMeta {
     pub prompt_on_stdin: bool,
     #[serde(default)]
     pub report_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arc: Option<ArcMeta>,
 }
 
 /// The terminal outcome written after the backend child exits.
@@ -212,7 +227,20 @@ impl RunPaths {
     }
 
     pub fn write_meta(&self, meta: &RunMeta) -> Result<()> {
-        write_json_atomic(&self.meta, meta)
+        self.with_meta_lock(|| write_json_atomic(&self.meta, meta))
+    }
+
+    /// Apply one metadata update while preserving concurrent lifecycle fields.
+    pub fn modify_meta<F>(&self, update: F) -> Result<RunMeta>
+    where
+        F: FnOnce(&mut RunMeta),
+    {
+        self.with_meta_lock(|| {
+            let mut meta = self.read_meta()?;
+            update(&mut meta);
+            write_json_atomic(&self.meta, &meta)?;
+            Ok(meta)
+        })
     }
 
     pub fn read_meta(&self) -> Result<RunMeta> {
@@ -238,6 +266,34 @@ impl RunPaths {
             .open(&self.log)
             .map(|_| ())
             .with_context(|| format!("create log {}", self.log.display()))
+    }
+
+    /// Claim the one Arc end ceremony allowed for this run.
+    pub fn claim_arc_end(&self) -> Result<bool> {
+        let claim = self.dir.join(".arc-end-claimed");
+        match OpenOptions::new().write(true).create_new(true).open(&claim) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => {
+                Err(error).with_context(|| format!("claim Arc end ceremony {}", claim.display()))
+            }
+        }
+    }
+
+    fn with_meta_lock<T, F>(&self, operation: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        let lock_path = self.dir.join(".meta.lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("open metadata lock {}", lock_path.display()))?;
+        lock_metadata(&lock)?;
+        operation()
     }
 }
 
@@ -321,6 +377,23 @@ fn is_not_found(error: &anyhow::Error) -> bool {
         .chain()
         .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
         .any(|cause| cause.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn lock_metadata(file: &File) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if result == -1 {
+            return Err(std::io::Error::last_os_error()).context("lock run metadata");
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+    }
+    Ok(())
 }
 
 fn absolute_path(path: PathBuf) -> PathBuf {
@@ -438,9 +511,23 @@ mod tests {
             parent_handle: Some("parent-20260829T004500Z-0001".to_owned()),
             prompt_on_stdin: false,
             report_path: None,
+            arc: None,
         };
         paths.write_meta(&meta).unwrap();
         assert_eq!(paths.read_meta().unwrap(), meta);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn arc_end_claim_is_at_most_once() {
+        let root = test_root();
+        let store = RunStore::new(&root);
+        let paths = store.create_run(Some("arc"), "codex").unwrap();
+
+        assert!(paths.claim_arc_end().unwrap());
+        assert!(!paths.claim_arc_end().unwrap());
+        assert!(paths.dir.join(".arc-end-claimed").is_file());
 
         fs::remove_dir_all(root).unwrap();
     }
