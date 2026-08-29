@@ -498,7 +498,7 @@ mod tests {
         Route {
             backend: "pi".to_owned(),
             effort: "low".to_owned(),
-            model: "gpt-5.6-luna".to_owned(),
+            model: "example-model-1".to_owned(),
             profile: "extract".to_owned(),
             provider: "openai-codex".to_owned(),
             route_version: "route-v".to_owned(),

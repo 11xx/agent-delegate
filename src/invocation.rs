@@ -395,7 +395,7 @@ mod tests {
         Route {
             backend: backend.to_owned(),
             effort: "high".to_owned(),
-            model: "gpt-5.6-luna".to_owned(),
+            model: "example-model-1".to_owned(),
             profile: "implement".to_owned(),
             provider: "openai-codex".to_owned(),
             route_version: "5bf2abc9a675".to_owned(),
@@ -409,12 +409,12 @@ mod tests {
 
     #[test]
     fn route_parser_reads_the_resolver_shape() {
-        let raw = r#"{"backend":"codex","effort":"low","model":"gpt-5.6-luna","profile":"extract","provider":"openai-codex","route_version":"5bf2abc9a675","stability":"stable"}"#;
+        let raw = r#"{"backend":"codex","effort":"low","model":"example-model-1","profile":"extract","provider":"openai-codex","route_version":"5bf2abc9a675","stability":"stable"}"#;
         let parsed = parse_route(raw).unwrap();
 
         assert_eq!(parsed.backend, "codex");
         assert_eq!(parsed.effort, "low");
-        assert_eq!(parsed.model, "gpt-5.6-luna");
+        assert_eq!(parsed.model, "example-model-1");
         assert_eq!(parsed.profile, "extract");
         assert_eq!(parsed.provider, "openai-codex");
         assert_eq!(parsed.route_version, "5bf2abc9a675");
@@ -493,7 +493,7 @@ mod tests {
                     "-C",
                     "/repo",
                     "-m",
-                    "gpt-5.6-luna",
+                    "example-model-1",
                     "-c",
                     "model_reasoning_effort=\"high\"",
                     "-"
@@ -525,7 +525,7 @@ mod tests {
                 "-C",
                 "/repo",
                 "-m",
-                "gpt-5.6-luna",
+                "example-model-1",
                 "-c",
                 "model_reasoning_effort=\"high\"",
                 "-o",
@@ -627,7 +627,7 @@ mod tests {
                 "--provider",
                 "openai-codex",
                 "--model",
-                "gpt-5.6-luna",
+                "example-model-1",
                 "--thinking",
                 "high",
                 "--session-id",
@@ -738,7 +738,7 @@ mod tests {
                 "--dir",
                 "/repo",
                 "-m",
-                "openai-codex/gpt-5.6-luna",
+                "openai-codex/example-model-1",
                 "--variant",
                 "high",
                 "brief"
