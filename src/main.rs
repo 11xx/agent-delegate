@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 use agent_delegate::{
     arc_outcome, backend_contracts, build_codex_invocation, build_opencode_invocation,
     build_pi_invocation, deadline_from, default_first_output_timeout, inspect_status,
-    is_process_alive, kill_child, observe_first_artifact, record_dispatch, record_end,
-    record_supervisor_failure, render_status, resolve_route, run_supervisor, sanitize_label,
-    spawn_detached, ArcMeta, ArcOptions, Backend, CodexMode, CodexSandbox, CodexSession,
-    ExitRecord, FirstArtifact, Invocation, OpenCodeMode, PiContext, PiMode, PiOperation,
-    PiOperationOptions, Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource,
+    is_process_alive, kill_child, observe_first_artifact, profile_is_write_shaped, record_dispatch,
+    record_end, record_supervisor_failure, render_status, resolve_route, run_supervisor,
+    sandbox_for_profile, sanitize_label, spawn_detached, ArcMeta, ArcOptions, Backend, CodexMode,
+    CodexSandbox, CodexSession, ExitRecord, FirstArtifact, Invocation, OpenCodeMode, PiContext,
+    PiMode, PiOperation, PiOperationOptions, Route, RouteRequest, RunMeta, RunMode, RunPaths,
+    RunStore, StdinSource,
 };
 
 #[derive(Debug, Parser)]
@@ -60,6 +61,22 @@ enum SandboxArg {
     ReadOnly,
     #[value(name = "workspace-write")]
     WorkspaceWrite,
+}
+
+impl SandboxArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::WorkspaceWrite => "workspace-write",
+        }
+    }
+
+    fn into_codex_sandbox(self) -> CodexSandbox {
+        match self {
+            Self::ReadOnly => CodexSandbox::ReadOnly,
+            Self::WorkspaceWrite => CodexSandbox::WorkspaceWrite,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -275,7 +292,8 @@ fn command_run(args: RunArgs) -> Result<()> {
     let store = RunStore::from_env()?;
     let repo_supplied = args.options.repo.is_some();
     let repo = resolve_repo(args.options.repo.as_deref())?;
-    let sandbox = sandbox_for_backend(args.backend, args.options.sandbox)?;
+    let sandbox = sandbox_for_backend(args.backend, &args.profile, args.options.sandbox)?;
+    warn_sandbox_profile_mismatch(args.backend, &args.profile, args.options.sandbox, sandbox);
     check_preconditions(
         args.backend,
         sandbox,
@@ -300,7 +318,12 @@ fn command_run(args: RunArgs) -> Result<()> {
         backend: args.backend,
         repo,
         sandbox,
-        pi_options: pi_options(args.backend, sandbox, args.options.clean_room),
+        pi_options: pi_options(
+            args.backend,
+            &args.profile,
+            sandbox,
+            args.options.clean_room,
+        ),
         operation: OperationPlan::Fresh,
         mode: RunMode::Run,
         label,
@@ -350,10 +373,11 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     };
     let same_backend = backend == original_backend;
     let sandbox = match args.sandbox {
-        Some(sandbox) => sandbox_for_backend(backend, Some(sandbox))?,
+        Some(sandbox) => sandbox_for_backend(backend, profile, Some(sandbox))?,
         None if same_backend => recorded_sandbox(backend, &original_meta)?,
         None => None,
     };
+    warn_sandbox_profile_mismatch(backend, profile, args.sandbox, sandbox);
     let clean_room = same_backend && recorded_clean_room(&original_meta);
     check_preconditions(backend, sandbox, true, clean_room)?;
     let route = resolve_requested_route(profile, backend, None, false)?;
@@ -366,10 +390,10 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     ensure_rerun_eligible(&args.handle, &original_meta, latest_artifact.as_ref())?;
 
     let label = effective_label(Some(original_meta.label.as_str()), backend)?;
-    let pi_options = if same_backend {
+    let pi_options = if same_backend && args.sandbox.is_none() {
         recorded_pi_options(&original_meta)
     } else {
-        pi_options(backend, sandbox, false)
+        pi_options(backend, profile, sandbox, clean_room)
     };
     let first_output_timeout_secs = if same_backend && original_meta.first_output_timeout_secs > 0 {
         original_meta.first_output_timeout_secs
@@ -528,7 +552,8 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         .context("a raw session id requires --profile")?;
     let repo_supplied = args.options.repo.is_some();
     let repo = resolve_repo(args.options.repo.as_deref())?;
-    let sandbox = sandbox_for_backend(backend, args.options.sandbox)?;
+    let sandbox = sandbox_for_backend(backend, profile, args.options.sandbox)?;
+    warn_sandbox_profile_mismatch(backend, profile, args.options.sandbox, sandbox);
     check_preconditions(backend, sandbox, repo_supplied, args.options.clean_room)?;
     let route = resolve_requested_route(
         profile,
@@ -557,7 +582,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         backend,
         repo,
         sandbox,
-        pi_options: pi_options(backend, sandbox, args.options.clean_room),
+        pi_options: pi_options(backend, profile, sandbox, args.options.clean_room),
         operation,
         mode,
         label,
@@ -995,18 +1020,60 @@ fn resolve_requested_route(
 
 fn sandbox_for_backend(
     backend: Backend,
+    profile: &str,
     sandbox: Option<SandboxArg>,
 ) -> Result<Option<CodexSandbox>> {
-    match (backend, sandbox) {
-        (Backend::Codex, Some(SandboxArg::ReadOnly)) => Ok(Some(CodexSandbox::ReadOnly)),
-        (Backend::Codex, Some(SandboxArg::WorkspaceWrite)) => {
-            Ok(Some(CodexSandbox::WorkspaceWrite))
-        }
-        (Backend::Codex, None) => Ok(None),
-        (_, Some(SandboxArg::ReadOnly)) => Ok(Some(CodexSandbox::ReadOnly)),
-        (_, Some(SandboxArg::WorkspaceWrite)) => Ok(Some(CodexSandbox::WorkspaceWrite)),
-        (_, None) => Ok(None),
+    let explicit = sandbox.map(SandboxArg::into_codex_sandbox);
+    match backend {
+        Backend::Pi => Ok(Some(sandbox_for_profile(profile, explicit))),
+        Backend::Codex | Backend::OpenCode => Ok(explicit),
     }
+}
+
+fn warn_sandbox_profile_mismatch(
+    backend: Backend,
+    profile: &str,
+    explicit_sandbox: Option<SandboxArg>,
+    sandbox: Option<CodexSandbox>,
+) {
+    if let Some(warning) = sandbox_profile_mismatch(backend, profile, explicit_sandbox, sandbox) {
+        eprintln!("warning: {warning}");
+    }
+}
+
+fn sandbox_profile_mismatch(
+    backend: Backend,
+    profile: &str,
+    explicit_sandbox: Option<SandboxArg>,
+    sandbox: Option<CodexSandbox>,
+) -> Option<String> {
+    let explicit_sandbox = explicit_sandbox?;
+    let sandbox = sandbox?;
+    if backend == Backend::OpenCode {
+        return None;
+    }
+
+    let expected = sandbox_for_profile(profile, None);
+    if sandbox == expected {
+        return None;
+    }
+
+    // Keep both mismatch directions loud: Pi has no OS sandbox, so write mode
+    // is unfenced user access, and a silent default in either direction is the
+    // failure this launcher exists to remove.
+    let shape = if profile_is_write_shaped(profile) {
+        "write-shaped"
+    } else {
+        "read-shaped"
+    };
+    let access = match sandbox {
+        CodexSandbox::ReadOnly => "read-only",
+        CodexSandbox::WorkspaceWrite => "write-capable",
+    };
+    Some(format!(
+        "{shape} profile {profile:?} is dispatched {access} via --sandbox {}; the explicit flag overrides the profile default",
+        explicit_sandbox.as_str()
+    ))
 }
 
 fn check_preconditions(
@@ -1141,20 +1208,23 @@ fn maybe_record_arc_end(paths: &RunPaths, exit: &ExitRecord) {
 
 fn pi_options(
     backend: Backend,
+    profile: &str,
     sandbox: Option<CodexSandbox>,
     clean_room: bool,
 ) -> PiOperationOptions {
-    let mode = if backend == Backend::Pi && sandbox == Some(CodexSandbox::WorkspaceWrite) {
-        PiMode::Write
+    if backend == Backend::Pi {
+        PiOperationOptions::for_profile(profile, sandbox, clean_room)
     } else {
-        PiMode::ReadOnly
-    };
-    let context = if clean_room {
-        PiContext::CleanRoom
-    } else {
-        PiContext::Default
-    };
-    PiOperationOptions { mode, context }
+        let context = if clean_room {
+            PiContext::CleanRoom
+        } else {
+            PiContext::Default
+        };
+        PiOperationOptions {
+            mode: PiMode::ReadOnly,
+            context,
+        }
+    }
 }
 
 fn recorded_sandbox(backend: Backend, meta: &RunMeta) -> Result<Option<CodexSandbox>> {
@@ -1271,6 +1341,39 @@ mod tests {
     };
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn sandbox_mismatch_warning_names_profile_and_explicit_flag() {
+        let write_warning = sandbox_profile_mismatch(
+            Backend::Pi,
+            "implement",
+            Some(SandboxArg::ReadOnly),
+            Some(CodexSandbox::ReadOnly),
+        )
+        .unwrap();
+        assert!(write_warning.contains("write-shaped profile \"implement\""));
+        assert!(write_warning.contains("read-only"));
+        assert!(write_warning.contains("--sandbox read-only"));
+
+        let read_warning = sandbox_profile_mismatch(
+            Backend::Pi,
+            "extract",
+            Some(SandboxArg::WorkspaceWrite),
+            Some(CodexSandbox::WorkspaceWrite),
+        )
+        .unwrap();
+        assert!(read_warning.contains("read-shaped profile \"extract\""));
+        assert!(read_warning.contains("write-capable"));
+        assert!(read_warning.contains("--sandbox workspace-write"));
+
+        assert!(sandbox_profile_mismatch(
+            Backend::Pi,
+            "implement",
+            None,
+            Some(CodexSandbox::WorkspaceWrite),
+        )
+        .is_none());
+    }
 
     #[test]
     fn rerun_refuses_after_a_first_artifact() {

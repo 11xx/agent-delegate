@@ -154,6 +154,22 @@ impl CodexSandbox {
     }
 }
 
+/// Return whether a profile asks the executor to change the repository.
+pub fn profile_is_write_shaped(profile: &str) -> bool {
+    matches!(profile, "implement" | "execute")
+}
+
+/// Select the Pi access mode, honoring an explicit sandbox override.
+pub fn sandbox_for_profile(profile: &str, explicit: Option<CodexSandbox>) -> CodexSandbox {
+    explicit.unwrap_or_else(|| {
+        if profile_is_write_shaped(profile) {
+            CodexSandbox::WorkspaceWrite
+        } else {
+            CodexSandbox::ReadOnly
+        }
+    })
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum CodexSession {
     Id(String),
@@ -283,6 +299,23 @@ impl PiOperationOptions {
             context: PiContext::CleanRoom,
         }
     }
+
+    pub fn for_profile(
+        profile: &str,
+        explicit_sandbox: Option<CodexSandbox>,
+        clean_room: bool,
+    ) -> Self {
+        let mode = match sandbox_for_profile(profile, explicit_sandbox) {
+            CodexSandbox::ReadOnly => PiMode::ReadOnly,
+            CodexSandbox::WorkspaceWrite => PiMode::Write,
+        };
+        let context = if clean_room {
+            PiContext::CleanRoom
+        } else {
+            PiContext::Default
+        };
+        Self { mode, context }
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -327,6 +360,10 @@ pub fn build_pi_invocation(
         }
     }
 
+    // Keep extensions loaded for harness-status reporting, but prevent an
+    // executor from delegating onward. A brief can say it, but a brief is not
+    // a mechanism.
+    args.extend(["--exclude-tools".to_owned(), "subagent".to_owned()]);
     if options.mode == PiMode::ReadOnly {
         args.extend(["--tools".to_owned(), "read,grep,find,ls".to_owned()]);
     }
@@ -606,6 +643,95 @@ mod tests {
     }
 
     #[test]
+    fn pi_profile_shapes_select_default_access_and_sandbox_overrides_win() {
+        let profiles = [
+            ("implement", true),
+            ("execute", true),
+            ("extract", false),
+            ("explore", false),
+            ("plan", false),
+            ("review", false),
+            ("design", false),
+            ("generate", false),
+        ];
+
+        for (profile, write_shaped) in profiles {
+            let invocation = build_pi_invocation(
+                &route("pi"),
+                Path::new("/repo"),
+                PiOperationOptions::for_profile(profile, None, false),
+                PiOperation::Fresh {
+                    session_id: "profile-session".to_owned(),
+                },
+                "profile brief",
+            )
+            .unwrap();
+            assert_eq!(
+                invocation.args.iter().any(|argument| argument == "--tools"),
+                !write_shaped,
+                "unexpected default access for profile {profile}"
+            );
+        }
+
+        for (explicit_sandbox, expected_write) in [
+            (CodexSandbox::ReadOnly, false),
+            (CodexSandbox::WorkspaceWrite, true),
+        ] {
+            for (profile, _) in profiles {
+                let invocation = build_pi_invocation(
+                    &route("pi"),
+                    Path::new("/repo"),
+                    PiOperationOptions::for_profile(profile, Some(explicit_sandbox), false),
+                    PiOperation::Fresh {
+                        session_id: "override-session".to_owned(),
+                    },
+                    "override brief",
+                )
+                .unwrap();
+                assert_eq!(
+                    invocation.args.iter().any(|argument| argument == "--tools"),
+                    !expected_write,
+                    "sandbox override did not win for profile {profile}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pi_excludes_subagent_for_every_operation_without_disabling_extensions() {
+        let operations = [
+            PiOperation::Fresh {
+                session_id: "fresh-session".to_owned(),
+            },
+            PiOperation::Resume {
+                session_id: "resume-session".to_owned(),
+            },
+            PiOperation::Fork {
+                session_id: "fork-session".to_owned(),
+            },
+        ];
+
+        for operation in operations {
+            let invocation = build_pi_invocation(
+                &route("pi"),
+                Path::new("/repo"),
+                PiOperationOptions::write(),
+                operation,
+                "brief",
+            )
+            .unwrap();
+            assert!(invocation
+                .args
+                .windows(2)
+                .any(|pair| pair == ["--exclude-tools", "subagent"]));
+            assert!(!invocation
+                .args
+                .iter()
+                .any(|argument| argument == "--no-extensions"));
+        }
+    }
+
+    #[test]
     fn pi_fresh_read_only_is_provider_explicit_and_not_clean_room_by_default() {
         let invocation = build_pi_invocation(
             &route("pi"),
@@ -632,6 +758,8 @@ mod tests {
                 "high",
                 "--session-id",
                 "fixed-session-id",
+                "--exclude-tools",
+                "subagent",
                 "--tools",
                 "read,grep,find,ls",
                 "brief"
@@ -660,6 +788,10 @@ mod tests {
         )
         .unwrap();
         assert!(!write.args.iter().any(|arg| arg == "--tools"));
+        assert!(write
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--exclude-tools", "subagent"]));
         assert!(!write.args.iter().any(|arg| arg == "--no-extensions"));
         assert_prompt(&write, "write brief");
 
@@ -677,6 +809,10 @@ mod tests {
             .args
             .windows(2)
             .any(|pair| pair == ["--tools", "read,grep,find,ls"]));
+        assert!(clean
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--exclude-tools", "subagent"]));
         for flag in ["--no-extensions", "--no-skills", "--no-context-files"] {
             assert!(clean.args.iter().any(|arg| arg == flag));
         }
@@ -714,6 +850,10 @@ mod tests {
                 .args
                 .windows(2)
                 .any(|pair| pair == ["--provider", "openai-codex"]));
+            assert!(invocation
+                .args
+                .windows(2)
+                .any(|pair| pair == ["--exclude-tools", "subagent"]));
             assert_eq!(invocation.cwd, Some(Path::new("/repo").to_path_buf()));
             assert_prompt(&invocation, "follow-up");
         }

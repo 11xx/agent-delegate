@@ -14,8 +14,9 @@ pub use arc::{
 pub use contracts::backend_contracts;
 pub use invocation::{
     build_codex_invocation, build_opencode_invocation, build_pi_invocation,
-    extract_codex_session_id, Backend, CodexMode, CodexSandbox, CodexSession, Invocation,
-    OpenCodeMode, PiContext, PiMode, PiOperation, PiOperationOptions, StdinSource,
+    extract_codex_session_id, profile_is_write_shaped, sandbox_for_profile, Backend, CodexMode,
+    CodexSandbox, CodexSession, Invocation, OpenCodeMode, PiContext, PiMode, PiOperation,
+    PiOperationOptions, StdinSource,
 };
 pub use process::{
     kill_child, record_supervisor_failure, run_supervisor, spawn_detached,
