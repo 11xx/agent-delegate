@@ -36,7 +36,36 @@ cross-cutting
   stop without retrying or switching providers or models. CPU time is not a
   liveness signal because healthy network-bound runs can idle; judge progress
   from output and the backend's own session file. Logs and scratch belong
-  under $HOME, never /tmp, which is a shared 16 GiB tmpfs. Process execution,
-  run storage, logs, and lifecycle status are outside the current core.
+  under $HOME, never /tmp, which is a shared 16 GiB tmpfs.
+
+run lifecycle
+  `run` resolves a route, stores a copy of the brief, and returns a sortable
+  handle immediately. State lives under
+  `${XDG_STATE_HOME:-$HOME/.local/state}/agent-delegate/runs/<handle>/` with
+  `meta.json`, `log`, `brief`, an optional Codex `report`, and `exit`.
+  A Rust supervisor owns the backend child; the child starts a new Unix session,
+  inherits the recorded cwd, and has merged stdout/stderr appended to `log`.
+  `status` reports process, log, first-output, harness-status, backend-session,
+  and exit signals separately. A live process is not proof of progress.
+  `wait` never kills a child, including when its first-output deadline expires.
+
+preconditions
+  Codex refuses a run without an explicit `read-only` or `workspace-write`
+  sandbox. Pi defaults to its read-only tool allowlist; a write-capable Pi run
+  requires an explicit `--repo` because Pi has no OS sandbox. OpenCode refuses
+  unless `opencode auth list` contains `OpenCode Go`, and its lack of an OS
+  sandbox means `--sandbox` is not accepted.
+
+follow-ups
+  `resume` and `fork` accept a stored handle or a raw session id. A handle
+  reuses its recorded backend, route, cwd, and isolation; a raw id requires
+  both `--backend` and `--profile`. Each follow-up receives a new run
+  directory and records `parent_handle` when it came from the store.
+
+terminal output
+  Authentication and usage-limit markers, including Pi's
+  `refresh_token_invalidated` and Codex's `You've hit your usage limit`, are
+  recorded as terminal reasons in `exit`. Reset information is retained when
+  the backend prints it. No terminal error causes a retry or route switch.
 "#
 }

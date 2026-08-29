@@ -1,7 +1,21 @@
-use anyhow::{bail, Result};
-use clap::{Parser, Subcommand};
+use anyhow::{bail, Context, Result};
+use chrono::Utc;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{self, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use agent_delegate::backend_contracts;
+use agent_delegate::{
+    backend_contracts, build_codex_invocation, build_opencode_invocation, build_pi_invocation,
+    deadline_from, inspect_status, is_process_alive, record_supervisor_failure, render_status,
+    resolve_route, run_supervisor, sanitize_label, spawn_detached, Backend, CodexMode,
+    CodexSandbox, CodexSession, ExitRecord, Invocation, OpenCodeMode, PiContext, PiMode,
+    PiOperation, PiOperationOptions, Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore,
+    StdinSource, DEFAULT_FIRST_OUTPUT_TIMEOUT,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -17,39 +31,920 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Start a bounded task.
-    Run,
+    Run(RunArgs),
     /// Continue a retained task.
-    Resume,
+    Resume(FollowArgs),
     /// Branch a retained task.
-    Fork,
+    Fork(FollowArgs),
     /// Show delegated-task liveness.
-    Status,
+    Status(StatusArgs),
     /// Wait for a delegated task.
-    Wait,
+    Wait(WaitArgs),
     /// List delegated tasks.
-    List,
+    List(ListArgs),
     /// Show a delegated-task log.
-    Log,
+    Log(LogArgs),
     /// Show the invocation contract for every backend.
     Backends,
+    /// Internal Rust supervisor for a detached backend child.
+    #[command(name = "__supervise", hide = true)]
+    Supervise(SuperviseArgs),
 }
 
-fn main() -> Result<()> {
-    match Cli::parse().command {
-        Command::Backends => {
-            print!("{}", backend_contracts());
-            Ok(())
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SandboxArg {
+    #[value(name = "read-only")]
+    ReadOnly,
+    #[value(name = "workspace-write")]
+    WorkspaceWrite,
+}
+
+#[derive(Debug, Args)]
+struct RunArgs {
+    #[arg(long)]
+    profile: String,
+    #[arg(long)]
+    backend: Backend,
+    #[arg(long, value_name = "FILE|-")]
+    brief: PathBuf,
+    #[command(flatten)]
+    options: LaunchOptions,
+}
+
+#[derive(Debug, Args)]
+struct FollowArgs {
+    #[arg(value_name = "HANDLE|SESSION-ID")]
+    target: String,
+    #[arg(long, value_name = "FILE|-")]
+    brief: PathBuf,
+    #[command(flatten)]
+    options: FollowOptions,
+}
+
+#[derive(Debug, Args, Clone)]
+struct LaunchOptions {
+    #[arg(long)]
+    repo: Option<PathBuf>,
+    #[arg(long)]
+    sandbox: Option<SandboxArg>,
+    #[arg(long)]
+    label: Option<String>,
+    #[arg(long)]
+    variant: Option<String>,
+    #[arg(long)]
+    allow_experimental: bool,
+    #[arg(long)]
+    clean_room: bool,
+    #[arg(long, value_name = "SECS")]
+    first_output_timeout: Option<u64>,
+}
+
+#[derive(Debug, Args, Clone)]
+struct FollowOptions {
+    #[arg(long)]
+    profile: Option<String>,
+    #[arg(long)]
+    backend: Option<Backend>,
+    #[arg(long)]
+    repo: Option<PathBuf>,
+    #[arg(long)]
+    sandbox: Option<SandboxArg>,
+    #[arg(long)]
+    label: Option<String>,
+    #[arg(long)]
+    variant: Option<String>,
+    #[arg(long)]
+    allow_experimental: bool,
+    #[arg(long)]
+    clean_room: bool,
+    #[arg(long, value_name = "SECS")]
+    first_output_timeout: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+struct StatusArgs {
+    #[arg(value_name = "HANDLE")]
+    handle: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct WaitArgs {
+    handle: String,
+    #[arg(long, value_name = "SECS")]
+    timeout: Option<u64>,
+    #[arg(long, value_name = "SECS")]
+    first_output_timeout: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+struct ListArgs {
+    #[arg(long)]
+    all: bool,
+}
+
+#[derive(Debug, Args)]
+struct LogArgs {
+    handle: String,
+    #[arg(long)]
+    follow: bool,
+    #[arg(long, value_name = "LINES")]
+    tail: Option<usize>,
+}
+
+#[derive(Debug, Args)]
+struct SuperviseArgs {
+    #[arg(long)]
+    run_dir: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+struct LaunchPlan {
+    route: Route,
+    backend: Backend,
+    repo: PathBuf,
+    sandbox: Option<CodexSandbox>,
+    pi_options: PiOperationOptions,
+    operation: OperationPlan,
+    mode: RunMode,
+    label: String,
+    parent_handle: Option<String>,
+    first_output_timeout_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+enum OperationPlan {
+    Fresh,
+    Resume { session_id: String },
+    Fork { session_id: String },
+}
+
+fn main() {
+    match run_cli() {
+        Ok(Some(status)) => process::exit(status),
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            process::exit(1);
         }
-        Command::Run => not_implemented("run"),
-        Command::Resume => not_implemented("resume"),
-        Command::Fork => not_implemented("fork"),
-        Command::Status => not_implemented("status"),
-        Command::Wait => not_implemented("wait"),
-        Command::List => not_implemented("list"),
-        Command::Log => not_implemented("log"),
     }
 }
 
-fn not_implemented(command: &str) -> Result<()> {
-    bail!("{command} is not implemented yet")
+fn run_cli() -> Result<Option<i32>> {
+    match Cli::parse().command {
+        Command::Backends => {
+            print!("{}", backend_contracts());
+            Ok(None)
+        }
+        Command::Run(args) => {
+            command_run(args)?;
+            Ok(None)
+        }
+        Command::Resume(args) => {
+            command_follow(args, RunMode::Resume)?;
+            Ok(None)
+        }
+        Command::Fork(args) => {
+            command_follow(args, RunMode::Fork)?;
+            Ok(None)
+        }
+        Command::Status(args) => {
+            command_status(args)?;
+            Ok(None)
+        }
+        Command::Wait(args) => command_wait(args),
+        Command::List(args) => {
+            command_list(args)?;
+            Ok(None)
+        }
+        Command::Log(args) => {
+            command_log(args)?;
+            Ok(None)
+        }
+        Command::Supervise(args) => match run_supervisor(&args.run_dir) {
+            Ok(()) => Ok(None),
+            Err(error) => {
+                let _ = record_supervisor_failure(&args.run_dir, &error);
+                Err(error)
+            }
+        },
+    }
+}
+
+fn command_run(args: RunArgs) -> Result<()> {
+    let store = RunStore::from_env()?;
+    let repo_supplied = args.options.repo.is_some();
+    let repo = resolve_repo(args.options.repo.as_deref())?;
+    let sandbox = sandbox_for_backend(args.backend, args.options.sandbox)?;
+    check_preconditions(
+        args.backend,
+        sandbox,
+        repo_supplied,
+        args.options.clean_room,
+    )?;
+    let route = resolve_requested_route(
+        &args.profile,
+        args.backend,
+        args.options.variant.clone(),
+        args.options.allow_experimental,
+    )?;
+    let brief = read_brief(&args.brief)?;
+    let label = effective_label(args.options.label.as_deref(), args.backend)?;
+    let plan = LaunchPlan {
+        route,
+        backend: args.backend,
+        repo,
+        sandbox,
+        pi_options: pi_options(args.backend, sandbox, args.options.clean_room),
+        operation: OperationPlan::Fresh,
+        mode: RunMode::Run,
+        label,
+        parent_handle: None,
+        first_output_timeout_secs: args
+            .options
+            .first_output_timeout
+            .unwrap_or(DEFAULT_FIRST_OUTPUT_TIMEOUT),
+    };
+    start_plan(
+        &store,
+        plan,
+        brief,
+        args.brief.to_string_lossy().into_owned(),
+    )?;
+    Ok(())
+}
+
+fn command_follow(args: FollowArgs, mode: RunMode) -> Result<()> {
+    let store = RunStore::from_env()?;
+    if store.has_handle(&args.target) {
+        start_from_handle(&store, &args, mode)
+    } else {
+        start_from_raw_session(&store, &args, mode)
+    }
+}
+
+fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Result<()> {
+    reject_recorded_route_overrides(&args.options)?;
+    let parent_paths = store.paths(&args.target)?;
+    let parent = parent_paths.read_meta()?;
+    let backend = parse_backend(&parent.backend)?;
+    let session_id = parent
+        .session_id
+        .clone()
+        .context("recorded run has no backend session id yet")?;
+    let sandbox = recorded_sandbox(backend, &parent)?;
+    check_preconditions(backend, sandbox, true, recorded_clean_room(&parent))?;
+    let operation = match mode {
+        RunMode::Resume => OperationPlan::Resume { session_id },
+        RunMode::Fork => OperationPlan::Fork { session_id },
+        RunMode::Run => bail!("a follow-up must be resume or fork"),
+    };
+    let brief = read_brief(&args.brief)?;
+    let label = effective_label(
+        args.options
+            .label
+            .as_deref()
+            .or(Some(parent.label.as_str())),
+        backend,
+    )?;
+    let plan = LaunchPlan {
+        route: parent.route.clone(),
+        backend,
+        repo: parent.repo.clone(),
+        sandbox,
+        pi_options: recorded_pi_options(&parent),
+        operation,
+        mode,
+        label,
+        parent_handle: Some(args.target.clone()),
+        first_output_timeout_secs: args
+            .options
+            .first_output_timeout
+            .unwrap_or(parent.first_output_timeout_secs),
+    };
+    start_plan(
+        store,
+        plan,
+        brief,
+        args.brief.to_string_lossy().into_owned(),
+    )?;
+    Ok(())
+}
+
+fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Result<()> {
+    let backend = args
+        .options
+        .backend
+        .context("a raw session id requires --backend")?;
+    let profile = args
+        .options
+        .profile
+        .as_deref()
+        .context("a raw session id requires --profile")?;
+    let repo_supplied = args.options.repo.is_some();
+    let repo = resolve_repo(args.options.repo.as_deref())?;
+    let sandbox = sandbox_for_backend(backend, args.options.sandbox)?;
+    check_preconditions(backend, sandbox, repo_supplied, args.options.clean_room)?;
+    let route = resolve_requested_route(
+        profile,
+        backend,
+        args.options.variant.clone(),
+        args.options.allow_experimental,
+    )?;
+    let operation = match mode {
+        RunMode::Resume => OperationPlan::Resume {
+            session_id: args.target.clone(),
+        },
+        RunMode::Fork => OperationPlan::Fork {
+            session_id: args.target.clone(),
+        },
+        RunMode::Run => bail!("a follow-up must be resume or fork"),
+    };
+    let brief = read_brief(&args.brief)?;
+    let label = effective_label(args.options.label.as_deref(), backend)?;
+    let plan = LaunchPlan {
+        route,
+        backend,
+        repo,
+        sandbox,
+        pi_options: pi_options(backend, sandbox, args.options.clean_room),
+        operation,
+        mode,
+        label,
+        parent_handle: None,
+        first_output_timeout_secs: args
+            .options
+            .first_output_timeout
+            .unwrap_or(DEFAULT_FIRST_OUTPUT_TIMEOUT),
+    };
+    start_plan(
+        store,
+        plan,
+        brief,
+        args.brief.to_string_lossy().into_owned(),
+    )?;
+    Ok(())
+}
+
+fn start_plan(
+    store: &RunStore,
+    plan: LaunchPlan,
+    brief: String,
+    brief_source: String,
+) -> Result<()> {
+    let paths = store.create_run(Some(&plan.label), plan.backend.as_str())?;
+    let report_path = (plan.backend == Backend::Codex).then(|| paths.report.clone());
+    let fresh_session_id = (plan.backend == Backend::Pi
+        && matches!(plan.operation, OperationPlan::Fresh))
+    .then(|| paths.handle.clone());
+    let invocation = build_invocation(
+        &plan,
+        report_path.as_deref(),
+        &brief,
+        fresh_session_id.as_deref(),
+    )?;
+    let cwd = effective_cwd(&invocation)?;
+    let start_timestamp = Utc::now();
+    let session_id = match (&plan.backend, &plan.operation) {
+        (Backend::Pi, OperationPlan::Fresh) => fresh_session_id,
+        (_, OperationPlan::Resume { session_id }) | (_, OperationPlan::Fork { session_id }) => {
+            Some(session_id.clone())
+        }
+        _ => None,
+    };
+    let meta = RunMeta {
+        route: plan.route.clone(),
+        backend: plan.backend.as_str().to_owned(),
+        mode: plan.mode,
+        program: invocation.program.clone(),
+        argv: invocation.args.clone(),
+        cwd,
+        repo: plan.repo.clone(),
+        brief_path: paths.brief.clone(),
+        brief_source,
+        label: plan.label.clone(),
+        session_id,
+        child_pid: None,
+        start_timestamp,
+        first_output_deadline: deadline_from(start_timestamp, plan.first_output_timeout_secs),
+        first_output_timeout_secs: plan.first_output_timeout_secs,
+        parent_handle: plan.parent_handle,
+        prompt_on_stdin: matches!(invocation.stdin, StdinSource::Prompt(_)),
+        report_path,
+    };
+    paths.write_brief(&brief)?;
+    paths.write_meta(&meta)?;
+    paths.ensure_log()?;
+    let child_pid = spawn_detached(&paths)?;
+    let mut recorded_meta = paths.read_meta()?;
+    if recorded_meta.child_pid.is_none() {
+        recorded_meta.child_pid = Some(child_pid);
+        paths.write_meta(&recorded_meta)?;
+    }
+    print_started(&paths, &recorded_meta, &invocation, child_pid)
+}
+
+fn build_invocation(
+    plan: &LaunchPlan,
+    report_path: Option<&Path>,
+    brief: &str,
+    fresh_session_id: Option<&str>,
+) -> Result<Invocation> {
+    match plan.backend {
+        Backend::Codex => {
+            let sandbox = plan
+                .sandbox
+                .context("codex invocation requires a sandbox mode")?;
+            let mode = match &plan.operation {
+                OperationPlan::Fresh => CodexMode::Fresh,
+                OperationPlan::Resume { session_id } => CodexMode::Resume {
+                    session: CodexSession::Id(session_id.clone()),
+                },
+                OperationPlan::Fork { session_id } => CodexMode::Fork {
+                    session_id: session_id.clone(),
+                },
+            };
+            build_codex_invocation(&plan.route, &plan.repo, sandbox, mode, report_path, brief)
+        }
+        Backend::Pi => {
+            let session_id = match &plan.operation {
+                OperationPlan::Fresh => fresh_session_id
+                    .context("fresh pi invocation has no caller-minted session id")?,
+                OperationPlan::Resume { session_id } | OperationPlan::Fork { session_id } => {
+                    session_id.as_str()
+                }
+            };
+            let operation = match &plan.operation {
+                OperationPlan::Fresh => PiOperation::Fresh {
+                    session_id: session_id.to_owned(),
+                },
+                OperationPlan::Resume { .. } => PiOperation::Resume {
+                    session_id: session_id.to_owned(),
+                },
+                OperationPlan::Fork { .. } => PiOperation::Fork {
+                    session_id: session_id.to_owned(),
+                },
+            };
+            let _ = report_path;
+            build_pi_invocation(&plan.route, &plan.repo, plan.pi_options, operation, brief)
+        }
+        Backend::OpenCode => {
+            let mode = match &plan.operation {
+                OperationPlan::Fresh => OpenCodeMode::Fresh,
+                OperationPlan::Resume { session_id } => OpenCodeMode::Resume {
+                    session_id: session_id.clone(),
+                },
+                OperationPlan::Fork { session_id } => OpenCodeMode::Fork {
+                    session_id: session_id.clone(),
+                },
+            };
+            let _ = report_path;
+            build_opencode_invocation(&plan.route, &plan.repo, mode, brief)
+        }
+    }
+}
+
+fn print_started(
+    paths: &RunPaths,
+    meta: &RunMeta,
+    invocation: &Invocation,
+    child_pid: u32,
+) -> Result<()> {
+    println!("handle: {}", paths.handle);
+    println!(
+        "route: model={} effort={} provider={} stability={} route_version={} backend={}",
+        meta.route.model,
+        meta.route.effort,
+        meta.route.provider,
+        meta.route.stability,
+        meta.route.route_version,
+        meta.backend
+    );
+    println!("log: {}", paths.log.display());
+    println!("brief: {}", paths.brief.display());
+    println!("child pid: {child_pid}");
+    println!("program: {}", invocation.program);
+    println!(
+        "argv: {}",
+        serde_json::to_string(&invocation.args).context("format exact argv")?
+    );
+    Ok(())
+}
+
+fn command_status(args: StatusArgs) -> Result<()> {
+    let store = RunStore::from_env()?;
+    let paths = if let Some(handle) = args.handle {
+        vec![store.paths(&handle)?]
+    } else {
+        store
+            .list_paths()?
+            .into_iter()
+            .filter(|paths| matches!(paths.read_exit(), Ok(None)))
+            .collect()
+    };
+    if paths.is_empty() {
+        println!("no open runs");
+        return Ok(());
+    }
+    for paths in paths {
+        match inspect_status(&store, &paths.handle) {
+            Ok(signals) => print!("{}", render_status(&signals)),
+            Err(error) => println!("handle: {}\nstatus: unavailable ({error:#})", paths.handle),
+        }
+    }
+    Ok(())
+}
+
+fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
+    let store = RunStore::from_env()?;
+    let paths = store.paths(&args.handle)?;
+    let meta = paths.read_meta()?;
+    let started_waiting = Instant::now();
+    let overall_timeout = args.timeout.map(Duration::from_secs);
+    let first_output_deadline = args
+        .first_output_timeout
+        .map(|seconds| deadline_from(meta.start_timestamp, seconds))
+        .unwrap_or(meta.first_output_deadline);
+
+    loop {
+        if let Some(exit) = paths.read_exit()? {
+            print_final_output(&paths, &exit)?;
+            return Ok(Some(exit.status));
+        }
+        if fs::metadata(&paths.log)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0)
+            == 0
+            && Utc::now() >= first_output_deadline
+        {
+            eprintln!(
+                "first output timeout for {}; the child was not killed (deadline {})",
+                paths.handle,
+                first_output_deadline.to_rfc3339()
+            );
+            return Ok(Some(1));
+        }
+        if overall_timeout.is_some_and(|timeout| started_waiting.elapsed() >= timeout) {
+            eprintln!(
+                "wait timeout for {}; the child was not killed",
+                paths.handle
+            );
+            return Ok(Some(1));
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn print_final_output(paths: &RunPaths, exit: &ExitRecord) -> Result<()> {
+    if let Some(reason) = &exit.reason {
+        eprintln!("terminal error: {reason}");
+    }
+    if paths
+        .report
+        .metadata()
+        .map(|metadata| metadata.len() > 0)
+        .unwrap_or(false)
+    {
+        let report = fs::read(&paths.report)
+            .with_context(|| format!("read report {}", paths.report.display()))?;
+        io::stdout()
+            .write_all(&report)
+            .context("write backend report")?;
+    } else {
+        println!("log tail:");
+        let log =
+            fs::read(&paths.log).with_context(|| format!("read log {}", paths.log.display()))?;
+        io::stdout()
+            .write_all(&tail_bytes(&log, 100))
+            .context("write log tail")?;
+    }
+    Ok(())
+}
+
+fn command_list(args: ListArgs) -> Result<()> {
+    let store = RunStore::from_env()?;
+    for paths in store.list_paths()? {
+        let exit = paths.read_exit()?;
+        if exit.is_some() && !args.all {
+            continue;
+        }
+        let Ok(meta) = paths.read_meta() else {
+            println!(
+                "{} unknown unknown unknown age=unknown state=unknown",
+                paths.handle
+            );
+            continue;
+        };
+        let state = match exit {
+            Some(exit) => format!("exited with status {}", exit.status),
+            None if meta.child_pid.is_some_and(is_process_alive) => "running".to_owned(),
+            None => "unknown".to_owned(),
+        };
+        println!(
+            "{} {} {} {} age={} state={}",
+            paths.handle,
+            meta.backend,
+            meta.route.model,
+            run_mode_name(meta.mode),
+            age_since(meta.start_timestamp),
+            state
+        );
+    }
+    Ok(())
+}
+
+fn command_log(args: LogArgs) -> Result<()> {
+    let store = RunStore::from_env()?;
+    let paths = store.paths(&args.handle)?;
+    if !args.follow {
+        let log =
+            fs::read(&paths.log).with_context(|| format!("read log {}", paths.log.display()))?;
+        let output = args
+            .tail
+            .map(|lines| tail_bytes(&log, lines))
+            .unwrap_or(log);
+        io::stdout().write_all(&output).context("write log")?;
+        return Ok(());
+    }
+
+    follow_log(&paths, args.tail)
+}
+
+fn follow_log(paths: &RunPaths, tail: Option<usize>) -> Result<()> {
+    let initial =
+        fs::read(&paths.log).with_context(|| format!("read log {}", paths.log.display()))?;
+    if let Some(lines) = tail {
+        io::stdout()
+            .write_all(&tail_bytes(&initial, lines))
+            .context("write initial log tail")?;
+    } else {
+        io::stdout()
+            .write_all(&initial)
+            .context("write initial log")?;
+    }
+    let mut offset = initial.len();
+    io::stdout().flush().context("flush followed log")?;
+
+    loop {
+        let current = fs::read(&paths.log)
+            .with_context(|| format!("read followed log {}", paths.log.display()))?;
+        if current.len() < offset {
+            offset = 0;
+        }
+        if current.len() > offset {
+            io::stdout()
+                .write_all(&current[offset..])
+                .context("write followed log")?;
+            io::stdout().flush().context("flush followed log")?;
+            offset = current.len();
+        }
+        if paths.read_exit()?.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
+}
+
+fn read_brief(path: &Path) -> Result<String> {
+    if path == Path::new("-") {
+        let mut brief = String::new();
+        io::stdin()
+            .read_to_string(&mut brief)
+            .context("read brief from stdin")?;
+        return Ok(brief);
+    }
+    fs::read_to_string(path).with_context(|| format!("read brief {}", path.display()))
+}
+
+fn resolve_repo(repo: Option<&Path>) -> Result<PathBuf> {
+    let path = repo
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let metadata = fs::metadata(&path)
+        .with_context(|| format!("inspect repository directory {}", path.display()))?;
+    if !metadata.is_dir() {
+        bail!("repository path is not a directory: {}", path.display());
+    }
+    fs::canonicalize(&path).with_context(|| format!("resolve repository {}", path.display()))
+}
+
+fn resolve_requested_route(
+    profile: &str,
+    backend: Backend,
+    variant: Option<String>,
+    allow_experimental: bool,
+) -> Result<Route> {
+    let mut request = RouteRequest::new(profile, backend.as_str());
+    request.variant = variant;
+    request.allow_experimental = allow_experimental;
+    let route = resolve_route(&request)?;
+    if route.backend != backend.as_str() {
+        bail!(
+            "agent-routing returned backend {:?} for requested {}",
+            route.backend,
+            backend
+        );
+    }
+    Ok(route)
+}
+
+fn sandbox_for_backend(
+    backend: Backend,
+    sandbox: Option<SandboxArg>,
+) -> Result<Option<CodexSandbox>> {
+    match (backend, sandbox) {
+        (Backend::Codex, Some(SandboxArg::ReadOnly)) => Ok(Some(CodexSandbox::ReadOnly)),
+        (Backend::Codex, Some(SandboxArg::WorkspaceWrite)) => {
+            Ok(Some(CodexSandbox::WorkspaceWrite))
+        }
+        (Backend::Codex, None) => Ok(None),
+        (_, Some(SandboxArg::ReadOnly)) => Ok(Some(CodexSandbox::ReadOnly)),
+        (_, Some(SandboxArg::WorkspaceWrite)) => Ok(Some(CodexSandbox::WorkspaceWrite)),
+        (_, None) => Ok(None),
+    }
+}
+
+fn check_preconditions(
+    backend: Backend,
+    sandbox: Option<CodexSandbox>,
+    repo_supplied: bool,
+    clean_room: bool,
+) -> Result<()> {
+    match backend {
+        Backend::Codex => {
+            if sandbox.is_none() {
+                bail!("refused: codex requires --sandbox read-only or --sandbox workspace-write")
+            }
+            if clean_room {
+                bail!("refused: --clean-room is only supported for pi")
+            }
+        }
+        Backend::Pi => {
+            if sandbox == Some(CodexSandbox::WorkspaceWrite) && !repo_supplied {
+                bail!(
+                    "refused: a write-capable pi run requires --repo because pi has no OS sandbox"
+                )
+            }
+        }
+        Backend::OpenCode => {
+            if sandbox.is_some() {
+                bail!("refused: opencode has no OS sandbox; omit --sandbox")
+            }
+            if clean_room {
+                bail!("refused: --clean-room is only supported for pi")
+            }
+            check_opencode_auth()?;
+        }
+    }
+    Ok(())
+}
+
+fn check_opencode_auth() -> Result<()> {
+    let output = process::Command::new("opencode")
+        .args(["auth", "list"])
+        .stdin(Stdio::null())
+        .output()
+        .context("refused: run opencode auth list")?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let auth_output = format!("{stdout}\n{stderr}");
+    if !output.status.success() || !auth_output.contains("OpenCode Go") {
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim()
+        } else {
+            "OpenCode Go is not listed"
+        };
+        bail!("refused: opencode auth list does not contain OpenCode Go: {detail}")
+    }
+    Ok(())
+}
+
+fn effective_label(label: Option<&str>, backend: Backend) -> Result<String> {
+    sanitize_label(label.unwrap_or(backend.as_str()))
+}
+
+fn pi_options(
+    backend: Backend,
+    sandbox: Option<CodexSandbox>,
+    clean_room: bool,
+) -> PiOperationOptions {
+    let mode = if backend == Backend::Pi && sandbox == Some(CodexSandbox::WorkspaceWrite) {
+        PiMode::Write
+    } else {
+        PiMode::ReadOnly
+    };
+    let context = if clean_room {
+        PiContext::CleanRoom
+    } else {
+        PiContext::Default
+    };
+    PiOperationOptions { mode, context }
+}
+
+fn recorded_sandbox(backend: Backend, meta: &RunMeta) -> Result<Option<CodexSandbox>> {
+    if backend != Backend::Codex {
+        return Ok(None);
+    }
+    let sandbox = meta
+        .argv
+        .windows(2)
+        .find(|pair| pair[0] == "-s")
+        .and_then(|pair| match pair[1].as_str() {
+            "read-only" => Some(CodexSandbox::ReadOnly),
+            "workspace-write" => Some(CodexSandbox::WorkspaceWrite),
+            _ => None,
+        });
+    sandbox
+        .context("recorded codex run has no valid sandbox")
+        .map(Some)
+}
+
+fn recorded_pi_options(meta: &RunMeta) -> PiOperationOptions {
+    let mode = if meta
+        .argv
+        .windows(2)
+        .any(|pair| pair == ["--tools", "read,grep,find,ls"])
+    {
+        PiMode::ReadOnly
+    } else {
+        PiMode::Write
+    };
+    let context = if ["--no-extensions", "--no-skills", "--no-context-files"]
+        .iter()
+        .all(|flag| meta.argv.iter().any(|argument| argument == flag))
+    {
+        PiContext::CleanRoom
+    } else {
+        PiContext::Default
+    };
+    PiOperationOptions { mode, context }
+}
+
+fn recorded_clean_room(meta: &RunMeta) -> bool {
+    ["--no-extensions", "--no-skills", "--no-context-files"]
+        .iter()
+        .all(|flag| meta.argv.iter().any(|argument| argument == flag))
+}
+
+fn reject_recorded_route_overrides(options: &FollowOptions) -> Result<()> {
+    if options.profile.is_some()
+        || options.backend.is_some()
+        || options.repo.is_some()
+        || options.sandbox.is_some()
+        || options.variant.is_some()
+        || options.allow_experimental
+        || options.clean_room
+    {
+        bail!("refused: a stored handle supplies its original route, cwd, and isolation")
+    }
+    Ok(())
+}
+
+fn parse_backend(value: &str) -> Result<Backend> {
+    value
+        .parse()
+        .map_err(|error: String| anyhow::anyhow!(error))
+}
+
+fn effective_cwd(invocation: &Invocation) -> Result<PathBuf> {
+    let cwd = invocation.cwd.clone().unwrap_or_else(|| PathBuf::from("."));
+    fs::canonicalize(&cwd).with_context(|| format!("resolve child cwd {}", cwd.display()))
+}
+
+fn age_since(start: chrono::DateTime<Utc>) -> String {
+    let seconds = (Utc::now() - start).num_seconds().max(0) as u64;
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3600 {
+        format!("{}m{}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h{}m", seconds / 3600, (seconds % 3600) / 60)
+    }
+}
+
+fn run_mode_name(mode: RunMode) -> &'static str {
+    match mode {
+        RunMode::Run => "run",
+        RunMode::Resume => "resume",
+        RunMode::Fork => "fork",
+    }
+}
+
+fn tail_bytes(bytes: &[u8], lines: usize) -> Vec<u8> {
+    if lines == 0 || bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut starts = vec![0usize];
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'\n' && index + 1 < bytes.len() {
+            starts.push(index + 1);
+        }
+    }
+    let start = starts
+        .get(starts.len().saturating_sub(lines))
+        .copied()
+        .unwrap_or(0);
+    bytes[start..].to_vec()
 }

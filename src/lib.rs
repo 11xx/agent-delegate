@@ -1,6 +1,10 @@
 mod contracts;
 mod invocation;
+mod process;
 mod route;
+mod status;
+mod store;
+mod terminal;
 
 pub use contracts::backend_contracts;
 pub use invocation::{
@@ -8,4 +12,16 @@ pub use invocation::{
     extract_codex_session_id, Backend, CodexMode, CodexSandbox, CodexSession, Invocation,
     OpenCodeMode, PiContext, PiMode, PiOperation, PiOperationOptions, StdinSource,
 };
+pub use process::{
+    record_supervisor_failure, run_supervisor, spawn_detached, spawn_detached_with_supervisor,
+};
 pub use route::{parse_route, resolve_route, route_command_args, Route, RouteRequest};
+pub use status::{
+    inspect_status, inspect_status_with_observations, is_process_alive, render_status,
+    HarnessObservation, SessionFileObservation, StatusSignals,
+};
+pub use store::{
+    deadline_from, format_handle, sanitize_label, ExitRecord, RunMeta, RunMode, RunPaths, RunStore,
+    DEFAULT_FIRST_OUTPUT_TIMEOUT,
+};
+pub use terminal::{detect_terminal_error, TerminalError};

@@ -1,0 +1,588 @@
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use std::fs::{self, Metadata};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
+
+use crate::extract_codex_session_id;
+use crate::store::{ExitRecord, RunMeta, RunPaths, RunStore};
+
+/// The result of querying the external harness-status registry.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum HarnessObservation {
+    Working { matched_by: String },
+    Idle { matched_by: String },
+    Reported { state: String, matched_by: String },
+    Unavailable { detail: String },
+    NotRegistered,
+}
+
+/// The result of locating the backend's own retained session file.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum SessionFileObservation {
+    Found {
+        path: PathBuf,
+        last_write_age: String,
+    },
+    Missing {
+        expected: PathBuf,
+    },
+    Unavailable {
+        detail: String,
+    },
+    NotApplicable,
+}
+
+/// Each liveness signal is retained separately so a process cannot stand in
+/// for progress, and an unregistered harness session cannot stand in for death.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct StatusSignals {
+    pub handle: String,
+    pub process: String,
+    pub log: String,
+    pub first_output: String,
+    pub harness_status: String,
+    pub backend_session_file: String,
+    pub exit: String,
+}
+
+/// Inspect one run using live process, harness, and backend-session probes.
+pub fn inspect_status(store: &RunStore, handle: &str) -> Result<StatusSignals> {
+    let paths = store.paths(handle)?;
+    let mut meta = paths.read_meta()?;
+    if meta.session_id.is_none() && meta.backend == "codex" {
+        if let Ok(log) = fs::read(&paths.log) {
+            let log = String::from_utf8_lossy(&log);
+            meta.session_id = extract_codex_session_id(&log);
+        }
+    }
+    let process_alive = meta.child_pid.map(is_process_alive).unwrap_or(false);
+    let harness = query_harness_status(&meta);
+    let session_file = locate_session_file(&meta);
+    inspect_status_with_observations(store, handle, process_alive, harness, session_file)
+}
+
+/// Build a status report from supplied observations. Tests use this seam to
+/// keep fabricated runs independent of backend processes and network state.
+pub fn inspect_status_with_observations(
+    store: &RunStore,
+    handle: &str,
+    process_alive: bool,
+    harness: HarnessObservation,
+    session_file: SessionFileObservation,
+) -> Result<StatusSignals> {
+    let paths = store.paths(handle)?;
+    let meta = paths.read_meta()?;
+    let exit = paths.read_exit()?;
+    build_status_signals(
+        &paths,
+        &meta,
+        exit.as_ref(),
+        process_alive,
+        harness,
+        session_file,
+    )
+}
+
+/// Render the six independent status sources in a shell-readable form.
+pub fn render_status(signals: &StatusSignals) -> String {
+    format!(
+        "handle: {}\nprocess: {}\nlog: {}\nfirst output: {}\nharness-status: {}\nbackend session file: {}\nexit: {}\n",
+        signals.handle,
+        signals.process,
+        signals.log,
+        signals.first_output,
+        signals.harness_status,
+        signals.backend_session_file,
+        signals.exit,
+    )
+}
+
+fn build_status_signals(
+    paths: &RunPaths,
+    meta: &RunMeta,
+    exit: Option<&ExitRecord>,
+    process_alive: bool,
+    harness: HarnessObservation,
+    session_file: SessionFileObservation,
+) -> Result<StatusSignals> {
+    let now = Utc::now();
+    let log_metadata = fs::metadata(&paths.log).ok();
+    let log_size = log_metadata.as_ref().map(Metadata::len).unwrap_or(0);
+    let log_age = log_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.modified().ok())
+        .map(|modified| age_since(modified, SystemTime::now()))
+        .unwrap_or_else(|| "unknown".to_owned());
+
+    let process = match meta.child_pid {
+        Some(pid) => format!(
+            "pid {pid} is {}; this says nothing about progress; healthy network-bound runs can burn about a second of CPU",
+            if process_alive { "alive" } else { "not alive" }
+        ),
+        None => "child pid is not recorded".to_owned(),
+    };
+    let log = format!("{log_size} bytes; last write age {log_age}");
+    let first_output = if log_size > 0 {
+        format!(
+            "written; silent for {log_age}; deadline {}",
+            meta.first_output_deadline.to_rfc3339()
+        )
+    } else {
+        let silent_for = age_since(meta.start_timestamp, now);
+        let deadline_state = if now >= meta.first_output_deadline {
+            "deadline passed"
+        } else {
+            "deadline not reached"
+        };
+        format!(
+            "nothing written; silent for {silent_for}; {deadline_state} at {}",
+            meta.first_output_deadline.to_rfc3339()
+        )
+    };
+
+    let exit = match exit {
+        Some(exit) => match &exit.reason {
+            Some(reason) => format!(
+                "status {}; ended {}; reason: {reason}",
+                exit.status,
+                exit.end_timestamp.to_rfc3339()
+            ),
+            None => format!(
+                "status {}; ended {}",
+                exit.status,
+                exit.end_timestamp.to_rfc3339()
+            ),
+        },
+        None => "not recorded".to_owned(),
+    };
+
+    Ok(StatusSignals {
+        handle: paths.handle.clone(),
+        process,
+        log,
+        first_output,
+        harness_status: harness.to_string(),
+        backend_session_file: session_file.to_string(),
+        exit,
+    })
+}
+
+impl std::fmt::Display for HarnessObservation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Working { matched_by } => {
+                write!(formatter, "working (matched {matched_by})")
+            }
+            Self::Idle { matched_by } => write!(formatter, "idle (matched {matched_by})"),
+            Self::Reported { state, matched_by } => {
+                write!(formatter, "{state} (matched {matched_by})")
+            }
+            Self::Unavailable { detail } => write!(formatter, "unavailable ({detail})"),
+            Self::NotRegistered => write!(formatter, "not registered"),
+        }
+    }
+}
+
+impl std::fmt::Display for SessionFileObservation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Found {
+                path,
+                last_write_age,
+            } => write!(
+                formatter,
+                "exists: {}; last write age {last_write_age}",
+                path.display()
+            ),
+            Self::Missing { expected } => {
+                write!(formatter, "absent: expected {}", expected.display())
+            }
+            Self::Unavailable { detail } => write!(formatter, "unavailable ({detail})"),
+            Self::NotApplicable => write!(formatter, "not applicable for this backend"),
+        }
+    }
+}
+
+fn query_harness_status(meta: &RunMeta) -> HarnessObservation {
+    let output = Command::new("harness-status").stdin(Stdio::null()).output();
+    let output = match output {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return HarnessObservation::Unavailable {
+                detail: "command unavailable".to_owned(),
+            }
+        }
+        Err(error) => {
+            return HarnessObservation::Unavailable {
+                detail: format!("command could not start: {error}"),
+            }
+        }
+    };
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return HarnessObservation::Unavailable {
+            detail: if detail.is_empty() {
+                format!("command exited with {}", output.status)
+            } else {
+                format!("command exited with {}: {detail}", output.status)
+            },
+        };
+    }
+
+    let json = match serde_json::from_slice::<Value>(&output.stdout) {
+        Ok(json) => json,
+        Err(error) => {
+            return HarnessObservation::Unavailable {
+                detail: format!("invalid command output: {error}"),
+            }
+        }
+    };
+    let session_match = meta
+        .session_id
+        .as_deref()
+        .and_then(|session_id| find_harness_entry(&json, Some(session_id), &meta.cwd));
+    if let Some((state, matched_by)) = session_match {
+        return harness_state(state, matched_by);
+    }
+    if let Some((state, matched_by)) = find_harness_entry(&json, None, &meta.cwd) {
+        return harness_state(state, matched_by);
+    }
+    HarnessObservation::NotRegistered
+}
+
+fn harness_state(state: String, matched_by: &'static str) -> HarnessObservation {
+    match state.to_ascii_lowercase().as_str() {
+        "working" | "running" => HarnessObservation::Working {
+            matched_by: matched_by.to_owned(),
+        },
+        "idle" => HarnessObservation::Idle {
+            matched_by: matched_by.to_owned(),
+        },
+        _ => HarnessObservation::Reported {
+            state,
+            matched_by: matched_by.to_owned(),
+        },
+    }
+}
+
+fn find_harness_entry(
+    value: &Value,
+    session_id: Option<&str>,
+    cwd: &Path,
+) -> Option<(String, &'static str)> {
+    match value {
+        Value::Object(object) => {
+            if let Some(session_id) = session_id {
+                if object_has_exact(
+                    object,
+                    &["session_id", "sessionId", "thread_id", "threadId", "id"],
+                    session_id,
+                ) {
+                    if let Some(state) = object_string(object, &["status", "state"]) {
+                        return Some((state, "session id"));
+                    }
+                }
+            } else if let Some(candidate_cwd) = object_string(
+                object,
+                &[
+                    "cwd",
+                    "workdir",
+                    "working_directory",
+                    "workingDirectory",
+                    "path",
+                ],
+            ) {
+                if Path::new(&candidate_cwd) == cwd {
+                    if let Some(state) = object_string(object, &["status", "state"]) {
+                        return Some((state, "cwd"));
+                    }
+                }
+            }
+            object
+                .values()
+                .find_map(|child| find_harness_entry(child, session_id, cwd))
+        }
+        Value::Array(array) => array
+            .iter()
+            .find_map(|child| find_harness_entry(child, session_id, cwd)),
+        _ => None,
+    }
+}
+
+fn object_has_exact(
+    object: &serde_json::Map<String, Value>,
+    keys: &[&str],
+    expected: &str,
+) -> bool {
+    keys.iter()
+        .filter_map(|key| object.get(*key))
+        .any(|value| value.as_str() == Some(expected))
+}
+
+fn object_string(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| object.get(*key).and_then(Value::as_str).map(str::to_owned))
+}
+
+fn locate_session_file(meta: &RunMeta) -> SessionFileObservation {
+    let Some(session_id) = meta.session_id.as_deref() else {
+        return SessionFileObservation::Unavailable {
+            detail: "session id is not recorded".to_owned(),
+        };
+    };
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return SessionFileObservation::Unavailable {
+            detail: "HOME is not set".to_owned(),
+        };
+    };
+
+    match meta.backend.as_str() {
+        "pi" => locate_pi_session(&home, meta, session_id),
+        "codex" => locate_codex_session(&home, session_id),
+        _ => SessionFileObservation::NotApplicable,
+    }
+}
+
+fn locate_pi_session(home: &Path, meta: &RunMeta, session_id: &str) -> SessionFileObservation {
+    let directory = home
+        .join(".pi/agent/sessions")
+        .join(pi_project_slug(&meta.cwd));
+    let expected = directory.join(format!("<timestamp>_{session_id}.jsonl"));
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return SessionFileObservation::Missing { expected }
+        }
+        Err(error) => {
+            return SessionFileObservation::Unavailable {
+                detail: format!("cannot read {}: {error}", directory.display()),
+            }
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(&format!("_{session_id}.jsonl")))
+        {
+            return found_session_file(path);
+        }
+    }
+    SessionFileObservation::Missing { expected }
+}
+
+fn locate_codex_session(home: &Path, session_id: &str) -> SessionFileObservation {
+    let root = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"))
+        .join("sessions");
+    let expected = root.join("<YYYY>/<MM>/<DD>/rollout-<timestamp>-<session-id>.jsonl");
+    let mut found = None;
+    find_codex_file(&root, session_id, &mut found);
+    match found {
+        Some(path) => found_session_file(path),
+        None => SessionFileObservation::Missing { expected },
+    }
+}
+
+fn find_codex_file(directory: &Path, session_id: &str, found: &mut Option<PathBuf>) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    let suffix = format!("-{session_id}.jsonl");
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            find_codex_file(&path, session_id, found);
+        } else if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(&suffix))
+        {
+            *found = Some(path);
+            return;
+        }
+        if found.is_some() {
+            return;
+        }
+    }
+}
+
+fn found_session_file(path: PathBuf) -> SessionFileObservation {
+    let age = fs::metadata(&path)
+        .and_then(|metadata| metadata.modified())
+        .map(|modified| age_since(modified, SystemTime::now()))
+        .unwrap_or_else(|_| "unknown".to_owned());
+    SessionFileObservation::Found {
+        path,
+        last_write_age: age,
+    }
+}
+
+fn pi_project_slug(cwd: &Path) -> String {
+    let body = cwd.to_string_lossy().trim_matches('/').replace('/', "-");
+    format!("--{body}--")
+}
+
+pub fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if result == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn age_since(start: impl Into<AgeStart>, end: impl Into<AgeEnd>) -> String {
+    let seconds = match (start.into(), end.into()) {
+        (AgeStart::Timestamp(start), AgeEnd::Timestamp(end)) => {
+            (end - start).num_seconds().max(0) as u64
+        }
+        (AgeStart::System(start), AgeEnd::System(end)) => end
+            .duration_since(start)
+            .unwrap_or(Duration::ZERO)
+            .as_secs(),
+        _ => 0,
+    };
+    format_duration(seconds)
+}
+
+enum AgeStart {
+    Timestamp(DateTime<Utc>),
+    System(SystemTime),
+}
+
+enum AgeEnd {
+    Timestamp(DateTime<Utc>),
+    System(SystemTime),
+}
+
+impl From<DateTime<Utc>> for AgeStart {
+    fn from(value: DateTime<Utc>) -> Self {
+        Self::Timestamp(value)
+    }
+}
+
+impl From<SystemTime> for AgeStart {
+    fn from(value: SystemTime) -> Self {
+        Self::System(value)
+    }
+}
+
+impl From<DateTime<Utc>> for AgeEnd {
+    fn from(value: DateTime<Utc>) -> Self {
+        Self::Timestamp(value)
+    }
+}
+
+impl From<SystemTime> for AgeEnd {
+    fn from(value: SystemTime) -> Self {
+        Self::System(value)
+    }
+}
+
+fn format_duration(seconds: u64) -> String {
+    if seconds < 60 {
+        return format!("{seconds}s");
+    }
+    if seconds < 3600 {
+        return format!("{}m{}s", seconds / 60, seconds % 60);
+    }
+    format!("{}h{}m", seconds / 3600, (seconds % 3600) / 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{deadline_from, RunMode};
+    use crate::Route;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn test_store() -> (RunStore, RunPaths) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/status-tests-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let store = RunStore::new(&root);
+        let paths = store.create_run(Some("status"), "pi").unwrap();
+        let start = Utc::now();
+        paths
+            .write_meta(&RunMeta {
+                route: Route {
+                    backend: "pi".to_owned(),
+                    effort: "low".to_owned(),
+                    model: "model".to_owned(),
+                    profile: "extract".to_owned(),
+                    provider: "provider".to_owned(),
+                    route_version: "version".to_owned(),
+                    stability: "stable".to_owned(),
+                },
+                backend: "pi".to_owned(),
+                mode: RunMode::Run,
+                program: "pi".to_owned(),
+                argv: vec!["-p".to_owned()],
+                cwd: PathBuf::from("/repo"),
+                repo: PathBuf::from("/repo"),
+                brief_path: paths.brief.clone(),
+                brief_source: "-".to_owned(),
+                label: "status".to_owned(),
+                session_id: None,
+                child_pid: Some(0),
+                start_timestamp: start,
+                first_output_deadline: deadline_from(start, 60),
+                first_output_timeout_secs: 60,
+                parent_handle: None,
+                prompt_on_stdin: false,
+                report_path: None,
+            })
+            .unwrap();
+        (store, paths)
+    }
+
+    #[test]
+    fn fabricated_run_reports_independent_status_sources() {
+        let (store, paths) = test_store();
+        fs::write(&paths.log, "partial output\n").unwrap();
+        let signals = inspect_status_with_observations(
+            &store,
+            &paths.handle,
+            false,
+            HarnessObservation::NotRegistered,
+            SessionFileObservation::Missing {
+                expected: PathBuf::from("/home/user/session.jsonl"),
+            },
+        )
+        .unwrap();
+        let report = render_status(&signals);
+
+        assert!(report.contains("process: pid 0 is not alive"));
+        assert!(report.contains("log: "));
+        assert!(report.contains("first output: written"));
+        assert!(report.contains("harness-status: not registered"));
+        assert!(report.contains("backend session file: absent"));
+        assert!(report.contains("exit: not recorded"));
+
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+}

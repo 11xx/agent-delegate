@@ -1,0 +1,447 @@
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, create_dir_all, read_dir, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::Route;
+
+pub const DEFAULT_FIRST_OUTPUT_TIMEOUT: u64 = 60;
+
+static HANDLE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// The persistent state location for delegated runs.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct RunStore {
+    root: PathBuf,
+}
+
+/// The paths owned by one retained run.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct RunPaths {
+    pub handle: String,
+    pub dir: PathBuf,
+    pub meta: PathBuf,
+    pub log: PathBuf,
+    pub brief: PathBuf,
+    pub report: PathBuf,
+    pub exit: PathBuf,
+}
+
+/// The operation that produced a run.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum RunMode {
+    Run,
+    Resume,
+    Fork,
+}
+
+/// The durable record of the exact child invocation.
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct RunMeta {
+    pub route: Route,
+    pub backend: String,
+    pub mode: RunMode,
+    pub program: String,
+    /// Arguments passed to `Command::args`; `program` is stored separately.
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+    #[serde(default)]
+    pub repo: PathBuf,
+    /// The retained copy of the brief sent to the backend.
+    pub brief_path: PathBuf,
+    /// The caller's original `--brief` value, retained for provenance.
+    #[serde(default)]
+    pub brief_source: String,
+    pub label: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub child_pid: Option<u32>,
+    pub start_timestamp: DateTime<Utc>,
+    pub first_output_deadline: DateTime<Utc>,
+    #[serde(default)]
+    pub first_output_timeout_secs: u64,
+    #[serde(default)]
+    pub parent_handle: Option<String>,
+    /// Whether the retained brief must be written to child stdin.
+    #[serde(default)]
+    pub prompt_on_stdin: bool,
+    #[serde(default)]
+    pub report_path: Option<PathBuf>,
+}
+
+/// The terminal outcome written after the backend child exits.
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct ExitRecord {
+    pub status: i32,
+    pub end_timestamp: DateTime<Utc>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl RunStore {
+    /// Construct a store at an explicit root. This is useful for hermetic tests.
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: absolute_path(root.into()),
+        }
+    }
+
+    /// Resolve `${XDG_STATE_HOME:-$HOME/.local/state}/agent-delegate`.
+    pub fn from_env() -> Result<Self> {
+        let state_home = match std::env::var_os("XDG_STATE_HOME") {
+            Some(value) if !value.is_empty() => PathBuf::from(value),
+            _ => {
+                let home = std::env::var_os("HOME").context("HOME is not set")?;
+                PathBuf::from(home).join(".local/state")
+            }
+        };
+        let root = absolute_path(state_home.join("agent-delegate"));
+        if is_tmp_path(&root) {
+            bail!("refusing to store runs under /tmp: {}", root.display());
+        }
+        Ok(Self::new(root))
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn runs_dir(&self) -> PathBuf {
+        self.root.join("runs")
+    }
+
+    pub fn paths(&self, handle: &str) -> Result<RunPaths> {
+        validate_handle(handle)?;
+        let dir = self.runs_dir().join(handle);
+        Ok(RunPaths::from_dir(handle.to_owned(), dir))
+    }
+
+    pub fn has_handle(&self, handle: &str) -> bool {
+        self.paths(handle)
+            .map(|paths| paths.dir.is_dir())
+            .unwrap_or(false)
+    }
+
+    /// Allocate a unique, sortable run directory and create its live files.
+    pub fn create_run(&self, label: Option<&str>, backend: &str) -> Result<RunPaths> {
+        if is_tmp_path(&self.root) {
+            bail!("refusing to store runs under /tmp: {}", self.root.display());
+        }
+        create_dir_all(self.runs_dir())
+            .with_context(|| format!("create run store {}", self.runs_dir().display()))?;
+
+        let prefix = label.filter(|value| !value.is_empty()).unwrap_or(backend);
+        let timestamp = Utc::now();
+        let seed = handle_nonce();
+        for attempt in 0..=u16::MAX {
+            let nonce = seed.wrapping_add(attempt);
+            let handle = format_handle(prefix, timestamp, nonce)?;
+            let paths = self.paths(&handle)?;
+            match fs::create_dir(&paths.dir) {
+                Ok(()) => {
+                    File::create(&paths.log)
+                        .with_context(|| format!("create log {}", paths.log.display()))?;
+                    return Ok(paths);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("create run directory {}", paths.dir.display()))
+                }
+            }
+        }
+        bail!("could not allocate a unique run handle")
+    }
+
+    pub fn list_paths(&self) -> Result<Vec<RunPaths>> {
+        let entries = match read_dir(self.runs_dir()) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("read run store {}", self.runs_dir().display()))
+            }
+        };
+
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry = entry.context("read run-store entry")?;
+            if entry
+                .file_type()
+                .context("read run-store entry type")?
+                .is_dir()
+            {
+                let handle = entry.file_name().to_string_lossy().into_owned();
+                if validate_handle(&handle).is_ok() {
+                    paths.push(self.paths(&handle)?);
+                }
+            }
+        }
+        paths.sort_by(|left, right| left.handle.cmp(&right.handle));
+        Ok(paths)
+    }
+}
+
+impl RunPaths {
+    pub(crate) fn from_dir(handle: String, dir: PathBuf) -> Self {
+        Self {
+            handle,
+            meta: dir.join("meta.json"),
+            log: dir.join("log"),
+            brief: dir.join("brief"),
+            report: dir.join("report"),
+            exit: dir.join("exit"),
+            dir,
+        }
+    }
+
+    pub fn write_brief(&self, brief: &str) -> Result<()> {
+        fs::write(&self.brief, brief)
+            .with_context(|| format!("write retained brief {}", self.brief.display()))
+    }
+
+    pub fn read_brief(&self) -> Result<String> {
+        fs::read_to_string(&self.brief)
+            .with_context(|| format!("read retained brief {}", self.brief.display()))
+    }
+
+    pub fn write_meta(&self, meta: &RunMeta) -> Result<()> {
+        write_json_atomic(&self.meta, meta)
+    }
+
+    pub fn read_meta(&self) -> Result<RunMeta> {
+        read_json(&self.meta)
+    }
+
+    pub fn write_exit(&self, exit: &ExitRecord) -> Result<()> {
+        write_json_atomic(&self.exit, exit)
+    }
+
+    pub fn read_exit(&self) -> Result<Option<ExitRecord>> {
+        match read_json(&self.exit) {
+            Ok(exit) => Ok(Some(exit)),
+            Err(error) if is_not_found(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn ensure_log(&self) -> Result<()> {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+            .map(|_| ())
+            .with_context(|| format!("create log {}", self.log.display()))
+    }
+}
+
+/// Format the stable portion of a run handle.
+pub fn format_handle(label: &str, timestamp: DateTime<Utc>, nonce: u16) -> Result<String> {
+    let label = sanitize_label(label)?;
+    Ok(format!(
+        "{}-{}-{:04x}",
+        label,
+        timestamp.format("%Y%m%dT%H%M%SZ"),
+        nonce
+    ))
+}
+
+pub fn sanitize_label(label: &str) -> Result<String> {
+    let mut result = String::with_capacity(label.len());
+    for character in label.chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+            result.push(character);
+        } else {
+            result.push('-');
+        }
+    }
+    let result = result.trim_matches('-').to_owned();
+    if result.is_empty() || result == "." || result == ".." {
+        bail!("label must contain a filesystem-safe name")
+    }
+    Ok(result)
+}
+
+pub fn validate_handle(handle: &str) -> Result<()> {
+    if handle.is_empty()
+        || handle == "."
+        || handle == ".."
+        || handle.chars().any(|character| {
+            !(character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))
+        })
+    {
+        bail!("invalid run handle {handle:?}")
+    }
+    Ok(())
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let temporary = path.with_file_name(format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("json"),
+        std::process::id()
+    ));
+    let result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)
+            .with_context(|| format!("create temporary file {}", temporary.display()))?;
+        let bytes = serde_json::to_vec_pretty(value).context("serialize run record")?;
+        file.write_all(&bytes)
+            .with_context(|| format!("write temporary file {}", temporary.display()))?;
+        file.write_all(b"\n")
+            .with_context(|| format!("finish temporary file {}", temporary.display()))?;
+        file.sync_all()
+            .with_context(|| format!("sync temporary file {}", temporary.display()))?;
+        fs::rename(&temporary, path).with_context(|| format!("install {}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
+    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
+}
+
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|cause| cause.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn absolute_path(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&path))
+            .unwrap_or(path)
+    }
+}
+
+fn is_tmp_path(path: &Path) -> bool {
+    path == Path::new("/tmp") || path.starts_with("/tmp/")
+}
+
+fn handle_nonce() -> u16 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let counter = HANDLE_COUNTER.fetch_add(1, Ordering::Relaxed) as u128;
+    let pid = std::process::id() as u128;
+    let mixed = nanos ^ (counter.wrapping_mul(0x9e3779b97f4a7c15)) ^ (pid << 17);
+    (mixed ^ (mixed >> 32) ^ (mixed >> 64) ^ (mixed >> 96)) as u16
+}
+
+pub fn deadline_from(start: DateTime<Utc>, timeout_secs: u64) -> DateTime<Utc> {
+    let seconds = timeout_secs.min(i64::MAX as u64) as i64;
+    start + Duration::seconds(seconds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Route;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn test_root() -> PathBuf {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/store-tests-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn route() -> Route {
+        Route {
+            backend: "pi".to_owned(),
+            effort: "low".to_owned(),
+            model: "gpt-5.6-luna".to_owned(),
+            profile: "extract".to_owned(),
+            provider: "openai-codex".to_owned(),
+            route_version: "route-v".to_owned(),
+            stability: "stable".to_owned(),
+        }
+    }
+
+    #[test]
+    fn handles_are_utc_sortable_and_four_hex_digits() {
+        let timestamp = DateTime::parse_from_rfc3339("2026-08-29T00:45:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            format_handle("agent-delegate", timestamp, 0x9f3a).unwrap(),
+            "agent-delegate-20260829T004500Z-9f3a"
+        );
+    }
+
+    #[test]
+    fn store_creates_the_documented_layout() {
+        let root = test_root();
+        let store = RunStore::new(&root);
+        let paths = store.create_run(None, "pi").unwrap();
+
+        assert_eq!(paths.dir.parent(), Some(store.runs_dir().as_path()));
+        assert!(paths.dir.is_dir());
+        assert!(paths.log.is_file());
+        assert_eq!(paths.meta.file_name().unwrap(), "meta.json");
+        assert_eq!(paths.brief.file_name().unwrap(), "brief");
+        assert_eq!(paths.report.file_name().unwrap(), "report");
+        assert_eq!(paths.exit.file_name().unwrap(), "exit");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn metadata_round_trips_all_reproduction_fields() {
+        let root = test_root();
+        let store = RunStore::new(&root);
+        let paths = store.create_run(Some("round-trip"), "pi").unwrap();
+        let start_timestamp = Utc::now();
+        let meta = RunMeta {
+            route: route(),
+            backend: "pi".to_owned(),
+            mode: RunMode::Resume,
+            program: "pi".to_owned(),
+            argv: vec!["-p".to_owned(), "brief".to_owned()],
+            cwd: PathBuf::from("/repo"),
+            repo: PathBuf::from("/repo"),
+            brief_path: paths.brief.clone(),
+            brief_source: "brief.md".to_owned(),
+            label: "round-trip".to_owned(),
+            session_id: Some("session".to_owned()),
+            child_pid: Some(42),
+            start_timestamp,
+            first_output_deadline: deadline_from(start_timestamp, 60),
+            first_output_timeout_secs: 60,
+            parent_handle: Some("parent-20260829T004500Z-0001".to_owned()),
+            prompt_on_stdin: false,
+            report_path: None,
+        };
+        paths.write_meta(&meta).unwrap();
+        assert_eq!(paths.read_meta().unwrap(), meta);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+}
