@@ -9,7 +9,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::Route;
 
-pub const DEFAULT_FIRST_OUTPUT_TIMEOUT: u64 = 60;
+/// The default first-artifact deadline for every supported backend.
+///
+/// Backend-specific selection remains explicit so a backend can receive a
+/// measured deadline without changing the run-record format or its override.
+pub const DEFAULT_FIRST_OUTPUT_TIMEOUT: u64 = 90;
+pub const CODEX_FIRST_OUTPUT_TIMEOUT: u64 = 90;
+pub const PI_FIRST_OUTPUT_TIMEOUT: u64 = 90;
+pub const OPENCODE_FIRST_OUTPUT_TIMEOUT: u64 = 90;
 
 static HANDLE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -38,6 +45,22 @@ pub enum RunMode {
     Run,
     Resume,
     Fork,
+}
+
+/// The first durable signal that a delegated run has started.
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum FirstArtifactKind {
+    LogBytes,
+    BackendSessionFile,
+    RegistryEntry,
+}
+
+/// A first-artifact observation retained with the run metadata.
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct FirstArtifact {
+    pub kind: FirstArtifactKind,
+    pub appeared_at: DateTime<Utc>,
 }
 
 /// Optional Arc lifecycle data for a delegated run.
@@ -79,8 +102,16 @@ pub struct RunMeta {
     pub first_output_deadline: DateTime<Utc>,
     #[serde(default)]
     pub first_output_timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_artifact: Option<FirstArtifact>,
     #[serde(default)]
     pub parent_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerouted_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerouted_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_reason: Option<String>,
     /// Whether the retained brief must be written to child stdin.
     #[serde(default)]
     pub prompt_on_stdin: bool,
@@ -268,6 +299,13 @@ impl RunPaths {
             .with_context(|| format!("create log {}", self.log.display()))
     }
 
+    /// Link a run that was rerouted to a fresh run in both metadata records.
+    pub fn link_rerouted_runs(original: &RunPaths, rerouted: &RunPaths) -> Result<()> {
+        rerouted.modify_meta(|meta| meta.rerouted_from = Some(original.handle.clone()))?;
+        original.modify_meta(|meta| meta.rerouted_to = Some(rerouted.handle.clone()))?;
+        Ok(())
+    }
+
     /// Claim the one Arc end ceremony allowed for this run.
     pub fn claim_arc_end(&self) -> Result<bool> {
         let claim = self.dir.join(".arc-end-claimed");
@@ -426,6 +464,16 @@ pub fn deadline_from(start: DateTime<Utc>, timeout_secs: u64) -> DateTime<Utc> {
     start + Duration::seconds(seconds)
 }
 
+/// Select the default first-artifact deadline for a backend name.
+pub fn default_first_output_timeout(backend: &str) -> u64 {
+    match backend {
+        "codex" => CODEX_FIRST_OUTPUT_TIMEOUT,
+        "pi" => PI_FIRST_OUTPUT_TIMEOUT,
+        "opencode" => OPENCODE_FIRST_OUTPUT_TIMEOUT,
+        _ => DEFAULT_FIRST_OUTPUT_TIMEOUT,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,6 +518,17 @@ mod tests {
     }
 
     #[test]
+    fn first_artifact_deadline_defaults_are_selected_per_backend() {
+        assert_eq!(default_first_output_timeout("codex"), 90);
+        assert_eq!(default_first_output_timeout("pi"), 90);
+        assert_eq!(default_first_output_timeout("opencode"), 90);
+        assert_eq!(
+            default_first_output_timeout("unknown"),
+            DEFAULT_FIRST_OUTPUT_TIMEOUT
+        );
+    }
+
+    #[test]
     fn store_creates_the_documented_layout() {
         let root = test_root();
         let store = RunStore::new(&root);
@@ -508,13 +567,72 @@ mod tests {
             start_timestamp,
             first_output_deadline: deadline_from(start_timestamp, 60),
             first_output_timeout_secs: 60,
+            first_artifact: None,
             parent_handle: Some("parent-20260829T004500Z-0001".to_owned()),
+            rerouted_from: None,
+            rerouted_to: None,
+            stall_reason: None,
             prompt_on_stdin: false,
             report_path: None,
             arc: None,
         };
         paths.write_meta(&meta).unwrap();
         assert_eq!(paths.read_meta().unwrap(), meta);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rerouted_metadata_links_both_directions() {
+        let root = test_root();
+        let store = RunStore::new(&root);
+        let original = store.create_run(Some("original"), "pi").unwrap();
+        let rerouted = store.create_run(Some("rerouted"), "pi").unwrap();
+        let start_timestamp = Utc::now();
+        let meta = RunMeta {
+            route: route(),
+            backend: "pi".to_owned(),
+            mode: RunMode::Run,
+            program: "pi".to_owned(),
+            argv: vec!["-p".to_owned()],
+            cwd: PathBuf::from("/repo"),
+            repo: PathBuf::from("/repo"),
+            brief_path: original.brief.clone(),
+            brief_source: "brief.md".to_owned(),
+            label: "original".to_owned(),
+            session_id: None,
+            child_pid: None,
+            start_timestamp,
+            first_output_deadline: deadline_from(start_timestamp, 90),
+            first_output_timeout_secs: 90,
+            first_artifact: None,
+            parent_handle: None,
+            rerouted_from: None,
+            rerouted_to: None,
+            stall_reason: None,
+            prompt_on_stdin: false,
+            report_path: None,
+            arc: None,
+        };
+        original.write_meta(&meta).unwrap();
+        rerouted
+            .write_meta(&RunMeta {
+                brief_path: rerouted.brief.clone(),
+                label: "rerouted".to_owned(),
+                ..meta
+            })
+            .unwrap();
+
+        RunPaths::link_rerouted_runs(&original, &rerouted).unwrap();
+
+        assert_eq!(
+            original.read_meta().unwrap().rerouted_to,
+            Some(rerouted.handle.clone())
+        );
+        assert_eq!(
+            rerouted.read_meta().unwrap().rerouted_from,
+            Some(original.handle.clone())
+        );
 
         fs::remove_dir_all(root).unwrap();
     }

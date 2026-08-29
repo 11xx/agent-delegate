@@ -136,13 +136,51 @@ fn finish_run(paths: &RunPaths, status: ExitStatus) -> Result<()> {
         .map(|output| String::from_utf8_lossy(&output).into_owned())
         .unwrap_or_default();
     let terminal_output = format!("{log_output}\n{report_output}");
-    let reason = detect_terminal_error(&terminal_output)
-        .map(|error| format!("terminal backend error: {}", error.reason()));
+    let reason = meta.stall_reason.clone().or_else(|| {
+        detect_terminal_error(&terminal_output)
+            .map(|error| format!("terminal backend error: {}", error.reason()))
+    });
     paths.write_exit(&ExitRecord {
         status: exit_status_code(status),
         end_timestamp: Utc::now(),
         reason,
     })
+}
+
+/// Kill a backend child and any descendants in the session it owns.
+pub fn kill_child(pid: u32) -> Result<()> {
+    if pid == 0 || pid == std::process::id() {
+        bail!("refused to kill invalid backend child pid {pid}");
+    }
+
+    #[cfg(unix)]
+    {
+        let process_group = -(pid as libc::pid_t);
+        let result = unsafe { libc::kill(process_group, libc::SIGKILL) };
+        if result == 0 {
+            return Ok(());
+        }
+
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error).context("kill backend process group");
+        }
+
+        let result = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        if result == -1 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error).context("kill backend child");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        bail!("killing detached backend sessions requires a Unix host")
+    }
 }
 
 fn extract_backend_session_id(backend: &str, output: &str) -> Option<String> {

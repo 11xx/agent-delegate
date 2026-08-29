@@ -8,10 +8,17 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::extract_codex_session_id;
-use crate::store::{ExitRecord, RunMeta, RunPaths, RunStore};
+use crate::store::{ExitRecord, FirstArtifact, FirstArtifactKind, RunMeta, RunPaths, RunStore};
 
 const HARNESS_STATUS_TIMEOUT: Duration = Duration::from_millis(250);
-const HARNESS_STATUS_GAP_NOTE: &str = "registration is per-backend: codex and pi report their non-interactive runs, and a backend that does not report never appears here however healthy it is; absence is evidence about a run only for a backend known to report";
+
+/// Whether a backend is expected to appear in the native registry.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum RegistryExpectation {
+    Reports,
+    DoesNotReport,
+    Unknown,
+}
 
 /// The result of querying the external harness-status registry.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -39,6 +46,13 @@ pub enum SessionFileObservation {
     NotApplicable,
 }
 
+/// The result of checking all first-artifact sources for a run.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum FirstArtifactObservation {
+    Found(FirstArtifact),
+    None,
+}
+
 /// Each liveness signal is retained separately so a process cannot stand in
 /// for progress, and an unregistered harness session cannot stand in for death.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -59,12 +73,23 @@ pub fn inspect_status(store: &RunStore, handle: &str) -> Result<StatusSignals> {
     if meta.session_id.is_none() && meta.backend == "codex" {
         if let Ok(log) = fs::read(&paths.log) {
             let log = String::from_utf8_lossy(&log);
-            meta.session_id = extract_codex_session_id(&log);
+            if let Some(session_id) = extract_codex_session_id(&log) {
+                meta = paths.modify_meta(|stored| {
+                    if stored.session_id.is_none() {
+                        stored.session_id = Some(session_id.clone());
+                    }
+                })?;
+            }
         }
     }
     let process_alive = meta.child_pid.map(is_process_alive).unwrap_or(false);
     let harness = query_harness_status(&meta);
     let session_file = locate_session_file(&meta);
+    remember_first_artifact(
+        &paths,
+        &meta,
+        &detect_first_artifact_since(&paths, Some(meta.start_timestamp), &harness, &session_file),
+    )?;
     inspect_status_with_observations(store, handle, process_alive, harness, session_file)
 }
 
@@ -79,6 +104,11 @@ pub fn inspect_status_with_observations(
 ) -> Result<StatusSignals> {
     let paths = store.paths(handle)?;
     let meta = paths.read_meta()?;
+    let meta = remember_first_artifact(
+        &paths,
+        &meta,
+        &detect_first_artifact_since(&paths, Some(meta.start_timestamp), &harness, &session_file),
+    )?;
     let exit = paths.read_exit()?;
     build_status_signals(
         &paths,
@@ -90,21 +120,15 @@ pub fn inspect_status_with_observations(
     )
 }
 
-/// Render the six independent status sources in a shell-readable form.
+/// Render the independent status sources in a shell-readable form.
 pub fn render_status(signals: &StatusSignals) -> String {
-    let harness_status_note = if signals.harness_status == "not registered" {
-        format!("harness-status note: {HARNESS_STATUS_GAP_NOTE}\n")
-    } else {
-        String::new()
-    };
     format!(
-        "handle: {}\nprocess: {}\nlog: {}\nfirst output: {}\nharness-status: {}\n{}backend session file: {}\nexit: {}\n",
+        "handle: {}\nprocess: {}\nlog: {}\nfirst artifact: {}\nharness-status: {}\nbackend session file: {}\nexit: {}\n",
         signals.handle,
         signals.process,
         signals.log,
         signals.first_output,
         signals.harness_status,
-        harness_status_note,
         signals.backend_session_file,
         signals.exit,
     )
@@ -135,22 +159,24 @@ fn build_status_signals(
         None => "child pid is not recorded".to_owned(),
     };
     let log = format!("{log_size} bytes; last write age {log_age}");
-    let first_output = if log_size > 0 {
-        format!(
-            "written; silent for {log_age}; deadline {}",
-            meta.first_output_deadline.to_rfc3339()
-        )
-    } else {
-        let silent_for = age_since(meta.start_timestamp, now);
-        let deadline_state = if now >= meta.first_output_deadline {
-            "deadline passed"
-        } else {
-            "deadline not reached"
-        };
-        format!(
-            "nothing written; silent for {silent_for}; {deadline_state} at {}",
-            meta.first_output_deadline.to_rfc3339()
-        )
+    let first_output = match &meta.first_artifact {
+        Some(artifact) => format!(
+            "{} appeared at {}",
+            artifact.kind,
+            artifact.appeared_at.to_rfc3339()
+        ),
+        None => {
+            let silent_for = age_since(meta.start_timestamp, now);
+            let deadline_state = if now >= meta.first_output_deadline {
+                "deadline passed"
+            } else {
+                "deadline not reached"
+            };
+            format!(
+                "none; silent for {silent_for} against first-artifact deadline {} ({deadline_state})",
+                meta.first_output_deadline.to_rfc3339()
+            )
+        }
     };
 
     let exit = match exit {
@@ -174,7 +200,7 @@ fn build_status_signals(
         process,
         log,
         first_output,
-        harness_status: harness.to_string(),
+        harness_status: harness.render_for_backend(&meta.backend),
         backend_session_file: session_file.to_string(),
         exit,
     })
@@ -196,6 +222,55 @@ impl std::fmt::Display for HarnessObservation {
     }
 }
 
+impl HarnessObservation {
+    /// Render an observation with the registry expectation for one backend.
+    pub fn render_for_backend(&self, backend: &str) -> String {
+        if !matches!(self, Self::NotRegistered) {
+            return self.to_string();
+        }
+
+        match registry_expectation(backend) {
+            RegistryExpectation::Reports => "not registered".to_owned(),
+            RegistryExpectation::DoesNotReport => format!(
+                "not registered; {backend} does not report non-interactive runs to the registry"
+            ),
+            RegistryExpectation::Unknown => {
+                format!("not registered; registry reporting status for {backend} is unknown")
+            }
+        }
+    }
+
+    /// Whether the observation proves that a matching registry entry exists.
+    pub fn is_registry_entry(&self) -> bool {
+        matches!(
+            self,
+            Self::Working { .. } | Self::Idle { .. } | Self::Reported { .. }
+        )
+    }
+}
+
+/// Return the measured registry reporting behavior for a backend.
+pub fn registry_expectation(backend: &str) -> RegistryExpectation {
+    if backend.eq_ignore_ascii_case("codex") || backend.eq_ignore_ascii_case("pi") {
+        RegistryExpectation::Reports
+    } else if backend.eq_ignore_ascii_case("claude") {
+        RegistryExpectation::DoesNotReport
+    } else {
+        RegistryExpectation::Unknown
+    }
+}
+
+impl std::fmt::Display for FirstArtifactKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = match self {
+            Self::LogBytes => "log bytes",
+            Self::BackendSessionFile => "backend session file",
+            Self::RegistryEntry => "harness-status registry entry",
+        };
+        formatter.write_str(label)
+    }
+}
+
 impl std::fmt::Display for SessionFileObservation {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -214,6 +289,105 @@ impl std::fmt::Display for SessionFileObservation {
             Self::NotApplicable => write!(formatter, "not applicable for this backend"),
         }
     }
+}
+
+/// Detect the first artifact without consulting any external process.
+pub fn detect_first_artifact(
+    paths: &RunPaths,
+    harness: &HarnessObservation,
+    session_file: &SessionFileObservation,
+) -> FirstArtifactObservation {
+    detect_first_artifact_since(paths, None, harness, session_file)
+}
+
+fn detect_first_artifact_since(
+    paths: &RunPaths,
+    started_at: Option<DateTime<Utc>>,
+    harness: &HarnessObservation,
+    session_file: &SessionFileObservation,
+) -> FirstArtifactObservation {
+    let now = Utc::now();
+    let mut candidates = Vec::new();
+
+    if let Ok(metadata) = fs::metadata(&paths.log) {
+        if metadata.len() > 0 {
+            let appeared_at = metadata
+                .modified()
+                .map(DateTime::<Utc>::from)
+                .unwrap_or(now);
+            candidates.push((FirstArtifactKind::LogBytes, appeared_at));
+        }
+    }
+    if let SessionFileObservation::Found { path, .. } = session_file {
+        let session_modified = fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .map(DateTime::<Utc>::from);
+        if started_at
+            .is_none_or(|started_at| session_modified.is_none_or(|modified| modified >= started_at))
+        {
+            candidates.push((
+                FirstArtifactKind::BackendSessionFile,
+                session_modified.unwrap_or(now),
+            ));
+        }
+    }
+    if harness.is_registry_entry() {
+        candidates.push((FirstArtifactKind::RegistryEntry, now));
+    }
+
+    candidates.sort_by_key(|(_, appeared_at)| *appeared_at);
+    candidates
+        .into_iter()
+        .next()
+        .map(|(kind, appeared_at)| {
+            FirstArtifactObservation::Found(FirstArtifact { kind, appeared_at })
+        })
+        .unwrap_or(FirstArtifactObservation::None)
+}
+
+/// Observe and retain the first artifact for a run using live sibling probes.
+pub fn observe_first_artifact(store: &RunStore, handle: &str) -> Result<Option<FirstArtifact>> {
+    let paths = store.paths(handle)?;
+    let mut meta = paths.read_meta()?;
+    if let Some(artifact) = meta.first_artifact.clone() {
+        return Ok(Some(artifact));
+    }
+    if meta.session_id.is_none() && meta.backend == "codex" {
+        if let Ok(log) = fs::read(&paths.log) {
+            let log = String::from_utf8_lossy(&log);
+            if let Some(session_id) = extract_codex_session_id(&log) {
+                meta = paths.modify_meta(|stored| {
+                    if stored.session_id.is_none() {
+                        stored.session_id = Some(session_id.clone());
+                    }
+                })?;
+            }
+        }
+    }
+    let harness = query_harness_status(&meta);
+    let session_file = locate_session_file(&meta);
+    let detected =
+        detect_first_artifact_since(&paths, Some(meta.start_timestamp), &harness, &session_file);
+    Ok(remember_first_artifact(&paths, &meta, &detected)?.first_artifact)
+}
+
+fn remember_first_artifact(
+    paths: &RunPaths,
+    meta: &RunMeta,
+    detected: &FirstArtifactObservation,
+) -> Result<RunMeta> {
+    if meta.first_artifact.is_some() || matches!(detected, FirstArtifactObservation::None) {
+        return Ok(meta.clone());
+    }
+    let FirstArtifactObservation::Found(artifact) = detected else {
+        return Ok(meta.clone());
+    };
+    paths.modify_meta(|stored| {
+        if stored.first_artifact.is_none() {
+            stored.first_artifact = Some(artifact.clone());
+        }
+    })
 }
 
 fn query_harness_status(meta: &RunMeta) -> HarnessObservation {
@@ -567,7 +741,11 @@ mod tests {
                 start_timestamp: start,
                 first_output_deadline: deadline_from(start, 60),
                 first_output_timeout_secs: 60,
+                first_artifact: None,
                 parent_handle: None,
+                rerouted_from: None,
+                rerouted_to: None,
+                stall_reason: None,
                 prompt_on_stdin: false,
                 report_path: None,
                 arc: None,
@@ -594,12 +772,133 @@ mod tests {
 
         assert!(report.contains("process: pid 0 is not alive"));
         assert!(report.contains("log: "));
-        assert!(report.contains("first output: written"));
+        assert!(report.contains("first artifact: log bytes appeared at "));
         assert!(report.contains("harness-status: not registered"));
-        assert!(report.contains("harness-status note: registration is per-backend"));
         assert!(report.contains("backend session file: absent"));
         assert!(report.contains("exit: not recorded"));
 
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn not_registered_rendering_uses_the_backend_expectation() {
+        let (store, paths) = test_store();
+        for (backend, expected) in [
+            ("codex", "harness-status: not registered"),
+            ("pi", "harness-status: not registered"),
+            (
+                "claude",
+                "claude does not report non-interactive runs to the registry",
+            ),
+            (
+                "opencode",
+                "registry reporting status for opencode is unknown",
+            ),
+        ] {
+            paths
+                .modify_meta(|meta| meta.backend = backend.to_owned())
+                .unwrap();
+            let report = render_status(
+                &inspect_status_with_observations(
+                    &store,
+                    &paths.handle,
+                    false,
+                    HarnessObservation::NotRegistered,
+                    SessionFileObservation::NotApplicable,
+                )
+                .unwrap(),
+            );
+            assert!(report.contains(expected), "{backend}: {report}");
+        }
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn status_reports_silence_against_the_first_artifact_deadline() {
+        let (store, paths) = test_store();
+        let start = Utc::now() - chrono::Duration::seconds(120);
+        paths
+            .modify_meta(|meta| {
+                meta.start_timestamp = start;
+                meta.first_output_deadline = deadline_from(start, 90);
+            })
+            .unwrap();
+        let report = render_status(
+            &inspect_status_with_observations(
+                &store,
+                &paths.handle,
+                true,
+                HarnessObservation::NotRegistered,
+                SessionFileObservation::Missing {
+                    expected: paths.dir.join("missing-session.jsonl"),
+                },
+            )
+            .unwrap(),
+        );
+
+        assert!(report
+            .contains("first artifact: none; silent for 2m0s against first-artifact deadline"));
+        assert!(report.contains("(deadline passed)"));
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn first_artifact_detector_finds_each_source_and_none() {
+        let cases = [
+            (
+                FirstArtifactKind::LogBytes,
+                true,
+                HarnessObservation::NotRegistered,
+            ),
+            (
+                FirstArtifactKind::BackendSessionFile,
+                false,
+                HarnessObservation::NotRegistered,
+            ),
+            (
+                FirstArtifactKind::RegistryEntry,
+                false,
+                HarnessObservation::Working {
+                    matched_by: "session id".to_owned(),
+                },
+            ),
+        ];
+
+        for (expected_kind, log_present, harness) in cases {
+            let (store, paths) = test_store();
+            let session_file = if expected_kind == FirstArtifactKind::BackendSessionFile {
+                let path = paths.dir.join("backend-session.jsonl");
+                fs::write(&path, "session\n").unwrap();
+                SessionFileObservation::Found {
+                    path,
+                    last_write_age: "0s".to_owned(),
+                }
+            } else {
+                SessionFileObservation::Missing {
+                    expected: paths.dir.join("missing-session.jsonl"),
+                }
+            };
+            if log_present {
+                fs::write(&paths.log, "log\n").unwrap();
+            }
+
+            let detected = detect_first_artifact(&paths, &harness, &session_file);
+            assert!(matches!(
+                detected,
+                FirstArtifactObservation::Found(FirstArtifact { kind, .. }) if kind == expected_kind
+            ));
+            fs::remove_dir_all(store.root()).unwrap();
+        }
+
+        let (store, paths) = test_store();
+        let detected = detect_first_artifact(
+            &paths,
+            &HarnessObservation::NotRegistered,
+            &SessionFileObservation::Missing {
+                expected: paths.dir.join("missing-session.jsonl"),
+            },
+        );
+        assert_eq!(detected, FirstArtifactObservation::None);
         fs::remove_dir_all(store.root()).unwrap();
     }
 

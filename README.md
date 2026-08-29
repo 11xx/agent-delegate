@@ -31,6 +31,16 @@ classifies a task from prompt text, or decides whether to resume a session or
 start fresh. The caller makes those decisions from evidence; this tool reports
 the resulting facts.
 
+## Run-liveness contract
+
+Codex and Pi report non-interactive runs to `harness-status`; Claude does not,
+and other backends are unknown, so registry absence is evidence only for
+reporting backends. The watchdog measures first-artifact appearance—log bytes,
+a backend session file, or a registry entry—because process state and CPU time
+do not indicate progress; the documented default deadline is 90 seconds and
+`--first-output-timeout` overrides it. A run with no artifact by its deadline
+may be rerouted, while a run that produced one is reported and never restarted.
+
 ## Follow-up decisions
 
 There are three follow-up shapes:
@@ -98,15 +108,13 @@ Inspect one run or all open runs:
 agent-delegate status implement-20260828T120000Z-01ab
 ```
 
-It prints process, log, first-output, `harness-status`, backend-session-file,
+It prints process, log, first-artifact, `harness-status`, backend-session-file,
 and exit observations separately. A harness match says whether it matched by
 session ID or by cwd; a cwd match is weaker evidence. The three harness
 answers are explicit: `unavailable` means the command was missing or failed,
 a matched state reports the authority's state, and `not registered` means the
-authority answered without this session. Registration is per-backend: Codex
-and Pi report their non-interactive runs, and a backend that does not report
-never appears in the registry however healthy it is. `not registered` is
-therefore evidence about a run only for a backend known to report.
+authority answered without this session. The status line identifies whether
+the backend reports, does not report, or has an unknown reporting expectation.
 
 When an Arc-enabled run has exited, the first `status` observation records its
 Arc end outcome. The call is best effort and never changes the status command's
@@ -121,12 +129,27 @@ agent-delegate wait implement-20260828T120000Z-01ab --timeout 3600
 ```
 
 It prints the Codex report when one exists, otherwise a log tail. Terminal
-usage-limit and authentication errors are printed on stderr. A wait timeout or
-first-output timeout reports the deadline and never kills the child. The first
+usage-limit and authentication errors are printed on stderr. A wait timeout
+reports the deadline and does not kill the child. When no first artifact
+appears by its deadline, the default `--on-stall report` reports the stall
+without killing; `--on-stall kill` explicitly kills it. The first
 `wait` observation of an Arc-enabled exit records the Arc end outcome.
 Arc maps a zero exit to `completed`, a detected usage-limit or authentication
 failure to `stopped` with the error as its note, and another non-zero exit to
 `unknown` with its status as the note.
+
+### `rerun`
+
+Reroute a run that produced no first artifact by its deadline:
+
+```sh
+agent-delegate rerun implement-20260828T120000Z-01ab --backend pi
+```
+
+The command kills the stalled child, records the stall, resolves the selected
+route afresh, and starts a new run from the retained brief. `--backend` and
+`--profile` select the next route; no fallback is chosen automatically. A run
+with any artifact is refused and is never restarted.
 
 ### `list`
 
@@ -185,7 +208,8 @@ exit                   # written after the child exits
 
 - `meta.json` records the resolved route, exact program and arguments, child
   cwd, repository, brief provenance, session ID, child PID, timestamps,
-  isolation-related arguments, parent handle, and optional Arc change,
+  isolation-related arguments, first-artifact observation, parent handle,
+  reroute links, an optional stall reason, and optional Arc change,
   `on_behalf_of`, `dispatch_event_id`, and `end_recorded` state.
 - `.meta.lock` serializes metadata updates from the supervisor and the caller.
 - `log` contains merged backend stdout and stderr.
@@ -197,8 +221,8 @@ exit                   # written after the child exits
   ceremony. It is not backend output.
 
 The store refuses `/tmp`, which is a shared temporary filesystem. Run files
-remain available for later `status`, `wait`, `log`, `resume`, and `fork`
-operations.
+remain available for later `status`, `wait`, `log`, `resume`, `fork`, and
+eligible `rerun` operations.
 
 ## Backend contract
 
@@ -211,6 +235,6 @@ operations.
 ## Deliberate omissions
 
 This tool does not retry a usage-limit or authentication failure, kill another
-agent's run when a wait times out, provide a queue or scheduler, or express an
-opinion about which model should do the work. Those decisions belong to the
-caller or to the sibling tool that owns them.
+agent's run on an ordinary wait timeout, provide a queue or scheduler, or
+express an opinion about which model should do the work. Those decisions
+belong to the caller or to the sibling tool that owns them.

@@ -18,15 +18,20 @@ pub use invocation::{
     OpenCodeMode, PiContext, PiMode, PiOperation, PiOperationOptions, StdinSource,
 };
 pub use process::{
-    record_supervisor_failure, run_supervisor, spawn_detached, spawn_detached_with_supervisor,
+    kill_child, record_supervisor_failure, run_supervisor, spawn_detached,
+    spawn_detached_with_supervisor,
 };
 pub use route::{parse_route, resolve_route, route_command_args, Route, RouteRequest};
 pub use status::{
-    inspect_status, inspect_status_with_observations, is_process_alive, parse_harness_status,
-    render_status, HarnessObservation, SessionFileObservation, StatusSignals,
+    detect_first_artifact, inspect_status, inspect_status_with_observations, is_process_alive,
+    observe_first_artifact, parse_harness_status, registry_expectation, render_status,
+    FirstArtifactObservation, HarnessObservation, RegistryExpectation, SessionFileObservation,
+    StatusSignals,
 };
 pub use store::{
-    deadline_from, format_handle, sanitize_label, ArcMeta, ExitRecord, RunMeta, RunMode, RunPaths,
-    RunStore, DEFAULT_FIRST_OUTPUT_TIMEOUT,
+    deadline_from, default_first_output_timeout, format_handle, sanitize_label, ArcMeta,
+    ExitRecord, FirstArtifact, FirstArtifactKind, RunMeta, RunMode, RunPaths, RunStore,
+    CODEX_FIRST_OUTPUT_TIMEOUT, DEFAULT_FIRST_OUTPUT_TIMEOUT, OPENCODE_FIRST_OUTPUT_TIMEOUT,
+    PI_FIRST_OUTPUT_TIMEOUT,
 };
 pub use terminal::{detect_terminal_error, TerminalError};

@@ -1,7 +1,8 @@
 pub fn backend_contracts() -> &'static str {
     r#"agent-delegate owns backend invocation mechanics only. The caller selects a
 task profile and whether to start, resume, or fork; agent-routing owns route
-policy, harness-status owns liveness, and tapes owns transcript recovery.
+policy, harness-status owns registry observations, and tapes owns transcript
+recovery.
 
 codex
   Fresh: codex exec -s <sandbox> -C <repo> -m <model>
@@ -33,10 +34,17 @@ opencode
 
 cross-cutting
   Usage-limit and authentication failures are terminal: relay the error and
-  stop without retrying or switching providers or models. CPU time is not a
-  liveness signal because healthy network-bound runs can idle; judge progress
-  from output and the backend's own session file. Logs and scratch belong
-  under $HOME, never /tmp, which is a shared 16 GiB tmpfs.
+  stop without retrying or switching providers or models. CPU time and process
+  state are not liveness signals because healthy network-bound runs can idle;
+  the first artifact is any log bytes, backend session file, or matching
+  harness-status registry entry. Logs and scratch belong under $HOME, never
+  /tmp, which is a shared 16 GiB tmpfs.
+
+registry reporting
+  Codex and Pi report their non-interactive runs to harness-status. Claude does
+  not report its non-interactive runs. Other backends have an unknown reporting
+  expectation, so absence from the registry is evidence of a missing run only
+  for Codex or Pi.
 
 run lifecycle
   `run` resolves a route, stores a copy of the brief, and returns a sortable
@@ -45,9 +53,20 @@ run lifecycle
   `meta.json`, `log`, `brief`, an optional Codex `report`, and `exit`.
   A Rust supervisor owns the backend child; the child starts a new Unix session,
   inherits the recorded cwd, and has merged stdout/stderr appended to `log`.
-  `status` reports process, log, first-output, harness-status, backend-session,
-  and exit signals separately. A live process is not proof of progress.
-  `wait` never kills a child, including when its first-output deadline expires.
+  The first-artifact deadline defaults to 90 seconds for each supported backend
+  and can be overridden with `--first-output-timeout`. `status` reports process,
+  log, first-artifact, harness-status, backend-session, and exit signals
+  separately, including the first artifact and its observation time or the
+  silence against the deadline. A live process is not proof of progress.
+  `wait --on-stall report` is the default; `--on-stall kill` is an explicit
+  caller decision when no first artifact appears by the deadline.
+
+rerouting
+  A run with no first artifact by its deadline never started and may be killed
+  and rerun. Once any first artifact appears, the run started and is never
+  restarted by this tool. `rerun <handle>` resolves its route afresh, keeps the
+  stored brief, and records links to the original and new handles; it never
+  selects a fallback route on its own.
 
 preconditions
   Codex refuses a run without an explicit `read-only` or `workspace-write`

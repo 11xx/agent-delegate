@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 
 use agent_delegate::{
     arc_outcome, backend_contracts, build_codex_invocation, build_opencode_invocation,
-    build_pi_invocation, deadline_from, inspect_status, is_process_alive, record_dispatch,
-    record_end, record_supervisor_failure, render_status, resolve_route, run_supervisor,
-    sanitize_label, spawn_detached, ArcMeta, ArcOptions, Backend, CodexMode, CodexSandbox,
-    CodexSession, ExitRecord, Invocation, OpenCodeMode, PiContext, PiMode, PiOperation,
+    build_pi_invocation, deadline_from, default_first_output_timeout, inspect_status,
+    is_process_alive, kill_child, observe_first_artifact, record_dispatch, record_end,
+    record_supervisor_failure, render_status, resolve_route, run_supervisor, sanitize_label,
+    spawn_detached, ArcMeta, ArcOptions, Backend, CodexMode, CodexSandbox, CodexSession,
+    ExitRecord, FirstArtifact, Invocation, OpenCodeMode, PiContext, PiMode, PiOperation,
     PiOperationOptions, Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource,
-    DEFAULT_FIRST_OUTPUT_TIMEOUT,
 };
 
 #[derive(Debug, Parser)]
@@ -37,6 +37,8 @@ enum Command {
     Resume(FollowArgs),
     /// Branch a retained task.
     Fork(FollowArgs),
+    /// Reroute a retained task that never produced a first artifact.
+    Rerun(RerunArgs),
     /// Show delegated-task liveness.
     Status(StatusArgs),
     /// Wait for a delegated task.
@@ -147,6 +149,26 @@ struct WaitArgs {
     timeout: Option<u64>,
     #[arg(long, value_name = "SECS")]
     first_output_timeout: Option<u64>,
+    #[arg(long, value_enum, default_value_t = StallAction::Report)]
+    on_stall: StallAction,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum StallAction {
+    Report,
+    Kill,
+}
+
+#[derive(Debug, Args)]
+struct RerunArgs {
+    #[arg(value_name = "HANDLE")]
+    handle: String,
+    #[arg(long)]
+    backend: Option<Backend>,
+    #[arg(long)]
+    profile: Option<String>,
+    #[arg(long)]
+    sandbox: Option<SandboxArg>,
 }
 
 #[derive(Debug, Args)]
@@ -181,6 +203,7 @@ struct LaunchPlan {
     mode: RunMode,
     label: String,
     parent_handle: Option<String>,
+    rerouted_from: Option<String>,
     first_output_timeout_secs: u64,
     arc: Option<ArcOptions>,
 }
@@ -219,6 +242,10 @@ fn run_cli() -> Result<Option<i32>> {
         }
         Command::Fork(args) => {
             command_follow(args, RunMode::Fork)?;
+            Ok(None)
+        }
+        Command::Rerun(args) => {
+            command_rerun(args)?;
             Ok(None)
         }
         Command::Status(args) => {
@@ -281,7 +308,8 @@ fn command_run(args: RunArgs) -> Result<()> {
         first_output_timeout_secs: args
             .options
             .first_output_timeout
-            .unwrap_or(DEFAULT_FIRST_OUTPUT_TIMEOUT),
+            .unwrap_or_else(|| default_first_output_timeout(args.backend.as_str())),
+        rerouted_from: None,
         arc,
     };
     start_plan(
@@ -300,6 +328,134 @@ fn command_follow(args: FollowArgs, mode: RunMode) -> Result<()> {
     } else {
         start_from_raw_session(&store, &args, mode)
     }
+}
+
+fn command_rerun(args: RerunArgs) -> Result<()> {
+    let store = RunStore::from_env()?;
+    let original_paths = store.paths(&args.handle)?;
+    let original_meta = original_paths.read_meta()?;
+    let first_artifact = observe_first_artifact(&store, &args.handle)?;
+    ensure_rerun_eligible(&args.handle, &original_meta, first_artifact.as_ref())?;
+
+    let original_backend = parse_backend(&original_meta.backend)?;
+    let backend = args.backend.unwrap_or(original_backend);
+    let profile = args
+        .profile
+        .as_deref()
+        .unwrap_or(original_meta.route.profile.as_str());
+    let repo = if original_meta.repo.as_os_str().is_empty() {
+        original_meta.cwd.clone()
+    } else {
+        original_meta.repo.clone()
+    };
+    let same_backend = backend == original_backend;
+    let sandbox = match args.sandbox {
+        Some(sandbox) => sandbox_for_backend(backend, Some(sandbox))?,
+        None if same_backend => recorded_sandbox(backend, &original_meta)?,
+        None => None,
+    };
+    let clean_room = same_backend && recorded_clean_room(&original_meta);
+    check_preconditions(backend, sandbox, true, clean_room)?;
+    let route = resolve_requested_route(profile, backend, None, false)?;
+    let brief = original_paths.read_brief()?;
+
+    // Route resolution can take long enough for the original child to emit an
+    // artifact. Recheck immediately before the destructive action.
+    let latest_artifact = observe_first_artifact(&store, &args.handle)?;
+    let original_meta = original_paths.read_meta()?;
+    ensure_rerun_eligible(&args.handle, &original_meta, latest_artifact.as_ref())?;
+
+    let label = effective_label(Some(original_meta.label.as_str()), backend)?;
+    let pi_options = if same_backend {
+        recorded_pi_options(&original_meta)
+    } else {
+        pi_options(backend, sandbox, false)
+    };
+    let first_output_timeout_secs = if same_backend && original_meta.first_output_timeout_secs > 0 {
+        original_meta.first_output_timeout_secs
+    } else {
+        default_first_output_timeout(backend.as_str())
+    };
+    let arc = original_meta.arc.as_ref().map(|arc| ArcOptions {
+        change: arc.change.clone(),
+        on_behalf_of: arc.on_behalf_of.clone(),
+    });
+    let plan = LaunchPlan {
+        route,
+        backend,
+        repo,
+        sandbox,
+        pi_options,
+        operation: OperationPlan::Fresh,
+        mode: RunMode::Run,
+        label,
+        parent_handle: None,
+        rerouted_from: Some(args.handle.clone()),
+        first_output_timeout_secs,
+        arc,
+    };
+
+    let stalled_exit = kill_stalled_run(&original_paths, &original_meta)?;
+    maybe_record_arc_end(&original_paths, &stalled_exit);
+    let new_paths = start_plan(&store, plan, brief, original_meta.brief_source.clone())?;
+    RunPaths::link_rerouted_runs(&original_paths, &new_paths)?;
+    println!("rerouted_from: {}", original_paths.handle);
+    println!("rerouted_to: {}", new_paths.handle);
+    Ok(())
+}
+
+fn ensure_rerun_eligible(
+    handle: &str,
+    meta: &RunMeta,
+    first_artifact: Option<&FirstArtifact>,
+) -> Result<()> {
+    if let Some(artifact) = first_artifact {
+        bail!(
+            "refused: run {handle} already started; its first artifact was {} at {}",
+            artifact.kind,
+            artifact.appeared_at.to_rfc3339()
+        );
+    }
+    if Utc::now() < meta.first_output_deadline {
+        bail!(
+            "refused: run {handle} has not reached its first-artifact deadline {}",
+            meta.first_output_deadline.to_rfc3339()
+        );
+    }
+    Ok(())
+}
+
+fn kill_stalled_run(paths: &RunPaths, meta: &RunMeta) -> Result<ExitRecord> {
+    let reason = format!(
+        "stalled: no first artifact by {}",
+        meta.first_output_deadline.to_rfc3339()
+    );
+    paths.modify_meta(|stored| stored.stall_reason = Some(reason.clone()))?;
+
+    let live_child = meta
+        .child_pid
+        .filter(|pid| *pid != 0 && *pid != process::id() && is_process_alive(*pid));
+    if paths.read_exit()?.is_none() {
+        if let Some(pid) = live_child {
+            kill_child(pid)?;
+        }
+    }
+
+    if live_child.is_some() {
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while paths.read_exit()?.is_none() && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    let mut exit = paths.read_exit()?.unwrap_or(ExitRecord {
+        status: 137,
+        end_timestamp: Utc::now(),
+        reason: None,
+    });
+    exit.reason = Some(reason);
+    paths.write_exit(&exit)?;
+    Ok(exit)
 }
 
 fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Result<()> {
@@ -341,10 +497,14 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         mode,
         label,
         parent_handle: Some(args.target.clone()),
-        first_output_timeout_secs: args
-            .options
-            .first_output_timeout
-            .unwrap_or(parent.first_output_timeout_secs),
+        first_output_timeout_secs: args.options.first_output_timeout.unwrap_or_else(|| {
+            if parent.first_output_timeout_secs == 0 {
+                default_first_output_timeout(backend.as_str())
+            } else {
+                parent.first_output_timeout_secs
+            }
+        }),
+        rerouted_from: None,
         arc,
     };
     start_plan(
@@ -405,7 +565,8 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         first_output_timeout_secs: args
             .options
             .first_output_timeout
-            .unwrap_or(DEFAULT_FIRST_OUTPUT_TIMEOUT),
+            .unwrap_or_else(|| default_first_output_timeout(backend.as_str())),
+        rerouted_from: None,
         arc,
     };
     start_plan(
@@ -422,7 +583,7 @@ fn start_plan(
     plan: LaunchPlan,
     brief: String,
     brief_source: String,
-) -> Result<()> {
+) -> Result<RunPaths> {
     let paths = store.create_run(Some(&plan.label), plan.backend.as_str())?;
     let report_path = (plan.backend == Backend::Codex).then(|| paths.report.clone());
     let fresh_session_id = (plan.backend == Backend::Pi
@@ -459,7 +620,11 @@ fn start_plan(
         start_timestamp,
         first_output_deadline: deadline_from(start_timestamp, plan.first_output_timeout_secs),
         first_output_timeout_secs: plan.first_output_timeout_secs,
+        first_artifact: None,
         parent_handle: plan.parent_handle,
+        rerouted_from: plan.rerouted_from,
+        rerouted_to: None,
+        stall_reason: None,
         prompt_on_stdin: matches!(invocation.stdin, StdinSource::Prompt(_)),
         report_path,
         arc: plan.arc.as_ref().map(|options| ArcMeta {
@@ -493,7 +658,8 @@ fn start_plan(
             }
         }
     }
-    print_started(&paths, &recorded_meta, &invocation, child_pid)
+    print_started(&paths, &recorded_meta, &invocation, child_pid)?;
+    Ok(paths)
 }
 
 fn build_invocation(
@@ -634,18 +800,25 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
             print_final_output(&paths, &exit)?;
             return Ok(Some(exit.status));
         }
-        if fs::metadata(&paths.log)
-            .map(|metadata| metadata.len())
-            .unwrap_or(0)
-            == 0
+        if observe_first_artifact(&store, &paths.handle)?.is_none()
             && Utc::now() >= first_output_deadline
         {
-            eprintln!(
-                "first output timeout for {}; the child was not killed (deadline {})",
-                paths.handle,
-                first_output_deadline.to_rfc3339()
-            );
-            return Ok(Some(1));
+            match args.on_stall {
+                StallAction::Report => {
+                    eprintln!(
+                        "first-artifact stall for {}; no artifact appeared by {}; the child was not killed",
+                        paths.handle,
+                        first_output_deadline.to_rfc3339()
+                    );
+                    return Ok(Some(1));
+                }
+                StallAction::Kill => {
+                    let exit = kill_stalled_run(&paths, &meta)?;
+                    maybe_record_arc_end(&paths, &exit);
+                    print_final_output(&paths, &exit)?;
+                    return Ok(Some(exit.status));
+                }
+            }
         }
         if overall_timeout.is_some_and(|timeout| started_waiting.elapsed() >= timeout) {
             eprintln!(
@@ -1080,4 +1253,75 @@ fn tail_bytes(bytes: &[u8], lines: usize) -> Vec<u8> {
         .copied()
         .unwrap_or(0);
     bytes[start..].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_delegate::{
+        detect_first_artifact, FirstArtifactObservation, HarnessObservation, SessionFileObservation,
+    };
+    use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn rerun_refuses_after_a_first_artifact() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/rerun-tests-{}", process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let store = RunStore::new(&root);
+        let paths = store.create_run(Some("run"), "pi").unwrap();
+        let start_timestamp = Utc::now() - Duration::from_secs(120);
+        let meta = RunMeta {
+            route: Route {
+                backend: "pi".to_owned(),
+                effort: "low".to_owned(),
+                model: "model".to_owned(),
+                profile: "extract".to_owned(),
+                provider: "provider".to_owned(),
+                route_version: "version".to_owned(),
+                stability: "stable".to_owned(),
+            },
+            backend: "pi".to_owned(),
+            mode: RunMode::Run,
+            program: "pi".to_owned(),
+            argv: vec!["-p".to_owned()],
+            cwd: PathBuf::from("/repo"),
+            repo: PathBuf::from("/repo"),
+            brief_path: PathBuf::from("/run/brief"),
+            brief_source: "brief.md".to_owned(),
+            label: "run".to_owned(),
+            session_id: None,
+            child_pid: None,
+            start_timestamp,
+            first_output_deadline: deadline_from(start_timestamp, 90),
+            first_output_timeout_secs: 90,
+            first_artifact: None,
+            parent_handle: None,
+            rerouted_from: None,
+            rerouted_to: None,
+            stall_reason: None,
+            prompt_on_stdin: false,
+            report_path: None,
+            arc: None,
+        };
+        paths.write_meta(&meta).unwrap();
+        fs::write(&paths.log, "started\n").unwrap();
+        let detected = detect_first_artifact(
+            &paths,
+            &HarnessObservation::NotRegistered,
+            &SessionFileObservation::Missing {
+                expected: paths.dir.join("missing-session.jsonl"),
+            },
+        );
+        let FirstArtifactObservation::Found(artifact) = detected else {
+            panic!("log bytes must be a first artifact");
+        };
+
+        let error = ensure_rerun_eligible(&paths.handle, &meta, Some(&artifact)).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("already started; its first artifact was log bytes"));
+        fs::remove_dir_all(root).unwrap();
+    }
 }
