@@ -22,7 +22,7 @@ pub use process::{
     kill_child, record_supervisor_failure, run_supervisor, spawn_detached,
     spawn_detached_with_supervisor,
 };
-pub use route::{parse_route, resolve_route, route_command_args, Route, RouteRequest};
+pub use route::{resolve_route, route_command_args, Route, RouteRequest};
 pub use status::{
     detect_first_artifact, inspect_status, inspect_status_with_observations, is_process_alive,
     observe_first_artifact, parse_harness_status, registry_expectation, render_status,

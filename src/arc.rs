@@ -241,6 +241,7 @@ mod tests {
 
     fn route() -> Route {
         Route {
+            resolved: Default::default(),
             backend: "codex".to_owned(),
             effort: "high".to_owned(),
             model: "example-model-1".to_owned(),
@@ -248,6 +249,7 @@ mod tests {
             provider: "openai-codex".to_owned(),
             route_version: "route".to_owned(),
             stability: "stable".to_owned(),
+            cross_pool: None,
         }
     }
 

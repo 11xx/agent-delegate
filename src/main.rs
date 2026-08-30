@@ -113,6 +113,10 @@ struct LaunchOptions {
     variant: Option<String>,
     #[arg(long)]
     allow_experimental: bool,
+    /// Spend this pool's allowance on a model another subscription pays for.
+    /// The policy lives in agent-routing; this only passes the opt-in through.
+    #[arg(long)]
+    allow_cross_pool: bool,
     #[arg(long)]
     clean_room: bool,
     #[arg(long, value_name = "SECS")]
@@ -141,6 +145,10 @@ struct FollowOptions {
     variant: Option<String>,
     #[arg(long)]
     allow_experimental: bool,
+    /// Spend this pool's allowance on a model another subscription pays for.
+    /// The policy lives in agent-routing; this only passes the opt-in through.
+    #[arg(long)]
+    allow_cross_pool: bool,
     #[arg(long)]
     clean_room: bool,
     #[arg(long, value_name = "SECS")]
@@ -307,6 +315,7 @@ fn command_run(args: RunArgs) -> Result<()> {
         args.backend,
         args.options.variant.clone(),
         args.options.allow_experimental,
+        args.options.allow_cross_pool,
     )?;
     let brief = read_brief(&args.brief)?;
     let label = effective_label(args.options.label.as_deref(), args.backend)?;
@@ -382,7 +391,10 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     warn_sandbox_profile_mismatch(backend, profile, args.sandbox, sandbox);
     let clean_room = same_backend && recorded_clean_room(&original_meta);
     check_preconditions(backend, sandbox, true, clean_room)?;
-    let route = resolve_requested_route(profile, backend, None, false)?;
+    // A reroute re-resolves under the standing policy rather than inheriting
+    // an opt-in the original run was given: an override is a decision about
+    // one dispatch, not a property the handle carries forward.
+    let route = resolve_requested_route(profile, backend, None, false, false)?;
     let brief = original_paths.read_brief()?;
 
     // Route resolution can take long enough for the original child to emit an
@@ -562,6 +574,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         backend,
         args.options.variant.clone(),
         args.options.allow_experimental,
+        args.options.allow_cross_pool,
     )?;
     let operation = match mode {
         RunMode::Resume => OperationPlan::Resume {
@@ -1045,10 +1058,12 @@ fn resolve_requested_route(
     backend: Backend,
     variant: Option<String>,
     allow_experimental: bool,
+    allow_cross_pool: bool,
 ) -> Result<Route> {
     let mut request = RouteRequest::new(profile, backend.as_str());
     request.variant = variant;
     request.allow_experimental = allow_experimental;
+    request.allow_cross_pool = allow_cross_pool;
     let route = resolve_route(&request)?;
     if route.backend != backend.as_str() {
         bail!(
@@ -1381,8 +1396,41 @@ mod tests {
     use agent_delegate::{
         detect_first_artifact, FirstArtifactObservation, HarnessObservation, SessionFileObservation,
     };
+    use std::ffi::OsString;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+
+    fn resolved_test_route(profile: &str, backend: &str, json: &str) -> Route {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("main-resolver-fixture-{}", process::id()));
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(root.join("route.json"), json).unwrap();
+        let resolver = bin.join("agent-routing");
+        fs::write(
+            &resolver,
+            "#!/bin/sh\nexec cat \"$(dirname \"$0\")/../route.json\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&resolver, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let previous_path = std::env::var_os("PATH");
+        let mut path = OsString::from(&bin);
+        if let Some(previous) = &previous_path {
+            path.push(":");
+            path.push(previous);
+        }
+        std::env::set_var("PATH", path);
+        let result = resolve_route(&RouteRequest::new(profile, backend));
+        match previous_path {
+            Some(previous) => std::env::set_var("PATH", previous),
+            None => std::env::remove_var("PATH"),
+        }
+        let _ = fs::remove_dir_all(root);
+        result.unwrap()
+    }
 
     #[test]
     fn sandbox_mismatch_warning_names_profile_and_explicit_flag() {
@@ -1426,15 +1474,12 @@ mod tests {
         let paths = store.create_run(Some("run"), "pi").unwrap();
         let start_timestamp = Utc::now() - Duration::from_secs(120);
         let meta = RunMeta {
-            route: Route {
-                backend: "pi".to_owned(),
-                effort: "low".to_owned(),
-                model: "model".to_owned(),
-                profile: "extract".to_owned(),
-                provider: "provider".to_owned(),
-                route_version: "version".to_owned(),
-                stability: "stable".to_owned(),
-            },
+            route: resolved_test_route(
+                "extract",
+                "pi",
+                r#"{"backend":"pi","effort":"low","model":"model","profile":"extract",
+                    "provider":"provider","route_version":"v","stability":"stable"}"#,
+            ),
             backend: "pi".to_owned(),
             mode: RunMode::Run,
             program: "pi".to_owned(),

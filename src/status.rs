@@ -20,13 +20,38 @@ pub enum RegistryExpectation {
     Unknown,
 }
 
+/// How a registry entry was joined to the retained run.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum RegistryMatch {
+    SessionId,
+    Cwd,
+}
+
+impl std::fmt::Display for RegistryMatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::SessionId => "session id",
+            Self::Cwd => "cwd",
+        })
+    }
+}
+
 /// The result of querying the external harness-status registry.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum HarnessObservation {
-    Working { matched_by: String },
-    Idle { matched_by: String },
-    Reported { state: String, matched_by: String },
-    Unavailable { detail: String },
+    Working {
+        matched_by: RegistryMatch,
+    },
+    Idle {
+        matched_by: RegistryMatch,
+    },
+    Reported {
+        state: String,
+        matched_by: RegistryMatch,
+    },
+    Unavailable {
+        detail: String,
+    },
     NotRegistered,
 }
 
@@ -240,12 +265,24 @@ impl HarnessObservation {
         }
     }
 
-    /// Whether the observation proves that a matching registry entry exists.
-    pub fn is_registry_entry(&self) -> bool {
-        matches!(
-            self,
-            Self::Working { .. } | Self::Idle { .. } | Self::Reported { .. }
-        )
+    /// Return the join evidence when the registry matched a run.
+    pub fn registry_match(&self) -> Option<RegistryMatch> {
+        match self {
+            Self::Working { matched_by }
+            | Self::Idle { matched_by }
+            | Self::Reported { matched_by, .. } => Some(*matched_by),
+            Self::Unavailable { .. } | Self::NotRegistered => None,
+        }
+    }
+
+    /// Whether an entry was identified by the run's exact session ID.
+    pub fn is_exact_registry_entry(&self) -> bool {
+        self.registry_match() == Some(RegistryMatch::SessionId)
+    }
+
+    /// Whether an entry was identified only by the working directory.
+    pub fn is_cwd_match(&self) -> bool {
+        self.registry_match() == Some(RegistryMatch::Cwd)
     }
 }
 
@@ -332,7 +369,7 @@ fn detect_first_artifact_since(
             ));
         }
     }
-    if harness.is_registry_entry() {
+    if harness.is_exact_registry_entry() {
         candidates.push((FirstArtifactKind::RegistryEntry, now));
     }
 
@@ -476,7 +513,7 @@ pub fn parse_harness_status(
             .iter()
             .find(|thread| thread.id == session_id)
         {
-            return harness_state(thread.state.clone(), "session id");
+            return harness_state(thread.state.clone(), RegistryMatch::SessionId);
         }
     }
     if let Some(thread) = snapshot
@@ -484,7 +521,7 @@ pub fn parse_harness_status(
         .iter()
         .find(|thread| Path::new(&thread.cwd) == cwd)
     {
-        return harness_state(thread.state.clone(), "cwd");
+        return harness_state(thread.state.clone(), RegistryMatch::Cwd);
     }
     HarnessObservation::NotRegistered
 }
@@ -501,18 +538,11 @@ struct HarnessThread {
     cwd: String,
 }
 
-fn harness_state(state: String, matched_by: &'static str) -> HarnessObservation {
+fn harness_state(state: String, matched_by: RegistryMatch) -> HarnessObservation {
     match state.to_ascii_lowercase().as_str() {
-        "working" | "running" => HarnessObservation::Working {
-            matched_by: matched_by.to_owned(),
-        },
-        "idle" => HarnessObservation::Idle {
-            matched_by: matched_by.to_owned(),
-        },
-        _ => HarnessObservation::Reported {
-            state,
-            matched_by: matched_by.to_owned(),
-        },
+        "working" | "running" => HarnessObservation::Working { matched_by },
+        "idle" => HarnessObservation::Idle { matched_by },
+        _ => HarnessObservation::Reported { state, matched_by },
     }
 }
 
@@ -719,6 +749,7 @@ mod tests {
         paths
             .write_meta(&RunMeta {
                 route: Route {
+                    resolved: Default::default(),
                     backend: "pi".to_owned(),
                     effort: "low".to_owned(),
                     model: "model".to_owned(),
@@ -726,6 +757,7 @@ mod tests {
                     provider: "provider".to_owned(),
                     route_version: "version".to_owned(),
                     stability: "stable".to_owned(),
+                    cross_pool: None,
                 },
                 backend: "pi".to_owned(),
                 mode: RunMode::Run,
@@ -859,7 +891,7 @@ mod tests {
                 FirstArtifactKind::RegistryEntry,
                 false,
                 HarnessObservation::Working {
-                    matched_by: "session id".to_owned(),
+                    matched_by: RegistryMatch::SessionId,
                 },
             ),
         ];
@@ -912,7 +944,7 @@ mod tests {
         assert_eq!(
             parse_harness_status(raw, Some("session-1"), Path::new("/repo")),
             HarnessObservation::Working {
-                matched_by: "session id".to_owned()
+                matched_by: RegistryMatch::SessionId
             }
         );
     }
@@ -924,7 +956,7 @@ mod tests {
         assert_eq!(
             parse_harness_status(raw, Some("missing"), Path::new("/repo")),
             HarnessObservation::Idle {
-                matched_by: "cwd".to_owned()
+                matched_by: RegistryMatch::Cwd
             }
         );
     }
@@ -941,7 +973,7 @@ mod tests {
         ));
 
         let working = HarnessObservation::Working {
-            matched_by: "session id".to_owned(),
+            matched_by: RegistryMatch::SessionId,
         };
         assert_eq!(working.to_string(), "working (matched session id)");
         assert!(working.to_string().contains("matched session id"));

@@ -533,6 +533,7 @@ mod tests {
 
     fn route(backend: &str) -> Route {
         Route {
+            resolved: Default::default(),
             backend: backend.to_owned(),
             effort: "high".to_owned(),
             model: "example-model-1".to_owned(),
@@ -540,6 +541,7 @@ mod tests {
             provider: "openai-codex".to_owned(),
             route_version: "5bf2abc9a675".to_owned(),
             stability: "stable".to_owned(),
+            cross_pool: None,
         }
     }
 
@@ -1044,6 +1046,8 @@ mod tests {
             provider: "opencode-go".to_owned(),
             route_version: "fixture".to_owned(),
             stability: "experimental".to_owned(),
+            cross_pool: None,
+            resolved: crate::route::Resolved,
         }
     }
 }
