@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::route::RouteJson;
 use crate::Route;
 
 /// The default first-artifact deadline for every supported backend.
@@ -77,7 +78,7 @@ pub struct ArcMeta {
 }
 
 /// The durable record of the exact child invocation.
-#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Debug, Clone, Serialize, Eq, PartialEq)]
 pub struct RunMeta {
     pub route: Route,
     pub backend: String,
@@ -119,6 +120,78 @@ pub struct RunMeta {
     pub report_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arc: Option<ArcMeta>,
+}
+
+/// The on-disk run record. Route deserialization stays private so persisted
+/// state can be restored without making `Route` caller-constructible.
+#[derive(Deserialize)]
+struct RunMetaJson {
+    route: RouteJson,
+    backend: String,
+    mode: RunMode,
+    program: String,
+    argv: Vec<String>,
+    cwd: PathBuf,
+    #[serde(default)]
+    repo: PathBuf,
+    brief_path: PathBuf,
+    #[serde(default)]
+    brief_source: String,
+    label: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    child_pid: Option<u32>,
+    start_timestamp: DateTime<Utc>,
+    first_output_deadline: DateTime<Utc>,
+    #[serde(default)]
+    first_output_timeout_secs: u64,
+    #[serde(default)]
+    first_artifact: Option<FirstArtifact>,
+    #[serde(default)]
+    parent_handle: Option<String>,
+    #[serde(default)]
+    rerouted_from: Option<String>,
+    #[serde(default)]
+    rerouted_to: Option<String>,
+    #[serde(default)]
+    stall_reason: Option<String>,
+    #[serde(default)]
+    prompt_on_stdin: bool,
+    #[serde(default)]
+    report_path: Option<PathBuf>,
+    #[serde(default)]
+    arc: Option<ArcMeta>,
+}
+
+impl From<RunMetaJson> for RunMeta {
+    fn from(meta: RunMetaJson) -> Self {
+        Self {
+            route: meta.route.into(),
+            backend: meta.backend,
+            mode: meta.mode,
+            program: meta.program,
+            argv: meta.argv,
+            cwd: meta.cwd,
+            repo: meta.repo,
+            brief_path: meta.brief_path,
+            brief_source: meta.brief_source,
+            label: meta.label,
+            session_id: meta.session_id,
+            child_pid: meta.child_pid,
+            start_timestamp: meta.start_timestamp,
+            first_output_deadline: meta.first_output_deadline,
+            first_output_timeout_secs: meta.first_output_timeout_secs,
+            first_artifact: meta.first_artifact,
+            parent_handle: meta.parent_handle,
+            rerouted_from: meta.rerouted_from,
+            rerouted_to: meta.rerouted_to,
+            stall_reason: meta.stall_reason,
+            prompt_on_stdin: meta.prompt_on_stdin,
+            report_path: meta.report_path,
+            arc: meta.arc,
+        }
+    }
 }
 
 /// The terminal outcome written after the backend child exits.
@@ -275,7 +348,11 @@ impl RunPaths {
     }
 
     pub fn read_meta(&self) -> Result<RunMeta> {
-        read_json(&self.meta)
+        let bytes =
+            fs::read(&self.meta).with_context(|| format!("read {}", self.meta.display()))?;
+        let meta: RunMetaJson = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse {}", self.meta.display()))?;
+        Ok(meta.into())
     }
 
     pub fn write_exit(&self, exit: &ExitRecord) -> Result<()> {

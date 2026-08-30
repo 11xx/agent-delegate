@@ -1394,11 +1394,43 @@ fn tail_bytes(bytes: &[u8], lines: usize) -> Vec<u8> {
 mod tests {
     use super::*;
     use agent_delegate::{
-        detect_first_artifact, parse_route, FirstArtifactObservation, HarnessObservation,
-        SessionFileObservation,
+        detect_first_artifact, FirstArtifactObservation, HarnessObservation, SessionFileObservation,
     };
+    use std::ffi::OsString;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+
+    fn resolved_test_route(profile: &str, backend: &str, json: &str) -> Route {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("main-resolver-fixture-{}", process::id()));
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(root.join("route.json"), json).unwrap();
+        let resolver = bin.join("agent-routing");
+        fs::write(
+            &resolver,
+            "#!/bin/sh\nexec cat \"$(dirname \"$0\")/../route.json\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&resolver, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let previous_path = std::env::var_os("PATH");
+        let mut path = OsString::from(&bin);
+        if let Some(previous) = &previous_path {
+            path.push(":");
+            path.push(previous);
+        }
+        std::env::set_var("PATH", path);
+        let result = resolve_route(&RouteRequest::new(profile, backend));
+        match previous_path {
+            Some(previous) => std::env::set_var("PATH", previous),
+            None => std::env::remove_var("PATH"),
+        }
+        let _ = fs::remove_dir_all(root);
+        result.unwrap()
+    }
 
     #[test]
     fn sandbox_mismatch_warning_names_profile_and_explicit_flag() {
@@ -1442,13 +1474,12 @@ mod tests {
         let paths = store.create_run(Some("run"), "pi").unwrap();
         let start_timestamp = Utc::now() - Duration::from_secs(120);
         let meta = RunMeta {
-            // The binary consumes the library like any caller, so it obtains
-            // a route the only way a caller can: from resolver output.
-            route: parse_route(
+            route: resolved_test_route(
+                "extract",
+                "pi",
                 r#"{"backend":"pi","effort":"low","model":"model","profile":"extract",
                     "provider":"provider","route_version":"v","stability":"stable"}"#,
-            )
-            .unwrap(),
+            ),
             backend: "pi".to_owned(),
             mode: RunMode::Run,
             program: "pi".to_owned(),

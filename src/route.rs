@@ -4,11 +4,11 @@ use std::process::{Command, Stdio};
 
 /// A witness that a route came from the resolver. It carries no data; its
 /// only job is to be unnameable outside this crate.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
 pub(crate) struct Resolved;
 
 /// The route selected by `agent-routing` for one task-shape profile.
-#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Debug, Clone, Serialize, Eq, PartialEq)]
 pub struct Route {
     /// Present so a `Route` cannot be built outside this crate. Every field
     /// below is public to read, and a caller that could also write them could
@@ -16,7 +16,7 @@ pub struct Route {
     /// is the pool guard bypassed, since the guard lives in resolution. A
     /// route is therefore something the resolver returns, never something a
     /// caller asserts.
-    #[serde(default, skip_serializing)]
+    #[serde(skip_serializing)]
     pub(crate) resolved: Resolved,
     pub backend: String,
     pub effort: String,
@@ -31,6 +31,36 @@ pub struct Route {
     /// looking for exactly that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_pool: Option<String>,
+}
+
+/// The JSON shape emitted by `agent-routing resolve --json`.
+#[derive(Debug, Deserialize)]
+pub(crate) struct RouteJson {
+    backend: String,
+    effort: String,
+    model: String,
+    profile: String,
+    provider: String,
+    route_version: String,
+    stability: String,
+    #[serde(default)]
+    cross_pool: Option<String>,
+}
+
+impl From<RouteJson> for Route {
+    fn from(route: RouteJson) -> Self {
+        Self {
+            resolved: Resolved,
+            backend: route.backend,
+            effort: route.effort,
+            model: route.model,
+            profile: route.profile,
+            provider: route.provider,
+            route_version: route.route_version,
+            stability: route.stability,
+            cross_pool: route.cross_pool,
+        }
+    }
 }
 
 /// Inputs for one invocation of the central route resolver.
@@ -170,9 +200,11 @@ pub fn describe_refusal(refusal: &Refusal) -> String {
     }
 }
 
-/// Parse the resolver's JSON output behind a pure seam used by the tests.
-pub fn parse_route(raw_json: &str) -> Result<Route> {
-    serde_json::from_str(raw_json).context("parse agent-routing route JSON")
+/// Parse JSON obtained directly from the resolver process.
+pub(crate) fn parse_route(raw_json: &str) -> Result<Route> {
+    let route: RouteJson =
+        serde_json::from_str(raw_json).context("parse agent-routing route JSON")?;
+    Ok(route.into())
 }
 
 /// Resolve a route through the separate `agent-routing` policy CLI.
@@ -271,10 +303,8 @@ mod tests {
     /// the resolver — which this test asserts. And a `Route` cannot be built
     /// outside this crate at all, because it carries a private witness, so a
     /// caller cannot assemble one from strings of its own and hand it to an
-    /// invocation builder. That second half is a compile-time property rather
-    /// than something a test can execute: the proof is that the integration
-    /// test and the binary both had to obtain their routes through
-    /// `parse_route` once the witness existed.
+    /// invocation builder. The integration test exercises that second half at
+    /// the outside-crate boundary.
     #[test]
     fn a_request_cannot_name_a_model_or_provider_directly() {
         let request = RouteRequest::new("implement", "codex");
