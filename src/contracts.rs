@@ -34,18 +34,15 @@ pi
   default also loads skills and context files.
 
 opencode
-  Fresh: opencode run --dir <repo> -m <provider>/<model>
-            --variant <effort> <prompt>
-  --dir owns the repository path, so the child cwd remains unset. Resume uses
-  --session <id>; fork uses --session <id> --fork. Effort is a variant, and a
-  variant a model does not declare is a hard error rather than a fallback:
-  measured on the v2 binary, every effort name is refused for a model whose
-  definition carries no variants, so such a model is reachable only at its
-  default effort and a route naming any other effort cannot be honoured here.
-  The v1 binary was not measured for this because its configuration currently
-  fails to parse. The OpenCode Go precondition is that `opencode auth list`
-  contains OpenCode Go. OpenCode has no OS sandbox; an unfenced write run has
-  full user access.
+  Fresh: opencode2 run -m <provider>/<model> <prompt>
+  OpenCode v2 has no --dir flag, so the child cwd is the repository. Its
+  --model/-m syntax permits provider/model#variant, but the provider declares
+  no variants here; only the route effort `default` is honoured and it omits
+  #variant. Any other requested effort is refused before launch with the model
+  and effort in the error. Resume uses --session <id>; fork uses --session <id>
+  --fork. The OpenCode Go precondition is that `opencode2 auth list` contains
+  OpenCode Go. OpenCode has no OS sandbox; an unfenced write run has full user
+  access.
 
 cross-cutting
   Usage-limit and authentication failures are terminal: relay the error and
@@ -95,7 +92,7 @@ preconditions
   Codex refuses a run without an explicit `read-only` or `workspace-write`
   sandbox. Pi defaults to its read-only tool allowlist; a write-capable Pi run
   requires an explicit `--repo` because Pi has no OS sandbox. OpenCode refuses
-  unless `opencode auth list` contains `OpenCode Go`, and its lack of an OS
+  unless `opencode2 auth list` contains `OpenCode Go`, and its lack of an OS
   sandbox means `--sandbox` is not accepted.
 
 follow-ups

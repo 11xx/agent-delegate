@@ -481,7 +481,11 @@ pub enum OpenCodeMode {
     Fork { session_id: String },
 }
 
-/// Build an OpenCode invocation. Its `--dir` flag owns the repository path.
+pub const OPENCODE_PROGRAM: &str = "opencode2";
+
+const OPENCODE_DEFAULT_EFFORT: &str = "default";
+
+/// Build an OpenCode v2 invocation with the repository as its child cwd.
 pub fn build_opencode_invocation(
     route: &Route,
     repo: &Path,
@@ -489,15 +493,19 @@ pub fn build_opencode_invocation(
     prompt: impl Into<String>,
 ) -> Result<Invocation> {
     ensure_backend(route, Backend::OpenCode)?;
+    if route.effort != OPENCODE_DEFAULT_EFFORT {
+        bail!(
+            "refused: {OPENCODE_PROGRAM} run cannot honor model {:?} at requested effort {:?}: provider {:?} declares no variants",
+            route.model,
+            route.effort,
+            route.provider
+        )
+    }
     let prompt = prompt.into();
     let mut args = vec![
         "run".to_owned(),
-        "--dir".to_owned(),
-        path_argument(repo),
         "-m".to_owned(),
         format!("{}/{}", route.provider, route.model),
-        "--variant".to_owned(),
-        route.effort.clone(),
     ];
 
     match mode {
@@ -513,7 +521,7 @@ pub fn build_opencode_invocation(
     }
     args.push(prompt.clone());
 
-    Invocation::from_argument_prompt("opencode", args, None, prompt)
+    Invocation::from_argument_prompt(OPENCODE_PROGRAM, args, Some(repo.to_path_buf()), prompt)
 }
 
 #[cfg(test)]
@@ -955,29 +963,20 @@ mod tests {
     }
 
     #[test]
-    fn opencode_fresh_uses_dir_and_argument_prompt_without_cwd() {
+    fn opencode_fresh_uses_repository_cwd_and_argument_prompt_without_variant() {
         let invocation = build_opencode_invocation(
-            &route("opencode"),
+            &opencode_route("default"),
             Path::new("/repo"),
             OpenCodeMode::Fresh,
             "brief",
         )
         .unwrap();
 
-        assert_eq!(invocation.program, "opencode");
-        assert_eq!(invocation.cwd, None);
+        assert_eq!(invocation.program, "opencode2");
+        assert_eq!(invocation.cwd, Some(Path::new("/repo").to_path_buf()));
         assert_eq!(
             invocation.args,
-            [
-                "run",
-                "--dir",
-                "/repo",
-                "-m",
-                "openai-codex/example-model-1",
-                "--variant",
-                "high",
-                "brief"
-            ]
+            ["run", "-m", "commandcode/gpt-5.6-luna", "brief"]
         );
         assert_eq!(invocation.stdin, StdinSource::Null);
         assert_prompt(&invocation, "brief");
@@ -986,7 +985,7 @@ mod tests {
     #[test]
     fn opencode_resume_and_fork_use_the_documented_session_flags() {
         let resume = build_opencode_invocation(
-            &route("opencode"),
+            &opencode_route("default"),
             Path::new("/repo"),
             OpenCodeMode::Resume {
                 session_id: "resume-session".to_owned(),
@@ -1001,7 +1000,7 @@ mod tests {
         assert_prompt(&resume, "resume brief");
 
         let fork = build_opencode_invocation(
-            &route("opencode"),
+            &opencode_route("default"),
             Path::new("/repo"),
             OpenCodeMode::Fork {
                 session_id: "fork-session".to_owned(),
@@ -1017,20 +1016,30 @@ mod tests {
     }
 
     #[test]
-    fn opencode_copies_an_unvalidated_variant_verbatim() {
-        let mut unusual_route = route("opencode");
-        unusual_route.effort = "typo-that-opencode-accepts".to_owned();
-        let invocation = build_opencode_invocation(
-            &unusual_route,
+    fn opencode_refuses_non_default_effort_before_building_invocation() {
+        let error = build_opencode_invocation(
+            &opencode_route("max"),
             Path::new("/repo"),
             OpenCodeMode::Fresh,
             "brief",
         )
-        .unwrap();
-        assert!(invocation
-            .args
-            .windows(2)
-            .any(|pair| pair == ["--variant", "typo-that-opencode-accepts"]));
-        assert_prompt(&invocation, "brief");
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "refused: opencode2 run cannot honor model \"gpt-5.6-luna\" at requested effort \"max\": provider \"commandcode\" declares no variants"
+        );
+    }
+
+    fn opencode_route(effort: &str) -> Route {
+        Route {
+            backend: "opencode".to_owned(),
+            effort: effort.to_owned(),
+            model: "gpt-5.6-luna".to_owned(),
+            profile: "implement:opencode-go-trial".to_owned(),
+            provider: "commandcode".to_owned(),
+            route_version: "fixture".to_owned(),
+            stability: "experimental".to_owned(),
+        }
     }
 }
