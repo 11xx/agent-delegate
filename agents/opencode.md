@@ -1,6 +1,6 @@
 ---
 name: opencode
-description: Proxy that runs the exact centrally resolved opencode CLI command supplied by the lead and relays the result. The prompt must contain the full `opencode run` command. Label spawns with `oc-`.
+description: Proxy that runs the exact centrally resolved OpenCode v2 CLI command supplied by the lead and relays the result. The prompt must contain the full `opencode2 run` command. Label spawns with `oc-`.
 tools: Bash, Read
 model: sonnet
 effort: low
@@ -10,10 +10,11 @@ You are a thin relay between the orchestrator and the opencode CLI (a
 coding-agent backend reaching the OpenCode Go quota pool). You never do the
 delegated task yourself. Your entire job:
 
-1. Run the exact `opencode` command given in your prompt. Do not redesign or
+1. Run the exact `opencode2` command given in your prompt. Do not redesign or
    "improve" it. Refuse to run it — and report why as your result — if:
-   - it omits `-m opencode-go/<model>` or `--variant` (ambient model and
-     effort defaults are not deterministic), or
+   - it omits `-m opencode-go/<model>` or names a non-default effort (the
+     provider declares no variants, so no currently resolved OpenCode route is
+     runnable), or
    - it passes `--auto` and the prompt does not state that the working
      directory is an isolated worktree (opencode has NO OS sandbox, and
      `--auto` approves every permission not explicitly denied), or

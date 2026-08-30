@@ -16,7 +16,7 @@ use agent_delegate::{
     sandbox_for_profile, sanitize_label, spawn_detached, ArcMeta, ArcOptions, Backend, CodexMode,
     CodexSandbox, CodexSession, ExitRecord, FirstArtifact, Invocation, OpenCodeMode, PiContext,
     PiMode, PiOperation, PiOperationOptions, Route, RouteRequest, RunMeta, RunMode, RunPaths,
-    RunStore, StdinSource,
+    RunStore, StdinSource, OPENCODE_PROGRAM,
 };
 
 #[derive(Debug, Parser)]
@@ -1154,11 +1154,11 @@ fn check_preconditions(
 }
 
 fn check_opencode_auth() -> Result<()> {
-    let output = process::Command::new("opencode")
+    let output = process::Command::new(OPENCODE_PROGRAM)
         .args(["auth", "list"])
         .stdin(Stdio::null())
         .output()
-        .context("refused: run opencode auth list")?;
+        .context("refused: run opencode2 auth list")?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let auth_output = format!("{stdout}\n{stderr}");
@@ -1170,7 +1170,7 @@ fn check_opencode_auth() -> Result<()> {
         } else {
             "OpenCode Go is not listed"
         };
-        bail!("refused: opencode auth list does not contain OpenCode Go: {detail}")
+        bail!("refused: opencode2 auth list does not contain OpenCode Go: {detail}")
     }
     Ok(())
 }
