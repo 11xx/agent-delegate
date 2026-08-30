@@ -1046,6 +1046,8 @@ mod tests {
             provider: "opencode-go".to_owned(),
             route_version: "fixture".to_owned(),
             stability: "experimental".to_owned(),
+            cross_pool: None,
+            resolved: crate::route::Resolved,
         }
     }
 }

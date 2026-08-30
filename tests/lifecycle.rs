@@ -1,9 +1,8 @@
 mod common;
 
 use agent_delegate::{
-    build_codex_invocation, deadline_from, spawn_detached_with_supervisor, CodexMode,
-    CodexSandbox, RunMeta, RunMode, RunStore, StdinSource,
-    DEFAULT_FIRST_OUTPUT_TIMEOUT,
+    build_codex_invocation, deadline_from, spawn_detached_with_supervisor, CodexMode, CodexSandbox,
+    Route, RunMeta, RunMode, RunStore, StdinSource, DEFAULT_FIRST_OUTPUT_TIMEOUT,
 };
 use chrono::Utc;
 use std::fs;
@@ -105,15 +104,18 @@ fn run_git(command: &mut Command) {
 }
 
 fn codex_route() -> Route {
-    Route {
-        backend: "codex".to_owned(),
-        effort: "high".to_owned(),
-        model: "example-model-1".to_owned(),
-        profile: "implement".to_owned(),
-        provider: "openai-codex".to_owned(),
-        route_version: "fixture".to_owned(),
-        stability: "stable".to_owned(),
-    }
+    // A Route is obtained from the resolver, never asserted: an outside
+    // consumer of this crate cannot build one, which is the boundary
+    // tests/route_boundary.rs pins.
+    common::resolved_route(
+        "implement",
+        "codex",
+        r#"{
+            "backend":"codex","effort":"high","model":"example-model-1",
+            "profile":"implement","provider":"openai-codex",
+            "route_version":"fixture","stability":"stable"
+        }"#,
+    )
 }
 
 fn expected_codex_args(
