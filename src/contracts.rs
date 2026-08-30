@@ -37,12 +37,12 @@ opencode
   Fresh: opencode2 run -m <provider>/<model> <prompt>
   OpenCode v2 has no --dir flag, so the child cwd is the repository. Its
   --model/-m syntax permits provider/model#variant, but the provider declares
-  no variants here; only the route effort `default` is honoured and it omits
-  #variant. Any other requested effort is refused before launch with the model
-  and effort in the error. Resume uses --session <id>; fork uses --session <id>
-  --fork. The OpenCode Go precondition is that `opencode2 auth list` contains
-  OpenCode Go. OpenCode has no OS sandbox; an unfenced write run has full user
-  access.
+  no variants here, so a `default` route omits #variant. Every effort currently
+  resolved by agent-routing is concrete (`low` or `max`) and is refused before
+  launch; this backend is unreachable until the provider declares those
+  variants. Resume uses --session <id>; fork uses --session <id> --fork. The
+  OpenCode Go precondition is that `opencode2 auth list` contains OpenCode Go.
+  OpenCode has no OS sandbox; an unfenced write run has full user access.
 
 cross-cutting
   Usage-limit and authentication failures are terminal: relay the error and

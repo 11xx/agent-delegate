@@ -495,7 +495,7 @@ pub fn build_opencode_invocation(
     ensure_backend(route, Backend::OpenCode)?;
     if route.effort != OPENCODE_DEFAULT_EFFORT {
         bail!(
-            "refused: {OPENCODE_PROGRAM} run cannot honor model {:?} at requested effort {:?}: provider {:?} declares no variants",
+            "refused: {OPENCODE_PROGRAM} run cannot honor model {:?} at requested effort {:?}: OpenCode cannot honor any effort currently resolved by agent-routing because provider {:?} declares no variants",
             route.model,
             route.effort,
             route.provider
@@ -976,7 +976,7 @@ mod tests {
         assert_eq!(invocation.cwd, Some(Path::new("/repo").to_path_buf()));
         assert_eq!(
             invocation.args,
-            ["run", "-m", "commandcode/gpt-5.6-luna", "brief"]
+            ["run", "-m", "opencode-go/gpt-5.6-luna", "brief"]
         );
         assert_eq!(invocation.stdin, StdinSource::Null);
         assert_prompt(&invocation, "brief");
@@ -1016,19 +1016,23 @@ mod tests {
     }
 
     #[test]
-    fn opencode_refuses_non_default_effort_before_building_invocation() {
-        let error = build_opencode_invocation(
-            &opencode_route("max"),
-            Path::new("/repo"),
-            OpenCodeMode::Fresh,
-            "brief",
-        )
-        .unwrap_err();
+    fn opencode_refuses_currently_resolved_efforts_before_building_invocation() {
+        for effort in ["low", "max"] {
+            let error = build_opencode_invocation(
+                &opencode_route(effort),
+                Path::new("/repo"),
+                OpenCodeMode::Fresh,
+                "brief",
+            )
+            .unwrap_err();
 
-        assert_eq!(
-            error.to_string(),
-            "refused: opencode2 run cannot honor model \"gpt-5.6-luna\" at requested effort \"max\": provider \"commandcode\" declares no variants"
-        );
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "refused: opencode2 run cannot honor model \"gpt-5.6-luna\" at requested effort {effort:?}: OpenCode cannot honor any effort currently resolved by agent-routing because provider \"opencode-go\" declares no variants"
+                )
+            );
+        }
     }
 
     fn opencode_route(effort: &str) -> Route {
@@ -1036,8 +1040,8 @@ mod tests {
             backend: "opencode".to_owned(),
             effort: effort.to_owned(),
             model: "gpt-5.6-luna".to_owned(),
-            profile: "implement:opencode-go-trial".to_owned(),
-            provider: "commandcode".to_owned(),
+            profile: "extract:opencode-go".to_owned(),
+            provider: "opencode-go".to_owned(),
             route_version: "fixture".to_owned(),
             stability: "experimental".to_owned(),
         }

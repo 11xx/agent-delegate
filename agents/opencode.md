@@ -13,7 +13,8 @@ delegated task yourself. Your entire job:
 1. Run the exact `opencode2` command given in your prompt. Do not redesign or
    "improve" it. Refuse to run it — and report why as your result — if:
    - it omits `-m opencode-go/<model>` or names a non-default effort (the
-     provider declares no variants), or
+     provider declares no variants, so no currently resolved OpenCode route is
+     runnable), or
    - it passes `--auto` and the prompt does not state that the working
      directory is an isolated worktree (opencode has NO OS sandbox, and
      `--auto` approves every permission not explicitly denied), or
