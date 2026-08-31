@@ -15,6 +15,7 @@ use crate::Route;
 /// Backend-specific selection remains explicit so a backend can receive a
 /// measured deadline without changing the run-record format or its override.
 pub const DEFAULT_FIRST_OUTPUT_TIMEOUT: u64 = 90;
+pub const CLAUDE_FIRST_OUTPUT_TIMEOUT: u64 = 90;
 pub const CODEX_FIRST_OUTPUT_TIMEOUT: u64 = 90;
 pub const PI_FIRST_OUTPUT_TIMEOUT: u64 = 90;
 pub const OPENCODE_FIRST_OUTPUT_TIMEOUT: u64 = 90;
@@ -544,6 +545,7 @@ pub fn deadline_from(start: DateTime<Utc>, timeout_secs: u64) -> DateTime<Utc> {
 /// Select the default first-artifact deadline for a backend name.
 pub fn default_first_output_timeout(backend: &str) -> u64 {
     match backend {
+        "claude" => CLAUDE_FIRST_OUTPUT_TIMEOUT,
         "codex" => CODEX_FIRST_OUTPUT_TIMEOUT,
         "pi" => PI_FIRST_OUTPUT_TIMEOUT,
         "opencode" => OPENCODE_FIRST_OUTPUT_TIMEOUT,
@@ -598,6 +600,7 @@ mod tests {
 
     #[test]
     fn first_artifact_deadline_defaults_are_selected_per_backend() {
+        assert_eq!(default_first_output_timeout("claude"), 90);
         assert_eq!(default_first_output_timeout("codex"), 90);
         assert_eq!(default_first_output_timeout("pi"), 90);
         assert_eq!(default_first_output_timeout("opencode"), 90);

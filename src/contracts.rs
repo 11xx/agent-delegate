@@ -19,9 +19,26 @@ codex
   follow-ups. The effort value contains literal double quotes because it is a
   TOML setting. The session id is printed in a 'session id:' header.
 
+claude
+  Fresh: claude -p --model <model> --effort <effort>
+         --output-format stream-json --verbose --disable-slash-commands
+         --no-chrome --disallowedTools Agent
+         --permission-mode <plan|bypassPermissions> -- <prompt>
+  Claude has no -C flag, so the child cwd is the repository. Read-only runs
+  use plan mode; implement and execute use bypassPermissions and therefore
+  have unfenced user access. A write-capable run requires an explicit --repo.
+  The prompt is the final argument, preceded by the end-of-options marker so
+  a brief opening with a Markdown list or frontmatter is not read as a flag,
+  and child stdin is null. Resume uses --resume <id>; fork adds
+  --fork-session. Slash commands, Chrome, and the Agent tool are disabled so
+  an executor cannot delegate onward; bypassPermissions still leaves Bash,
+  which is what a write profile is for. Stream-json supplies the native
+  session id for retained follow-ups. Claude reports its native session to
+  harness-status.
+
 pi
   Fresh: pi -p --provider <provider> --model <model> --thinking <effort>
-        --session-id <caller-minted-id> [isolation flags] <prompt>
+        --session-id <caller-minted-id> [isolation flags] -- <prompt>
   Pi has no -C flag, so the child cwd is the repository. --provider is always
   explicit because model names can be ambiguous across providers. When
   --sandbox is omitted, implement and execute use write mode and every other
@@ -49,7 +66,7 @@ cross-cutting
   stop without retrying or switching providers or models. Detection requires a
   failed child exit plus a backend error channel, never arbitrary successful
   run prose. Codex contributes its failed exit and final report/error lines;
-  Pi and OpenCode contribute their failed exit and trailing merged log lines
+  Claude, Pi, and OpenCode contribute their failed exit and trailing merged log lines
   because their non-interactive output has no separate retained error channel.
   CPU time and process state are not liveness signals because healthy
   network-bound runs can idle;
@@ -58,16 +75,15 @@ cross-cutting
   /tmp, which is a shared 16 GiB tmpfs.
 
 registry reporting
-  Codex and Pi report their non-interactive runs to harness-status. Claude does
-  not report its non-interactive runs. Other backends have an unknown reporting
-  expectation, so absence from the registry is evidence of a missing run only
-  for Codex or Pi.
+  Claude, Codex, and Pi report their non-interactive runs to harness-status.
+  Other backends have an unknown reporting expectation, so absence from the
+  registry is evidence of a missing run only for those three backends.
 
 run lifecycle
   `run` resolves a route, stores a copy of the brief, and returns a sortable
   handle immediately. State lives under
   `${XDG_STATE_HOME:-$HOME/.local/state}/agent-delegate/runs/<handle>/` with
-  `meta.json`, `log`, `brief`, an optional Codex `report`, and `exit`.
+  `meta.json`, `log`, `brief`, an optional Codex or Claude `report`, and `exit`.
   A Rust supervisor owns the backend child; the child starts a new Unix session,
   inherits the recorded cwd, and has merged stdout/stderr appended to `log`.
   The first-artifact deadline defaults to 90 seconds for each supported backend
@@ -90,8 +106,9 @@ rerouting
 
 preconditions
   Codex refuses a run without an explicit `read-only` or `workspace-write`
-  sandbox. Pi defaults to its read-only tool allowlist; a write-capable Pi run
-  requires an explicit `--repo` because Pi has no OS sandbox. OpenCode refuses
+  sandbox. Claude and Pi derive access from the profile when `--sandbox` is
+  omitted; a write-capable run requires an explicit `--repo` because neither
+  has an OS sandbox. OpenCode refuses
   unless `opencode2 auth list` contains `OpenCode Go`, and its lack of an OS
   sandbox means `--sandbox` is not accepted.
 
@@ -105,8 +122,8 @@ terminal output
   Authentication and usage-limit markers, including Pi's
   `refresh_token_invalidated` and Codex's `You've hit your usage limit`, are
   recorded as terminal reasons in `exit` only after the child exits non-zero.
-  Codex is checked in its final report and trailing error log; Pi and OpenCode
-  are checked in their trailing merged log. Reset information is retained when
+  Codex is checked in its final report and trailing error log; Claude, Pi, and
+  OpenCode are checked in their trailing merged log. Reset information is retained when
   the backend prints it. No terminal error causes a retry or route switch.
 "#
 }

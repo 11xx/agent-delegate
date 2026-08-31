@@ -33,9 +33,9 @@ the resulting facts.
 
 ## Run-liveness contract
 
-Codex and Pi report non-interactive runs to `harness-status`; Claude does not,
-and other backends are unknown, so registry absence is evidence only for
-reporting backends. The watchdog measures first-artifact appearance—log bytes,
+Claude, Codex, and Pi report non-interactive runs to `harness-status`; other
+backends are unknown, so registry absence is evidence only for reporting
+backends. The watchdog measures first-artifact appearance—log bytes,
 a backend session file, or a registry entry—because process state and CPU time
 do not indicate progress; the documented default deadline is 90 seconds and
 `--first-output-timeout` overrides it. A run with no artifact by its deadline
@@ -63,6 +63,15 @@ Start a new bounded task and return a handle immediately:
 agent-delegate run --profile implement --backend codex \
   --repo ./project --sandbox workspace-write --brief ./brief.md \
   --arc --change change-123 --on-behalf-of lead
+```
+
+Claude routes use the same profile boundary. Read-only profiles run in plan
+mode, while `implement` and `execute` use unfenced write access and therefore
+require an explicit repository:
+
+```sh
+agent-delegate run --profile implement --backend claude \
+  --repo ./project --brief ./brief.md
 ```
 
 `--arc` is opt-in on `run`, `resume`, and `fork`; `--change` and
@@ -136,11 +145,11 @@ when no report exists, the streamed log is already the output:
 agent-delegate wait implement-20260828T120000Z-01ab --follow
 ```
 
-It prints the Codex report when one exists, otherwise a log tail. Terminal
+It prints the Codex or Claude report when one exists, otherwise a log tail. Terminal
 usage-limit and authentication errors are printed on stderr. The detector
 requires a non-zero child exit and reads only backend error channels: Codex's
-final report and error-bearing log, or the trailing merged log for Pi and
-OpenCode. Successful-run prose is never a terminal verdict. A wait timeout
+final report and error-bearing log, or the trailing merged log for Claude, Pi,
+and OpenCode. Successful-run prose is never a terminal verdict. A wait timeout
 reports the deadline and does not kill the child. When no first artifact
 appears by its deadline, the default `--on-stall report` reports the stall
 without killing; `--on-stall kill` explicitly kills it. The first
@@ -225,7 +234,7 @@ exit                   # written after the child exits
 - `.meta.lock` serializes metadata updates from the supervisor and the caller.
 - `log` contains merged backend stdout and stderr.
 - `brief` is the retained prompt sent to the backend.
-- `report` is the optional file supplied to Codex with `-o`.
+- `report` holds Codex's `-o` output or Claude's final stream-json result.
 - `exit` records the numeric status, end timestamp, and detected terminal
   reason.
 - `.arc-end-claimed` is a durable at-most-once marker for the Arc end
@@ -240,7 +249,8 @@ eligible `rerun` operations.
 | Backend | Fresh invocation | Repository and isolation | Follow-up and session facts |
 | --- | --- | --- | --- |
 | `codex` | `codex exec -s <sandbox> -C <repo> [--add-dir <git-common-dir>] -m <model> -c model_reasoning_effort="<effort>" [-o <report>] -` | The sandbox is mandatory (`read-only` or `workspace-write`); the brief is on stdin through the final `-`. A workspace-write linked worktree automatically receives exactly one canonical Git common directory through `--add-dir`, while read-only runs and ordinary repositories whose Git directory is inside the workspace receive no additional root. | Global flags precede `resume` or `fork`; resume accepts an ID or `--last`, fork accepts an ID; the same root rule applies to fresh, raw-session, and stored-handle follow-ups; the session ID is printed in a `session id:` header. |
-| `pi` | `pi -p --provider <provider> --model <model> --thinking <effort> --session-id <caller-minted-id> [isolation flags] <prompt>` | The child cwd is the repository because Pi has no `-C`. When `--sandbox` is omitted, `implement` and `execute` use write mode and every other profile uses `--tools read,grep,find,ls`; an explicit `--sandbox` override wins and a profile mismatch is warned before launch. Every invocation excludes the `subagent` tool with `--exclude-tools subagent` while retaining default extensions for registry reporting. Write mode has full user access and requires an explicit `--repo`; clean-room mode adds `--no-extensions`, `--no-skills`, and `--no-context-files`. | Resume uses `--session`; fork uses `--fork`; the provider is always explicit. |
+| `claude` | `claude -p --model <model> --effort <effort> --output-format stream-json --verbose --disable-slash-commands --no-chrome --disallowedTools Agent --permission-mode <plan\|bypassPermissions> -- <prompt>` | The child cwd is the explicit repository. Read-only profiles use plan mode; `implement` and `execute` use unfenced write access and require `--repo`. Slash commands, Chrome, and the Agent tool are disabled; `bypassPermissions` still leaves Bash. The end-of-options marker keeps a brief opening with a Markdown list or frontmatter from being read as a flag. | Resume uses `--resume <id>`; fork adds `--fork-session`; stream-json supplies the session ID and final report, while the native session file and harness-status provide liveness evidence. |
+| `pi` | `pi -p --provider <provider> --model <model> --thinking <effort> --session-id <caller-minted-id> [isolation flags] -- <prompt>` | The child cwd is the repository because Pi has no `-C`. When `--sandbox` is omitted, `implement` and `execute` use write mode and every other profile uses `--tools read,grep,find,ls`; an explicit `--sandbox` override wins and a profile mismatch is warned before launch. Every invocation excludes the `subagent` tool with `--exclude-tools subagent` while retaining default extensions for registry reporting. Write mode has full user access and requires an explicit `--repo`; clean-room mode adds `--no-extensions`, `--no-skills`, and `--no-context-files`. | Resume uses `--session`; fork uses `--fork`; the provider is always explicit. |
 | `opencode` | `opencode2 run -m <provider>/<model> <prompt>` | OpenCode v2 has no `--dir` flag, so the child working directory is the repository; it has no OS sandbox. The `OpenCode Go` auth entry from `opencode2 auth list` is required before launch. The provider declares no variants, so a `default` route omits `#variant`; every effort currently resolved by `agent-routing` is concrete (`low` or `max`) and is refused before launch, leaving this backend unreachable until the provider declares those variants. | Resume uses `--session <id>`; fork uses `--session <id> --fork`. |
 
 ## Deliberate omissions

@@ -9,14 +9,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use agent_delegate::{
-    arc_outcome, backend_contracts, build_codex_invocation, build_opencode_invocation,
-    build_pi_invocation, deadline_from, default_first_output_timeout, inspect_status,
-    is_process_alive, kill_child, observe_first_artifact, profile_is_write_shaped, record_dispatch,
-    record_end, record_supervisor_failure, render_status, resolve_route, run_supervisor,
-    sandbox_for_profile, sanitize_label, spawn_detached, ArcMeta, ArcOptions, Backend, CodexMode,
-    CodexSandbox, CodexSession, ExitRecord, FirstArtifact, Invocation, OpenCodeMode, PiContext,
-    PiMode, PiOperation, PiOperationOptions, Route, RouteRequest, RunMeta, RunMode, RunPaths,
-    RunStore, StdinSource, OPENCODE_PROGRAM,
+    arc_outcome, backend_contracts, build_claude_invocation, build_codex_invocation,
+    build_opencode_invocation, build_pi_invocation, deadline_from, default_first_output_timeout,
+    inspect_status, is_process_alive, kill_child, observe_first_artifact, profile_is_write_shaped,
+    record_dispatch, record_end, record_supervisor_failure, render_status, resolve_route,
+    run_supervisor, sandbox_for_profile, sanitize_label, spawn_detached, ArcMeta, ArcOptions,
+    Backend, ClaudeMode, CodexMode, CodexSandbox, CodexSession, ExitRecord, FirstArtifact,
+    Invocation, OpenCodeMode, PiContext, PiMode, PiOperation, PiOperationOptions, Route,
+    RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource, OPENCODE_PROGRAM,
 };
 
 #[derive(Debug, Parser)]
@@ -373,20 +373,37 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
 
     let original_backend = parse_backend(&original_meta.backend)?;
     let backend = args.backend.unwrap_or(original_backend);
-    let profile = args
-        .profile
-        .as_deref()
-        .unwrap_or(original_meta.route.profile.as_str());
+    let same_backend = backend == original_backend;
+    // A resolved route records the variant it settled on, and a
+    // variant-qualified id is not a profile the resolver accepts back. A
+    // retry on the same backend keeps that variant: it names the pool the
+    // operator chose, and `rerun` has no flag to say it again. A reroute to
+    // another backend drops it, because an opt-in taken for one backend is
+    // not a property of the work.
+    let (recorded_profile, recorded_variant) = split_profile(original_meta.route.profile.as_str());
+    let profile = args.profile.as_deref().unwrap_or(recorded_profile);
+    let variant = match (&args.profile, same_backend) {
+        (None, true) => recorded_variant.map(str::to_owned),
+        _ => None,
+    };
     let repo = if original_meta.repo.as_os_str().is_empty() {
         original_meta.cwd.clone()
     } else {
         original_meta.repo.clone()
     };
-    let same_backend = backend == original_backend;
     let sandbox = match args.sandbox {
         Some(sandbox) => sandbox_for_backend(backend, profile, Some(sandbox))?,
         None if same_backend => recorded_sandbox(backend, &original_meta)?,
-        None => None,
+        // A reroute to another backend derives access the way a fresh run
+        // would, because carrying nothing across leaves a backend that
+        // requires an access mode without one — discovered after the original
+        // has already been killed. It may not widen on the way, though: an
+        // operator who pinned a run read-only did not ask for unfenced access
+        // by changing backend.
+        None => narrower(
+            sandbox_for_backend(backend, profile, None)?,
+            recorded_sandbox(original_backend, &original_meta)?,
+        ),
     };
     warn_sandbox_profile_mismatch(backend, profile, args.sandbox, sandbox);
     let clean_room = same_backend && recorded_clean_room(&original_meta);
@@ -394,7 +411,7 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     // A reroute re-resolves under the standing policy rather than inheriting
     // an opt-in the original run was given: an override is a decision about
     // one dispatch, not a property the handle carries forward.
-    let route = resolve_requested_route(profile, backend, None, false, false)?;
+    let route = resolve_requested_route(profile, backend, variant, false, false)?;
     let brief = original_paths.read_brief()?;
 
     // Route resolution can take long enough for the original child to emit an
@@ -625,7 +642,8 @@ fn start_plan(
     brief_source: String,
 ) -> Result<RunPaths> {
     let paths = store.create_run(Some(&plan.label), plan.backend.as_str())?;
-    let report_path = (plan.backend == Backend::Codex).then(|| paths.report.clone());
+    let report_path =
+        matches!(plan.backend, Backend::Claude | Backend::Codex).then(|| paths.report.clone());
     let fresh_session_id = (plan.backend == Backend::Pi
         && matches!(plan.operation, OperationPlan::Fresh))
     .then(|| paths.handle.clone());
@@ -639,6 +657,7 @@ fn start_plan(
     let start_timestamp = Utc::now();
     let session_id = match (&plan.backend, &plan.operation) {
         (Backend::Pi, OperationPlan::Fresh) => fresh_session_id,
+        (Backend::Claude, OperationPlan::Fork { .. }) => None,
         (_, OperationPlan::Resume { session_id }) | (_, OperationPlan::Fork { session_id }) => {
             Some(session_id.clone())
         }
@@ -723,6 +742,22 @@ fn build_invocation(
                 },
             };
             build_codex_invocation(&plan.route, &plan.repo, sandbox, mode, report_path, brief)
+        }
+        Backend::Claude => {
+            let sandbox = plan
+                .sandbox
+                .context("claude invocation requires an access mode")?;
+            let mode = match &plan.operation {
+                OperationPlan::Fresh => ClaudeMode::Fresh,
+                OperationPlan::Resume { session_id } => ClaudeMode::Resume {
+                    session_id: session_id.clone(),
+                },
+                OperationPlan::Fork { session_id } => ClaudeMode::Fork {
+                    session_id: session_id.clone(),
+                },
+            };
+            let _ = report_path;
+            build_claude_invocation(&plan.route, &plan.repo, sandbox, mode, brief)
         }
         Backend::Pi => {
             let session_id = match &plan.operation {
@@ -1075,6 +1110,26 @@ fn resolve_requested_route(
     Ok(route)
 }
 
+/// Split a resolved route's profile into its id and the variant it settled on.
+fn split_profile(profile: &str) -> (&str, Option<&str>) {
+    match profile.split_once(':') {
+        Some((id, variant)) => (id, Some(variant)),
+        None => (profile, None),
+    }
+}
+
+/// Return the more restrictive of two access modes, treating absence as no
+/// opinion. Read-only wins over workspace-write, because a reroute may narrow
+/// what the operator asked for but must never widen it.
+fn narrower(derived: Option<CodexSandbox>, recorded: Option<CodexSandbox>) -> Option<CodexSandbox> {
+    match (derived, recorded) {
+        (Some(CodexSandbox::ReadOnly), _) | (_, Some(CodexSandbox::ReadOnly)) => {
+            Some(CodexSandbox::ReadOnly)
+        }
+        (derived, _) => derived,
+    }
+}
+
 fn sandbox_for_backend(
     backend: Backend,
     profile: &str,
@@ -1082,7 +1137,7 @@ fn sandbox_for_backend(
 ) -> Result<Option<CodexSandbox>> {
     let explicit = sandbox.map(SandboxArg::into_codex_sandbox);
     match backend {
-        Backend::Pi => Ok(Some(sandbox_for_profile(profile, explicit))),
+        Backend::Claude | Backend::Pi => Ok(Some(sandbox_for_profile(profile, explicit))),
         Backend::Codex | Backend::OpenCode => Ok(explicit),
     }
 }
@@ -1115,9 +1170,9 @@ fn sandbox_profile_mismatch(
         return None;
     }
 
-    // Keep both mismatch directions loud: Pi has no OS sandbox, so write mode
-    // is unfenced user access, and a silent default in either direction is the
-    // failure this launcher exists to remove.
+    // Keep both mismatch directions loud: Claude and Pi have no OS sandbox, so
+    // write mode is unfenced user access, and a silent default in either
+    // direction is the failure this launcher exists to remove.
     let shape = if profile_is_write_shaped(profile) {
         "write-shaped"
     } else {
@@ -1143,6 +1198,16 @@ fn check_preconditions(
         Backend::Codex => {
             if sandbox.is_none() {
                 bail!("refused: codex requires --sandbox read-only or --sandbox workspace-write")
+            }
+            if clean_room {
+                bail!("refused: --clean-room is only supported for pi")
+            }
+        }
+        Backend::Claude => {
+            if sandbox == Some(CodexSandbox::WorkspaceWrite) && !repo_supplied {
+                bail!(
+                    "refused: a write-capable claude run requires --repo because claude has no OS sandbox"
+                )
             }
             if clean_room {
                 bail!("refused: --clean-room is only supported for pi")
@@ -1285,20 +1350,22 @@ fn pi_options(
 }
 
 fn recorded_sandbox(backend: Backend, meta: &RunMeta) -> Result<Option<CodexSandbox>> {
-    if backend != Backend::Codex {
-        return Ok(None);
-    }
+    let (flag, read_only, write, label) = match backend {
+        Backend::Claude => ("--permission-mode", "plan", "bypassPermissions", "claude"),
+        Backend::Codex => ("-s", "read-only", "workspace-write", "codex"),
+        Backend::Pi | Backend::OpenCode => return Ok(None),
+    };
     let sandbox = meta
         .argv
         .windows(2)
-        .find(|pair| pair[0] == "-s")
+        .find(|pair| pair[0] == flag)
         .and_then(|pair| match pair[1].as_str() {
-            "read-only" => Some(CodexSandbox::ReadOnly),
-            "workspace-write" => Some(CodexSandbox::WorkspaceWrite),
+            value if value == read_only => Some(CodexSandbox::ReadOnly),
+            value if value == write => Some(CodexSandbox::WorkspaceWrite),
             _ => None,
         });
     sandbox
-        .context("recorded codex run has no valid sandbox")
+        .with_context(|| format!("recorded {label} run has no valid access mode"))
         .map(Some)
 }
 
@@ -1400,6 +1467,53 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+
+    #[test]
+    fn a_reroute_keeps_the_profile_resolvable_and_never_widens_access() {
+        // A resolved claude route records `review:opus`, which the resolver
+        // refuses as a profile id, and a reroute that carries no access mode
+        // reaches the launch with nothing to fence the child by.
+        assert_eq!(split_profile("review:opus"), ("review", Some("opus")));
+        assert_eq!(split_profile("review"), ("review", None));
+
+        // A reroute derives access from the profile but may not widen: an
+        // operator who pinned a run read-only did not ask for unfenced access
+        // by changing backend.
+        assert_eq!(
+            narrower(
+                Some(CodexSandbox::WorkspaceWrite),
+                Some(CodexSandbox::ReadOnly)
+            ),
+            Some(CodexSandbox::ReadOnly)
+        );
+        assert_eq!(
+            narrower(
+                Some(CodexSandbox::ReadOnly),
+                Some(CodexSandbox::WorkspaceWrite)
+            ),
+            Some(CodexSandbox::ReadOnly)
+        );
+        assert_eq!(
+            narrower(Some(CodexSandbox::WorkspaceWrite), None),
+            Some(CodexSandbox::WorkspaceWrite)
+        );
+        assert_eq!(narrower(None, Some(CodexSandbox::WorkspaceWrite)), None);
+
+        for (backend, expected) in [
+            (Backend::Claude, Some(CodexSandbox::ReadOnly)),
+            (Backend::Pi, Some(CodexSandbox::ReadOnly)),
+            (Backend::Codex, None),
+        ] {
+            assert_eq!(
+                sandbox_for_backend(backend, "review", None).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            sandbox_for_backend(Backend::Claude, "implement", None).unwrap(),
+            Some(CodexSandbox::WorkspaceWrite)
+        );
+    }
 
     fn resolved_test_route(profile: &str, backend: &str, json: &str) -> Route {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
