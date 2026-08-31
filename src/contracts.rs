@@ -29,8 +29,8 @@ claude
   The prompt is the final argument and child stdin is null. Resume uses
   --resume <id>; fork adds --fork-session. Slash commands, Chrome, and the
   Agent tool are disabled so an executor cannot delegate onward. Stream-json
-  supplies the native session id for retained follow-ups. Claude does not
-  report non-interactive runs to harness-status.
+  supplies the native session id for retained follow-ups. Claude reports its
+  native session to harness-status.
 
 pi
   Fresh: pi -p --provider <provider> --model <model> --thinking <effort>
@@ -71,10 +71,9 @@ cross-cutting
   /tmp, which is a shared 16 GiB tmpfs.
 
 registry reporting
-  Codex and Pi report their non-interactive runs to harness-status. Claude does
-  not report its non-interactive runs. Other backends have an unknown reporting
-  expectation, so absence from the registry is evidence of a missing run only
-  for Codex or Pi.
+  Claude, Codex, and Pi report their non-interactive runs to harness-status.
+  Other backends have an unknown reporting expectation, so absence from the
+  registry is evidence of a missing run only for those three backends.
 
 run lifecycle
   `run` resolves a route, stores a copy of the brief, and returns a sortable

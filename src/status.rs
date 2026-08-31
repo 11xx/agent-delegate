@@ -16,7 +16,6 @@ const HARNESS_STATUS_TIMEOUT: Duration = Duration::from_millis(250);
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum RegistryExpectation {
     Reports,
-    DoesNotReport,
     Unknown,
 }
 
@@ -261,9 +260,6 @@ impl HarnessObservation {
 
         match registry_expectation(backend) {
             RegistryExpectation::Reports => "not registered".to_owned(),
-            RegistryExpectation::DoesNotReport => format!(
-                "not registered; {backend} does not report non-interactive runs to the registry"
-            ),
             RegistryExpectation::Unknown => {
                 format!("not registered; registry reporting status for {backend} is unknown")
             }
@@ -293,10 +289,11 @@ impl HarnessObservation {
 
 /// Return the measured registry reporting behavior for a backend.
 pub fn registry_expectation(backend: &str) -> RegistryExpectation {
-    if backend.eq_ignore_ascii_case("codex") || backend.eq_ignore_ascii_case("pi") {
+    if matches!(
+        backend.to_ascii_lowercase().as_str(),
+        "claude" | "codex" | "pi"
+    ) {
         RegistryExpectation::Reports
-    } else if backend.eq_ignore_ascii_case("claude") {
-        RegistryExpectation::DoesNotReport
     } else {
         RegistryExpectation::Unknown
     }
@@ -846,12 +843,9 @@ mod tests {
     fn not_registered_rendering_uses_the_backend_expectation() {
         let (store, paths) = test_store();
         for (backend, expected) in [
+            ("claude", "harness-status: not registered"),
             ("codex", "harness-status: not registered"),
             ("pi", "harness-status: not registered"),
-            (
-                "claude",
-                "claude does not report non-interactive runs to the registry",
-            ),
             (
                 "opencode",
                 "registry reporting status for opencode is unknown",
