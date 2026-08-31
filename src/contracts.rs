@@ -21,20 +21,24 @@ codex
 
 claude
   Fresh: claude -p --model <model> --effort <effort>
-         --output-format stream-json --verbose
-         --permission-mode <plan|bypassPermissions> <prompt>
+         --output-format stream-json --verbose --disable-slash-commands
+         --no-chrome --disallowedTools Agent
+         --permission-mode <plan|bypassPermissions> -- <prompt>
   Claude has no -C flag, so the child cwd is the repository. Read-only runs
   use plan mode; implement and execute use bypassPermissions and therefore
   have unfenced user access. A write-capable run requires an explicit --repo.
-  The prompt is the final argument and child stdin is null. Resume uses
-  --resume <id>; fork adds --fork-session. Slash commands, Chrome, and the
-  Agent tool are disabled so an executor cannot delegate onward. Stream-json
-  supplies the native session id for retained follow-ups. Claude reports its
-  native session to harness-status.
+  The prompt is the final argument, preceded by the end-of-options marker so
+  a brief opening with a Markdown list or frontmatter is not read as a flag,
+  and child stdin is null. Resume uses --resume <id>; fork adds
+  --fork-session. Slash commands, Chrome, and the Agent tool are disabled so
+  an executor cannot delegate onward; bypassPermissions still leaves Bash,
+  which is what a write profile is for. Stream-json supplies the native
+  session id for retained follow-ups. Claude reports its native session to
+  harness-status.
 
 pi
   Fresh: pi -p --provider <provider> --model <model> --thinking <effort>
-        --session-id <caller-minted-id> [isolation flags] <prompt>
+        --session-id <caller-minted-id> [isolation flags] -- <prompt>
   Pi has no -C flag, so the child cwd is the repository. --provider is always
   explicit because model names can be ambiguous across providers. When
   --sandbox is omitted, implement and execute use write mode and every other

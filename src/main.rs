@@ -373,10 +373,15 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
 
     let original_backend = parse_backend(&original_meta.backend)?;
     let backend = args.backend.unwrap_or(original_backend);
+    // A resolved route records the variant it settled on, and a
+    // variant-qualified id is not a profile the resolver accepts back. Taking
+    // the base id is also what a reroute means: it re-resolves under the
+    // standing policy rather than inheriting the opt-in the original was
+    // given.
     let profile = args
         .profile
         .as_deref()
-        .unwrap_or(original_meta.route.profile.as_str());
+        .unwrap_or_else(|| base_profile(original_meta.route.profile.as_str()));
     let repo = if original_meta.repo.as_os_str().is_empty() {
         original_meta.cwd.clone()
     } else {
@@ -386,7 +391,11 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     let sandbox = match args.sandbox {
         Some(sandbox) => sandbox_for_backend(backend, profile, Some(sandbox))?,
         None if same_backend => recorded_sandbox(backend, &original_meta)?,
-        None => None,
+        // A reroute to another backend derives access the way a fresh run
+        // would. Carrying nothing across leaves a backend that requires an
+        // access mode without one, and it discovers that after the original
+        // run has already been killed.
+        None => sandbox_for_backend(backend, profile, None)?,
     };
     warn_sandbox_profile_mismatch(backend, profile, args.sandbox, sandbox);
     let clean_room = same_backend && recorded_clean_room(&original_meta);
@@ -1093,6 +1102,11 @@ fn resolve_requested_route(
     Ok(route)
 }
 
+/// Return the profile id without the variant a resolved route recorded.
+fn base_profile(profile: &str) -> &str {
+    profile.split(':').next().unwrap_or(profile)
+}
+
 fn sandbox_for_backend(
     backend: Backend,
     profile: &str,
@@ -1430,6 +1444,30 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+
+    #[test]
+    fn a_reroute_resolves_the_base_profile_and_derives_access_for_the_new_backend() {
+        // A resolved claude route records `review:opus`, which the resolver
+        // refuses as a profile id, and a reroute that carries no access mode
+        // reaches the launch with nothing to fence the child by.
+        assert_eq!(base_profile("review:opus"), "review");
+        assert_eq!(base_profile("review"), "review");
+
+        for (backend, expected) in [
+            (Backend::Claude, Some(CodexSandbox::ReadOnly)),
+            (Backend::Pi, Some(CodexSandbox::ReadOnly)),
+            (Backend::Codex, None),
+        ] {
+            assert_eq!(
+                sandbox_for_backend(backend, "review", None).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            sandbox_for_backend(Backend::Claude, "implement", None).unwrap(),
+            Some(CodexSandbox::WorkspaceWrite)
+        );
+    }
 
     fn resolved_test_route(profile: &str, backend: &str, json: &str) -> Route {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))

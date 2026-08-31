@@ -422,6 +422,10 @@ pub fn build_claude_invocation(
             ]);
         }
     }
+    // A brief is Markdown, and Markdown routinely opens with `- ` or a `---`
+    // frontmatter fence. Without the end-of-options marker the parser reads
+    // that first line as a flag and the run dies before the model sees it.
+    args.push("--".to_owned());
     args.push(prompt.clone());
 
     Invocation::from_argument_prompt("claude", args, Some(repo.to_path_buf()), prompt)
@@ -548,6 +552,9 @@ pub fn build_pi_invocation(
             "--no-context-files".to_owned(),
         ]);
     }
+    // Same end-of-options marker as the other argument-prompt backends: a
+    // brief opening with `- ` or `---` is otherwise read as a flag.
+    args.push("--".to_owned());
     args.push(prompt.clone());
 
     Invocation::from_argument_prompt("pi", args, Some(repo.to_path_buf()), prompt)
@@ -869,6 +876,36 @@ mod tests {
     }
 
     #[test]
+    fn an_argument_prompt_is_preceded_by_the_end_of_options_marker() {
+        let brief = "- Fix the parser";
+
+        let claude = build_claude_invocation(
+            &route("claude"),
+            Path::new("/repo"),
+            CodexSandbox::ReadOnly,
+            ClaudeMode::Fresh,
+            brief,
+        )
+        .unwrap();
+        let pi = build_pi_invocation(
+            &route("pi"),
+            Path::new("/repo"),
+            PiOperationOptions::read_only(),
+            PiOperation::Fresh {
+                session_id: "fixed-session-id".to_owned(),
+            },
+            brief,
+        )
+        .unwrap();
+
+        for invocation in [claude, pi] {
+            let tail = &invocation.args[invocation.args.len() - 2..];
+            assert_eq!(tail, ["--", brief]);
+            assert_prompt(&invocation, brief);
+        }
+    }
+
+    #[test]
     fn claude_resume_and_fork_use_native_session_flags() {
         let resume = build_claude_invocation(
             &route("claude"),
@@ -1058,6 +1095,7 @@ mod tests {
                 "subagent",
                 "--tools",
                 "read,grep,find,ls",
+                "--",
                 "brief"
             ]
         );
