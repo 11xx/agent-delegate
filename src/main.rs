@@ -373,29 +373,37 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
 
     let original_backend = parse_backend(&original_meta.backend)?;
     let backend = args.backend.unwrap_or(original_backend);
+    let same_backend = backend == original_backend;
     // A resolved route records the variant it settled on, and a
-    // variant-qualified id is not a profile the resolver accepts back. Taking
-    // the base id is also what a reroute means: it re-resolves under the
-    // standing policy rather than inheriting the opt-in the original was
-    // given.
-    let profile = args
-        .profile
-        .as_deref()
-        .unwrap_or_else(|| base_profile(original_meta.route.profile.as_str()));
+    // variant-qualified id is not a profile the resolver accepts back. A
+    // retry on the same backend keeps that variant: it names the pool the
+    // operator chose, and `rerun` has no flag to say it again. A reroute to
+    // another backend drops it, because an opt-in taken for one backend is
+    // not a property of the work.
+    let (recorded_profile, recorded_variant) = split_profile(original_meta.route.profile.as_str());
+    let profile = args.profile.as_deref().unwrap_or(recorded_profile);
+    let variant = match (&args.profile, same_backend) {
+        (None, true) => recorded_variant.map(str::to_owned),
+        _ => None,
+    };
     let repo = if original_meta.repo.as_os_str().is_empty() {
         original_meta.cwd.clone()
     } else {
         original_meta.repo.clone()
     };
-    let same_backend = backend == original_backend;
     let sandbox = match args.sandbox {
         Some(sandbox) => sandbox_for_backend(backend, profile, Some(sandbox))?,
         None if same_backend => recorded_sandbox(backend, &original_meta)?,
         // A reroute to another backend derives access the way a fresh run
-        // would. Carrying nothing across leaves a backend that requires an
-        // access mode without one, and it discovers that after the original
-        // run has already been killed.
-        None => sandbox_for_backend(backend, profile, None)?,
+        // would, because carrying nothing across leaves a backend that
+        // requires an access mode without one — discovered after the original
+        // has already been killed. It may not widen on the way, though: an
+        // operator who pinned a run read-only did not ask for unfenced access
+        // by changing backend.
+        None => narrower(
+            sandbox_for_backend(backend, profile, None)?,
+            recorded_sandbox(original_backend, &original_meta)?,
+        ),
     };
     warn_sandbox_profile_mismatch(backend, profile, args.sandbox, sandbox);
     let clean_room = same_backend && recorded_clean_room(&original_meta);
@@ -403,7 +411,7 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     // A reroute re-resolves under the standing policy rather than inheriting
     // an opt-in the original run was given: an override is a decision about
     // one dispatch, not a property the handle carries forward.
-    let route = resolve_requested_route(profile, backend, None, false, false)?;
+    let route = resolve_requested_route(profile, backend, variant, false, false)?;
     let brief = original_paths.read_brief()?;
 
     // Route resolution can take long enough for the original child to emit an
@@ -1102,9 +1110,24 @@ fn resolve_requested_route(
     Ok(route)
 }
 
-/// Return the profile id without the variant a resolved route recorded.
-fn base_profile(profile: &str) -> &str {
-    profile.split(':').next().unwrap_or(profile)
+/// Split a resolved route's profile into its id and the variant it settled on.
+fn split_profile(profile: &str) -> (&str, Option<&str>) {
+    match profile.split_once(':') {
+        Some((id, variant)) => (id, Some(variant)),
+        None => (profile, None),
+    }
+}
+
+/// Return the more restrictive of two access modes, treating absence as no
+/// opinion. Read-only wins over workspace-write, because a reroute may narrow
+/// what the operator asked for but must never widen it.
+fn narrower(derived: Option<CodexSandbox>, recorded: Option<CodexSandbox>) -> Option<CodexSandbox> {
+    match (derived, recorded) {
+        (Some(CodexSandbox::ReadOnly), _) | (_, Some(CodexSandbox::ReadOnly)) => {
+            Some(CodexSandbox::ReadOnly)
+        }
+        (derived, _) => derived,
+    }
 }
 
 fn sandbox_for_backend(
@@ -1446,12 +1469,35 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn a_reroute_resolves_the_base_profile_and_derives_access_for_the_new_backend() {
+    fn a_reroute_keeps_the_profile_resolvable_and_never_widens_access() {
         // A resolved claude route records `review:opus`, which the resolver
         // refuses as a profile id, and a reroute that carries no access mode
         // reaches the launch with nothing to fence the child by.
-        assert_eq!(base_profile("review:opus"), "review");
-        assert_eq!(base_profile("review"), "review");
+        assert_eq!(split_profile("review:opus"), ("review", Some("opus")));
+        assert_eq!(split_profile("review"), ("review", None));
+
+        // A reroute derives access from the profile but may not widen: an
+        // operator who pinned a run read-only did not ask for unfenced access
+        // by changing backend.
+        assert_eq!(
+            narrower(
+                Some(CodexSandbox::WorkspaceWrite),
+                Some(CodexSandbox::ReadOnly)
+            ),
+            Some(CodexSandbox::ReadOnly)
+        );
+        assert_eq!(
+            narrower(
+                Some(CodexSandbox::ReadOnly),
+                Some(CodexSandbox::WorkspaceWrite)
+            ),
+            Some(CodexSandbox::ReadOnly)
+        );
+        assert_eq!(
+            narrower(Some(CodexSandbox::WorkspaceWrite), None),
+            Some(CodexSandbox::WorkspaceWrite)
+        );
+        assert_eq!(narrower(None, Some(CodexSandbox::WorkspaceWrite)), None);
 
         for (backend, expected) in [
             (Backend::Claude, Some(CodexSandbox::ReadOnly)),
