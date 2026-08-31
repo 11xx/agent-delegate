@@ -65,6 +65,15 @@ agent-delegate run --profile implement --backend codex \
   --arc --change change-123 --on-behalf-of lead
 ```
 
+Claude routes use the same profile boundary. Read-only profiles run in plan
+mode, while `implement` and `execute` use unfenced write access and therefore
+require an explicit repository:
+
+```sh
+agent-delegate run --profile implement --backend claude \
+  --repo ./project --brief ./brief.md
+```
+
 `--arc` is opt-in on `run`, `resume`, and `fork`; `--change` and
 `--on-behalf-of` are accepted only with it.
 
@@ -136,11 +145,11 @@ when no report exists, the streamed log is already the output:
 agent-delegate wait implement-20260828T120000Z-01ab --follow
 ```
 
-It prints the Codex report when one exists, otherwise a log tail. Terminal
+It prints the Codex or Claude report when one exists, otherwise a log tail. Terminal
 usage-limit and authentication errors are printed on stderr. The detector
 requires a non-zero child exit and reads only backend error channels: Codex's
-final report and error-bearing log, or the trailing merged log for Pi and
-OpenCode. Successful-run prose is never a terminal verdict. A wait timeout
+final report and error-bearing log, or the trailing merged log for Claude, Pi,
+and OpenCode. Successful-run prose is never a terminal verdict. A wait timeout
 reports the deadline and does not kill the child. When no first artifact
 appears by its deadline, the default `--on-stall report` reports the stall
 without killing; `--on-stall kill` explicitly kills it. The first

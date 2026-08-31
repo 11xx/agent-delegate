@@ -84,6 +84,7 @@ impl Invocation {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum Backend {
     Codex,
+    Claude,
     Pi,
     OpenCode,
 }
@@ -92,6 +93,7 @@ impl Backend {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Codex => "codex",
+            Self::Claude => "claude",
             Self::Pi => "pi",
             Self::OpenCode => "opencode",
         }
@@ -110,10 +112,11 @@ impl FromStr for Backend {
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
         match value {
             "codex" => Ok(Self::Codex),
+            "claude" => Ok(Self::Claude),
             "pi" => Ok(Self::Pi),
             "opencode" => Ok(Self::OpenCode),
             _ => Err(format!(
-                "unknown backend {value:?}; expected codex, pi, or opencode"
+                "unknown backend {value:?}; expected codex, claude, pi, or opencode"
             )),
         }
     }
@@ -335,6 +338,24 @@ pub fn extract_codex_session_id(output: &str) -> Option<String> {
     })
 }
 
+/// Extract the native Claude session UUID from a stream-json record.
+pub fn extract_claude_session_id(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let record: serde_json::Value = serde_json::from_str(line).ok()?;
+        let value = record.get("session_id")?.as_str()?;
+        is_session_id(value).then(|| value.to_owned())
+    })
+}
+
+/// Extract Claude's final assistant text from its terminal stream-json record.
+pub fn extract_claude_result(output: &str) -> Option<String> {
+    output.lines().rev().find_map(|line| {
+        let record: serde_json::Value = serde_json::from_str(line).ok()?;
+        (record.get("type")?.as_str()? == "result")
+            .then(|| record.get("result")?.as_str().map(str::to_owned))?
+    })
+}
+
 fn is_session_id(value: &str) -> bool {
     if value.len() != 36 {
         return false;
@@ -346,6 +367,64 @@ fn is_session_id(value: &str) -> bool {
             byte.is_ascii_hexdigit()
         }
     })
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum ClaudeMode {
+    Fresh,
+    Resume { session_id: String },
+    Fork { session_id: String },
+}
+
+/// Build a first-party Claude invocation with one argument prompt.
+pub fn build_claude_invocation(
+    route: &Route,
+    repo: &Path,
+    sandbox: CodexSandbox,
+    mode: ClaudeMode,
+    prompt: impl Into<String>,
+) -> Result<Invocation> {
+    ensure_backend(route, Backend::Claude)?;
+    let prompt = prompt.into();
+    let permission_mode = match sandbox {
+        CodexSandbox::ReadOnly => "plan",
+        CodexSandbox::WorkspaceWrite => "bypassPermissions",
+    };
+    let mut args = vec![
+        "-p".to_owned(),
+        "--model".to_owned(),
+        route.model.clone(),
+        "--effort".to_owned(),
+        route.effort.clone(),
+        "--output-format".to_owned(),
+        "stream-json".to_owned(),
+        "--verbose".to_owned(),
+        "--disable-slash-commands".to_owned(),
+        "--no-chrome".to_owned(),
+        "--disallowedTools".to_owned(),
+        "Agent".to_owned(),
+        "--permission-mode".to_owned(),
+        permission_mode.to_owned(),
+    ];
+
+    match mode {
+        ClaudeMode::Fresh => {}
+        ClaudeMode::Resume { session_id } => {
+            required_session_id(&session_id)?;
+            args.extend(["--resume".to_owned(), session_id]);
+        }
+        ClaudeMode::Fork { session_id } => {
+            required_session_id(&session_id)?;
+            args.extend([
+                "--resume".to_owned(),
+                session_id,
+                "--fork-session".to_owned(),
+            ]);
+        }
+    }
+    args.push(prompt.clone());
+
+    Invocation::from_argument_prompt("claude", args, Some(repo.to_path_buf()), prompt)
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -745,6 +824,118 @@ mod tests {
             Some("01a04aeb-cc16-7be1-a0a6-70579d160267".to_owned())
         );
         assert_eq!(extract_codex_session_id("OpenAI Codex\nworking\n"), None);
+    }
+
+    #[test]
+    fn claude_fresh_maps_access_to_permission_mode_and_keeps_one_prompt() {
+        for (sandbox, permission) in [
+            (CodexSandbox::ReadOnly, "plan"),
+            (CodexSandbox::WorkspaceWrite, "bypassPermissions"),
+        ] {
+            let invocation = build_claude_invocation(
+                &route("claude"),
+                Path::new("/repo"),
+                sandbox,
+                ClaudeMode::Fresh,
+                "brief",
+            )
+            .unwrap();
+
+            assert_eq!(invocation.program, "claude");
+            assert_eq!(invocation.cwd, Some(Path::new("/repo").to_path_buf()));
+            assert!(invocation
+                .args
+                .windows(2)
+                .any(|pair| pair == ["--permission-mode", permission]));
+            assert!(invocation
+                .args
+                .windows(2)
+                .any(|pair| pair == ["--model", "example-model-1"]));
+            assert!(invocation
+                .args
+                .windows(2)
+                .any(|pair| pair == ["--effort", "high"]));
+            assert!(invocation
+                .args
+                .iter()
+                .any(|argument| argument == "--disable-slash-commands"));
+            assert!(invocation
+                .args
+                .windows(2)
+                .any(|pair| pair == ["--disallowedTools", "Agent"]));
+            assert_eq!(invocation.stdin, StdinSource::Null);
+            assert_prompt(&invocation, "brief");
+        }
+    }
+
+    #[test]
+    fn claude_resume_and_fork_use_native_session_flags() {
+        let resume = build_claude_invocation(
+            &route("claude"),
+            Path::new("/repo"),
+            CodexSandbox::ReadOnly,
+            ClaudeMode::Resume {
+                session_id: "session-123".to_owned(),
+            },
+            "resume brief",
+        )
+        .unwrap();
+        assert!(resume
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--resume", "session-123"]));
+        assert!(!resume
+            .args
+            .iter()
+            .any(|argument| argument == "--fork-session"));
+
+        let fork = build_claude_invocation(
+            &route("claude"),
+            Path::new("/repo"),
+            CodexSandbox::WorkspaceWrite,
+            ClaudeMode::Fork {
+                session_id: "session-123".to_owned(),
+            },
+            "fork brief",
+        )
+        .unwrap();
+        assert!(fork
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--resume", "session-123"]));
+        assert!(fork
+            .args
+            .iter()
+            .any(|argument| argument == "--fork-session"));
+        assert_prompt(&resume, "resume brief");
+        assert_prompt(&fork, "fork brief");
+    }
+
+    #[test]
+    fn claude_session_id_comes_only_from_stream_json() {
+        let id = "00000000-0000-4000-8000-000000000001";
+        let output =
+            format!("noise session_id: {id}\n{{\"type\":\"result\",\"session_id\":\"{id}\"}}\n");
+        assert_eq!(extract_claude_session_id(&output), Some(id.to_owned()));
+        assert_eq!(
+            extract_claude_session_id(&format!("session_id: {id}")),
+            None
+        );
+        assert_eq!(
+            extract_claude_session_id("{\"type\":\"result\",\"session_id\":\"bad\"}"),
+            None
+        );
+    }
+
+    #[test]
+    fn claude_final_result_comes_from_the_last_result_record() {
+        let output = concat!(
+            "{\"type\":\"result\",\"result\":\"first\"}\n",
+            "{\"type\":\"assistant\",\"message\":{}}\n",
+            "{\"type\":\"result\",\"result\":\"finished\"}\n"
+        );
+        assert_eq!(extract_claude_result(output), Some("finished".to_owned()));
+        assert_eq!(extract_claude_result("not json\n"), None);
     }
 
     #[test]

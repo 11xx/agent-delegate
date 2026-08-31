@@ -9,14 +9,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use agent_delegate::{
-    arc_outcome, backend_contracts, build_codex_invocation, build_opencode_invocation,
-    build_pi_invocation, deadline_from, default_first_output_timeout, inspect_status,
-    is_process_alive, kill_child, observe_first_artifact, profile_is_write_shaped, record_dispatch,
-    record_end, record_supervisor_failure, render_status, resolve_route, run_supervisor,
-    sandbox_for_profile, sanitize_label, spawn_detached, ArcMeta, ArcOptions, Backend, CodexMode,
-    CodexSandbox, CodexSession, ExitRecord, FirstArtifact, Invocation, OpenCodeMode, PiContext,
-    PiMode, PiOperation, PiOperationOptions, Route, RouteRequest, RunMeta, RunMode, RunPaths,
-    RunStore, StdinSource, OPENCODE_PROGRAM,
+    arc_outcome, backend_contracts, build_claude_invocation, build_codex_invocation,
+    build_opencode_invocation, build_pi_invocation, deadline_from, default_first_output_timeout,
+    inspect_status, is_process_alive, kill_child, observe_first_artifact, profile_is_write_shaped,
+    record_dispatch, record_end, record_supervisor_failure, render_status, resolve_route,
+    run_supervisor, sandbox_for_profile, sanitize_label, spawn_detached, ArcMeta, ArcOptions,
+    Backend, ClaudeMode, CodexMode, CodexSandbox, CodexSession, ExitRecord, FirstArtifact,
+    Invocation, OpenCodeMode, PiContext, PiMode, PiOperation, PiOperationOptions, Route,
+    RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource, OPENCODE_PROGRAM,
 };
 
 #[derive(Debug, Parser)]
@@ -625,7 +625,8 @@ fn start_plan(
     brief_source: String,
 ) -> Result<RunPaths> {
     let paths = store.create_run(Some(&plan.label), plan.backend.as_str())?;
-    let report_path = (plan.backend == Backend::Codex).then(|| paths.report.clone());
+    let report_path =
+        matches!(plan.backend, Backend::Claude | Backend::Codex).then(|| paths.report.clone());
     let fresh_session_id = (plan.backend == Backend::Pi
         && matches!(plan.operation, OperationPlan::Fresh))
     .then(|| paths.handle.clone());
@@ -639,6 +640,7 @@ fn start_plan(
     let start_timestamp = Utc::now();
     let session_id = match (&plan.backend, &plan.operation) {
         (Backend::Pi, OperationPlan::Fresh) => fresh_session_id,
+        (Backend::Claude, OperationPlan::Fork { .. }) => None,
         (_, OperationPlan::Resume { session_id }) | (_, OperationPlan::Fork { session_id }) => {
             Some(session_id.clone())
         }
@@ -723,6 +725,22 @@ fn build_invocation(
                 },
             };
             build_codex_invocation(&plan.route, &plan.repo, sandbox, mode, report_path, brief)
+        }
+        Backend::Claude => {
+            let sandbox = plan
+                .sandbox
+                .context("claude invocation requires an access mode")?;
+            let mode = match &plan.operation {
+                OperationPlan::Fresh => ClaudeMode::Fresh,
+                OperationPlan::Resume { session_id } => ClaudeMode::Resume {
+                    session_id: session_id.clone(),
+                },
+                OperationPlan::Fork { session_id } => ClaudeMode::Fork {
+                    session_id: session_id.clone(),
+                },
+            };
+            let _ = report_path;
+            build_claude_invocation(&plan.route, &plan.repo, sandbox, mode, brief)
         }
         Backend::Pi => {
             let session_id = match &plan.operation {
@@ -1082,7 +1100,7 @@ fn sandbox_for_backend(
 ) -> Result<Option<CodexSandbox>> {
     let explicit = sandbox.map(SandboxArg::into_codex_sandbox);
     match backend {
-        Backend::Pi => Ok(Some(sandbox_for_profile(profile, explicit))),
+        Backend::Claude | Backend::Pi => Ok(Some(sandbox_for_profile(profile, explicit))),
         Backend::Codex | Backend::OpenCode => Ok(explicit),
     }
 }
@@ -1115,9 +1133,9 @@ fn sandbox_profile_mismatch(
         return None;
     }
 
-    // Keep both mismatch directions loud: Pi has no OS sandbox, so write mode
-    // is unfenced user access, and a silent default in either direction is the
-    // failure this launcher exists to remove.
+    // Keep both mismatch directions loud: Claude and Pi have no OS sandbox, so
+    // write mode is unfenced user access, and a silent default in either
+    // direction is the failure this launcher exists to remove.
     let shape = if profile_is_write_shaped(profile) {
         "write-shaped"
     } else {
@@ -1143,6 +1161,16 @@ fn check_preconditions(
         Backend::Codex => {
             if sandbox.is_none() {
                 bail!("refused: codex requires --sandbox read-only or --sandbox workspace-write")
+            }
+            if clean_room {
+                bail!("refused: --clean-room is only supported for pi")
+            }
+        }
+        Backend::Claude => {
+            if sandbox == Some(CodexSandbox::WorkspaceWrite) && !repo_supplied {
+                bail!(
+                    "refused: a write-capable claude run requires --repo because claude has no OS sandbox"
+                )
             }
             if clean_room {
                 bail!("refused: --clean-room is only supported for pi")
@@ -1285,20 +1313,22 @@ fn pi_options(
 }
 
 fn recorded_sandbox(backend: Backend, meta: &RunMeta) -> Result<Option<CodexSandbox>> {
-    if backend != Backend::Codex {
-        return Ok(None);
-    }
+    let (flag, read_only, write, label) = match backend {
+        Backend::Claude => ("--permission-mode", "plan", "bypassPermissions", "claude"),
+        Backend::Codex => ("-s", "read-only", "workspace-write", "codex"),
+        Backend::Pi | Backend::OpenCode => return Ok(None),
+    };
     let sandbox = meta
         .argv
         .windows(2)
-        .find(|pair| pair[0] == "-s")
+        .find(|pair| pair[0] == flag)
         .and_then(|pair| match pair[1].as_str() {
-            "read-only" => Some(CodexSandbox::ReadOnly),
-            "workspace-write" => Some(CodexSandbox::WorkspaceWrite),
+            value if value == read_only => Some(CodexSandbox::ReadOnly),
+            value if value == write => Some(CodexSandbox::WorkspaceWrite),
             _ => None,
         });
     sandbox
-        .context("recorded codex run has no valid sandbox")
+        .with_context(|| format!("recorded {label} run has no valid access mode"))
         .map(Some)
 }
 

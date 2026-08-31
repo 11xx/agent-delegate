@@ -7,7 +7,7 @@ use std::thread;
 
 use crate::store::{ExitRecord, RunPaths};
 use crate::terminal::detect_backend_terminal_error;
-use crate::{extract_codex_session_id, RunStore};
+use crate::{extract_claude_result, extract_claude_session_id, extract_codex_session_id, RunStore};
 use chrono::Utc;
 
 /// Spawn the Rust supervisor and return the backend child pid without waiting
@@ -129,6 +129,16 @@ fn finish_run(paths: &RunPaths, status: ExitStatus) -> Result<()> {
         }
     })?;
 
+    if meta.backend == "claude" {
+        if let (Some(report_path), Some(report)) = (
+            meta.report_path.as_deref(),
+            extract_claude_result(&log_output),
+        ) {
+            fs::write(report_path, report)
+                .with_context(|| format!("write claude report {}", report_path.display()))?;
+        }
+    }
+
     let report_output = meta
         .report_path
         .as_deref()
@@ -189,6 +199,7 @@ pub fn kill_child(pid: u32) -> Result<()> {
 
 fn extract_backend_session_id(backend: &str, output: &str) -> Option<String> {
     match backend {
+        "claude" => extract_claude_session_id(output),
         "codex" => extract_codex_session_id(output),
         "opencode" => extract_opencode_session_id(output),
         _ => None,
@@ -310,5 +321,15 @@ mod tests {
             Some("abc-123".to_owned())
         );
         assert_eq!(extract_opencode_session_id("message id: abc-123"), None);
+    }
+
+    #[test]
+    fn backend_session_extraction_reads_claude_stream_json() {
+        let id = "00000000-0000-4000-8000-000000000001";
+        let output = format!("{{\"type\":\"result\",\"session_id\":\"{id}\"}}\n");
+        assert_eq!(
+            extract_backend_session_id("claude", &output),
+            Some(id.to_owned())
+        );
     }
 }

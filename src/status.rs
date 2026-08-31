@@ -7,8 +7,8 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::extract_codex_session_id;
 use crate::store::{ExitRecord, FirstArtifact, FirstArtifactKind, RunMeta, RunPaths, RunStore};
+use crate::{extract_claude_session_id, extract_codex_session_id};
 
 const HARNESS_STATUS_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -95,10 +95,15 @@ pub struct StatusSignals {
 pub fn inspect_status(store: &RunStore, handle: &str) -> Result<StatusSignals> {
     let paths = store.paths(handle)?;
     let mut meta = paths.read_meta()?;
-    if meta.session_id.is_none() && meta.backend == "codex" {
+    if meta.session_id.is_none() && matches!(meta.backend.as_str(), "claude" | "codex") {
         if let Ok(log) = fs::read(&paths.log) {
             let log = String::from_utf8_lossy(&log);
-            if let Some(session_id) = extract_codex_session_id(&log) {
+            let session_id = match meta.backend.as_str() {
+                "claude" => extract_claude_session_id(&log),
+                "codex" => extract_codex_session_id(&log),
+                _ => None,
+            };
+            if let Some(session_id) = session_id {
                 meta = paths.modify_meta(|stored| {
                     if stored.session_id.is_none() {
                         stored.session_id = Some(session_id.clone());
@@ -559,9 +564,34 @@ fn locate_session_file(meta: &RunMeta) -> SessionFileObservation {
     };
 
     match meta.backend.as_str() {
+        "claude" => locate_claude_session(&home, meta, session_id),
         "pi" => locate_pi_session(&home, meta, session_id),
         "codex" => locate_codex_session(&home, session_id),
         _ => SessionFileObservation::NotApplicable,
+    }
+}
+
+fn locate_claude_session(home: &Path, meta: &RunMeta, session_id: &str) -> SessionFileObservation {
+    let slug: String = meta
+        .cwd
+        .to_string_lossy()
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let expected = home
+        .join(".claude/projects")
+        .join(slug)
+        .join(format!("{session_id}.jsonl"));
+    if expected.is_file() {
+        found_session_file(expected)
+    } else {
+        SessionFileObservation::Missing { expected }
     }
 }
 
@@ -842,6 +872,32 @@ mod tests {
             );
             assert!(report.contains(expected), "{backend}: {report}");
         }
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn claude_session_file_uses_the_native_project_slug() {
+        let (store, paths) = test_store();
+        let home = store.root().join("home");
+        let id = "00000000-0000-4000-8000-000000000001";
+        let directory = home
+            .join(".claude/projects")
+            .join("-workspace--worktrees-example");
+        fs::create_dir_all(&directory).unwrap();
+        let expected = directory.join(format!("{id}.jsonl"));
+        fs::write(&expected, "{}\n").unwrap();
+        let meta = paths
+            .modify_meta(|meta| {
+                meta.backend = "claude".to_owned();
+                meta.cwd = PathBuf::from("/workspace/.worktrees/example");
+                meta.session_id = Some(id.to_owned());
+            })
+            .unwrap();
+
+        assert!(matches!(
+            locate_claude_session(&home, &meta, id),
+            SessionFileObservation::Found { path, .. } if path == expected
+        ));
         fs::remove_dir_all(store.root()).unwrap();
     }
 

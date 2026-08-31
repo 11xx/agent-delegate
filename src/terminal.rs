@@ -24,10 +24,11 @@ impl TerminalError {
 /// error-bearing portion of its output.
 pub fn detect_terminal_error(output: &str) -> Option<TerminalError> {
     for (index, line) in output.lines().enumerate() {
-        let message = line.trim();
-        if message.is_empty() || !is_error_line(message) {
+        let raw = line.trim();
+        if raw.is_empty() || !is_error_line(raw) {
             continue;
         }
+        let message = structured_error_message(raw).unwrap_or_else(|| raw.to_owned());
         let lower = message.to_ascii_lowercase();
         let kind = if lower.contains("refresh_token_invalidated")
             || lower.contains("authentication failed")
@@ -70,7 +71,7 @@ pub fn detect_terminal_error(output: &str) -> Option<TerminalError> {
 
         return Some(TerminalError {
             kind: kind.to_owned(),
-            message: message.to_owned(),
+            message,
             reset,
         });
     }
@@ -94,10 +95,10 @@ pub fn detect_backend_terminal_error(
         // merged log. Keep the report and the log tail, but still require an
         // error-shaped line in addition to the failed exit.
         "codex" => format!("{report_output}\n{}", trailing_output(log_output)),
-        // Pi and OpenCode merge stdout and stderr in this store. Their
+        // Claude, Pi, and OpenCode merge stdout and stderr in this store. Their
         // non-interactive commands report failure with a non-zero exit and put
         // the terminal error at the end of that stream.
-        "pi" | "opencode" => trailing_output(log_output),
+        "claude" | "pi" | "opencode" => trailing_output(log_output),
         _ => trailing_output(log_output),
     };
     detect_terminal_error(&output)
@@ -141,6 +142,18 @@ fn is_error_line(line: &str) -> bool {
         || lower.starts_with("quota exhausted")
         || lower.starts_with("too many requests")
         || lower.starts_with("{\"error\"")
+        || (lower.starts_with('{')
+            && (lower.contains("\"is_error\":true") || lower.contains("\"subtype\":\"error")))
+}
+
+fn structured_error_message(line: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    value
+        .get("errors")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|errors| errors.iter().find_map(serde_json::Value::as_str))
+        .or_else(|| value.get("error").and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
 }
 
 fn is_reset_line(line: &str) -> bool {
@@ -182,8 +195,24 @@ mod tests {
             None
         );
         assert_eq!(
+            detect_backend_terminal_error("claude", 0, output, "completed the requested work\n"),
+            None
+        );
+        assert_eq!(
             detect_backend_terminal_error("opencode", 0, output, "completed the requested work\n"),
             None
+        );
+    }
+
+    #[test]
+    fn detects_claude_usage_limit_from_stream_json() {
+        let output = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["You've hit your usage limit; try again at 08:00"]}"#;
+        let error = detect_backend_terminal_error("claude", 1, output, "").unwrap();
+
+        assert_eq!(error.kind, "usage-limit");
+        assert_eq!(
+            error.message,
+            "You've hit your usage limit; try again at 08:00"
         );
     }
 
