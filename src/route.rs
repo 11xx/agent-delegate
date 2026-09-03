@@ -113,6 +113,7 @@ pub fn route_command_args(request: &RouteRequest) -> Vec<String> {
 /// line of stderr. A caller that cannot tell one refusal from another works
 /// around it, and the work-around is a hand-written invocation — the thing
 /// this tool exists to remove.
+/// The two route lists advise unsupported-backend refusals and are empty otherwise.
 #[derive(Debug, Clone, Deserialize, Eq, PartialEq)]
 pub struct Refusal {
     pub kind: String,
@@ -125,6 +126,10 @@ pub struct Refusal {
     pub alternative: Option<String>,
     #[serde(default)]
     pub override_flag: Option<String>,
+    #[serde(default)]
+    pub profile_backends: Vec<String>,
+    #[serde(default)]
+    pub backend_routes: Vec<String>,
 }
 
 const REFUSAL_SCHEMA: &str = "agent-routing-refusal/1";
@@ -144,11 +149,26 @@ pub fn parse_refusal(stderr: &str) -> Option<Refusal> {
         plan: field(&value, "plan"),
         alternative: field(&value, "alternative"),
         override_flag: field(&value, "override"),
+        profile_backends: list_field(&value, "profile_backends"),
+        backend_routes: list_field(&value, "backend_routes"),
     })
 }
 
 fn field(value: &serde_json::Value, key: &str) -> Option<String> {
     value.get(key)?.as_str().map(str::to_owned)
+}
+
+fn list_field(value: &serde_json::Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_array)
+        .and_then(|items| {
+            items
+                .iter()
+                .map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Render a refusal as the thing a caller should do about it.
@@ -192,8 +212,45 @@ pub fn describe_refusal(refusal: &Refusal) -> String {
                 )
             }
         }
-        "unknown-profile" | "unknown-variant" | "unsupported-backend" => {
+        "unknown-profile" | "unknown-variant" => {
             format!("no such route: {}", refusal.message)
+        }
+        "unsupported-backend" => {
+            let mut rendered = format!("no such route: {}", refusal.message);
+            if (!refusal.profile_backends.is_empty() || !refusal.backend_routes.is_empty())
+                && !rendered.ends_with(['.', '!', '?'])
+            {
+                rendered.push('.');
+            }
+            if !refusal.profile_backends.is_empty() {
+                let alternatives = refusal
+                    .profile_backends
+                    .iter()
+                    .map(|backend| format!("`--backend {backend}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                rendered.push_str(&format!(
+                    " This profile runs on these backends: {alternatives}."
+                ));
+            }
+            if !refusal.backend_routes.is_empty() {
+                let alternatives = refusal
+                    .backend_routes
+                    .iter()
+                    .map(|route| match route.split_once(':') {
+                        Some((profile, variant)) if !variant.is_empty() => {
+                            format!("`--profile {profile} --variant {variant}`")
+                        }
+                        Some((profile, _)) => format!("`--profile {profile}`"),
+                        None => format!("`--profile {route}`"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                rendered.push_str(&format!(
+                    " This backend serves these routes: {alternatives}."
+                ));
+            }
+            rendered
         }
         "manifest-invalid" => format!("routing manifests are invalid: {}", refusal.message),
         _ => format!("refused by routing policy: {}", refusal.message),
@@ -288,6 +345,57 @@ mod tests {
         );
         let rendered = describe_refusal(&parse_refusal(stderr).unwrap());
         assert!(rendered.starts_with("no such route:"), "{rendered}");
+    }
+
+    #[test]
+    fn an_unsupported_backend_refusal_names_a_runnable_alternative() {
+        let stderr = concat!(
+            "agent-routing: cannot resolve profile 'implement' for backend 'claude'\n",
+            r#"{"schema":"agent-routing-refusal/1","kind":"unsupported-backend","message":"profile 'implement' is not available for backend 'claude'","profile_backends":["codex","pi"],"backend_routes":["design","implement:opus"]}"#,
+            "\n"
+        );
+        let rendered = describe_refusal(&parse_refusal(stderr).unwrap());
+        assert!(rendered.contains("--backend codex"), "{rendered}");
+        assert!(rendered.contains("--backend pi"), "{rendered}");
+        assert!(rendered.contains("--profile design"), "{rendered}");
+        assert!(
+            rendered.contains("--profile implement --variant opus"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn a_route_label_with_an_empty_variant_renders_as_its_profile() {
+        let stderr = concat!(
+            "prose\n",
+            r#"{"schema":"agent-routing-refusal/1","kind":"unsupported-backend","message":"m","backend_routes":["design:"]}"#,
+            "\n"
+        );
+        let rendered = describe_refusal(&parse_refusal(stderr).unwrap());
+        assert!(rendered.contains("`--profile design`"), "{rendered}");
+        assert!(!rendered.contains("--variant"), "{rendered}");
+    }
+
+    #[test]
+    fn an_unsupported_backend_refusal_without_alternatives_stays_terse() {
+        let message = "profile 'implement' is not available for backend 'claude'";
+        let stderr = format!(
+            "prose\n{{\"schema\":\"agent-routing-refusal/1\",\"kind\":\"unsupported-backend\",\"message\":\"{message}\"}}\n"
+        );
+        let rendered = describe_refusal(&parse_refusal(&stderr).unwrap());
+        assert_eq!(rendered, format!("no such route: {message}"));
+    }
+
+    #[test]
+    fn refusal_lists_tolerate_malformed_shapes() {
+        let stderr = concat!(
+            "prose\n",
+            r#"{"schema":"agent-routing-refusal/1","kind":"unsupported-backend","message":"m","profile_backends":"codex","backend_routes":["design",7]}"#,
+            "\n"
+        );
+        let refusal = parse_refusal(stderr).expect("malformed advice does not hide a refusal");
+        assert!(refusal.profile_backends.is_empty());
+        assert!(refusal.backend_routes.is_empty());
     }
 
     #[test]
