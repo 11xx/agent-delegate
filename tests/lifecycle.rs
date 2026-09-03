@@ -2,7 +2,8 @@ mod common;
 
 use agent_delegate::{
     build_codex_invocation, deadline_from, spawn_detached_with_supervisor, CodexMode, CodexSandbox,
-    Route, RunMeta, RunMode, RunStore, StdinSource, DEFAULT_FIRST_OUTPUT_TIMEOUT,
+    ExitRecord, FirstArtifact, FirstArtifactKind, Route, RunMeta, RunMode, RunPaths, RunStore,
+    StdinSource, DEFAULT_FIRST_OUTPUT_TIMEOUT,
 };
 use chrono::Utc;
 use std::fs;
@@ -474,4 +475,212 @@ fn detached_supervisor_runs_a_local_command_and_records_exit() {
     }
 
     panic!("local supervisor did not write exit");
+}
+
+/// A store fixture whose runs are written directly, so the listing and the
+/// wait deadlines can be exercised through the binary without a backend.
+struct StoreFixture {
+    root: PathBuf,
+    store: RunStore,
+}
+
+impl StoreFixture {
+    fn new() -> Self {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/store-tests-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let store = RunStore::new(root.join("agent-delegate"));
+        Self { root, store }
+    }
+
+    fn record(&self, label: &str, started: chrono::DateTime<Utc>) -> RunPaths {
+        let paths = self.store.create_run(Some(label), "pi").unwrap();
+        paths.write_brief("fixture brief").unwrap();
+        paths
+            .write_meta(&RunMeta {
+                route: common::resolved_route(
+                    "extract",
+                    "pi",
+                    r#"{"backend":"pi","effort":"low","model":"listing-model","profile":"extract",
+                        "provider":"local","route_version":"test","stability":"stable"}"#,
+                ),
+                backend: "pi".to_owned(),
+                mode: RunMode::Run,
+                program: "/bin/true".to_owned(),
+                argv: Vec::new(),
+                cwd: self.root.clone(),
+                repo: self.root.clone(),
+                brief_path: paths.brief.clone(),
+                brief_source: "-".to_owned(),
+                label: label.to_owned(),
+                session_id: Some(format!("{label}-session")),
+                child_pid: None,
+                start_timestamp: started,
+                first_output_deadline: deadline_from(started, DEFAULT_FIRST_OUTPUT_TIMEOUT),
+                first_output_timeout_secs: DEFAULT_FIRST_OUTPUT_TIMEOUT,
+                first_artifact: Some(FirstArtifact {
+                    kind: FirstArtifactKind::LogBytes,
+                    appeared_at: started,
+                }),
+                parent_handle: None,
+                rerouted_from: None,
+                rerouted_to: None,
+                stall_reason: None,
+                prompt_on_stdin: false,
+                report_path: None,
+                arc: None,
+            })
+            .unwrap();
+        paths
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-delegate"));
+        command.env("XDG_STATE_HOME", &self.root);
+        command
+    }
+}
+
+impl Drop for StoreFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn stdout_of(command: &mut Command) -> String {
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "command failed: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn listing_retains_finished_runs_for_the_window_and_counts_what_it_hides() {
+    let fixture = StoreFixture::new();
+    let now = Utc::now();
+
+    let recent = fixture.record("recent", now - chrono::Duration::minutes(30));
+    let recent_end = now - chrono::Duration::minutes(5);
+    recent
+        .write_exit(&ExitRecord {
+            status: 0,
+            end_timestamp: recent_end,
+            reason: None,
+        })
+        .unwrap();
+
+    let old = fixture.record("old", now - chrono::Duration::days(4));
+    old.write_exit(&ExitRecord {
+        status: 3,
+        end_timestamp: now - chrono::Duration::days(3),
+        reason: None,
+    })
+    .unwrap();
+
+    let listing = stdout_of(fixture.command().arg("list"));
+    assert!(
+        listing.contains(&recent.handle),
+        "a run that finished inside the window is listed: {listing}"
+    );
+    assert!(
+        listing.contains("exited with status 0"),
+        "a finished run carries its exit status: {listing}"
+    );
+    assert!(
+        listing.contains(&format!("ended={}", recent_end.to_rfc3339())),
+        "a finished run carries its end time: {listing}"
+    );
+    assert!(
+        !listing.contains(&old.handle),
+        "a run that finished before the window is hidden: {listing}"
+    );
+    assert!(
+        listing.contains("1 finished runs") && listing.contains("--all"),
+        "the hidden count and the flag that shows them are reported: {listing}"
+    );
+
+    let widened = stdout_of(fixture.command().args(["list", "--since", "7d"]));
+    assert!(
+        widened.contains(&old.handle),
+        "a widened window reaches an older run: {widened}"
+    );
+    assert!(
+        !widened.contains("--all"),
+        "nothing is hidden inside a widened window: {widened}"
+    );
+
+    let everything = stdout_of(fixture.command().args(["list", "--all"]));
+    assert!(everything.contains(&old.handle) && everything.contains(&recent.handle));
+}
+
+#[test]
+fn json_listing_carries_the_state_and_exit_of_each_run() {
+    let fixture = StoreFixture::new();
+    let now = Utc::now();
+    let finished = fixture.record("finished", now - chrono::Duration::minutes(20));
+    let end = now - chrono::Duration::minutes(2);
+    finished
+        .write_exit(&ExitRecord {
+            status: 2,
+            end_timestamp: end,
+            reason: Some("usage limit".to_owned()),
+        })
+        .unwrap();
+    let open = fixture.record("open", now - chrono::Duration::minutes(1));
+
+    let listing = stdout_of(fixture.command().args(["list", "--json"]));
+    let runs: Vec<serde_json::Value> = serde_json::from_str(&listing).unwrap();
+    assert_eq!(runs.len(), 2, "every listed run is one object: {listing}");
+
+    let finished_json = runs
+        .iter()
+        .find(|run| run["handle"] == finished.handle.as_str())
+        .unwrap();
+    assert_eq!(finished_json["state"], "exited");
+    assert_eq!(finished_json["status"], 2);
+    assert_eq!(finished_json["end_timestamp"], end.to_rfc3339());
+    assert_eq!(finished_json["reason"], "usage limit");
+    assert_eq!(finished_json["backend"], "pi");
+    assert_eq!(finished_json["model"], "listing-model");
+    assert_eq!(finished_json["mode"], "run");
+
+    let open_json = runs
+        .iter()
+        .find(|run| run["handle"] == open.handle.as_str())
+        .unwrap();
+    assert_eq!(open_json["state"], "unknown");
+    assert!(open_json.get("status").is_none());
+    assert!(open_json.get("end_timestamp").is_none());
+}
+
+#[test]
+fn wait_reports_an_expired_timeout_with_its_own_status() {
+    let fixture = StoreFixture::new();
+    // A first artifact is recorded, so the wait reaches its own deadline
+    // instead of the stall path, which reports a different status.
+    let paths = fixture.record("waiting", Utc::now());
+    fs::write(&paths.log, "artifact\n").unwrap();
+
+    let output = fixture
+        .command()
+        .args(["wait", &paths.handle, "--timeout", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(124),
+        "an expired timeout is distinguishable from a child status: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        paths.read_exit().unwrap().is_none(),
+        "the child is not killed"
+    );
 }

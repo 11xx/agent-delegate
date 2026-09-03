@@ -152,7 +152,13 @@ final report and error-bearing log, or the trailing merged log for Claude, Pi,
 and OpenCode. Successful-run prose is never a terminal verdict. A wait timeout
 reports the deadline and does not kill the child. When no first artifact
 appears by its deadline, the default `--on-stall report` reports the stall
-without killing; `--on-stall kill` explicitly kills it. The first
+without killing; `--on-stall kill` explicitly kills it.
+
+The exit status separates the three outcomes a poller must act on
+differently: the child's own status once the run finishes, `124` when
+`--timeout` expires while the run continues, and `125` when the run produced
+no first artifact by its deadline under `--on-stall report`. A stalled run may
+be rerouted; a run that outlasted a `--timeout` may only be waited on again. The first
 `wait` observation of an Arc-enabled exit records the Arc end outcome.
 Arc maps a zero exit to `completed`, a detected usage-limit or authentication
 failure to `stopped` with the error as its note, and another non-zero exit to
@@ -176,11 +182,24 @@ with any artifact is refused and is never restarted.
 List retained runs:
 
 ```sh
-agent-delegate list --all
+agent-delegate list
+agent-delegate list --since 7d --json
 ```
 
 It prints one line per run with handle, backend, model, mode, age, and the
-current process-derived state. Without `--all`, exited runs are omitted.
+current process-derived state; a finished run also carries its exit status and
+`ended=` end time. Finished runs stay listed for a retention window that
+`--since <duration>` sets and that defaults to 24 hours, so a caller polling
+`list` can tell "every run finished" from "no such run". Durations are a count
+with an `s`, `m`, `h`, or `d` suffix, and a bare count is seconds. When
+finished runs fall outside the window, a trailing line reports how many were
+hidden. `--all` lists every retained run whatever its age.
+
+`--json` prints the same selection as an array of objects with `handle`,
+`backend`, `model`, `mode`, `start_timestamp`, `state`, and, for a finished
+run, `status`, `end_timestamp`, and any terminal `reason`. The field names are
+the ones in `meta.json` and `exit`, so a monitor can diff the listing against
+the records themselves.
 
 ### `log`
 
