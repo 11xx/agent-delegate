@@ -20,3 +20,10 @@ the gates that must pass, and how to report.
   and integrates.
 - Report the worktree, the head, each gate's result, the files touched, what
   was deliberately left out, and every premise found wrong.
+- Commits: small and scoped, staged by named file, signed by the global git
+  identity, message passed with `-F` or `-m` so no editor ever opens (set
+  `GIT_EDITOR=true` and `GIT_SEQUENCE_EDITOR` for any rebase). End each
+  message with one `Assisted-by: <harness>:<model>#<effort> (implementer)`
+  line followed by one line per agent that shaped or gated the work, the
+  orchestrator and reviewer first among them. No `Co-Authored-By`, no session
+  URL, no other attribution trailer.
