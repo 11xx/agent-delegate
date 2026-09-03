@@ -43,6 +43,11 @@ enum Command {
     /// Show delegated-task liveness.
     Status(StatusArgs),
     /// Wait for a delegated task.
+    ///
+    /// The exit status is the child's own status once the run finishes, 124
+    /// when `--timeout` expires, and 125 when no first artifact appears by the
+    /// first-output deadline under `--on-stall report`. Neither deadline kills
+    /// the child.
     Wait(WaitArgs),
     /// List delegated tasks.
     List(ListArgs),
@@ -172,6 +177,8 @@ struct WaitArgs {
     handle: String,
     #[arg(long)]
     follow: bool,
+    /// Stop waiting after this many seconds and exit 124 without killing the
+    /// child.
     #[arg(long, value_name = "SECS")]
     timeout: Option<u64>,
     #[arg(long, value_name = "SECS")]
@@ -200,8 +207,16 @@ struct RerunArgs {
 
 #[derive(Debug, Args)]
 struct ListArgs {
+    /// List every retained run, whatever its age.
     #[arg(long)]
     all: bool,
+    /// Retain finished runs in the listing for this long after they ended,
+    /// written as a duration such as `30s`, `90m`, `24h`, or `7d`.
+    #[arg(long, value_name = "DURATION", default_value = DEFAULT_LIST_WINDOW)]
+    since: String,
+    /// Print one JSON object per run as a single array.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -866,6 +881,16 @@ fn command_status(args: StatusArgs) -> Result<()> {
     Ok(())
 }
 
+/// An expired `--timeout`, distinct from any status a child can report and
+/// matching the convention of the `timeout(1)` utility.
+const WAIT_TIMEOUT_EXIT: i32 = 124;
+
+/// A first-artifact stall reported without killing the child. It is separate
+/// from an expired `--timeout` because the two say different things: a stall
+/// means the run never started and may be rerouted, while a timeout means the
+/// caller stopped watching a run that is still going.
+const WAIT_STALL_EXIT: i32 = 125;
+
 fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
     let store = RunStore::from_env()?;
     let paths = store.paths(&args.handle)?;
@@ -897,7 +922,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
                         paths.handle,
                         first_output_deadline.to_rfc3339()
                     );
-                    return Ok(Some(1));
+                    return Ok(Some(WAIT_STALL_EXIT));
                 }
                 StallAction::Kill => {
                     let exit = kill_stalled_run(&paths, &meta)?;
@@ -912,7 +937,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
                 "wait timeout for {}; the child was not killed",
                 paths.handle
             );
-            return Ok(Some(1));
+            return Ok(Some(WAIT_TIMEOUT_EXIT));
         }
         thread::sleep(Duration::from_millis(200));
     }
@@ -980,36 +1005,156 @@ fn print_final_output(paths: &RunPaths, exit: &ExitRecord, log_followed: bool) -
     Ok(())
 }
 
+/// How long a finished run stays in the default listing. A caller polling
+/// `list` distinguishes "every run finished" from "no such run" only while the
+/// finished runs are still visible.
+const DEFAULT_LIST_WINDOW: &str = "24h";
+
+/// One retained run as the listing sees it.
+struct ListedRun {
+    paths: RunPaths,
+    meta: Option<RunMeta>,
+    exit: Option<ExitRecord>,
+}
+
 fn command_list(args: ListArgs) -> Result<()> {
+    let window = parse_window(&args.since)?;
     let store = RunStore::from_env()?;
+    let cutoff = Utc::now() - window;
+
+    let mut shown = Vec::new();
+    let mut hidden = 0usize;
     for paths in store.list_paths()? {
         let exit = paths.read_exit()?;
-        if exit.is_some() && !args.all {
-            continue;
+        if let Some(exit) = &exit {
+            if !args.all && exit.end_timestamp < cutoff {
+                hidden += 1;
+                continue;
+            }
         }
-        let Ok(meta) = paths.read_meta() else {
-            println!(
-                "{} unknown unknown unknown age=unknown state=unknown",
-                paths.handle
-            );
-            continue;
-        };
-        let state = match exit {
-            Some(exit) => format!("exited with status {}", exit.status),
-            None if meta.child_pid.is_some_and(is_process_alive) => "running".to_owned(),
-            None => "unknown".to_owned(),
-        };
+        let meta = paths.read_meta().ok();
+        shown.push(ListedRun { paths, meta, exit });
+    }
+
+    if args.json {
+        let runs: Vec<_> = shown.iter().map(list_json).collect();
         println!(
-            "{} {} {} {} age={} state={}",
-            paths.handle,
-            meta.backend,
-            meta.route.model,
-            run_mode_name(meta.mode),
-            age_since(meta.start_timestamp),
-            state
+            "{}",
+            serde_json::to_string_pretty(&runs).context("format run listing as JSON")?
         );
+        return Ok(());
+    }
+
+    for run in &shown {
+        println!("{}", list_line(run));
+    }
+    if hidden > 0 {
+        println!("{hidden} finished runs ended more than {} ago; use --all to list them, or --since <duration> to widen the window", args.since);
     }
     Ok(())
+}
+
+fn list_line(run: &ListedRun) -> String {
+    let Some(meta) = &run.meta else {
+        return format!(
+            "{} unknown unknown unknown age=unknown state=unknown",
+            run.paths.handle
+        );
+    };
+    let mut line = format!(
+        "{} {} {} {} age={} state={}",
+        run.paths.handle,
+        meta.backend,
+        meta.route.model,
+        run_mode_name(meta.mode),
+        age_since(meta.start_timestamp),
+        list_state(run, meta)
+    );
+    if let Some(exit) = &run.exit {
+        line.push_str(&format!(" ended={}", exit.end_timestamp.to_rfc3339()));
+    }
+    line
+}
+
+fn list_state(run: &ListedRun, meta: &RunMeta) -> String {
+    match &run.exit {
+        Some(exit) => format!("exited with status {}", exit.status),
+        None if meta.child_pid.is_some_and(is_process_alive) => "running".to_owned(),
+        None => "unknown".to_owned(),
+    }
+}
+
+/// The listing as a monitor reads it. Field names match the `meta.json` and
+/// `exit` records so a caller can diff one against the other.
+fn list_json(run: &ListedRun) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    object.insert("handle".to_owned(), run.paths.handle.clone().into());
+    if let Some(meta) = &run.meta {
+        object.insert("backend".to_owned(), meta.backend.clone().into());
+        object.insert("model".to_owned(), meta.route.model.clone().into());
+        object.insert("mode".to_owned(), run_mode_name(meta.mode).into());
+        object.insert(
+            "start_timestamp".to_owned(),
+            meta.start_timestamp.to_rfc3339().into(),
+        );
+    }
+    let state = match (&run.exit, &run.meta) {
+        (Some(_), _) => "exited",
+        (None, Some(meta)) if meta.child_pid.is_some_and(is_process_alive) => "running",
+        (None, _) => "unknown",
+    };
+    object.insert("state".to_owned(), state.into());
+    if let Some(exit) = &run.exit {
+        object.insert("status".to_owned(), exit.status.into());
+        object.insert(
+            "end_timestamp".to_owned(),
+            exit.end_timestamp.to_rfc3339().into(),
+        );
+        if let Some(reason) = &exit.reason {
+            object.insert("reason".to_owned(), reason.clone().into());
+        }
+    }
+    serde_json::Value::Object(object)
+}
+
+/// Parse a retention window written as a count with a unit suffix: `s`, `m`,
+/// `h`, or `d`. A bare count is seconds.
+fn parse_window(value: &str) -> Result<chrono::Duration> {
+    let value = value.trim();
+    let (count, unit_seconds) = match value.chars().last() {
+        Some('s') => (&value[..value.len() - 1], 1),
+        Some('m') => (&value[..value.len() - 1], 60),
+        Some('h') => (&value[..value.len() - 1], 3600),
+        Some('d') => (&value[..value.len() - 1], 86_400),
+        _ => (value, 1),
+    };
+    let count: i64 = count
+        .parse()
+        .with_context(|| format!("parse duration {value}"))?;
+    if count < 0 {
+        bail!("duration {value} is negative");
+    }
+    count
+        .checked_mul(unit_seconds)
+        .map(chrono::Duration::seconds)
+        .with_context(|| format!("duration {value} is too large"))
+}
+
+#[cfg(test)]
+mod list_window_tests {
+    use super::parse_window;
+
+    #[test]
+    fn window_units_scale_and_a_bare_count_is_seconds() {
+        assert_eq!(parse_window("45").unwrap().num_seconds(), 45);
+        assert_eq!(parse_window("45s").unwrap().num_seconds(), 45);
+        assert_eq!(parse_window("90m").unwrap().num_seconds(), 5_400);
+        assert_eq!(parse_window("24h").unwrap().num_seconds(), 86_400);
+        assert_eq!(parse_window("7d").unwrap().num_seconds(), 604_800);
+        assert!(parse_window("").is_err());
+        assert!(parse_window("-1h").is_err());
+        assert!(parse_window("soon").is_err());
+    }
 }
 
 fn command_log(args: LogArgs) -> Result<()> {
