@@ -95,7 +95,15 @@ run lifecycle
   cwd match is only a guess. `wait --on-stall report` is the default;
   `--on-stall kill` is an explicit caller decision when no first artifact
   appears by the deadline. `wait --follow` streams the retained log while the
-  dispatcher waits and stops when its exit record appears.
+  dispatcher waits and stops when its exit record appears. `wait` exits with
+  the child's own status once the run finishes, 124 when `--timeout` expires,
+  and 125 when the run produced no first artifact by its deadline under
+  `--on-stall report`; neither deadline kills the child. `list` retains a
+  finished run with its exit status and end time for a window that defaults to
+  24 hours and that `--since <duration>` sets, reports how many finished runs
+  it hid, and lists everything under `--all`, so a poller can distinguish
+  every-run-finished from no-such-run. `--json` emits the same selection using
+  the field names of the `meta.json` and `exit` records.
 
 rerouting
   A run with no first artifact by its deadline never started and may be killed
