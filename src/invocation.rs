@@ -243,9 +243,9 @@ impl CodexSandbox {
     }
 }
 
-/// Return whether a profile asks the executor to change the repository.
+/// Return whether a profile requires action-capable backend tools.
 pub fn profile_is_write_shaped(profile: &str) -> bool {
-    matches!(profile, "implement" | "execute")
+    matches!(profile, "implement" | "execute" | "computer-use")
 }
 
 /// Select the Pi access mode, honoring an explicit sandbox override.
@@ -980,6 +980,7 @@ mod tests {
         let profiles = [
             ("implement", true),
             ("execute", true),
+            ("computer-use", true),
             ("extract", false),
             ("explore", false),
             ("plan", false),
