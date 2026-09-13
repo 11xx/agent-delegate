@@ -10,15 +10,16 @@ use std::time::{Duration, Instant};
 
 use agent_delegate::{
     arc_outcome, backend_contracts, build_claude_invocation, build_codex_invocation,
-    build_opencode_invocation, build_pi_invocation, computer_use_contract, deadline_from,
-    default_first_output_timeout, inspect_status, is_process_alive, kill_child,
-    observe_first_artifact, profile_is_write_shaped, reconcile_orphaned_computer_use_run,
-    record_dispatch, record_end, record_supervisor_failure, render_status, resolve_route,
-    run_supervisor, sandbox_for_profile, sanitize_label, spawn_detached, ArcMeta, ArcOptions,
-    Backend, ClaudeMode, CodexMode, CodexSandbox, CodexSession, ComputerUseLifecycle, ExitRecord,
-    FirstArtifact, Invocation, OpenCodeMode, PiContext, PiMode, PiOperation, PiOperationOptions,
-    Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource, WorkerCleanupState,
-    OPENCODE_PROGRAM,
+    build_opencode_invocation, build_pi_invocation, close_computer_use_playground,
+    computer_use_contract, deadline_from, default_first_output_timeout, inspect_status,
+    is_process_alive, kill_child, observe_first_artifact, profile_is_write_shaped,
+    reconcile_orphaned_computer_use_run, record_dispatch, record_end, record_supervisor_failure,
+    render_status, resolve_route, run_supervisor, sandbox_for_profile, sanitize_label,
+    spawn_detached, ArcMeta, ArcOptions, Backend, ClaudeMode, CodexMode, CodexSandbox,
+    CodexSession, ComputerUseLifecycle, ExitRecord, FirstArtifact, Invocation, OpenCodeMode,
+    PiContext, PiMode, PiOperation, PiOperationOptions, PlaygroundResource, PlaygroundRetention,
+    PlaygroundState, Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource,
+    WorkerCleanupState, OPENCODE_PROGRAM,
 };
 
 #[derive(Debug, Parser)]
@@ -46,6 +47,8 @@ enum Command {
     Status(StatusArgs),
     /// Cancel one computer-use worker by its retained handle.
     Cancel(CancelArgs),
+    /// Close one retained computer-use playground by its owned identity.
+    Close(CloseArgs),
     /// Wait for a delegated task.
     ///
     /// The exit status is the child's own status once the run finishes, 124
@@ -139,6 +142,12 @@ struct LaunchOptions {
     /// Bound one computer-use backend round from its dispatch instant.
     #[arg(long, value_name = "SECS")]
     round_timeout: Option<u64>,
+    /// Ask the supervisor to launch or reuse its foreground cu playground.
+    #[arg(long)]
+    playground: bool,
+    /// Keep the playground for an explicitly requested warm follow-up.
+    #[arg(long)]
+    retain_playground: bool,
     #[arg(long)]
     arc: bool,
     #[arg(long, requires = "arc")]
@@ -174,6 +183,12 @@ struct FollowOptions {
     /// Bound one computer-use backend round from its dispatch instant.
     #[arg(long, value_name = "SECS")]
     round_timeout: Option<u64>,
+    /// Ask the supervisor to launch or reuse its foreground cu playground.
+    #[arg(long)]
+    playground: bool,
+    /// Keep the playground for an explicitly requested warm follow-up.
+    #[arg(long)]
+    retain_playground: bool,
     #[arg(long)]
     arc: bool,
     #[arg(long, requires = "arc")]
@@ -190,6 +205,12 @@ struct StatusArgs {
 
 #[derive(Debug, Args)]
 struct CancelArgs {
+    #[arg(value_name = "HANDLE")]
+    handle: String,
+}
+
+#[derive(Debug, Args)]
+struct CloseArgs {
     #[arg(value_name = "HANDLE")]
     handle: String,
 }
@@ -270,6 +291,7 @@ struct LaunchPlan {
     rerouted_from: Option<String>,
     first_output_timeout_secs: u64,
     round_timeout_secs: Option<u64>,
+    playground: Option<PlaygroundPlan>,
     arc: Option<ArcOptions>,
 }
 
@@ -278,6 +300,17 @@ enum OperationPlan {
     Fresh,
     Resume { session_id: String },
     Fork { session_id: String },
+}
+
+#[derive(Debug, Clone)]
+enum PlaygroundPlan {
+    Start {
+        retain: bool,
+    },
+    Reuse {
+        resource: PlaygroundResource,
+        retain: bool,
+    },
 }
 
 fn main() {
@@ -325,6 +358,10 @@ fn run_cli() -> Result<Option<i32>> {
             command_cancel(args)?;
             Ok(None)
         }
+        Command::Close(args) => {
+            command_close(args)?;
+            Ok(None)
+        }
         Command::Wait(args) => command_wait(args),
         Command::List(args) => {
             command_list(args)?;
@@ -364,6 +401,11 @@ fn command_run(args: RunArgs) -> Result<()> {
         args.options.allow_cross_pool,
     )?;
     let round_timeout_secs = selected_round_timeout(&route, args.options.round_timeout, None)?;
+    let playground = selected_playground_plan(
+        &route,
+        args.options.playground,
+        args.options.retain_playground,
+    )?;
     let brief = read_brief(&args.brief)?;
     let label = effective_label(args.options.label.as_deref(), args.backend)?;
     let arc = selected_arc_options(
@@ -393,6 +435,7 @@ fn command_run(args: RunArgs) -> Result<()> {
         rerouted_from: None,
         arc,
         round_timeout_secs,
+        playground,
     };
     start_plan(
         &store,
@@ -504,6 +547,7 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
         rerouted_from: Some(args.handle.clone()),
         first_output_timeout_secs,
         round_timeout_secs,
+        playground: None,
         arc,
     };
 
@@ -567,6 +611,9 @@ fn kill_stalled_run(paths: &RunPaths, meta: &RunMeta) -> Result<ExitRecord> {
     });
     exit.reason = Some(reason);
     paths.write_exit(&exit)?;
+    if meta.lifecycle.is_some() {
+        close_computer_use_playground(paths)?;
+    }
     Ok(exit)
 }
 
@@ -593,6 +640,14 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
             .lifecycle
             .as_ref()
             .map(|lifecycle| lifecycle.round_timeout_secs),
+    )?;
+    let playground = follow_playground_plan(
+        &parent_paths,
+        &parent,
+        mode,
+        args.options.playground,
+        args.options.retain_playground,
+        round_timeout_secs,
     )?;
     let brief = read_brief(&args.brief)?;
     let label = effective_label(
@@ -626,6 +681,7 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         }),
         rerouted_from: None,
         round_timeout_secs,
+        playground,
         arc,
     };
     start_plan(
@@ -660,6 +716,11 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         args.options.allow_cross_pool,
     )?;
     let round_timeout_secs = selected_round_timeout(&route, args.options.round_timeout, None)?;
+    let playground = selected_playground_plan(
+        &route,
+        args.options.playground,
+        args.options.retain_playground,
+    )?;
     let operation = match mode {
         RunMode::Resume => OperationPlan::Resume {
             session_id: args.target.clone(),
@@ -692,6 +753,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
             .unwrap_or_else(|| default_first_output_timeout(backend.as_str())),
         rerouted_from: None,
         round_timeout_secs,
+        playground,
         arc,
     };
     start_plan(
@@ -731,13 +793,43 @@ fn start_plan(
         }
         _ => None,
     };
-    let lifecycle = plan.round_timeout_secs.map(|round_timeout_secs| {
+    let round_deadline = plan
+        .round_timeout_secs
+        .map(|round_timeout_secs| deadline_from(start_timestamp, round_timeout_secs));
+    let mut lifecycle = plan.round_timeout_secs.map(|round_timeout_secs| {
         ComputerUseLifecycle::new(
             round_timeout_secs,
-            deadline_from(start_timestamp, round_timeout_secs),
+            round_deadline.expect("round timeout produces a deadline"),
             paths.handle.clone(),
         )
     });
+    if let Some(playground_plan) = &plan.playground {
+        let lifecycle = lifecycle
+            .as_mut()
+            .context("playground resources require a computer-use lifecycle")?;
+        lifecycle.playground = Some(match playground_plan {
+            PlaygroundPlan::Start { retain } => PlaygroundResource::requested(
+                &paths.handle,
+                lifecycle.round_deadline,
+                if *retain {
+                    PlaygroundRetention::Job
+                } else {
+                    PlaygroundRetention::Round
+                },
+            ),
+            PlaygroundPlan::Reuse { resource, retain } => {
+                let mut resource = resource.clone();
+                resource.retention = if *retain {
+                    PlaygroundRetention::Job
+                } else {
+                    PlaygroundRetention::Round
+                };
+                resource.lifetime_deadline = lifecycle.round_deadline;
+                resource.state = PlaygroundState::Retained;
+                resource
+            }
+        });
+    }
     let meta = RunMeta {
         route: plan.route.clone(),
         backend: plan.backend.as_str().to_owned(),
@@ -920,6 +1012,22 @@ fn print_started(
     if let Some(lifecycle) = &meta.lifecycle {
         println!("round:   {}s from dispatch", lifecycle.round_timeout_secs);
         println!("cancel:  agent-delegate cancel {}", paths.handle);
+        if let Some(playground) = &lifecycle.playground {
+            println!(
+                "playground: {} id={} retention={}{}",
+                playground.state.as_str(),
+                playground.id,
+                playground.retention.as_str(),
+                playground
+                    .url
+                    .as_deref()
+                    .map(|url| format!(" url={url}"))
+                    .unwrap_or_default()
+            );
+            if playground.state == PlaygroundState::Retained {
+                println!("close:    agent-delegate close {}", paths.handle);
+            }
+        }
     }
     Ok(())
 }
@@ -963,6 +1071,24 @@ fn command_cancel(args: CancelArgs) -> Result<()> {
         println!("outcome: {}", lifecycle_outcome(&paths));
     } else {
         println!("cancellation requested: {}", paths.handle);
+    }
+    Ok(())
+}
+
+fn command_close(args: CloseArgs) -> Result<()> {
+    let store = RunStore::from_env()?;
+    let paths = store.paths(&args.handle)?;
+    close_computer_use_playground(&paths)?;
+    let resource = paths
+        .read_meta()?
+        .lifecycle
+        .and_then(|lifecycle| lifecycle.playground);
+    match resource {
+        Some(resource) => {
+            println!("playground: {}", resource.state.as_str());
+            println!("playground id: {}", resource.id);
+        }
+        None => println!("no playground resource for {}", paths.handle),
     }
     Ok(())
 }
@@ -1016,7 +1142,17 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
                     .is_some_and(|lifecycle| {
                         lifecycle.cu_reservation_cleanup == Some(WorkerCleanupState::Pending)
                     });
-            if reservation_pending {
+            let playground_pending = computer_use
+                && paths
+                    .read_meta()?
+                    .lifecycle
+                    .as_ref()
+                    .and_then(|lifecycle| lifecycle.playground.as_ref())
+                    .is_some_and(|resource| {
+                        resource.cleanup == WorkerCleanupState::Pending
+                            && resource.state != PlaygroundState::Retained
+                    });
+            if reservation_pending || playground_pending {
                 thread::sleep(Duration::from_millis(20));
                 continue;
             }
@@ -1275,6 +1411,46 @@ fn list_json(run: &ListedRun) -> serde_json::Value {
             if let Some(error) = &lifecycle.cu_reservation_error {
                 object.insert("cu_reservation_error".to_owned(), error.clone().into());
             }
+            if let Some(playground) = &lifecycle.playground {
+                object.insert(
+                    "playground_state".to_owned(),
+                    playground.state.as_str().into(),
+                );
+                object.insert("playground_id".to_owned(), playground.id.clone().into());
+                object.insert(
+                    "playground_retention".to_owned(),
+                    playground.retention.as_str().into(),
+                );
+                object.insert(
+                    "playground_cleanup".to_owned(),
+                    playground.cleanup.as_str().into(),
+                );
+                object.insert(
+                    "playground_lifetime_deadline".to_owned(),
+                    playground.lifetime_deadline.to_rfc3339().into(),
+                );
+                if let Some(url) = &playground.url {
+                    object.insert("playground_url".to_owned(), url.clone().into());
+                }
+                if let Some(pid) = playground.pid {
+                    object.insert("playground_pid".to_owned(), pid.into());
+                }
+                if let Some(ready_at) = playground.ready_at {
+                    object.insert(
+                        "playground_ready_at".to_owned(),
+                        ready_at.to_rfc3339().into(),
+                    );
+                }
+                if let Some(closed_at) = playground.closed_at {
+                    object.insert(
+                        "playground_closed_at".to_owned(),
+                        closed_at.to_rfc3339().into(),
+                    );
+                }
+                if let Some(error) = &playground.error {
+                    object.insert("playground_error".to_owned(), error.clone().into());
+                }
+            }
             if let Some(reason) = lifecycle.termination_reason {
                 object.insert("termination_reason".to_owned(), reason.as_str().into());
             }
@@ -1446,6 +1622,73 @@ fn selected_round_timeout(
         bail!("--round-timeout is only supported for computer-use workers");
     }
     Ok(None)
+}
+
+fn selected_playground_plan(
+    route: &Route,
+    playground: bool,
+    retain: bool,
+) -> Result<Option<PlaygroundPlan>> {
+    if !is_computer_use_route(route) {
+        if playground || retain {
+            bail!("--playground is only supported for computer-use workers");
+        }
+        return Ok(None);
+    }
+    if playground || retain {
+        Ok(Some(PlaygroundPlan::Start { retain }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn follow_playground_plan(
+    parent_paths: &RunPaths,
+    parent: &RunMeta,
+    mode: RunMode,
+    playground: bool,
+    retain: bool,
+    round_timeout_secs: Option<u64>,
+) -> Result<Option<PlaygroundPlan>> {
+    let requested = playground || retain;
+    let Some(parent_resource) = parent
+        .lifecycle
+        .as_ref()
+        .and_then(|lifecycle| lifecycle.playground.as_ref())
+    else {
+        return selected_playground_plan(&parent.route, playground, retain);
+    };
+
+    if parent_paths.read_exit()?.is_none() {
+        bail!("refused: a warm follow-up requires the parent worker to be terminal");
+    }
+
+    if mode == RunMode::Fork {
+        return selected_playground_plan(&parent.route, playground, retain);
+    }
+
+    if requested && parent_resource.state == PlaygroundState::Retained {
+        if Utc::now() >= parent_resource.lifetime_deadline {
+            close_computer_use_playground(parent_paths)?;
+            return selected_playground_plan(&parent.route, playground, retain);
+        }
+        let mut resource = parent_resource.clone();
+        if let Some(round_timeout_secs) = round_timeout_secs {
+            let now = Utc::now();
+            resource.lifetime_deadline = deadline_from(now, round_timeout_secs);
+        }
+        resource.retention = if retain {
+            PlaygroundRetention::Job
+        } else {
+            PlaygroundRetention::Round
+        };
+        return Ok(Some(PlaygroundPlan::Reuse { resource, retain }));
+    }
+
+    if !requested && parent_resource.state == PlaygroundState::Retained {
+        close_computer_use_playground(parent_paths)?;
+    }
+    selected_playground_plan(&parent.route, playground, retain)
 }
 
 /// Split a resolved route's profile into its id and the variant it settled on.
@@ -1886,13 +2129,42 @@ mod tests {
         assert!(selected_round_timeout(&computer_use, Some(4), None).is_err());
     }
 
+    #[test]
+    fn playground_requests_are_explicit_and_coding_runs_reject_them() {
+        let computer_use = resolved_test_route(
+            "computer-use",
+            "pi",
+            r#"{"backend":"pi","effort":"low","model":"model","profile":"computer-use","provider":"provider","route_version":"version","stability":"stable"}"#,
+        );
+        assert!(matches!(
+            selected_playground_plan(&computer_use, true, false).unwrap(),
+            Some(PlaygroundPlan::Start { retain: false })
+        ));
+        assert!(matches!(
+            selected_playground_plan(&computer_use, false, true).unwrap(),
+            Some(PlaygroundPlan::Start { retain: true })
+        ));
+
+        let coding = resolved_test_route(
+            "implement",
+            "pi",
+            r#"{"backend":"pi","effort":"low","model":"model","profile":"implement","provider":"provider","route_version":"version","stability":"stable"}"#,
+        );
+        assert!(selected_playground_plan(&coding, true, false).is_err());
+        assert!(selected_playground_plan(&coding, false, false)
+            .unwrap()
+            .is_none());
+    }
+
     use std::ffi::OsString;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     static MAIN_RESOLVER_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    static MAIN_RESOLVER_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn a_reroute_keeps_the_profile_resolvable_and_never_widens_access() {
@@ -1942,6 +2214,7 @@ mod tests {
     }
 
     fn resolved_test_route(profile: &str, backend: &str, json: &str) -> Route {
+        let _guard = MAIN_RESOLVER_LOCK.lock().unwrap();
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join(format!(

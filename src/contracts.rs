@@ -148,13 +148,19 @@ This mode is restricted to computer-use and requires an explicit --repo task
 directory; it does not confine desktop or filesystem access. Pi is an optional
 backend with full user access in write mode. Never substitute backends silently.
 The supervisor acquires one exclusive CU session for each authorized input
-round; browser, page and playground setup remain caller-owned.
+round. Add --playground when the worker needs the packaged native playground;
+the host launches the installed foreground cu playground, validates its native
+JSON announcement, and performs a separate loopback HTTP readiness request.
+Browser and page grants remain caller-owned. Add --retain-playground to keep
+the ready resource for one explicitly requested warm resume; otherwise it is
+closed after the round.
 
   agent-delegate run --profile computer-use --backend codex --allow-experimental \
     --sandbox danger-full-access --repo /path/to/task --round-timeout 300 \
-    --brief task.md
+    --playground --retain-playground --brief task.md
   agent-delegate status HANDLE
   agent-delegate cancel HANDLE
+  agent-delegate close HANDLE
   agent-delegate resume HANDLE --brief next-step.md
 
 A retained handle preserves route, native session, working directory and access.
@@ -175,7 +181,8 @@ unrelated process is never targeted.
 The retained lifecycle has explicit created, running-round, stopping,
 completed, failed and aborted states, with awaiting-context reserved for a
 future context handoff. Terminal records distinguish first-output-timeout,
-user-cancellation, task-timeout, model-failure, failed-startup, supervisor
+user-cancellation, task-timeout, model-failure, failed-startup, playground-startup-failed,
+playground-readiness-failed, playground-ownership-mismatch, supervisor
 crash, reservation-unavailable and stale-session. Interrupted output is
 recorded as partial or uncertain, and process and reservation cleanup are
 tracked separately so repeated exit, signal, crash and timeout handling is
@@ -200,10 +207,17 @@ after normal completion, model failure, failed startup, timeout or cancellation.
 If the supervisor crashes, its `--pid`-bound session expires or status
 reconciliation ends the verified owner. A follow-up never reuses an old CU
 session ID or another worker's reservation. This profile does not launch a
-browser, grant a page, or start playground resources automatically; the caller
-sets up and verifies those separately. Concurrent workers must not share input
-ownership accidentally. Start with a disposable cu playground when an
-experiment is requested.
+browser or grant a page. When requested, it records the playground's own
+resource ID, URL, process identity, readiness timestamp, lifetime deadline,
+retention and cleanup separately from both the backend conversational session
+and the CU reservation. A warm resume reuses that record only when the parent
+retained it and the follow-up explicitly requests the playground. Close,
+deadline, cancellation and supervisor crash stop it only after matching its
+recorded PID, process group, start identity and owner token; stale or foreign
+processes are never killed. Uncertain cleanup remains visible, and the worker
+never clears CU abort state or deletes retained run files. Retained playground
+lifetime deadlines are bounded by the round timeout and are extended only by
+a warm follow-up that re-verifies the same owned process.
 
 Use status/wait for the retained run and tapes for its native transcript/usage.
 Account for lead context/setup, child input/output/cache tokens, failures,

@@ -1,12 +1,24 @@
 use serde::Deserialize;
 use std::error::Error;
 use std::fmt;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
 use std::process::{Command, Output};
+use std::time::Duration;
 
 pub(crate) const SESSION_ENV: &str = "CU_SESSION";
+pub(crate) const PLAYGROUND_ID_ENV: &str = "CU_PLAYGROUND_ID";
+pub(crate) const PLAYGROUND_URL_ENV: &str = "CU_PLAYGROUND_URL";
 const CU_PROGRAM: &str = "cu";
 const RUNTIME_START: &str = "<!-- agent-delegate:cu-runtime:start -->";
 const RUNTIME_END: &str = "<!-- agent-delegate:cu-runtime:end -->";
+const PLAYGROUND_RUNTIME_START: &str = "<!-- agent-delegate:playground-runtime:start -->";
+const PLAYGROUND_RUNTIME_END: &str = "<!-- agent-delegate:playground-runtime:end -->";
+const PLAYGROUND_FIXTURE: &str = "cu-native-playground/1";
+const PLAYGROUND_LIFECYCLE: &str = "foreground-until-interrupted";
+const READINESS_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_READINESS_RESPONSE: usize = 8 * 1024;
 
 /// The verified CU reservation bound to one supervisor.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -71,6 +83,16 @@ struct Driver {
     detail: String,
 }
 
+/// The bounded JSON announcement emitted by the installed foreground
+/// playground before it starts serving its page.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) struct PlaygroundAnnouncement {
+    pub url: String,
+    pub suite: String,
+    pub fixture: String,
+    pub lifecycle: String,
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum Presence {
     Owned,
@@ -133,6 +155,128 @@ pub(crate) fn release(reservation: &Reservation) -> Result<Release, BoundaryErro
             reservation.session_id
         ))),
     }
+}
+
+/// Build the only playground process this host is allowed to launch.
+pub(crate) fn playground_command(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(["playground", "--json", "--port", "0"])
+        .env_remove(SESSION_ENV);
+    command
+}
+
+/// Parse and validate the installed cu playground JSON announcement.
+pub(crate) fn parse_playground_announcement(
+    line: &str,
+) -> std::result::Result<PlaygroundAnnouncement, String> {
+    #[derive(Deserialize)]
+    struct JsonAnnouncement {
+        url: String,
+        suite: String,
+        fixture: String,
+        #[serde(default)]
+        extension_required: bool,
+        lifecycle: String,
+    }
+
+    let announcement: JsonAnnouncement = serde_json::from_str(line.trim())
+        .map_err(|error| format!("playground announcement is not valid JSON: {error}"))?;
+    if announcement.suite != "native" {
+        return Err(format!(
+            "playground announcement has unsupported suite {:?}",
+            announcement.suite
+        ));
+    }
+    if announcement.fixture != PLAYGROUND_FIXTURE {
+        return Err(format!(
+            "playground announcement has unsupported fixture {:?}",
+            announcement.fixture
+        ));
+    }
+    if announcement.extension_required {
+        return Err("playground announcement requires a browser extension".to_owned());
+    }
+    if announcement.lifecycle != PLAYGROUND_LIFECYCLE {
+        return Err(format!(
+            "playground announcement has unsupported lifecycle {:?}",
+            announcement.lifecycle
+        ));
+    }
+    validate_loopback_url(&announcement.url)?;
+    Ok(PlaygroundAnnouncement {
+        url: announcement.url,
+        suite: announcement.suite,
+        fixture: announcement.fixture,
+        lifecycle: announcement.lifecycle,
+    })
+}
+
+/// Issue a separate loopback HTTP request and require the playground root to
+/// answer successfully. The process announcement alone is not readiness.
+pub(crate) fn verify_playground_readiness(url: &str) -> std::result::Result<(), String> {
+    let parsed = validate_loopback_url(url)?;
+    let address = SocketAddr::from(([127, 0, 0, 1], parsed.port));
+    let mut stream = TcpStream::connect_timeout(&address, READINESS_TIMEOUT)
+        .map_err(|error| format!("connect to playground readiness URL {url}: {error}"))?;
+    stream
+        .set_read_timeout(Some(READINESS_TIMEOUT))
+        .map_err(|error| format!("set playground readiness timeout: {error}"))?;
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        parsed.path, parsed.port
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| format!("send playground readiness request: {error}"))?;
+    let mut response = Vec::new();
+    stream
+        .take(MAX_READINESS_RESPONSE as u64)
+        .read_to_end(&mut response)
+        .map_err(|error| format!("read playground readiness response: {error}"))?;
+    let status_line = response
+        .split(|byte| *byte == b'\n')
+        .next()
+        .map(|line| String::from_utf8_lossy(line).trim().to_owned())
+        .unwrap_or_default();
+    if status_line.starts_with("HTTP/1.0 200 ") || status_line.starts_with("HTTP/1.1 200 ") {
+        Ok(())
+    } else {
+        Err(format!(
+            "playground readiness returned unexpected HTTP status {status_line:?}"
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+struct LoopbackUrl {
+    port: u16,
+    path: String,
+}
+
+fn validate_loopback_url(url: &str) -> std::result::Result<LoopbackUrl, String> {
+    let remainder = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "playground URL must use http://".to_owned())?;
+    let (authority, path) = remainder.split_once('/').unwrap_or((remainder, ""));
+    let (host, port) = authority
+        .rsplit_once(':')
+        .ok_or_else(|| "playground URL must include a port".to_owned())?;
+    if host != "127.0.0.1" || authority.contains('@') {
+        return Err("playground URL must target loopback 127.0.0.1".to_owned());
+    }
+    let port: u16 = port
+        .parse()
+        .map_err(|_| "playground URL has an invalid port".to_owned())?;
+    if port == 0 {
+        return Err("playground URL must use a bound port".to_owned());
+    }
+    let path = if path.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{path}")
+    };
+    Ok(LoopbackUrl { port, path })
 }
 
 fn inspect(reservation: &Reservation) -> Result<Presence, BoundaryError> {
@@ -226,6 +370,25 @@ pub(crate) fn with_runtime_context(brief: &str, session_id: &str) -> String {
     )
 }
 
+pub(crate) fn without_playground_runtime_context(brief: &str) -> String {
+    brief
+        .split_once(PLAYGROUND_RUNTIME_START)
+        .map_or_else(|| brief.to_owned(), |(base, _)| base.to_owned())
+}
+
+pub(crate) fn with_playground_runtime_context(
+    brief: &str,
+    id: &str,
+    url: &str,
+    lifetime_deadline: &str,
+) -> String {
+    let base = without_playground_runtime_context(brief);
+    format!(
+        "{}\n\n{PLAYGROUND_RUNTIME_START}\nCU_PLAYGROUND_ID={id}\nCU_PLAYGROUND_URL={url}\nCU_PLAYGROUND_LIFETIME_DEADLINE={lifetime_deadline}\nThe playground is a supervisor-owned foreground resource; browser and page grants remain caller-owned.\n{PLAYGROUND_RUNTIME_END}\n",
+        base.trim_end()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,5 +403,47 @@ mod tests {
         assert!(!current.contains("CU_SESSION=old-session"));
         assert_eq!(current.matches(RUNTIME_START).count(), 1);
         assert_eq!(current.matches(RUNTIME_END).count(), 1);
+    }
+
+    #[test]
+    fn playground_runtime_context_replaces_an_older_resource_record() {
+        let old = with_playground_runtime_context(
+            "task\n",
+            "playground:old",
+            "http://127.0.0.1:43123/",
+            "2026-09-13T12:00:00Z",
+        );
+        let current = with_playground_runtime_context(
+            &old,
+            "playground:new",
+            "http://127.0.0.1:43124/",
+            "2026-09-13T12:01:00Z",
+        );
+
+        assert_eq!(without_playground_runtime_context(&current), "task\n\n");
+        assert!(current.contains("CU_PLAYGROUND_ID=playground:new"));
+        assert!(current.contains("CU_PLAYGROUND_URL=http://127.0.0.1:43124/"));
+        assert!(!current.contains("playground:old"));
+        assert_eq!(current.matches(PLAYGROUND_RUNTIME_START).count(), 1);
+        assert_eq!(current.matches(PLAYGROUND_RUNTIME_END).count(), 1);
+    }
+
+    #[test]
+    fn playground_announcement_requires_the_packaged_foreground_suite() {
+        let line = r#"{"url":"http://127.0.0.1:43123/","suite":"native","fixture":"cu-native-playground/1","extension_required":false,"lifecycle":"foreground-until-interrupted"}"#;
+        let announcement = parse_playground_announcement(line).unwrap();
+        assert_eq!(announcement.url, "http://127.0.0.1:43123/");
+        assert_eq!(announcement.suite, "native");
+        assert!(parse_playground_announcement(
+            r#"{"url":"http://127.0.0.1:43123/","suite":"extension","fixture":"cu-native-playground/1","extension_required":false,"lifecycle":"foreground-until-interrupted"}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn playground_readiness_rejects_non_loopback_and_unbound_urls() {
+        assert!(verify_playground_readiness("http://example.invalid:43123/").is_err());
+        assert!(verify_playground_readiness("http://127.0.0.1:0/").is_err());
+        assert!(verify_playground_readiness("http://127.0.0.1:43123/").is_err());
     }
 }

@@ -35,6 +35,7 @@ pub struct RunPaths {
     pub dir: PathBuf,
     pub meta: PathBuf,
     pub log: PathBuf,
+    pub playground_log: PathBuf,
     pub brief: PathBuf,
     pub report: PathBuf,
     pub exit: PathBuf,
@@ -145,6 +146,9 @@ pub enum WorkerTerminationReason {
     TaskTimeout,
     ModelFailure,
     FailedStartup,
+    PlaygroundStartupFailed,
+    PlaygroundReadinessFailed,
+    PlaygroundOwnershipMismatch,
     SupervisorCrash,
     OwnershipMismatch,
     ReservationUnavailable,
@@ -159,6 +163,9 @@ impl WorkerTerminationReason {
             Self::TaskTimeout => "task-timeout",
             Self::ModelFailure => "model-failure",
             Self::FailedStartup => "failed-startup",
+            Self::PlaygroundStartupFailed => "playground-startup-failed",
+            Self::PlaygroundReadinessFailed => "playground-readiness-failed",
+            Self::PlaygroundOwnershipMismatch => "playground-ownership-mismatch",
             Self::SupervisorCrash => "supervisor-crash",
             Self::OwnershipMismatch => "ownership-mismatch",
             Self::ReservationUnavailable => "reservation-unavailable",
@@ -207,6 +214,107 @@ impl WorkerCleanupState {
     }
 }
 
+/// The lifecycle of the one foreground playground resource owned by a
+/// computer-use job.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlaygroundState {
+    Requested,
+    Starting,
+    Ready,
+    Retained,
+    Closing,
+    Closed,
+    Failed,
+    Uncertain,
+}
+
+impl PlaygroundState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Requested => "requested",
+            Self::Starting => "starting",
+            Self::Ready => "ready",
+            Self::Retained => "retained",
+            Self::Closing => "closing",
+            Self::Closed => "closed",
+            Self::Failed => "failed",
+            Self::Uncertain => "uncertain",
+        }
+    }
+}
+
+/// The explicit lifetime selected for a playground resource.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlaygroundRetention {
+    Round,
+    Job,
+}
+
+impl PlaygroundRetention {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Round => "round",
+            Self::Job => "job",
+        }
+    }
+}
+
+/// Durable identity, readiness and lifetime facts for the supervisor-owned
+/// foreground `cu playground` process.
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub struct PlaygroundResource {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub state: PlaygroundState,
+    pub retention: PlaygroundRetention,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_group_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time_ticks: Option<u64>,
+    pub ownership_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_at: Option<DateTime<Utc>>,
+    pub lifetime_deadline: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<DateTime<Utc>>,
+    pub cleanup: WorkerCleanupState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl PlaygroundResource {
+    pub fn requested(
+        handle: &str,
+        lifetime_deadline: DateTime<Utc>,
+        retention: PlaygroundRetention,
+    ) -> Self {
+        let id = format!("playground:{handle}");
+        Self {
+            ownership_token: format!("{id}:owner"),
+            id,
+            url: None,
+            state: PlaygroundState::Requested,
+            retention,
+            pid: None,
+            process_group_id: None,
+            start_time_ticks: None,
+            started_at: None,
+            ready_at: None,
+            lifetime_deadline,
+            closed_at: None,
+            cleanup: WorkerCleanupState::Pending,
+            error: None,
+        }
+    }
+}
+
 /// Durable host-owned state for one computer-use backend round.
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
 pub struct ComputerUseLifecycle {
@@ -233,6 +341,8 @@ pub struct ComputerUseLifecycle {
     pub cu_reservation_cleanup: Option<WorkerCleanupState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cu_reservation_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playground: Option<PlaygroundResource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination_reason: Option<WorkerTerminationReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -265,6 +375,7 @@ impl ComputerUseLifecycle {
             cu_session_owner: None,
             cu_reservation_cleanup: None,
             cu_reservation_error: None,
+            playground: None,
             termination_reason: None,
             outcome: None,
             observed_output_bytes: 0,
@@ -516,6 +627,7 @@ impl RunPaths {
             handle,
             meta: dir.join("meta.json"),
             log: dir.join("log"),
+            playground_log: dir.join("playground.log"),
             brief: dir.join("brief"),
             report: dir.join("report"),
             exit: dir.join("exit"),

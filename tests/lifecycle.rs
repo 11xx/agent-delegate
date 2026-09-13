@@ -2,8 +2,9 @@ mod common;
 
 use agent_delegate::{
     build_codex_invocation, cancel_computer_use_run, deadline_from, spawn_detached_with_supervisor,
-    CodexMode, CodexSandbox, ExitRecord, FirstArtifact, FirstArtifactKind, Route, RunMeta, RunMode,
-    RunPaths, RunStore, StdinSource, WorkerCleanupState, WorkerLifecycleState, WorkerOutcome,
+    CodexMode, CodexSandbox, ComputerUseLifecycle, ExitRecord, FirstArtifact, FirstArtifactKind,
+    PlaygroundResource, PlaygroundRetention, PlaygroundState, Route, RunMeta, RunMode, RunPaths,
+    RunStore, StdinSource, WorkerCleanupState, WorkerLifecycleState, WorkerOutcome,
     WorkerTerminationReason, DEFAULT_FIRST_OUTPUT_TIMEOUT,
 };
 use chrono::Utc;
@@ -130,6 +131,15 @@ if [ "$#" -ge 2 ] && [ "$1" = session ] && [ "$2" = end ]; then
   mv "$temporary" "$state"
   printf '{"ended":"%s","was_open":%s,"remaining":0}\n' "$session" "$found"
   exit 0
+fi
+
+if [ "$1" = playground ]; then
+  case "${FAKE_PLAYGROUND_MODE:-announce}" in
+    startup-fails) printf '%s\n' 'playground unavailable' >&2; exit 46 ;;
+    invalid) printf '%s\n' '{"not":"a playground"}'; exit 0 ;;
+  esac
+  printf '%s\n' '{"url":"http://127.0.0.1:43123/","suite":"native","fixture":"cu-native-playground/1","extension_required":false,"lifecycle":"foreground-until-interrupted"}'
+  while :; do sleep 30; done
 fi
 
 if [ "$1" = status ]; then
@@ -261,6 +271,34 @@ exit 2
         first_output_timeout: u64,
     ) -> std::process::Output {
         self.launch_output_with_cu_mode(mode, "normal", round_timeout, first_output_timeout)
+    }
+
+    fn launch_playground_output(
+        &self,
+        mode: &str,
+        playground_mode: &str,
+        retain: bool,
+    ) -> std::process::Output {
+        let mut command = self.command(mode);
+        command
+            .env("FAKE_CU_MODE", "normal")
+            .env("FAKE_PLAYGROUND_MODE", playground_mode)
+            .arg("run")
+            .args(["--profile", "computer-use", "--backend", "pi"])
+            .arg("--allow-experimental")
+            .arg("--repo")
+            .arg(&self.task)
+            .arg("--brief")
+            .arg(&self.brief)
+            .arg("--round-timeout")
+            .arg("5")
+            .arg("--first-output-timeout")
+            .arg("2")
+            .arg("--playground");
+        if retain {
+            command.arg("--retain-playground");
+        }
+        command.output().unwrap()
     }
 
     fn wait(&self, handle: &str, timeout: u64) -> std::process::Output {
@@ -943,6 +981,50 @@ fn json_listing_carries_the_state_and_exit_of_each_run() {
 }
 
 #[test]
+fn json_listing_exposes_playground_identity_and_lifetime_separately() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.record("playground", Utc::now());
+    let started = Utc::now();
+    let deadline = deadline_from(started, 30);
+    let mut lifecycle = ComputerUseLifecycle::new(30, deadline, "worker-owner".to_owned());
+    let mut resource =
+        PlaygroundResource::requested(&paths.handle, deadline, PlaygroundRetention::Job);
+    resource.state = PlaygroundState::Closed;
+    resource.url = Some("http://127.0.0.1:43123/".to_owned());
+    resource.started_at = Some(started);
+    resource.ready_at = Some(started);
+    resource.closed_at = Some(Utc::now());
+    resource.cleanup = WorkerCleanupState::Complete;
+    lifecycle.state = WorkerLifecycleState::Completed;
+    lifecycle.round = agent_delegate::WorkerRoundState::Completed;
+    lifecycle.playground = Some(resource);
+    paths
+        .modify_meta(|meta| meta.lifecycle = Some(lifecycle))
+        .unwrap();
+    paths
+        .write_exit(&ExitRecord {
+            status: 0,
+            end_timestamp: Utc::now(),
+            reason: None,
+        })
+        .unwrap();
+
+    let listing = stdout_of(fixture.command().args(["list", "--json"]));
+    let runs: Vec<serde_json::Value> = serde_json::from_str(&listing).unwrap();
+    let run = runs
+        .iter()
+        .find(|run| run["handle"] == paths.handle.as_str())
+        .unwrap();
+    assert_eq!(run["playground_state"], "closed");
+    assert_eq!(run["playground_id"], format!("playground:{}", paths.handle));
+    assert_eq!(run["playground_url"], "http://127.0.0.1:43123/");
+    assert_eq!(run["playground_retention"], "job");
+    assert_eq!(run["playground_cleanup"], "complete");
+    assert_eq!(run["playground_lifetime_deadline"], deadline.to_rfc3339());
+    assert!(run.get("cu_session_id").is_none());
+}
+
+#[test]
 fn wait_reports_an_expired_timeout_with_its_own_status() {
     let fixture = StoreFixture::new();
     // A first artifact is recorded, so the wait reaches its own deadline
@@ -1559,4 +1641,68 @@ fn computer_use_supervisor_crash_is_reconciled_without_process_listing() {
     assert_eq!(lifecycle.cleanup, WorkerCleanupState::Complete);
     let calls = fs::read_to_string(fixture.state.join("cu.log")).unwrap();
     assert!(calls.contains("session end --session fake-cu-1 --json"));
+}
+
+#[test]
+fn computer_use_playground_startup_failure_is_typed_and_retained_in_status() {
+    let fixture = ComputerUseFixture::new();
+    let output = fixture.launch_playground_output("fast", "startup-fails", false);
+    assert!(!output.status.success());
+    let paths = RunStore::new(fixture.state.join("agent-delegate"))
+        .list_paths()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let meta = paths.read_meta().unwrap();
+    let lifecycle = meta.lifecycle.unwrap();
+    assert_eq!(
+        lifecycle.termination_reason,
+        Some(WorkerTerminationReason::PlaygroundStartupFailed)
+    );
+    let playground = lifecycle.playground.unwrap();
+    assert_eq!(playground.state, PlaygroundState::Failed);
+    assert_eq!(playground.cleanup, WorkerCleanupState::Complete);
+    assert!(playground.error.unwrap().contains("playground"));
+    let exit = paths.read_exit().unwrap().unwrap();
+    assert!(exit
+        .reason
+        .unwrap()
+        .starts_with("playground-startup-failed:"));
+    assert!(fs::read_to_string(fixture.state.join("cu.log"))
+        .unwrap()
+        .contains("playground --json --port 0"));
+}
+
+#[test]
+fn computer_use_playground_readiness_failure_is_separate_from_startup() {
+    let fixture = ComputerUseFixture::new();
+    let output = fixture.launch_playground_output("fast", "announce", false);
+    assert!(!output.status.success());
+    let paths = RunStore::new(fixture.state.join("agent-delegate"))
+        .list_paths()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let meta = paths.read_meta().unwrap();
+    let lifecycle = meta.lifecycle.unwrap();
+    assert_eq!(
+        lifecycle.termination_reason,
+        Some(WorkerTerminationReason::PlaygroundReadinessFailed)
+    );
+    let playground = lifecycle.playground.unwrap();
+    assert_eq!(playground.state, PlaygroundState::Failed);
+    assert_eq!(playground.cleanup, WorkerCleanupState::Complete);
+    assert_eq!(playground.url.as_deref(), Some("http://127.0.0.1:43123/"));
+    assert!(playground.error.unwrap().contains("readiness"));
+    let status = fixture
+        .command("ignored")
+        .args(["status", paths.handle.as_str()])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    assert!(status_text.contains("playground=failed"));
+    assert!(status_text.contains("playground-url=http://127.0.0.1:43123/"));
 }

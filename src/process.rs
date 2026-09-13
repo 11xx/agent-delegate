@@ -2,15 +2,16 @@ use anyhow::{bail, Context, Result};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::cu::{self, BoundaryError, Reservation};
 use crate::store::{
-    ComputerUseLifecycle, ExitRecord, FirstArtifact, FirstArtifactKind, RunMeta, RunPaths,
-    WorkerCleanupState, WorkerLifecycleState, WorkerOutcome, WorkerRoundState,
-    WorkerTerminationReason,
+    ComputerUseLifecycle, ExitRecord, FirstArtifact, FirstArtifactKind, PlaygroundResource,
+    PlaygroundRetention, PlaygroundState, RunMeta, RunPaths, WorkerCleanupState,
+    WorkerLifecycleState, WorkerOutcome, WorkerRoundState, WorkerTerminationReason,
 };
 use crate::terminal::detect_backend_terminal_error;
 use crate::{extract_claude_result, extract_claude_session_id, extract_codex_session_id, RunStore};
@@ -19,6 +20,10 @@ use chrono::Utc;
 const OWNER_TOKEN_ENV: &str = "AGENT_DELEGATE_WORKER_OWNER";
 const CLEANUP_WAIT: Duration = Duration::from_secs(5);
 const SUPERVISOR_POLL: Duration = Duration::from_millis(20);
+const PLAYGROUND_OWNER_TOKEN_ENV: &str = "AGENT_DELEGATE_PLAYGROUND_OWNER";
+const PLAYGROUND_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+const PLAYGROUND_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
+const PLAYGROUND_READINESS_POLL: Duration = Duration::from_millis(50);
 
 /// Spawn the Rust supervisor and return the backend child pid without waiting
 /// for either process. The supervisor remains responsible for writing `exit`.
@@ -106,7 +111,8 @@ pub fn spawn_detached_with_supervisor(supervisor_program: &Path, paths: &RunPath
     Ok(pid)
 }
 
-/// Run the hidden intermediate process that owns the backend child.
+/// Run the hidden intermediate process that owns the backend child and any
+/// explicitly requested foreground playground.
 pub fn run_supervisor(run_dir: &Path) -> Result<()> {
     let paths = paths_for_directory(run_dir)?;
     let initial_meta = paths.read_meta()?;
@@ -156,21 +162,55 @@ pub fn run_supervisor(run_dir: &Path) -> Result<()> {
     };
 
     let round_result = match bind_reservation(&paths, &reservation) {
-        Ok(()) => run_supervisor_round(&paths),
+        Ok(()) => match prepare_playground(&paths) {
+            Ok(()) => match bind_playground_runtime(&paths) {
+                Ok(()) => run_supervisor_round(&paths),
+                Err(error) => {
+                    let failure = PlaygroundFailure::startup(format!(
+                        "bind playground runtime context: {error:#}"
+                    ));
+                    let _ = finish_playground_failure(&paths, &failure);
+                    let _ = announce_supervisor_error(&failure.to_string());
+                    Err(anyhow::anyhow!(failure.to_string()))
+                }
+            },
+            Err(error) => {
+                let _ = finish_playground_failure(&paths, &error);
+                let _ = announce_supervisor_error(&error.to_string());
+                Err(anyhow::anyhow!(error.to_string()))
+            }
+        },
         Err(error) => {
             let _ = finish_startup_failure(&paths, &error);
             let _ = announce_supervisor_error(&format!("failed-startup: {error:#}"));
             Err(error)
         }
     };
+    let playground_result = if round_result.is_err() {
+        close_playground_resource(&paths, false)
+    } else {
+        finalize_playground(&paths)
+    };
     let release_result = release_reservation(&paths, &reservation);
-    match (round_result, release_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) => Err(error),
-        (Ok(()), Err(error)) => Err(error),
-        (Err(error), Err(release_error)) => Err(error.context(format!(
-            "release CU reservation after supervisor round: {release_error:#}"
-        ))),
+    match (round_result, playground_result, release_result) {
+        (Ok(()), Ok(()), Ok(())) => Ok(()),
+        (round, playground, release) => {
+            let mut errors = Vec::new();
+            if let Err(error) = round {
+                errors.push(error);
+            }
+            if let Err(error) = playground {
+                errors.push(error.context("playground cleanup after computer-use round"));
+            }
+            if let Err(error) = release {
+                errors.push(error.context("release CU reservation after supervisor round"));
+            }
+            let mut errors = errors.into_iter();
+            let first = errors
+                .next()
+                .expect("a failed supervisor result has an error");
+            Err(errors.fold(first, |error, detail| error.context(detail)))
+        }
     }
 }
 
@@ -225,6 +265,12 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
                 .as_deref()
                 .context("computer-use run has no CU reservation session")?;
             command.env(cu::SESSION_ENV, session_id);
+            if let Some(playground) = &lifecycle.playground {
+                if let Some(url) = &playground.url {
+                    command.env(cu::PLAYGROUND_ID_ENV, &playground.id);
+                    command.env(cu::PLAYGROUND_URL_ENV, url);
+                }
+            }
         }
     }
 
@@ -361,9 +407,14 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
 
 fn bind_reservation(paths: &RunPaths, reservation: &Reservation) -> Result<()> {
     let meta = paths.read_meta()?;
-    let brief = paths.read_brief()?;
+    let brief = cu::without_playground_runtime_context(&paths.read_brief()?);
     let runtime_brief = cu::with_runtime_context(&brief, &reservation.session_id);
-    if !meta.prompt_on_stdin && meta.argv.last() != Some(&brief) {
+    let prompt_matches = meta.prompt_on_stdin
+        || meta
+            .argv
+            .last()
+            .is_some_and(|argument| cu::without_playground_runtime_context(argument) == brief);
+    if !prompt_matches {
         bail!(
             "computer-use invocation prompt does not match its retained brief; refusing to bind CU session"
         );
@@ -386,6 +437,616 @@ fn bind_reservation(paths: &RunPaths, reservation: &Reservation) -> Result<()> {
         }
     })?;
     paths.write_brief(&runtime_brief)
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum PlaygroundFailureKind {
+    Startup,
+    Readiness,
+    Ownership,
+}
+
+impl PlaygroundFailureKind {
+    const fn reason(self) -> WorkerTerminationReason {
+        match self {
+            Self::Startup => WorkerTerminationReason::PlaygroundStartupFailed,
+            Self::Readiness => WorkerTerminationReason::PlaygroundReadinessFailed,
+            Self::Ownership => WorkerTerminationReason::PlaygroundOwnershipMismatch,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+struct PlaygroundFailure {
+    kind: PlaygroundFailureKind,
+    detail: String,
+}
+
+impl PlaygroundFailure {
+    fn startup(detail: impl Into<String>) -> Self {
+        Self {
+            kind: PlaygroundFailureKind::Startup,
+            detail: detail.into(),
+        }
+    }
+
+    fn readiness(detail: impl Into<String>) -> Self {
+        Self {
+            kind: PlaygroundFailureKind::Readiness,
+            detail: detail.into(),
+        }
+    }
+
+    fn ownership(detail: impl Into<String>) -> Self {
+        Self {
+            kind: PlaygroundFailureKind::Ownership,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for PlaygroundFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}: {}",
+            self.kind.reason().as_str(),
+            self.detail
+        )
+    }
+}
+
+impl std::error::Error for PlaygroundFailure {}
+
+fn prepare_playground(paths: &RunPaths) -> std::result::Result<(), PlaygroundFailure> {
+    prepare_playground_with(paths, Path::new("cu"), &|url| {
+        cu::verify_playground_readiness(url)
+    })
+}
+
+fn bind_playground_runtime(paths: &RunPaths) -> Result<()> {
+    let meta = paths.read_meta()?;
+    let Some(resource) = meta
+        .lifecycle
+        .as_ref()
+        .and_then(|lifecycle| lifecycle.playground.as_ref())
+    else {
+        return Ok(());
+    };
+    if resource.state != PlaygroundState::Ready {
+        bail!("playground is not ready; state={}", resource.state.as_str());
+    }
+    let url = resource.url.as_deref().context("playground has no URL")?;
+    let brief = paths.read_brief()?;
+    let runtime_brief = cu::with_playground_runtime_context(
+        &brief,
+        &resource.id,
+        url,
+        &resource.lifetime_deadline.to_rfc3339(),
+    );
+    if !meta.prompt_on_stdin && meta.argv.last() != Some(&brief) {
+        bail!("computer-use invocation prompt does not match its retained brief");
+    }
+    paths.modify_meta(|stored| {
+        if !stored.prompt_on_stdin {
+            *stored
+                .argv
+                .last_mut()
+                .expect("validated computer-use invocation prompt") = runtime_brief.clone();
+        }
+    })?;
+    paths.write_brief(&runtime_brief)
+}
+
+fn prepare_playground_with(
+    paths: &RunPaths,
+    program: &Path,
+    readiness: &dyn Fn(&str) -> std::result::Result<(), String>,
+) -> std::result::Result<(), PlaygroundFailure> {
+    let meta = paths.read_meta().map_err(|error| {
+        PlaygroundFailure::startup(format!("read lifecycle metadata: {error:#}"))
+    })?;
+    let Some(resource) = meta
+        .lifecycle
+        .as_ref()
+        .and_then(|lifecycle| lifecycle.playground.clone())
+    else {
+        return Ok(());
+    };
+
+    match resource.state {
+        PlaygroundState::Requested => {
+            start_new_playground_with(paths, &resource, program, readiness)
+        }
+        PlaygroundState::Retained => verify_retained_playground(paths, &resource, readiness),
+        PlaygroundState::Ready => Err(PlaygroundFailure::startup(
+            "playground resource was marked ready before supervisor startup",
+        )),
+        PlaygroundState::Starting => Err(PlaygroundFailure::startup(
+            "playground resource was left starting by an earlier supervisor",
+        )),
+        PlaygroundState::Closing | PlaygroundState::Closed => {
+            Err(PlaygroundFailure::startup("playground resource is closed"))
+        }
+        PlaygroundState::Failed => Err(PlaygroundFailure::startup(
+            resource
+                .error
+                .as_deref()
+                .unwrap_or("playground resource failed"),
+        )),
+        PlaygroundState::Uncertain => Err(PlaygroundFailure::ownership(
+            resource
+                .error
+                .as_deref()
+                .unwrap_or("playground resource ownership is uncertain"),
+        )),
+    }
+}
+
+fn start_new_playground_with(
+    paths: &RunPaths,
+    resource: &PlaygroundResource,
+    program: &Path,
+    readiness: &dyn Fn(&str) -> std::result::Result<(), String>,
+) -> std::result::Result<(), PlaygroundFailure> {
+    paths
+        .modify_meta(|meta| {
+            if let Some(resource) = meta
+                .lifecycle
+                .as_mut()
+                .and_then(|lifecycle| lifecycle.playground.as_mut())
+            {
+                resource.state = PlaygroundState::Starting;
+                resource.error = None;
+                resource.closed_at = None;
+            }
+        })
+        .map_err(|error| {
+            PlaygroundFailure::startup(format!("record playground startup: {error:#}"))
+        })?;
+
+    let meta = paths.read_meta().map_err(|error| {
+        PlaygroundFailure::startup(format!("read playground metadata: {error:#}"))
+    })?;
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&paths.playground_log)
+        .map_err(|error| PlaygroundFailure::startup(format!("open playground log: {error}")))?;
+    let mut command = cu::playground_command(program);
+    command
+        .current_dir(&meta.cwd)
+        .env(PLAYGROUND_OWNER_TOKEN_ENV, &resource.ownership_token)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(log));
+    install_new_session(&mut command, false).map_err(|error| {
+        PlaygroundFailure::startup(format!("prepare playground process: {error:#}"))
+    })?;
+    let mut child = command.spawn().map_err(|error| {
+        let detail = format!("could not launch foreground cu playground: {error}");
+        let _ = mark_playground_failed(paths, &detail);
+        PlaygroundFailure::startup(detail)
+    })?;
+    let pid = child.id();
+    let identity = match process_identity(pid) {
+        Ok(identity) => identity,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let detail = format!("could not record playground process identity: {error:#}");
+            let _ = mark_playground_failed(paths, &detail);
+            return Err(PlaygroundFailure::startup(detail));
+        }
+    };
+    if let Err(error) = paths.modify_meta(|meta| {
+        if let Some(resource) = meta
+            .lifecycle
+            .as_mut()
+            .and_then(|lifecycle| lifecycle.playground.as_mut())
+        {
+            resource.pid = Some(pid);
+            resource.process_group_id = Some(identity.process_group_id);
+            resource.start_time_ticks = identity.start_time_ticks;
+            resource.started_at = Some(Utc::now());
+        }
+    }) {
+        let _ = child.kill();
+        let _ = child.wait();
+        let detail = format!("record playground identity: {error:#}");
+        let _ = mark_playground_failed(paths, &detail);
+        return Err(PlaygroundFailure::startup(detail));
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| PlaygroundFailure::startup("playground stdout was not piped"))?;
+    let announcement_line = match read_playground_announcement(stdout) {
+        Ok(line) => line,
+        Err(error) => {
+            let detail = format!("{error:#}");
+            let _ = close_playground_resource(paths, false);
+            let _ = mark_playground_failed(paths, &detail);
+            return Err(PlaygroundFailure::startup(detail));
+        }
+    };
+    OpenOptions::new()
+        .append(true)
+        .open(&paths.playground_log)
+        .and_then(|mut log| log.write_all(announcement_line.as_bytes()))
+        .map_err(|error| {
+            PlaygroundFailure::startup(format!("retain playground announcement: {error}"))
+        })?;
+    let announcement = match cu::parse_playground_announcement(&announcement_line) {
+        Ok(announcement) => announcement,
+        Err(error) => {
+            let _ = close_playground_resource(paths, false);
+            let _ = mark_playground_failed(paths, &error);
+            return Err(PlaygroundFailure::startup(error));
+        }
+    };
+    paths
+        .modify_meta(|meta| {
+            if let Some(resource) = meta
+                .lifecycle
+                .as_mut()
+                .and_then(|lifecycle| lifecycle.playground.as_mut())
+            {
+                resource.url = Some(announcement.url.clone());
+            }
+        })
+        .map_err(|error| PlaygroundFailure::startup(format!("record playground URL: {error:#}")))?;
+
+    if let Err(error) = wait_for_playground_readiness(&announcement.url, readiness) {
+        let _ = close_playground_resource(paths, false);
+        let _ = mark_playground_failed(paths, &error);
+        return Err(PlaygroundFailure::readiness(error));
+    }
+    paths
+        .modify_meta(|meta| {
+            if let Some(resource) = meta
+                .lifecycle
+                .as_mut()
+                .and_then(|lifecycle| lifecycle.playground.as_mut())
+            {
+                resource.state = PlaygroundState::Ready;
+                resource.ready_at = Some(Utc::now());
+            }
+        })
+        .map_err(|error| {
+            PlaygroundFailure::startup(format!("record playground readiness: {error:#}"))
+        })?;
+    drop(child);
+    Ok(())
+}
+
+fn verify_retained_playground(
+    paths: &RunPaths,
+    resource: &PlaygroundResource,
+    readiness: &dyn Fn(&str) -> std::result::Result<(), String>,
+) -> std::result::Result<(), PlaygroundFailure> {
+    let Some(pid) = resource.pid else {
+        let detail = "retained playground has no process pid";
+        let _ = mark_playground_uncertain(paths, detail);
+        return Err(PlaygroundFailure::ownership(detail));
+    };
+    let Some(process_group_id) = resource.process_group_id else {
+        let detail = "retained playground has no process-group identity";
+        let _ = mark_playground_uncertain(paths, detail);
+        return Err(PlaygroundFailure::ownership(detail));
+    };
+    let ownership = validate_owned_identity(
+        pid,
+        process_group_id,
+        resource.start_time_ticks,
+        &resource.ownership_token,
+        PLAYGROUND_OWNER_TOKEN_ENV,
+    );
+    if !matches!(ownership, StopAttempt::Terminated) {
+        let detail = match ownership {
+            StopAttempt::Uncertain(detail) => detail,
+            StopAttempt::AlreadyGone => "retained playground process is gone".to_owned(),
+            StopAttempt::Terminated => unreachable!(),
+        };
+        let _ = mark_playground_uncertain(paths, &detail);
+        return Err(PlaygroundFailure::ownership(detail));
+    }
+    let url = resource
+        .url
+        .as_deref()
+        .ok_or_else(|| PlaygroundFailure::readiness("retained playground has no URL"))?;
+    if let Err(error) = wait_for_playground_readiness(url, readiness) {
+        let _ = mark_playground_failed(paths, &error);
+        return Err(PlaygroundFailure::readiness(error));
+    }
+    paths
+        .modify_meta(|meta| {
+            if let Some(resource) = meta
+                .lifecycle
+                .as_mut()
+                .and_then(|lifecycle| lifecycle.playground.as_mut())
+            {
+                resource.state = PlaygroundState::Ready;
+                resource.ready_at = Some(Utc::now());
+                resource.error = None;
+            }
+        })
+        .map_err(|error| {
+            PlaygroundFailure::startup(format!("record retained readiness: {error:#}"))
+        })?;
+    Ok(())
+}
+
+fn wait_for_playground_readiness(
+    url: &str,
+    readiness: &dyn Fn(&str) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    let deadline = Instant::now() + PLAYGROUND_READINESS_TIMEOUT;
+    loop {
+        match readiness(url) {
+            Ok(()) => return Ok(()),
+            Err(error) if Instant::now() >= deadline => return Err(error),
+            Err(_) => {}
+        }
+        thread::sleep(PLAYGROUND_READINESS_POLL);
+    }
+}
+
+fn read_playground_announcement(stdout: ChildStdout) -> Result<String> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut line = String::new();
+        let result = BufReader::new(stdout)
+            .read_line(&mut line)
+            .map(|bytes| (bytes, line));
+        let _ = sender.send(result);
+    });
+    match receiver.recv_timeout(PLAYGROUND_STARTUP_TIMEOUT) {
+        Ok(Ok((0, _))) => bail!("cu playground exited without an announcement"),
+        Ok(Ok((_, line))) => Ok(line),
+        Ok(Err(error)) => Err(error).context("read cu playground announcement"),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            bail!("cu playground produced no startup announcement before the deadline")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            bail!("cu playground announcement reader disconnected")
+        }
+    }
+}
+
+fn mark_playground_failed(paths: &RunPaths, detail: &str) -> Result<()> {
+    paths.modify_meta(|meta| {
+        if let Some(resource) = meta
+            .lifecycle
+            .as_mut()
+            .and_then(|lifecycle| lifecycle.playground.as_mut())
+        {
+            if resource.cleanup != WorkerCleanupState::Uncertain {
+                resource.state = PlaygroundState::Failed;
+            }
+            resource.error = Some(detail.to_owned());
+            if resource.pid.is_none() {
+                resource.cleanup = WorkerCleanupState::Complete;
+            }
+        }
+    })?;
+    Ok(())
+}
+
+fn mark_playground_uncertain(paths: &RunPaths, detail: &str) -> Result<()> {
+    paths.modify_meta(|meta| {
+        if let Some(resource) = meta
+            .lifecycle
+            .as_mut()
+            .and_then(|lifecycle| lifecycle.playground.as_mut())
+        {
+            resource.state = PlaygroundState::Uncertain;
+            resource.cleanup = WorkerCleanupState::Uncertain;
+            resource.error = Some(detail.to_owned());
+        }
+    })?;
+    annotate_exit_with_playground_uncertainty(paths, detail)?;
+    Ok(())
+}
+
+fn finish_playground_failure(paths: &RunPaths, error: &PlaygroundFailure) -> Result<()> {
+    let reason = error.to_string();
+    if let Ok(mut log) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&paths.log)
+    {
+        let _ = writeln!(log, "{reason}");
+    }
+    paths.modify_meta(|meta| {
+        if let Some(lifecycle) = meta.lifecycle.as_mut() {
+            lifecycle.state = WorkerLifecycleState::Failed;
+            lifecycle.round = WorkerRoundState::Failed;
+            lifecycle.termination_reason = Some(error.kind.reason());
+            lifecycle.outcome = Some(WorkerOutcome::None);
+            lifecycle.cleanup = WorkerCleanupState::Complete;
+            if let Some(resource) = lifecycle.playground.as_mut() {
+                resource.error = Some(error.detail.clone());
+            }
+        }
+    })?;
+    paths.write_exit_once(&ExitRecord {
+        status: 1,
+        end_timestamp: Utc::now(),
+        reason: Some(reason),
+    })?;
+    Ok(())
+}
+
+fn finalize_playground(paths: &RunPaths) -> Result<()> {
+    let meta = paths.read_meta()?;
+    let Some(resource) = meta
+        .lifecycle
+        .as_ref()
+        .and_then(|lifecycle| lifecycle.playground.as_ref())
+    else {
+        return Ok(());
+    };
+    let retain = resource.retention == PlaygroundRetention::Job
+        && meta
+            .lifecycle
+            .as_ref()
+            .is_some_and(|lifecycle| lifecycle.state == WorkerLifecycleState::Completed)
+        && paths.read_exit()?.is_some_and(|exit| exit.status == 0);
+    if retain {
+        let retained_deadline = meta
+            .lifecycle
+            .as_ref()
+            .map(|lifecycle| crate::deadline_from(Utc::now(), lifecycle.round_timeout_secs))
+            .expect("retention requires a computer-use lifecycle");
+        let Some(pid) = resource.pid else {
+            return mark_playground_failed(
+                paths,
+                "playground was requested for retention but has no process identity",
+            );
+        };
+        let Some(process_group_id) = resource.process_group_id else {
+            let detail = "playground was requested for retention but has no process-group identity";
+            mark_playground_uncertain(paths, detail)?;
+            return Err(anyhow::anyhow!(detail));
+        };
+        match validate_owned_identity(
+            pid,
+            process_group_id,
+            resource.start_time_ticks,
+            &resource.ownership_token,
+            PLAYGROUND_OWNER_TOKEN_ENV,
+        ) {
+            StopAttempt::Terminated => {}
+            StopAttempt::AlreadyGone => {
+                mark_playground_failed(
+                    paths,
+                    "playground exited before the retained lifetime began",
+                )?;
+                return close_playground_resource(paths, false);
+            }
+            StopAttempt::Uncertain(detail) => {
+                mark_playground_uncertain(paths, &detail)?;
+                return Err(anyhow::anyhow!(
+                    "playground retention ownership could not be proven: {detail}"
+                ));
+            }
+        }
+        paths.modify_meta(|meta| {
+            if let Some(resource) = meta
+                .lifecycle
+                .as_mut()
+                .and_then(|lifecycle| lifecycle.playground.as_mut())
+            {
+                resource.state = PlaygroundState::Retained;
+                resource.lifetime_deadline = retained_deadline;
+            }
+        })?;
+        return Ok(());
+    }
+    close_playground_resource(paths, false)
+}
+
+fn close_playground_resource(paths: &RunPaths, require_terminal: bool) -> Result<()> {
+    let meta = paths.read_meta()?;
+    let Some(resource) = meta
+        .lifecycle
+        .as_ref()
+        .and_then(|lifecycle| lifecycle.playground.as_ref())
+        .cloned()
+    else {
+        return Ok(());
+    };
+    if require_terminal && paths.read_exit()?.is_none() {
+        bail!("refused: cannot close the playground while the worker is active");
+    }
+    if resource.state == PlaygroundState::Closed && resource.cleanup == WorkerCleanupState::Complete
+    {
+        return Ok(());
+    }
+    if resource.state == PlaygroundState::Failed && resource.cleanup == WorkerCleanupState::Complete
+    {
+        return Ok(());
+    }
+    if resource.state == PlaygroundState::Uncertain {
+        bail!(
+            "refused: playground cleanup remains uncertain: {}",
+            resource
+                .error
+                .as_deref()
+                .unwrap_or("ownership could not be proven")
+        );
+    }
+    let failed_state = resource.state == PlaygroundState::Failed;
+    let Some(pid) = resource.pid else {
+        paths.modify_meta(|meta| {
+            if let Some(resource) = meta
+                .lifecycle
+                .as_mut()
+                .and_then(|lifecycle| lifecycle.playground.as_mut())
+            {
+                if !failed_state {
+                    resource.state = PlaygroundState::Closed;
+                }
+                resource.cleanup = WorkerCleanupState::Complete;
+                resource.closed_at = Some(Utc::now());
+            }
+        })?;
+        return Ok(());
+    };
+    let Some(process_group_id) = resource.process_group_id else {
+        let detail = "playground has no recorded process-group identity";
+        mark_playground_uncertain(paths, detail)?;
+        bail!("{detail}");
+    };
+    paths.modify_meta(|meta| {
+        if let Some(resource) = meta
+            .lifecycle
+            .as_mut()
+            .and_then(|lifecycle| lifecycle.playground.as_mut())
+        {
+            resource.state = PlaygroundState::Closing;
+            resource.cleanup = WorkerCleanupState::Pending;
+        }
+    })?;
+    let attempt = stop_owned_identity(
+        pid,
+        process_group_id,
+        resource.start_time_ticks,
+        &resource.ownership_token,
+        PLAYGROUND_OWNER_TOKEN_ENV,
+    )?;
+    match attempt {
+        StopAttempt::Terminated | StopAttempt::AlreadyGone => {
+            paths.modify_meta(|meta| {
+                if let Some(resource) = meta
+                    .lifecycle
+                    .as_mut()
+                    .and_then(|lifecycle| lifecycle.playground.as_mut())
+                {
+                    if !failed_state {
+                        resource.state = PlaygroundState::Closed;
+                    }
+                    resource.cleanup = WorkerCleanupState::Complete;
+                    resource.closed_at = Some(Utc::now());
+                }
+            })?;
+            Ok(())
+        }
+        StopAttempt::Uncertain(detail) => {
+            mark_playground_uncertain(paths, &detail)?;
+            bail!("playground ownership could not be proven: {detail}")
+        }
+    }
+}
+
+/// Close a retained playground without deleting the run's durable record.
+pub fn close_computer_use_playground(paths: &RunPaths) -> Result<()> {
+    let meta = paths.read_meta()?;
+    if meta.lifecycle.is_none() {
+        bail!("refused: close is only supported for computer-use workers");
+    }
+    close_playground_resource(paths, true)
 }
 
 fn announce_supervisor_error(detail: &str) -> Result<()> {
@@ -414,6 +1075,13 @@ fn finish_reservation_failure(paths: &RunPaths, error: &BoundaryError) -> Result
             lifecycle.cleanup = WorkerCleanupState::Complete;
             lifecycle.cu_reservation_cleanup = Some(WorkerCleanupState::Uncertain);
             lifecycle.cu_reservation_error = Some(reason.clone());
+            if let Some(resource) = lifecycle.playground.as_mut() {
+                resource.state = PlaygroundState::Failed;
+                resource.cleanup = WorkerCleanupState::Complete;
+                resource.error = Some(format!(
+                    "playground was not started because the CU reservation failed: {reason}"
+                ));
+            }
         }
     })?;
     paths.write_exit_once(&ExitRecord {
@@ -497,6 +1165,26 @@ fn annotate_exit_with_reservation_uncertainty(paths: &RunPaths, detail: &str) ->
         return Ok(());
     };
     const PREFIX: &str = "cu-reservation-cleanup-uncertain: ";
+    if exit
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains(PREFIX))
+    {
+        return Ok(());
+    }
+    let note = format!("{PREFIX}{detail}");
+    exit.reason = Some(match exit.reason.take() {
+        Some(reason) => format!("{reason}; {note}"),
+        None => note,
+    });
+    paths.write_exit(&exit)
+}
+
+fn annotate_exit_with_playground_uncertainty(paths: &RunPaths, detail: &str) -> Result<()> {
+    let Some(mut exit) = paths.read_exit()? else {
+        return Ok(());
+    };
+    const PREFIX: &str = "playground-cleanup-uncertain: ";
     if exit
         .reason
         .as_deref()
@@ -789,19 +1477,19 @@ fn remember_log_artifact(paths: &RunPaths) -> Result<()> {
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-struct ProcessIdentity {
-    process_group_id: i32,
-    start_time_ticks: Option<u64>,
+pub(crate) struct ProcessIdentity {
+    pub process_group_id: i32,
+    pub start_time_ticks: Option<u64>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-enum StopAttempt {
+pub(crate) enum StopAttempt {
     Terminated,
     AlreadyGone,
     Uncertain(String),
 }
 
-fn process_identity(pid: u32) -> Result<ProcessIdentity> {
+pub(crate) fn process_identity(pid: u32) -> Result<ProcessIdentity> {
     if pid == 0 || pid == std::process::id() {
         bail!("refused to record invalid backend child pid {pid}");
     }
@@ -829,7 +1517,7 @@ fn process_identity(pid: u32) -> Result<ProcessIdentity> {
     }
 }
 
-fn process_start_time_ticks(pid: u32) -> Option<u64> {
+pub(crate) fn process_start_time_ticks(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -846,12 +1534,12 @@ fn process_start_time_ticks(pid: u32) -> Option<u64> {
     }
 }
 
-fn process_owner_token(pid: u32) -> Result<Option<String>> {
+pub(crate) fn process_owner_token(pid: u32, environment_name: &str) -> Result<Option<String>> {
     #[cfg(target_os = "linux")]
     {
         let bytes = fs::read(format!("/proc/{pid}/environ"))
-            .with_context(|| format!("read backend ownership environment for pid {pid}"))?;
-        let prefix = format!("{OWNER_TOKEN_ENV}=");
+            .with_context(|| format!("read process ownership environment for pid {pid}"))?;
+        let prefix = format!("{environment_name}=");
         Ok(bytes
             .split(|byte| *byte == 0)
             .filter_map(|value| std::str::from_utf8(value).ok())
@@ -859,25 +1547,26 @@ fn process_owner_token(pid: u32) -> Result<Option<String>> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = pid;
+        let _ = (pid, environment_name);
         bail!("owned computer-use cleanup cannot inspect process ownership on this host")
     }
 }
 
-fn validate_owned_process(meta: &RunMeta) -> StopAttempt {
-    let Some(lifecycle) = meta.lifecycle.as_ref() else {
-        return StopAttempt::Uncertain("run has no computer-use lifecycle record".to_owned());
-    };
-    let Some(pid) = meta.child_pid else {
-        return StopAttempt::Uncertain("run has no recorded child pid".to_owned());
-    };
-    let Some(expected_group) = lifecycle.process_group_id else {
-        return StopAttempt::Uncertain("run has no recorded process group".to_owned());
-    };
+pub(crate) fn validate_owned_identity(
+    pid: u32,
+    expected_group: i32,
+    expected_start: Option<u64>,
+    ownership_token: &str,
+    environment_name: &str,
+) -> StopAttempt {
     if pid == 0 || pid == std::process::id() || expected_group <= 0 {
         return StopAttempt::Uncertain(format!(
             "refused invalid recorded child identity pid={pid} pgid={expected_group}"
         ));
+    }
+
+    if process_is_zombie(pid) {
+        return StopAttempt::AlreadyGone;
     }
 
     #[cfg(unix)]
@@ -899,7 +1588,7 @@ fn validate_owned_process(meta: &RunMeta) -> StopAttempt {
         ));
     }
 
-    if let Some(expected_start) = lifecycle.child_start_time_ticks {
+    if let Some(expected_start) = expected_start {
         match process_start_time_ticks(pid) {
             Some(current_start) if current_start == expected_start => {}
             Some(current_start) => {
@@ -915,11 +1604,11 @@ fn validate_owned_process(meta: &RunMeta) -> StopAttempt {
         }
     }
 
-    if lifecycle.ownership_token.is_empty() {
+    if ownership_token.is_empty() {
         return StopAttempt::Uncertain("run has no ownership token".to_owned());
     }
-    match process_owner_token(pid) {
-        Ok(Some(token)) if token == lifecycle.ownership_token => {}
+    match process_owner_token(pid, environment_name) {
+        Ok(Some(token)) if token == ownership_token => {}
         Ok(Some(_)) => {
             return StopAttempt::Uncertain(format!(
                 "process ownership token mismatch for pid {pid}"
@@ -938,18 +1627,42 @@ fn validate_owned_process(meta: &RunMeta) -> StopAttempt {
     StopAttempt::Terminated
 }
 
-fn kill_owned_process(meta: &RunMeta) -> Result<StopAttempt> {
-    let validation = validate_owned_process(meta);
+fn process_is_zombie(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some((_, fields)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        fields.split_whitespace().next() == Some("Z")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+pub(crate) fn stop_owned_identity(
+    pid: u32,
+    expected_group: i32,
+    expected_start: Option<u64>,
+    ownership_token: &str,
+    environment_name: &str,
+) -> Result<StopAttempt> {
+    let validation = validate_owned_identity(
+        pid,
+        expected_group,
+        expected_start,
+        ownership_token,
+        environment_name,
+    );
     if !matches!(validation, StopAttempt::Terminated) {
         return Ok(validation);
     }
-    let lifecycle = meta
-        .lifecycle
-        .as_ref()
-        .context("run has no computer-use lifecycle record")?;
-    let group = lifecycle
-        .process_group_id
-        .context("run has no recorded process group")?;
+    let group = expected_group;
     #[cfg(unix)]
     {
         let own_group = unsafe { libc::getpgrp() };
@@ -973,6 +1686,47 @@ fn kill_owned_process(meta: &RunMeta) -> Result<StopAttempt> {
         let _ = group;
         bail!("owned computer-use cleanup requires a Unix host")
     }
+}
+
+fn validate_owned_process(meta: &RunMeta) -> StopAttempt {
+    let Some(lifecycle) = meta.lifecycle.as_ref() else {
+        return StopAttempt::Uncertain("run has no computer-use lifecycle record".to_owned());
+    };
+    let Some(pid) = meta.child_pid else {
+        return StopAttempt::Uncertain("run has no recorded child pid".to_owned());
+    };
+    let Some(expected_group) = lifecycle.process_group_id else {
+        return StopAttempt::Uncertain("run has no recorded process group".to_owned());
+    };
+    validate_owned_identity(
+        pid,
+        expected_group,
+        lifecycle.child_start_time_ticks,
+        &lifecycle.ownership_token,
+        OWNER_TOKEN_ENV,
+    )
+}
+
+fn kill_owned_process(meta: &RunMeta) -> Result<StopAttempt> {
+    let validation = validate_owned_process(meta);
+    if !matches!(validation, StopAttempt::Terminated) {
+        return Ok(validation);
+    }
+    let lifecycle = meta
+        .lifecycle
+        .as_ref()
+        .context("run has no computer-use lifecycle record")?;
+    let pid = meta.child_pid.context("run has no recorded child pid")?;
+    let group = lifecycle
+        .process_group_id
+        .context("run has no recorded process group")?;
+    stop_owned_identity(
+        pid,
+        group,
+        lifecycle.child_start_time_ticks,
+        &lifecycle.ownership_token,
+        OWNER_TOKEN_ENV,
+    )
 }
 
 fn kill_recorded_process_group(meta: &RunMeta) -> Result<StopAttempt> {
@@ -1088,6 +1842,8 @@ pub fn cancel_computer_use_run(paths: &RunPaths) -> Result<()> {
         bail!("refused: cancel is only supported for computer-use workers");
     }
     if paths.read_exit()?.is_some() {
+        close_playground_resource(paths, false)?;
+        wait_for_host_cleanup(paths)?;
         return Ok(());
     }
     let attempt = request_owned_stop(paths, WorkerTerminationReason::UserCancellation)?;
@@ -1111,7 +1867,32 @@ pub fn cancel_computer_use_run(paths: &RunPaths) -> Result<()> {
             Some("cancellation did not observe a terminal supervisor record"),
         )?;
     }
+    close_playground_resource(paths, false)?;
+    wait_for_host_cleanup(paths)?;
     Ok(())
+}
+
+fn wait_for_host_cleanup(paths: &RunPaths) -> Result<()> {
+    let deadline = Instant::now() + CLEANUP_WAIT;
+    loop {
+        let meta = paths.read_meta()?;
+        let Some(lifecycle) = meta.lifecycle.as_ref() else {
+            return Ok(());
+        };
+        let playground_pending = lifecycle.playground.as_ref().is_some_and(|resource| {
+            resource.cleanup == WorkerCleanupState::Pending
+                && resource.state != PlaygroundState::Retained
+        });
+        if lifecycle.cu_reservation_cleanup != Some(WorkerCleanupState::Pending)
+            && !playground_pending
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("computer-use cleanup did not reach a terminal state");
+        }
+        thread::sleep(SUPERVISOR_POLL);
+    }
 }
 
 /// Reconcile a computer-use run whose supervisor disappeared before all
@@ -1134,6 +1915,17 @@ pub fn reconcile_orphaned_computer_use_run(paths: &RunPaths) -> Result<Option<Ex
             if let Some(detail) = reservation_error {
                 annotate_exit_with_reservation_uncertainty(paths, &detail)?;
             }
+            if lifecycle
+                .playground
+                .as_ref()
+                .is_some_and(|resource| resource.state != PlaygroundState::Retained)
+            {
+                if let Err(error) = close_playground_resource(paths, false) {
+                    annotate_exit_with_playground_uncertainty(paths, &format!("{error:#}"))?;
+                }
+            } else {
+                reconcile_retained_playground(paths)?;
+            }
         }
         return paths.read_exit();
     }
@@ -1149,6 +1941,9 @@ pub fn reconcile_orphaned_computer_use_run(paths: &RunPaths) -> Result<Option<Ex
     }
 
     let reservation_error = release_recorded_reservation(paths)
+        .err()
+        .map(|error| format!("{error:#}"));
+    let playground_error = close_playground_resource(paths, false)
         .err()
         .map(|error| format!("{error:#}"));
     let cleanup = match kill_owned_process(&meta)? {
@@ -1169,7 +1964,54 @@ pub fn reconcile_orphaned_computer_use_run(paths: &RunPaths) -> Result<Option<Ex
     if let Some(detail) = reservation_error {
         annotate_exit_with_reservation_uncertainty(paths, &detail)?;
     }
+    if let Some(detail) = playground_error {
+        annotate_exit_with_playground_uncertainty(paths, &detail)?;
+    }
     paths.read_exit()
+}
+
+fn reconcile_retained_playground(paths: &RunPaths) -> Result<()> {
+    let meta = paths.read_meta()?;
+    let Some(resource) = meta
+        .lifecycle
+        .as_ref()
+        .and_then(|lifecycle| lifecycle.playground.as_ref())
+    else {
+        return Ok(());
+    };
+    if resource.state != PlaygroundState::Retained {
+        return Ok(());
+    }
+    if Utc::now() >= resource.lifetime_deadline {
+        return close_playground_resource(paths, false);
+    }
+    let (Some(pid), Some(process_group_id)) = (resource.pid, resource.process_group_id) else {
+        return Ok(());
+    };
+    match validate_owned_identity(
+        pid,
+        process_group_id,
+        resource.start_time_ticks,
+        &resource.ownership_token,
+        PLAYGROUND_OWNER_TOKEN_ENV,
+    ) {
+        StopAttempt::Terminated => Ok(()),
+        StopAttempt::AlreadyGone => {
+            paths.modify_meta(|meta| {
+                if let Some(resource) = meta
+                    .lifecycle
+                    .as_mut()
+                    .and_then(|lifecycle| lifecycle.playground.as_mut())
+                {
+                    resource.state = PlaygroundState::Closed;
+                    resource.cleanup = WorkerCleanupState::Complete;
+                    resource.closed_at = Some(Utc::now());
+                }
+            })?;
+            Ok(())
+        }
+        StopAttempt::Uncertain(detail) => mark_playground_uncertain(paths, &detail),
+    }
 }
 
 fn finish_startup_failure(paths: &RunPaths, error: &anyhow::Error) -> Result<()> {
@@ -1247,6 +2089,21 @@ fn computer_use_reason_text(
             .map(|error| format!("status {status}; terminal backend error: {error}"))
             .unwrap_or_else(|| format!("backend exited with status {status}")),
         WorkerTerminationReason::FailedStartup => "backend did not start".to_owned(),
+        WorkerTerminationReason::PlaygroundStartupFailed => lifecycle
+            .playground
+            .as_ref()
+            .and_then(|resource| resource.error.clone())
+            .unwrap_or_else(|| "foreground cu playground did not start".to_owned()),
+        WorkerTerminationReason::PlaygroundReadinessFailed => lifecycle
+            .playground
+            .as_ref()
+            .and_then(|resource| resource.error.clone())
+            .unwrap_or_else(|| "foreground cu playground did not become ready".to_owned()),
+        WorkerTerminationReason::PlaygroundOwnershipMismatch => lifecycle
+            .playground
+            .as_ref()
+            .and_then(|resource| resource.error.clone())
+            .unwrap_or_else(|| "foreground cu playground ownership could not be proven".to_owned()),
         WorkerTerminationReason::SupervisorCrash => "supervisor disappeared".to_owned(),
         WorkerTerminationReason::OwnershipMismatch => {
             "recorded process identity was not found".to_owned()
@@ -1351,7 +2208,7 @@ fn paths_for_directory(run_dir: &Path) -> Result<RunPaths> {
     .paths(handle)
 }
 
-fn install_new_session(command: &mut Command, parent_death_kill: bool) -> Result<()> {
+pub(crate) fn install_new_session(command: &mut Command, parent_death_kill: bool) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1433,6 +2290,14 @@ pub fn record_supervisor_failure(run_dir: &Path, error: &anyhow::Error) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::route::Resolved;
+    use crate::store::RunMode;
+    use chrono::Duration as ChronoDuration;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static PLAYGROUND_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
     #[test]
     fn session_token_extraction_requires_an_explicit_opencode_label() {
@@ -1451,5 +2316,230 @@ mod tests {
             extract_backend_session_id("claude", &output),
             Some(id.to_owned())
         );
+    }
+
+    #[test]
+    fn retained_playground_is_reverified_and_closed_by_its_owned_identity() {
+        let root = std::env::current_dir().unwrap().join(format!(
+            "target/process-playground-tests-{}-{}",
+            std::process::id(),
+            PLAYGROUND_TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("cu");
+        fs::write(
+            &program,
+            "#!/bin/sh\nprintf '%s\\n' '{\"url\":\"http://127.0.0.1:43123/\",\"suite\":\"native\",\"fixture\":\"cu-native-playground/1\",\"extension_required\":false,\"lifecycle\":\"foreground-until-interrupted\"}'\nwhile :; do sleep 30; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = RunStore::new(&root);
+        let paths = store.create_run(Some("parent"), "pi").unwrap();
+        let started = Utc::now();
+        let deadline = started + ChronoDuration::seconds(30);
+        let mut lifecycle = ComputerUseLifecycle::new(30, deadline, "backend-owner".to_owned());
+        lifecycle.playground = Some(PlaygroundResource::requested(
+            &paths.handle,
+            deadline,
+            PlaygroundRetention::Job,
+        ));
+        let route = crate::Route {
+            resolved: Resolved,
+            backend: "pi".to_owned(),
+            effort: "low".to_owned(),
+            model: "fake".to_owned(),
+            profile: "computer-use".to_owned(),
+            provider: "fixture".to_owned(),
+            route_version: "test".to_owned(),
+            stability: "stable".to_owned(),
+            cross_pool: None,
+        };
+        paths.write_brief("playground test\n").unwrap();
+        paths
+            .write_meta(&RunMeta {
+                route: route.clone(),
+                backend: "pi".to_owned(),
+                mode: RunMode::Run,
+                program: "pi".to_owned(),
+                argv: vec!["playground test\n".to_owned()],
+                cwd: root.clone(),
+                repo: root.clone(),
+                brief_path: paths.brief.clone(),
+                brief_source: "test".to_owned(),
+                label: "parent".to_owned(),
+                session_id: Some("backend-session".to_owned()),
+                child_pid: None,
+                start_timestamp: started,
+                first_output_deadline: deadline,
+                first_output_timeout_secs: 5,
+                first_artifact: None,
+                parent_handle: None,
+                rerouted_from: None,
+                rerouted_to: None,
+                stall_reason: None,
+                prompt_on_stdin: false,
+                report_path: None,
+                arc: None,
+                lifecycle: Some(lifecycle),
+            })
+            .unwrap();
+
+        prepare_playground_with(&paths, &program, &|_| Ok(())).unwrap();
+        bind_playground_runtime(&paths).unwrap();
+        assert!(paths
+            .read_brief()
+            .unwrap()
+            .contains("CU_PLAYGROUND_URL=http://127.0.0.1:43123/"));
+        let ready = paths
+            .read_meta()
+            .unwrap()
+            .lifecycle
+            .unwrap()
+            .playground
+            .unwrap();
+        assert_eq!(ready.state, PlaygroundState::Ready);
+        let resource_id = ready.id.clone();
+        let resource_pid = ready.pid.unwrap();
+
+        paths
+            .modify_meta(|meta| {
+                let lifecycle = meta.lifecycle.as_mut().unwrap();
+                lifecycle.state = WorkerLifecycleState::Completed;
+                lifecycle.round = WorkerRoundState::Completed;
+            })
+            .unwrap();
+        paths
+            .write_exit(&ExitRecord {
+                status: 0,
+                end_timestamp: Utc::now(),
+                reason: None,
+            })
+            .unwrap();
+        finalize_playground(&paths).unwrap();
+        let retained = paths
+            .read_meta()
+            .unwrap()
+            .lifecycle
+            .unwrap()
+            .playground
+            .unwrap();
+        assert_eq!(retained.state, PlaygroundState::Retained);
+        assert_eq!(retained.id, resource_id);
+
+        let child_paths = store.create_run(Some("child"), "pi").unwrap();
+        let mut child_lifecycle = ComputerUseLifecycle::new(30, deadline, "child-owner".to_owned());
+        child_lifecycle.state = WorkerLifecycleState::Created;
+        child_lifecycle.playground = Some(retained.clone());
+        child_paths.write_brief("warm follow-up\n").unwrap();
+        child_paths
+            .write_meta(&RunMeta {
+                route,
+                backend: "pi".to_owned(),
+                mode: RunMode::Resume,
+                program: "pi".to_owned(),
+                argv: vec!["warm follow-up\n".to_owned()],
+                cwd: root.clone(),
+                repo: root.clone(),
+                brief_path: child_paths.brief.clone(),
+                brief_source: "test".to_owned(),
+                label: "child".to_owned(),
+                session_id: Some("backend-session".to_owned()),
+                child_pid: None,
+                start_timestamp: started,
+                first_output_deadline: deadline,
+                first_output_timeout_secs: 5,
+                first_artifact: None,
+                parent_handle: Some(paths.handle.clone()),
+                rerouted_from: None,
+                rerouted_to: None,
+                stall_reason: None,
+                prompt_on_stdin: false,
+                report_path: None,
+                arc: None,
+                lifecycle: Some(child_lifecycle),
+            })
+            .unwrap();
+
+        prepare_playground_with(&child_paths, &program, &|_| Ok(())).unwrap();
+        bind_playground_runtime(&child_paths).unwrap();
+        let warm = child_paths
+            .read_meta()
+            .unwrap()
+            .lifecycle
+            .unwrap()
+            .playground
+            .unwrap();
+        assert_eq!(warm.state, PlaygroundState::Ready);
+        assert_eq!(warm.id, resource_id);
+        assert_eq!(warm.pid, Some(resource_pid));
+        child_paths
+            .modify_meta(|meta| {
+                meta.lifecycle
+                    .as_mut()
+                    .unwrap()
+                    .playground
+                    .as_mut()
+                    .unwrap()
+                    .ownership_token = "foreign-owner".to_owned();
+            })
+            .unwrap();
+        assert!(close_playground_resource(&child_paths, false).is_err());
+        let uncertain = child_paths
+            .read_meta()
+            .unwrap()
+            .lifecycle
+            .unwrap()
+            .playground
+            .unwrap();
+        assert_eq!(uncertain.state, PlaygroundState::Uncertain);
+        assert!(matches!(
+            validate_owned_identity(
+                resource_pid,
+                warm.process_group_id.unwrap(),
+                warm.start_time_ticks,
+                &warm.ownership_token,
+                PLAYGROUND_OWNER_TOKEN_ENV,
+            ),
+            StopAttempt::Terminated
+        ));
+        child_paths
+            .modify_meta(|meta| {
+                let resource = meta
+                    .lifecycle
+                    .as_mut()
+                    .unwrap()
+                    .playground
+                    .as_mut()
+                    .unwrap();
+                resource.state = PlaygroundState::Ready;
+                resource.cleanup = WorkerCleanupState::Pending;
+                resource.error = None;
+                resource.ownership_token = warm.ownership_token.clone();
+            })
+            .unwrap();
+        close_playground_resource(&child_paths, false).unwrap();
+        let closed = child_paths
+            .read_meta()
+            .unwrap()
+            .lifecycle
+            .unwrap()
+            .playground
+            .unwrap();
+        assert_eq!(closed.state, PlaygroundState::Closed);
+        assert_eq!(closed.cleanup, WorkerCleanupState::Complete);
+        assert!(matches!(
+            validate_owned_identity(
+                resource_pid,
+                closed.process_group_id.unwrap(),
+                closed.start_time_ticks,
+                &closed.ownership_token,
+                PLAYGROUND_OWNER_TOKEN_ENV,
+            ),
+            StopAttempt::AlreadyGone
+        ));
+
+        let _ = fs::remove_dir_all(root);
     }
 }
