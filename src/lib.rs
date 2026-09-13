@@ -11,7 +11,7 @@ pub use arc::{
     arc_outcome, build_arc_dispatch_args, build_arc_end_args, parse_dispatch_event_id,
     record_dispatch, record_end, ArcOptions, ArcOutcome,
 };
-pub use contracts::backend_contracts;
+pub use contracts::{backend_contracts, computer_use_contract};
 pub use invocation::{
     build_claude_invocation, build_codex_invocation, build_opencode_invocation,
     build_pi_invocation, extract_claude_result, extract_claude_session_id,

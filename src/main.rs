@@ -10,13 +10,14 @@ use std::time::{Duration, Instant};
 
 use agent_delegate::{
     arc_outcome, backend_contracts, build_claude_invocation, build_codex_invocation,
-    build_opencode_invocation, build_pi_invocation, deadline_from, default_first_output_timeout,
-    inspect_status, is_process_alive, kill_child, observe_first_artifact, profile_is_write_shaped,
-    record_dispatch, record_end, record_supervisor_failure, render_status, resolve_route,
-    run_supervisor, sandbox_for_profile, sanitize_label, spawn_detached, ArcMeta, ArcOptions,
-    Backend, ClaudeMode, CodexMode, CodexSandbox, CodexSession, ExitRecord, FirstArtifact,
-    Invocation, OpenCodeMode, PiContext, PiMode, PiOperation, PiOperationOptions, Route,
-    RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource, OPENCODE_PROGRAM,
+    build_opencode_invocation, build_pi_invocation, computer_use_contract, deadline_from,
+    default_first_output_timeout, inspect_status, is_process_alive, kill_child,
+    observe_first_artifact, profile_is_write_shaped, record_dispatch, record_end,
+    record_supervisor_failure, render_status, resolve_route, run_supervisor, sandbox_for_profile,
+    sanitize_label, spawn_detached, ArcMeta, ArcOptions, Backend, ClaudeMode, CodexMode,
+    CodexSandbox, CodexSession, ExitRecord, FirstArtifact, Invocation, OpenCodeMode, PiContext,
+    PiMode, PiOperation, PiOperationOptions, Route, RouteRequest, RunMeta, RunMode, RunPaths,
+    RunStore, StdinSource, OPENCODE_PROGRAM,
 };
 
 #[derive(Debug, Parser)]
@@ -55,6 +56,8 @@ enum Command {
     Log(LogArgs),
     /// Show the invocation contract for every backend.
     Backends,
+    /// Explain experimental desktop worker setup, context and follow-ups.
+    ComputerUse,
     /// Internal Rust supervisor for a detached backend child.
     #[command(name = "__supervise", hide = true)]
     Supervise(SuperviseArgs),
@@ -270,6 +273,10 @@ fn main() {
 
 fn run_cli() -> Result<Option<i32>> {
     match Cli::parse().command {
+        Command::ComputerUse => {
+            print!("{}", computer_use_contract());
+            Ok(None)
+        }
         Command::Backends => {
             print!("{}", backend_contracts());
             Ok(None)

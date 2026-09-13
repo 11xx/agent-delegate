@@ -6,6 +6,28 @@ detaching, retaining, and inspecting that run. A caller supplies the task
 profile and backend; the resolved route and the child invocation are retained
 as facts.
 
+## Experimental computer-use workers
+
+`agent-delegate computer-use` explains the desktop-worker contract. A separately
+named `computer-use` routing profile supports explicitly requested experiments
+through Pi; it requires `--allow-experimental`. Its tools are action-capable and
+Pi has full user access, not an OS sandbox. An explicit task directory is
+required. No desktop reservation, browser launch, or page grant is automatic.
+
+```sh
+agent-delegate run --profile computer-use --backend pi --allow-experimental \
+  --repo /path/to/task --brief task.md
+agent-delegate resume HANDLE --brief next-step.md
+```
+
+The brief carries authorized intent, exact window/task identity, recent context,
+verified effects, postconditions and execution bounds. The worker uses CU's
+normal frame/input and abort contracts and does not implement repository code.
+Use a retained handle for context-rich follow-ups. The caller verifies results;
+uncertain actions are not blindly replayed. Record tokens, monetary/allowance
+usage when reported, speed, failures and recovery separately. CU capabilities
+are independent of the worker's selected model or reasoning tier.
+
 ## Boundaries
 
 The sibling tools have separate authorities because each answers a different
