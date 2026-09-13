@@ -69,6 +69,8 @@ enum SandboxArg {
     ReadOnly,
     #[value(name = "workspace-write")]
     WorkspaceWrite,
+    #[value(name = "danger-full-access")]
+    DangerFullAccess,
 }
 
 impl SandboxArg {
@@ -76,6 +78,7 @@ impl SandboxArg {
         match self {
             Self::ReadOnly => "read-only",
             Self::WorkspaceWrite => "workspace-write",
+            Self::DangerFullAccess => "danger-full-access",
         }
     }
 
@@ -83,6 +86,7 @@ impl SandboxArg {
         match self {
             Self::ReadOnly => CodexSandbox::ReadOnly,
             Self::WorkspaceWrite => CodexSandbox::WorkspaceWrite,
+            Self::DangerFullAccess => CodexSandbox::DangerFullAccess,
         }
     }
 }
@@ -1278,6 +1282,10 @@ fn narrower(derived: Option<CodexSandbox>, recorded: Option<CodexSandbox>) -> Op
         (Some(CodexSandbox::ReadOnly), _) | (_, Some(CodexSandbox::ReadOnly)) => {
             Some(CodexSandbox::ReadOnly)
         }
+        (Some(CodexSandbox::WorkspaceWrite), Some(CodexSandbox::DangerFullAccess))
+        | (Some(CodexSandbox::DangerFullAccess), Some(CodexSandbox::WorkspaceWrite)) => {
+            Some(CodexSandbox::WorkspaceWrite)
+        }
         (derived, _) => derived,
     }
 }
@@ -1288,6 +1296,13 @@ fn sandbox_for_backend(
     sandbox: Option<SandboxArg>,
 ) -> Result<Option<CodexSandbox>> {
     let explicit = sandbox.map(SandboxArg::into_codex_sandbox);
+    let desktop = split_profile(profile).0 == "computer-use";
+    if explicit == Some(CodexSandbox::DangerFullAccess) && (backend != Backend::Codex || !desktop) {
+        bail!("--sandbox danger-full-access is only supported for Codex computer-use");
+    }
+    if backend == Backend::Codex && desktop && explicit != Some(CodexSandbox::DangerFullAccess) {
+        bail!("Codex computer-use requires explicit --sandbox danger-full-access for the desktop");
+    }
     match backend {
         Backend::Claude | Backend::Pi => Ok(Some(sandbox_for_profile(profile, explicit))),
         Backend::Codex | Backend::OpenCode => Ok(explicit),
@@ -1311,6 +1326,12 @@ fn sandbox_profile_mismatch(
     explicit_sandbox: Option<SandboxArg>,
     sandbox: Option<CodexSandbox>,
 ) -> Option<String> {
+    if backend == Backend::Codex
+        && split_profile(profile).0 == "computer-use"
+        && sandbox == Some(CodexSandbox::DangerFullAccess)
+    {
+        return None;
+    }
     let explicit_sandbox = explicit_sandbox?;
     let sandbox = sandbox?;
     if backend == Backend::OpenCode {
@@ -1333,6 +1354,7 @@ fn sandbox_profile_mismatch(
     let access = match sandbox {
         CodexSandbox::ReadOnly => "read-only",
         CodexSandbox::WorkspaceWrite => "write-capable",
+        CodexSandbox::DangerFullAccess => "full desktop access",
     };
     Some(format!(
         "{shape} profile {profile:?} is dispatched {access} via --sandbox {}; the explicit flag overrides the profile default",
@@ -1348,6 +1370,9 @@ fn check_preconditions(
 ) -> Result<()> {
     match backend {
         Backend::Codex => {
+            if sandbox == Some(CodexSandbox::DangerFullAccess) && !repo_supplied {
+                bail!("Codex desktop access requires an explicit --repo task directory");
+            }
             if sandbox.is_none() {
                 bail!("refused: codex requires --sandbox read-only or --sandbox workspace-write")
             }
@@ -1514,6 +1539,9 @@ fn recorded_sandbox(backend: Backend, meta: &RunMeta) -> Result<Option<CodexSand
         .and_then(|pair| match pair[1].as_str() {
             value if value == read_only => Some(CodexSandbox::ReadOnly),
             value if value == write => Some(CodexSandbox::WorkspaceWrite),
+            "danger-full-access" if backend == Backend::Codex => {
+                Some(CodexSandbox::DangerFullAccess)
+            }
             _ => None,
         });
     sandbox
@@ -1615,6 +1643,46 @@ mod tests {
     use agent_delegate::{
         detect_first_artifact, FirstArtifactObservation, HarnessObservation, SessionFileObservation,
     };
+
+    #[test]
+    fn desktop_access_requires_codex_computer_use_and_explicit_choice() {
+        assert!(sandbox_for_backend(Backend::Codex, "computer-use", None).is_err());
+        assert!(sandbox_for_backend(
+            Backend::Codex,
+            "computer-use",
+            Some(SandboxArg::WorkspaceWrite)
+        )
+        .is_err());
+        assert!(sandbox_for_backend(
+            Backend::Codex,
+            "execute",
+            Some(SandboxArg::DangerFullAccess)
+        )
+        .is_err());
+        assert!(sandbox_for_backend(
+            Backend::Pi,
+            "computer-use",
+            Some(SandboxArg::DangerFullAccess)
+        )
+        .is_err());
+        assert_eq!(
+            sandbox_for_backend(
+                Backend::Codex,
+                "computer-use",
+                Some(SandboxArg::DangerFullAccess)
+            )
+            .unwrap(),
+            Some(CodexSandbox::DangerFullAccess)
+        );
+        assert_eq!(
+            narrower(
+                Some(CodexSandbox::DangerFullAccess),
+                Some(CodexSandbox::WorkspaceWrite)
+            ),
+            Some(CodexSandbox::WorkspaceWrite)
+        );
+    }
+
     use std::ffi::OsString;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
