@@ -37,6 +37,9 @@ pub struct RunPaths {
     pub log: PathBuf,
     pub playground_log: PathBuf,
     pub brief: PathBuf,
+    pub context: PathBuf,
+    pub follow_up: PathBuf,
+    pub queue: PathBuf,
     pub report: PathBuf,
     pub exit: PathBuf,
 }
@@ -153,6 +156,7 @@ pub enum WorkerTerminationReason {
     OwnershipMismatch,
     ReservationUnavailable,
     StaleSession,
+    Superseded,
 }
 
 impl WorkerTerminationReason {
@@ -170,6 +174,385 @@ impl WorkerTerminationReason {
             Self::OwnershipMismatch => "ownership-mismatch",
             Self::ReservationUnavailable => "reservation-unavailable",
             Self::StaleSession => "stale-session",
+            Self::Superseded => "superseded",
+        }
+    }
+}
+
+/// The version of the caller-managed computer-use handoff envelope.
+pub const COMPUTER_USE_CONTEXT_VERSION: u32 = 1;
+pub const COMPUTER_USE_QUEUE_VERSION: u32 = 1;
+
+/// The visible container in which a computer-use worker is authorized to act.
+/// The fields are descriptive rather than coordinates: a fresh frame must
+/// rebind every input target at runtime.
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub struct ComputerUseScope {
+    pub container: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<String>,
+}
+
+/// One effect that the lead has verified as part of a reusable prefix.
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub struct VerifiedCompletedEffect {
+    pub description: String,
+    pub evidence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_identity: Option<String>,
+}
+
+/// An unresolved boundary that must be observed or decided before another
+/// effect is attempted.
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub struct PendingException {
+    pub code: String,
+    pub description: String,
+    #[serde(default)]
+    pub requires_fresh_observation: bool,
+}
+
+/// A stable caller-owned resource reference. Fresh lease, frame and
+/// playground identifiers are host runtime bindings and do not belong here.
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub struct ComputerUseResourceReference {
+    pub kind: String,
+    pub identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+}
+
+/// The small durable handoff envelope carried between computer-use rounds.
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub struct ComputerUseContext {
+    pub version: u32,
+    pub operator_intent: String,
+    #[serde(default)]
+    pub lead_resolved_assumptions: Vec<String>,
+    pub current_scope: ComputerUseScope,
+    #[serde(default)]
+    pub permitted_targets: Vec<String>,
+    #[serde(default)]
+    pub permitted_effects: Vec<String>,
+    pub task_id: String,
+    pub task_version: u64,
+    pub attempt: u32,
+    #[serde(default)]
+    pub verified_completed_prefix: Vec<VerifiedCompletedEffect>,
+    #[serde(default)]
+    pub pending_exceptions: Vec<PendingException>,
+    #[serde(default)]
+    pub requested_postconditions: Vec<String>,
+    #[serde(default)]
+    pub resource_references: Vec<ComputerUseResourceReference>,
+    #[serde(default)]
+    pub omitted_assumptions: Vec<String>,
+}
+
+impl ComputerUseContext {
+    /// Make a conservative context for a plain brief that carries no JSON
+    /// envelope. The missing scope is retained as an explicit omission.
+    pub fn from_brief(brief: &str) -> Self {
+        let intent = brief.trim().to_owned();
+        Self {
+            version: COMPUTER_USE_CONTEXT_VERSION,
+            operator_intent: if intent.is_empty() {
+                "operator intent was not supplied".to_owned()
+            } else {
+                intent.clone()
+            },
+            lead_resolved_assumptions: Vec::new(),
+            current_scope: ComputerUseScope {
+                container: "unspecified container".to_owned(),
+                application: None,
+                window: None,
+                pane: None,
+                document: None,
+            },
+            permitted_targets: Vec::new(),
+            permitted_effects: Vec::new(),
+            task_id: if intent.is_empty() {
+                "brief-without-task-id".to_owned()
+            } else {
+                intent
+            },
+            task_version: 1,
+            attempt: 1,
+            verified_completed_prefix: Vec::new(),
+            pending_exceptions: Vec::new(),
+            requested_postconditions: Vec::new(),
+            resource_references: Vec::new(),
+            omitted_assumptions: vec![
+                "current application, window, pane, and document identity were not supplied"
+                    .to_owned(),
+            ],
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.version != COMPUTER_USE_CONTEXT_VERSION {
+            bail!(
+                "unsupported computer-use context version {}; expected {}",
+                self.version,
+                COMPUTER_USE_CONTEXT_VERSION
+            );
+        }
+        if self.operator_intent.trim().is_empty() {
+            bail!("computer-use context operator_intent must not be empty");
+        }
+        if self.task_id.trim().is_empty() {
+            bail!("computer-use context task_id must not be empty");
+        }
+        if self.current_scope.container.trim().is_empty() {
+            bail!("computer-use context current_scope.container must not be empty");
+        }
+        for effect in &self.verified_completed_prefix {
+            if effect.description.trim().is_empty() || effect.evidence.trim().is_empty() {
+                bail!("verified completed effects require description and evidence");
+            }
+        }
+        for reference in &self.resource_references {
+            if reference.kind.trim().is_empty() || reference.identity.trim().is_empty() {
+                bail!("computer-use resource references require kind and identity");
+            }
+            if matches!(
+                reference.kind.as_str(),
+                "cu-session" | "frame" | "playground" | "lease"
+            ) {
+                bail!(
+                    "fresh runtime binding {} must not be stored as a durable resource reference",
+                    reference.kind
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the verified prefix has enough evidence to be considered for a
+    /// follow-up with the same task, intent and stable resources.
+    pub fn can_reuse_completed_prefix(&self, next: &Self) -> bool {
+        self.version == next.version
+            && self.task_id == next.task_id
+            && self.task_version == next.task_version
+            && self.operator_intent == next.operator_intent
+            && self.current_scope == next.current_scope
+            && self.resource_references == next.resource_references
+            && self
+                .verified_completed_prefix
+                .iter()
+                .all(|effect| !effect.evidence.trim().is_empty())
+            && self
+                .pending_exceptions
+                .iter()
+                .all(|exception| !exception.requires_fresh_observation)
+            && next
+                .pending_exceptions
+                .iter()
+                .all(|exception| !exception.requires_fresh_observation)
+    }
+
+    /// Produce the next round's context without replaying an invalid prefix.
+    pub fn for_follow_up(&self, requested: &Self, uncertain_in_flight: bool) -> Self {
+        let mut next = requested.clone();
+        next.version = COMPUTER_USE_CONTEXT_VERSION;
+        next.attempt = requested.attempt.max(self.attempt.saturating_add(1));
+        let same_identity = self.can_reuse_completed_prefix(requested);
+        if same_identity {
+            if next.verified_completed_prefix.is_empty() {
+                next.verified_completed_prefix = self.verified_completed_prefix.clone();
+            }
+        } else {
+            if !self.verified_completed_prefix.is_empty() {
+                next.pending_exceptions.push(PendingException {
+                    code: "completed-prefix-invalidated".to_owned(),
+                    description:
+                        "task, intent, or stable resource identity changed; observe before acting"
+                            .to_owned(),
+                    requires_fresh_observation: true,
+                });
+            }
+            next.verified_completed_prefix.clear();
+        }
+        if uncertain_in_flight {
+            next.pending_exceptions.push(PendingException {
+                code: "uncertain-in-flight-effects".to_owned(),
+                description:
+                    "the prior round was cancelled or interrupted; observe effects before acting"
+                        .to_owned(),
+                requires_fresh_observation: true,
+            });
+            next.verified_completed_prefix.clear();
+        }
+        next
+    }
+
+    /// Render only durable, task-scoped context. Host runtime bindings are
+    /// appended separately by the supervisor for the one live round.
+    pub fn render_brief(&self) -> String {
+        fn values(values: &[String]) -> String {
+            if values.is_empty() {
+                "none recorded".to_owned()
+            } else {
+                values.join("; ")
+            }
+        }
+
+        let scope = &self.current_scope;
+        let scope_details = [
+            scope
+                .application
+                .as_deref()
+                .map(|value| format!("app={value}")),
+            scope
+                .window
+                .as_deref()
+                .map(|value| format!("window={value}")),
+            scope.pane.as_deref().map(|value| format!("pane={value}")),
+            scope
+                .document
+                .as_deref()
+                .map(|value| format!("document={value}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        let prefix = if self.verified_completed_prefix.is_empty() {
+            "none recorded".to_owned()
+        } else {
+            self.verified_completed_prefix
+                .iter()
+                .map(|effect| format!("{} (evidence: {})", effect.description, effect.evidence))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        let exceptions = if self.pending_exceptions.is_empty() {
+            "none recorded".to_owned()
+        } else {
+            self.pending_exceptions
+                .iter()
+                .map(|exception| {
+                    if exception.requires_fresh_observation {
+                        format!(
+                            "{}: {} [fresh observation required]",
+                            exception.code, exception.description
+                        )
+                    } else {
+                        format!("{}: {}", exception.code, exception.description)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        let resources = self
+            .resource_references
+            .iter()
+            .map(|reference| {
+                format!(
+                    "{}={}{}",
+                    reference.kind,
+                    reference.identity,
+                    reference
+                        .revision
+                        .as_deref()
+                        .map(|revision| format!("@{revision}"))
+                        .unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!(
+            "Computer-use context v{}\n\
+- Operator intent: {}\n\
+- Current container: {}{}\n\
+- Lead-resolved assumptions: {}\n\
+- Omitted assumptions: {}\n\
+- Permitted targets: {}\n\
+- Permitted effects: {}\n\
+- Task identity: {} (version {}, attempt {})\n\
+- Verified completed prefix: {}\n\
+- Pending exceptions: {}\n\
+- Requested postconditions: {}\n\
+- Stable resource references: {}\n\
+- Fresh CU lease, frame and playground identifiers are runtime bindings, not task instructions.\n\
+- A backend tool call is indivisible; corrections apply to the next round.\n",
+            self.version,
+            self.operator_intent,
+            scope.container,
+            if scope_details.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", scope_details.join(", "))
+            },
+            values(&self.lead_resolved_assumptions),
+            values(&self.omitted_assumptions),
+            values(&self.permitted_targets),
+            values(&self.permitted_effects),
+            self.task_id,
+            self.task_version,
+            self.attempt,
+            prefix,
+            exceptions,
+            values(&self.requested_postconditions),
+            if resources.is_empty() {
+                "none recorded"
+            } else {
+                &resources
+            },
+        )
+    }
+}
+
+/// Fresh CU/session/frame/resource facts supplied to the live worker. This is
+/// deliberately separate from [`ComputerUseContext`].
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub struct ComputerUseRuntimeBindings {
+    pub cu_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_id: Option<String>,
+    #[serde(default)]
+    pub resource_ids: Vec<String>,
+}
+
+/// Link metadata for a follow-up that is waiting for an earlier round.
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub struct ComputerUseFollowUp {
+    pub version: u32,
+    pub parent_handle: String,
+    pub order: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+}
+
+/// The parent-owned, ordered queue of follow-up handles.
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub struct ComputerUseQueue {
+    pub version: u32,
+    pub next_order: u64,
+    pub entries: Vec<ComputerUseQueueEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub struct ComputerUseQueueEntry {
+    pub handle: String,
+    pub order: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+}
+
+impl Default for ComputerUseQueue {
+    fn default() -> Self {
+        Self {
+            version: COMPUTER_USE_QUEUE_VERSION,
+            next_order: 1,
+            entries: Vec::new(),
         }
     }
 }
@@ -338,6 +721,8 @@ pub struct ComputerUseLifecycle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cu_session_owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_bindings: Option<ComputerUseRuntimeBindings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cu_reservation_cleanup: Option<WorkerCleanupState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cu_reservation_error: Option<String>,
@@ -373,6 +758,7 @@ impl ComputerUseLifecycle {
             ownership_token,
             cu_session_id: None,
             cu_session_owner: None,
+            runtime_bindings: None,
             cu_reservation_cleanup: None,
             cu_reservation_error: None,
             playground: None,
@@ -629,6 +1015,9 @@ impl RunPaths {
             log: dir.join("log"),
             playground_log: dir.join("playground.log"),
             brief: dir.join("brief"),
+            context: dir.join("context.json"),
+            follow_up: dir.join("follow-up.json"),
+            queue: dir.join("queue.json"),
             report: dir.join("report"),
             exit: dir.join("exit"),
             dir,
@@ -643,6 +1032,136 @@ impl RunPaths {
     pub fn read_brief(&self) -> Result<String> {
         fs::read_to_string(&self.brief)
             .with_context(|| format!("read retained brief {}", self.brief.display()))
+    }
+
+    pub fn write_context(&self, context: &ComputerUseContext) -> Result<()> {
+        context.validate()?;
+        self.with_meta_lock(|| write_json_atomic(&self.context, context))
+    }
+
+    pub fn read_context(&self) -> Result<Option<ComputerUseContext>> {
+        match read_json::<ComputerUseContext>(&self.context) {
+            Ok(context) => {
+                context.validate()?;
+                Ok(Some(context))
+            }
+            Err(error) if is_not_found(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn modify_context<F>(&self, update: F) -> Result<ComputerUseContext>
+    where
+        F: FnOnce(&mut ComputerUseContext),
+    {
+        self.with_meta_lock(|| {
+            let mut context = self
+                .read_context()?
+                .context("computer-use context is not present")?;
+            update(&mut context);
+            context.validate()?;
+            write_json_atomic(&self.context, &context)?;
+            Ok(context)
+        })
+    }
+
+    /// Attach a fresh observed frame identity to the live runtime bindings.
+    /// Frame identities never enter the durable context envelope.
+    pub fn bind_runtime_frame(&self, frame_id: &str) -> Result<()> {
+        if frame_id.trim().is_empty() {
+            bail!("runtime frame id must not be empty");
+        }
+        if !self
+            .read_meta()?
+            .lifecycle
+            .as_ref()
+            .is_some_and(|lifecycle| lifecycle.runtime_bindings.is_some())
+        {
+            bail!("runtime frame binding requires an active CU reservation");
+        }
+        self.modify_meta(|meta| {
+            if let Some(bindings) = meta
+                .lifecycle
+                .as_mut()
+                .and_then(|lifecycle| lifecycle.runtime_bindings.as_mut())
+            {
+                bindings.frame_id = Some(frame_id.to_owned());
+            }
+        })?;
+        Ok(())
+    }
+
+    pub fn write_follow_up(&self, follow_up: &ComputerUseFollowUp) -> Result<()> {
+        if follow_up.version != COMPUTER_USE_QUEUE_VERSION {
+            bail!(
+                "unsupported computer-use follow-up version {}; expected {}",
+                follow_up.version,
+                COMPUTER_USE_QUEUE_VERSION
+            );
+        }
+        write_json_atomic(&self.follow_up, follow_up)
+    }
+
+    pub fn read_follow_up(&self) -> Result<Option<ComputerUseFollowUp>> {
+        match read_json::<ComputerUseFollowUp>(&self.follow_up) {
+            Ok(follow_up) => {
+                if follow_up.version != COMPUTER_USE_QUEUE_VERSION {
+                    bail!(
+                        "unsupported computer-use follow-up version {}; expected {}",
+                        follow_up.version,
+                        COMPUTER_USE_QUEUE_VERSION
+                    );
+                }
+                Ok(Some(follow_up))
+            }
+            Err(error) if is_not_found(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn read_queue(&self) -> Result<Option<ComputerUseQueue>> {
+        match read_json::<ComputerUseQueue>(&self.queue) {
+            Ok(queue) => {
+                if queue.version != COMPUTER_USE_QUEUE_VERSION {
+                    bail!(
+                        "unsupported computer-use queue version {}; expected {}",
+                        queue.version,
+                        COMPUTER_USE_QUEUE_VERSION
+                    );
+                }
+                Ok(Some(queue))
+            }
+            Err(error) if is_not_found(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn modify_queue<F>(&self, update: F) -> Result<ComputerUseQueue>
+    where
+        F: FnOnce(&mut ComputerUseQueue) -> Result<()>,
+    {
+        self.with_queue_lock(|| {
+            let mut queue = self.read_queue()?.unwrap_or_default();
+            update(&mut queue)?;
+            write_json_atomic(&self.queue, &queue)?;
+            Ok(queue)
+        })
+    }
+
+    pub fn with_queue_lock<T, F>(&self, operation: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        let lock_path = self.dir.join(".queue.lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("open queue lock {}", lock_path.display()))?;
+        lock_metadata(&lock)?;
+        operation()
     }
 
     pub fn write_meta(&self, meta: &RunMeta) -> Result<()> {
@@ -752,6 +1271,29 @@ impl RunPaths {
         lock_metadata(&lock)?;
         operation()
     }
+}
+
+const COMPUTER_USE_CONTEXT_BEGIN: &str = "\n\n--- agent-delegate computer-use context ---\n";
+const COMPUTER_USE_CONTEXT_END: &str = "--- end agent-delegate computer-use context ---\n";
+
+/// Remove a previously rendered durable context block before the caller's
+/// brief is rendered for another round.
+pub fn without_computer_use_context(brief: &str) -> String {
+    let Some((prefix, _)) = brief.split_once(COMPUTER_USE_CONTEXT_BEGIN) else {
+        return brief.to_owned();
+    };
+    prefix.to_owned()
+}
+
+/// Add the minimal durable handoff context without copying live runtime IDs.
+pub fn with_computer_use_context(brief: &str, context: &ComputerUseContext) -> Result<String> {
+    context.validate()?;
+    let base = without_computer_use_context(brief);
+    let mut rendered = base.trim_end().to_owned();
+    rendered.push_str(COMPUTER_USE_CONTEXT_BEGIN);
+    rendered.push_str(&context.render_brief());
+    rendered.push_str(COMPUTER_USE_CONTEXT_END);
+    Ok(format!("{rendered}\n"))
 }
 
 /// Format the stable portion of a run handle.
@@ -962,6 +1504,9 @@ mod tests {
         assert!(paths.log.is_file());
         assert_eq!(paths.meta.file_name().unwrap(), "meta.json");
         assert_eq!(paths.brief.file_name().unwrap(), "brief");
+        assert_eq!(paths.context.file_name().unwrap(), "context.json");
+        assert_eq!(paths.follow_up.file_name().unwrap(), "follow-up.json");
+        assert_eq!(paths.queue.file_name().unwrap(), "queue.json");
         assert_eq!(paths.report.file_name().unwrap(), "report");
         assert_eq!(paths.exit.file_name().unwrap(), "exit");
 
@@ -1092,6 +1637,74 @@ mod tests {
         };
         assert_eq!(paths.write_exit_once(&first).unwrap(), first);
         assert_eq!(paths.write_exit_once(&second).unwrap(), first);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn computer_use_context_reuses_only_evidence_backed_identity() {
+        let root = test_root();
+        let store = RunStore::new(&root);
+        let paths = store.create_run(Some("context"), "pi").unwrap();
+        let context = ComputerUseContext {
+            version: COMPUTER_USE_CONTEXT_VERSION,
+            operator_intent: "finish the current queue".to_owned(),
+            lead_resolved_assumptions: vec!["queue is visible".to_owned()],
+            current_scope: ComputerUseScope {
+                container: "current queue".to_owned(),
+                application: Some("music".to_owned()),
+                window: Some("player".to_owned()),
+                pane: Some("queue".to_owned()),
+                document: None,
+            },
+            permitted_targets: vec!["form".to_owned()],
+            permitted_effects: vec!["fill".to_owned()],
+            task_id: "queue-task".to_owned(),
+            task_version: 2,
+            attempt: 1,
+            verified_completed_prefix: vec![VerifiedCompletedEffect {
+                description: "form opened".to_owned(),
+                evidence: "receipt:opened".to_owned(),
+                resource_identity: Some("form".to_owned()),
+            }],
+            pending_exceptions: Vec::new(),
+            requested_postconditions: vec!["saved".to_owned()],
+            resource_references: vec![ComputerUseResourceReference {
+                kind: "document".to_owned(),
+                identity: "form".to_owned(),
+                revision: None,
+            }],
+            omitted_assumptions: vec!["frame is rebound".to_owned()],
+        };
+        paths.write_context(&context).unwrap();
+        assert_eq!(paths.read_context().unwrap(), Some(context.clone()));
+
+        let same = context.for_follow_up(&context, false);
+        assert_eq!(
+            same.verified_completed_prefix,
+            context.verified_completed_prefix
+        );
+        assert_eq!(same.attempt, 2);
+
+        let mut changed = context.clone();
+        changed.operator_intent = "search the global catalog".to_owned();
+        changed.task_id = "catalog-task".to_owned();
+        let changed = context.for_follow_up(&changed, true);
+        assert!(changed.verified_completed_prefix.is_empty());
+        assert!(changed
+            .pending_exceptions
+            .iter()
+            .any(|exception| exception.code == "completed-prefix-invalidated"));
+        assert!(changed
+            .pending_exceptions
+            .iter()
+            .any(|exception| exception.code == "uncertain-in-flight-effects"));
+
+        let rendered = with_computer_use_context("task brief\n", &context).unwrap();
+        assert!(rendered.contains("current queue"));
+        assert!(rendered.contains("Fresh CU lease, frame and playground identifiers"));
+        assert!(!rendered.contains("fake-cu"));
+        assert_eq!(without_computer_use_context(&rendered), "task brief");
+
         fs::remove_dir_all(root).unwrap();
     }
 }

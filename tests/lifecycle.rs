@@ -2,9 +2,10 @@ mod common;
 
 use agent_delegate::{
     build_codex_invocation, cancel_computer_use_run, deadline_from, spawn_detached_with_supervisor,
-    CodexMode, CodexSandbox, ComputerUseLifecycle, ExitRecord, FirstArtifact, FirstArtifactKind,
-    PlaygroundResource, PlaygroundRetention, PlaygroundState, Route, RunMeta, RunMode, RunPaths,
-    RunStore, StdinSource, WorkerCleanupState, WorkerLifecycleState, WorkerOutcome,
+    CodexMode, CodexSandbox, ComputerUseContext, ComputerUseLifecycle, ComputerUseScope,
+    ExitRecord, FirstArtifact, FirstArtifactKind, PlaygroundResource, PlaygroundRetention,
+    PlaygroundState, Route, RunMeta, RunMode, RunPaths, RunStore, StdinSource,
+    VerifiedCompletedEffect, WorkerCleanupState, WorkerLifecycleState, WorkerOutcome,
     WorkerTerminationReason, DEFAULT_FIRST_OUTPUT_TIMEOUT,
 };
 use chrono::Utc;
@@ -1238,6 +1239,415 @@ fn computer_use_rounds_get_fresh_cu_sessions_without_losing_backend_context() {
     let calls = fs::read_to_string(fixture.state.join("cu.log")).unwrap();
     assert_eq!(calls.matches("session begin").count(), 2);
     assert_eq!(calls.matches("session end").count(), 2);
+}
+
+#[test]
+fn computer_use_changed_follow_up_queues_until_cancellation_cleanup() {
+    let mut fixture = ComputerUseFixture::new();
+    let parent = fixture.launch("loop", 30, 5);
+    let changed_brief = fixture.root.join("changed-brief.md");
+    fs::write(
+        &changed_brief,
+        "Act on the explicitly current queue instead.\n",
+    )
+    .unwrap();
+
+    let output = fixture
+        .command("fast")
+        .args(["resume", &parent, "--brief"])
+        .arg(&changed_brief)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "an active round must queue a changed follow-up; current failure: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let child = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: "))
+        .unwrap()
+        .to_owned();
+    fixture.handles.push(child.clone());
+    assert_eq!(
+        fixture
+            .paths(&child)
+            .read_meta()
+            .unwrap()
+            .lifecycle
+            .unwrap()
+            .state,
+        WorkerLifecycleState::AwaitingContext
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.state.join("cu.log"))
+            .unwrap()
+            .matches("session begin")
+            .count(),
+        1,
+        "queued follow-up must not acquire CU while its parent is active"
+    );
+
+    let cancel = fixture
+        .command("ignored")
+        .args(["cancel", &parent])
+        .output()
+        .unwrap();
+    assert!(
+        cancel.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cancel.stderr)
+    );
+    assert_eq!(fixture.wait(&child, 5).status.code(), Some(0));
+
+    let calls = fs::read_to_string(fixture.state.join("cu.log")).unwrap();
+    assert_eq!(calls.matches("session begin").count(), 2);
+    assert_eq!(calls.matches("session end").count(), 2);
+    let worker_log = fs::read_to_string(fixture.state.join("worker.log")).unwrap();
+    assert!(worker_log.contains("Act on the explicitly current queue instead."));
+}
+
+#[test]
+fn computer_use_rounds_retain_verified_prefix_without_runtime_bindings() {
+    let mut fixture = ComputerUseFixture::new();
+    let context_path = fixture.root.join("context.json");
+    let context = ComputerUseContext {
+        version: 1,
+        operator_intent: "complete the current queue form".to_owned(),
+        lead_resolved_assumptions: vec!["the current queue is the operator's target".to_owned()],
+        current_scope: ComputerUseScope {
+            container: "current queue".to_owned(),
+            application: Some("music".to_owned()),
+            window: Some("player".to_owned()),
+            pane: Some("queue".to_owned()),
+            document: None,
+        },
+        permitted_targets: vec!["queue form".to_owned()],
+        permitted_effects: vec!["fill form".to_owned()],
+        task_id: "queue-form".to_owned(),
+        task_version: 4,
+        attempt: 1,
+        verified_completed_prefix: vec![VerifiedCompletedEffect {
+            description: "opened the current queue form".to_owned(),
+            evidence: "receipt:form-opened".to_owned(),
+            resource_identity: Some("queue-form".to_owned()),
+        }],
+        pending_exceptions: Vec::new(),
+        requested_postconditions: vec!["form is complete".to_owned()],
+        resource_references: vec![agent_delegate::ComputerUseResourceReference {
+            kind: "document".to_owned(),
+            identity: "queue-form".to_owned(),
+            revision: Some("rev-4".to_owned()),
+        }],
+        omitted_assumptions: vec!["frame target is rebound each round".to_owned()],
+    };
+    fs::write(&context_path, serde_json::to_vec_pretty(&context).unwrap()).unwrap();
+
+    let parent_output = fixture
+        .command("fast")
+        .args(["run", "--profile", "computer-use", "--backend", "pi"])
+        .args(["--allow-experimental", "--repo"])
+        .arg(&fixture.task)
+        .args(["--brief"])
+        .arg(&fixture.brief)
+        .args(["--context"])
+        .arg(&context_path)
+        .args(["--round-timeout", "3", "--first-output-timeout", "2"])
+        .output()
+        .unwrap();
+    assert!(parent_output.status.success());
+    let parent = String::from_utf8(parent_output.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: "))
+        .unwrap()
+        .to_owned();
+    fixture.handles.push(parent.clone());
+    assert_eq!(fixture.wait(&parent, 5).status.code(), Some(0));
+
+    let parent_paths = fixture.paths(&parent);
+    let stored = parent_paths.read_context().unwrap().unwrap();
+    assert_eq!(
+        stored.verified_completed_prefix,
+        context.verified_completed_prefix
+    );
+    assert!(!serde_json::to_string(&stored)
+        .unwrap()
+        .contains("fake-cu-1"));
+    assert!(parent_paths
+        .read_brief()
+        .unwrap()
+        .contains("Fresh CU lease, frame and playground identifiers are runtime bindings"));
+
+    let child_output = fixture
+        .command("fast")
+        .args(["resume", &parent, "--brief"])
+        .arg(&fixture.brief)
+        .args(["--context"])
+        .arg(&context_path)
+        .output()
+        .unwrap();
+    assert!(
+        child_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child_output.stderr)
+    );
+    let child = String::from_utf8(child_output.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: "))
+        .unwrap()
+        .to_owned();
+    fixture.handles.push(child.clone());
+    assert_eq!(fixture.wait(&child, 5).status.code(), Some(0));
+    let child_meta = fixture.paths(&child).read_meta().unwrap();
+    assert_ne!(
+        child_meta.lifecycle.as_ref().unwrap().cu_session_id,
+        parent_paths
+            .read_meta()
+            .unwrap()
+            .lifecycle
+            .as_ref()
+            .unwrap()
+            .cu_session_id
+    );
+    let child_context = fixture.paths(&child).read_context().unwrap().unwrap();
+    assert_eq!(child_context.attempt, 2);
+    assert_eq!(
+        child_context.verified_completed_prefix,
+        context.verified_completed_prefix
+    );
+    let calls = fs::read_to_string(fixture.state.join("cu.log")).unwrap();
+    assert_eq!(calls.matches("session begin").count(), 2);
+    assert_eq!(calls.matches("session end").count(), 2);
+}
+
+#[test]
+fn computer_use_queue_keeper_preserves_current_queue_scope() {
+    let mut fixture = ComputerUseFixture::new();
+    let global_context_path = fixture.root.join("global-context.json");
+    let current_context_path = fixture.root.join("current-context.json");
+    let make_context = |intent: &str, container: &str| ComputerUseContext {
+        version: 1,
+        operator_intent: intent.to_owned(),
+        lead_resolved_assumptions: Vec::new(),
+        current_scope: ComputerUseScope {
+            container: container.to_owned(),
+            application: Some("music".to_owned()),
+            window: Some("player".to_owned()),
+            pane: Some("queue".to_owned()),
+            document: None,
+        },
+        permitted_targets: vec!["the named track".to_owned()],
+        permitted_effects: vec!["play it".to_owned()],
+        task_id: "music-task".to_owned(),
+        task_version: 1,
+        attempt: 1,
+        verified_completed_prefix: Vec::new(),
+        pending_exceptions: Vec::new(),
+        requested_postconditions: vec!["the requested item is playing".to_owned()],
+        resource_references: Vec::new(),
+        omitted_assumptions: Vec::new(),
+    };
+    let global = make_context("search the global catalog for Parade", "global catalog");
+    let current = make_context("play Parade from the current queue", "current queue");
+    fs::write(&global_context_path, serde_json::to_vec(&global).unwrap()).unwrap();
+    fs::write(&current_context_path, serde_json::to_vec(&current).unwrap()).unwrap();
+
+    let parent_output = fixture
+        .command("loop")
+        .args(["run", "--profile", "computer-use", "--backend", "pi"])
+        .args(["--allow-experimental", "--repo"])
+        .arg(&fixture.task)
+        .args(["--brief"])
+        .arg(&fixture.brief)
+        .args(["--context"])
+        .arg(&global_context_path)
+        .args(["--round-timeout", "30", "--first-output-timeout", "5"])
+        .output()
+        .unwrap();
+    assert!(parent_output.status.success());
+    let parent = String::from_utf8(parent_output.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: "))
+        .unwrap()
+        .to_owned();
+    fixture.handles.push(parent.clone());
+
+    let child_output = fixture
+        .command("fast")
+        .args(["resume", &parent, "--brief"])
+        .arg(&fixture.brief)
+        .args(["--context"])
+        .arg(&current_context_path)
+        .output()
+        .unwrap();
+    assert!(
+        child_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child_output.stderr)
+    );
+    let child = String::from_utf8(child_output.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: "))
+        .unwrap()
+        .to_owned();
+    fixture.handles.push(child.clone());
+    let cancel = fixture
+        .command("ignored")
+        .args(["cancel", &parent])
+        .output()
+        .unwrap();
+    assert!(cancel.status.success());
+    assert_eq!(fixture.wait(&child, 5).status.code(), Some(0));
+    let child_context = fixture.paths(&child).read_context().unwrap().unwrap();
+    assert_eq!(child_context.current_scope.container, "current queue");
+    assert_eq!(
+        child_context.operator_intent,
+        "play Parade from the current queue"
+    );
+    assert!(child_context.verified_completed_prefix.is_empty());
+    let worker_log = fs::read_to_string(fixture.state.join("worker.log")).unwrap();
+    assert!(worker_log.contains("global catalog"));
+    assert!(worker_log.contains("current queue"));
+}
+
+#[test]
+fn computer_use_changed_intent_after_cancellation_requires_fresh_observation() {
+    let mut fixture = ComputerUseFixture::new();
+    let parent = fixture.launch("loop", 30, 5);
+    let changed_context_path = fixture.root.join("changed-context.json");
+    let changed_context = ComputerUseContext {
+        version: 1,
+        operator_intent: "inspect the current queue before acting".to_owned(),
+        lead_resolved_assumptions: Vec::new(),
+        current_scope: ComputerUseScope {
+            container: "current queue".to_owned(),
+            application: Some("music".to_owned()),
+            window: Some("player".to_owned()),
+            pane: Some("queue".to_owned()),
+            document: None,
+        },
+        permitted_targets: vec!["queue".to_owned()],
+        permitted_effects: vec!["inspect".to_owned()],
+        task_id: "changed-queue-task".to_owned(),
+        task_version: 2,
+        attempt: 1,
+        verified_completed_prefix: vec![VerifiedCompletedEffect {
+            description: "old intent effect".to_owned(),
+            evidence: "receipt:old".to_owned(),
+            resource_identity: None,
+        }],
+        pending_exceptions: Vec::new(),
+        requested_postconditions: vec!["fresh observation recorded".to_owned()],
+        resource_references: Vec::new(),
+        omitted_assumptions: Vec::new(),
+    };
+    fs::write(
+        &changed_context_path,
+        serde_json::to_vec(&changed_context).unwrap(),
+    )
+    .unwrap();
+
+    let cancel = fixture
+        .command("ignored")
+        .args(["cancel", &parent])
+        .output()
+        .unwrap();
+    assert!(cancel.status.success());
+    let child_output = fixture
+        .command("fast")
+        .args(["resume", &parent, "--brief"])
+        .arg(&fixture.brief)
+        .args(["--context"])
+        .arg(&changed_context_path)
+        .output()
+        .unwrap();
+    assert!(
+        child_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child_output.stderr)
+    );
+    let child = String::from_utf8(child_output.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: "))
+        .unwrap()
+        .to_owned();
+    fixture.handles.push(child.clone());
+    assert_eq!(fixture.wait(&child, 5).status.code(), Some(0));
+    let context = fixture.paths(&child).read_context().unwrap().unwrap();
+    assert!(context.verified_completed_prefix.is_empty());
+    assert!(context
+        .pending_exceptions
+        .iter()
+        .any(|exception| exception.code == "uncertain-in-flight-effects"
+            && exception.requires_fresh_observation));
+}
+
+#[test]
+fn computer_use_queue_supersession_skips_old_intent_in_order() {
+    let mut fixture = ComputerUseFixture::new();
+    let parent = fixture.launch("loop", 30, 5);
+    let first_brief = fixture.root.join("first-queued.md");
+    let second_brief = fixture.root.join("second-queued.md");
+    fs::write(&first_brief, "first queued intent\n").unwrap();
+    fs::write(&second_brief, "second queued intent\n").unwrap();
+
+    let first_output = fixture
+        .command("fast")
+        .args(["resume", &parent, "--brief"])
+        .arg(&first_brief)
+        .output()
+        .unwrap();
+    assert!(first_output.status.success());
+    let first = String::from_utf8(first_output.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: "))
+        .unwrap()
+        .to_owned();
+    fixture.handles.push(first.clone());
+
+    let second_output = fixture
+        .command("fast")
+        .args(["resume", &parent, "--brief"])
+        .arg(&second_brief)
+        .args(["--supersedes", &first])
+        .output()
+        .unwrap();
+    assert!(
+        second_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second_output.stderr)
+    );
+    let second = String::from_utf8(second_output.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: "))
+        .unwrap()
+        .to_owned();
+    fixture.handles.push(second.clone());
+
+    let cancel = fixture
+        .command("ignored")
+        .args(["cancel", &parent])
+        .output()
+        .unwrap();
+    assert!(cancel.status.success());
+    assert_eq!(fixture.wait(&first, 5).status.code(), Some(0));
+    assert_eq!(fixture.wait(&second, 5).status.code(), Some(0));
+    let first_exit = fixture.paths(&first).read_exit().unwrap().unwrap();
+    assert!(first_exit.reason.unwrap().starts_with("superseded:"));
+    let calls = fs::read_to_string(fixture.state.join("cu.log")).unwrap();
+    assert_eq!(calls.matches("session begin").count(), 2);
+    let worker_log = fs::read_to_string(fixture.state.join("worker.log")).unwrap();
+    assert!(!worker_log.contains("first queued intent"));
+    assert!(worker_log.contains("second queued intent"));
 }
 
 #[test]
