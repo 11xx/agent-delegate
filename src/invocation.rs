@@ -232,6 +232,7 @@ fn required_session_id(value: &str) -> Result<()> {
 pub enum CodexSandbox {
     ReadOnly,
     WorkspaceWrite,
+    DangerFullAccess,
 }
 
 impl CodexSandbox {
@@ -239,6 +240,7 @@ impl CodexSandbox {
         match self {
             Self::ReadOnly => "read-only",
             Self::WorkspaceWrite => "workspace-write",
+            Self::DangerFullAccess => "danger-full-access",
         }
     }
 }
@@ -282,6 +284,10 @@ pub fn build_codex_invocation(
     prompt: impl Into<String>,
 ) -> Result<Invocation> {
     ensure_backend(route, Backend::Codex)?;
+    let desktop = route.profile.split(':').next() == Some("computer-use");
+    if sandbox == CodexSandbox::DangerFullAccess && !desktop {
+        bail!("full desktop access is restricted to the computer-use profile");
+    }
     let prompt = prompt.into();
     let mut args = vec![
         "exec".to_owned(),
@@ -290,6 +296,10 @@ pub fn build_codex_invocation(
         "-C".to_owned(),
         path_argument(repo),
     ];
+
+    if desktop {
+        args.push("--skip-git-repo-check".to_owned());
+    }
 
     if sandbox == CodexSandbox::WorkspaceWrite {
         if let Some(common_dir) = linked_worktree_git_common_dir(repo) {
@@ -389,6 +399,7 @@ pub fn build_claude_invocation(
     let permission_mode = match sandbox {
         CodexSandbox::ReadOnly => "plan",
         CodexSandbox::WorkspaceWrite => "bypassPermissions",
+        CodexSandbox::DangerFullAccess => bail!("desktop access is a Codex-specific mode"),
     };
     let mut args = vec![
         "-p".to_owned(),
@@ -485,7 +496,7 @@ impl PiOperationOptions {
     ) -> Self {
         let mode = match sandbox_for_profile(profile, explicit_sandbox) {
             CodexSandbox::ReadOnly => PiMode::ReadOnly,
-            CodexSandbox::WorkspaceWrite => PiMode::Write,
+            CodexSandbox::WorkspaceWrite | CodexSandbox::DangerFullAccess => PiMode::Write,
         };
         let context = if clean_room {
             PiContext::CleanRoom
@@ -691,6 +702,42 @@ mod tests {
             stdin: StdinSource::Null,
         };
         assert!(neither.validate_prompt_channel("brief").is_err());
+    }
+
+    #[test]
+    fn codex_desktop_access_is_explicit_and_works_outside_git() {
+        let mut desktop = route("codex");
+        assert!(build_codex_invocation(
+            &desktop,
+            Path::new("/task"),
+            CodexSandbox::DangerFullAccess,
+            CodexMode::Fresh,
+            None,
+            "test"
+        )
+        .is_err());
+        desktop.profile = "computer-use".to_owned();
+        for mode in [
+            CodexMode::Fresh,
+            CodexMode::Resume {
+                session: CodexSession::Id("session-1".to_owned()),
+            },
+        ] {
+            let invocation = build_codex_invocation(
+                &desktop,
+                Path::new("/task"),
+                CodexSandbox::DangerFullAccess,
+                mode,
+                None,
+                "test",
+            )
+            .unwrap();
+            assert!(invocation
+                .args
+                .windows(2)
+                .any(|p| p == ["-s", "danger-full-access"]));
+            assert!(invocation.args.iter().any(|p| p == "--skip-git-repo-check"));
+        }
     }
 
     #[test]

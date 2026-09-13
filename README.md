@@ -10,13 +10,14 @@ as facts.
 
 `agent-delegate computer-use` explains the desktop-worker contract. A separately
 named `computer-use` routing profile supports explicitly requested experiments
-through Pi; it requires `--allow-experimental`. Its tools are action-capable and
-Pi has full user access, not an OS sandbox. An explicit task directory is
-required. No desktop reservation, browser launch, or page grant is automatic.
+through Codex or Pi; it requires `--allow-experimental`. Codex requires an
+explicit `--sandbox danger-full-access`, available only for computer-use, and
+accepts task directories outside Git. Pi write mode also has full user access.
+An explicit task directory is required; it is not an OS confinement boundary. No desktop reservation, browser launch, or page grant is automatic.
 
 ```sh
-agent-delegate run --profile computer-use --backend pi --allow-experimental \
-  --repo /path/to/task --brief task.md
+agent-delegate run --profile computer-use --backend codex --allow-experimental \
+  --sandbox danger-full-access --repo /path/to/task --brief task.md
 agent-delegate resume HANDLE --brief next-step.md
 ```
 

@@ -8,7 +8,8 @@ codex
   Fresh: codex exec -s <sandbox> -C <repo>
          [--add-dir <git-common-dir>] -m <model>
          -c model_reasoning_effort="<effort>" [-o <report>] -
-  The sandbox is mandatory: read-only or workspace-write. The repository is
+  Coding sandbox modes are read-only or workspace-write. Computer-use requires
+  explicit danger-full-access and supports task directories outside Git. The directory is
   supplied with -C and the brief is supplied on stdin through the final '-'.
   A workspace-write linked worktree receives exactly one canonical Git common
   directory through --add-dir so Git refs, objects, locks, and Arc state remain
@@ -141,12 +142,14 @@ pub fn computer_use_contract() -> &'static str {
 
 Start only for an explicitly authorized desktop task. The computer-use profile
 is separate from coding implementation and requires --allow-experimental.
-Resolve it through agent-routing; the initial supported backend is Pi. Pi's
-write mode has full user access, not an OS sandbox. --repo names an explicit
-task directory; it does not confine desktop or filesystem access.
+Resolve it through agent-routing. Codex requires --sandbox danger-full-access
+because native desktop devices and runtime state lie outside a coding worktree.
+This mode is restricted to computer-use and requires an explicit --repo task
+directory; it does not confine desktop or filesystem access. Pi is an optional
+backend with full user access in write mode. Never substitute backends silently.
 
-  agent-delegate run --profile computer-use --backend pi --allow-experimental \
-    --repo /path/to/task --brief task.md
+  agent-delegate run --profile computer-use --backend codex --allow-experimental \
+    --sandbox danger-full-access --repo /path/to/task --brief task.md
   agent-delegate status HANDLE
   agent-delegate resume HANDLE --brief next-step.md
 
