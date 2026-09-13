@@ -13,21 +13,58 @@ named `computer-use` routing profile supports explicitly requested experiments
 through Codex or Pi; it requires `--allow-experimental`. Codex requires an
 explicit `--sandbox danger-full-access`, available only for computer-use, and
 accepts task directories outside Git. Pi write mode also has full user access.
-An explicit task directory is required; it is not an OS confinement boundary. No desktop reservation, browser launch, or page grant is automatic.
+An explicit task directory is required; it is not an OS confinement boundary. The supervisor opens a fresh exclusive CU reservation for each authorized input round. Add `--playground` when the worker needs the packaged native suite; the host launches the installed foreground `cu playground`, validates its announcement, and performs a separate loopback HTTP readiness request. Browser and page grants remain caller-owned.
 
 ```sh
 agent-delegate run --profile computer-use --backend codex --allow-experimental \
-  --sandbox danger-full-access --repo /path/to/task --brief task.md
+  --sandbox danger-full-access --repo /path/to/task --round-timeout 300 \
+  --playground --retain-playground --brief task.md
+agent-delegate cancel HANDLE
+agent-delegate close HANDLE
 agent-delegate resume HANDLE --brief next-step.md
 ```
 
 The brief carries authorized intent, exact window/task identity, recent context,
-verified effects, postconditions and execution bounds. The worker uses CU's
-normal frame/input and abort contracts and does not implement repository code.
+verified effects, postconditions and execution bounds. The supervisor appends
+the current `CU_SESSION=<id>` as host runtime data to the retained brief and
+sets the same value in the backend environment. When requested, it also binds
+`CU_PLAYGROUND_ID`, `CU_PLAYGROUND_URL` and the bounded lifetime deadline in
+both the environment and retained brief. The worker uses CU's normal frame/input
+and abort contracts and does not implement repository code.
 Use a retained handle for context-rich follow-ups. The caller verifies results;
 uncertain actions are not blindly replayed. Record tokens, monetary/allowance
 usage when reported, speed, failures and recovery separately. CU capabilities
 are independent of the worker's selected model or reasoning tier.
+
+Each computer-use dispatch requires a positive `--round-timeout`. The supervisor
+starts a monotonic round deadline at backend dispatch and owns the identified
+child process group through normal exit, signal, cancellation, failed startup,
+or timeout. The existing first-artifact deadline remains separate: silence is
+recorded as `first-output-timeout`, while a started round that exceeds its
+declared budget is `task-timeout`. `cancel HANDLE` is the explicit user
+cancellation path.
+
+Computer-use metadata records `created`, `running-round`, `stopping`,
+`completed`, `failed`, or `aborted` lifecycle states and the current round
+state. Terminal records distinguish first-output timeout, user cancellation,
+task timeout, model failure, failed startup, supervisor crash,
+playground startup/readiness or ownership failure, reservation-unavailable, and
+stale-session. Output observed before interruption
+is retained as partial or uncertain; process and CU reservation cleanup are
+separate idempotent records. The supervisor uses `cu session begin --exclusive
+--pid <supervisor-pid> --json`, validates the returned driver, and ends it with
+`cu session end --session <id>`. A crash relies on the supported PID-bound
+expiry or status reconciliation. Cancellation validates the recorded PID,
+process group, process start identity, and owner token before signaling, so
+stale handles and another worker's process are refused without a kill. CU
+boundary failures remain visible as typed uncertainty. A requested playground
+records its own identity, URL, readiness, lifetime, retention and cleanup
+separately from the backend session and CU reservation. Close, deadline,
+cancellation and supervisor-crash cleanup use the recorded process identity;
+stale or foreign processes are never killed. The lifecycle never clears abort
+or deletes retained run state. A retained resource has a bounded lifetime
+deadline derived from the round timeout; a warm resume extends that deadline
+only after it reuses and re-verifies the owned process.
 
 ## Boundaries
 
@@ -103,7 +140,8 @@ agent-delegate run --profile implement --backend claude \
 It prints the handle, resolved route, log and retained-brief paths, child PID,
 program, and exact argument vector. An Arc-enabled run also prints its dispatch
 event when Arc returns one. The brief is copied into the run directory before
-the child is detached.
+the child is detached. A computer-use run also prints its round budget and
+handle-specific cancellation command.
 
 ### `resume`
 
@@ -152,6 +190,31 @@ When an Arc-enabled run has exited, the first `status` observation records its
 Arc end outcome. The call is best effort and never changes the status command's
 answer.
 
+### `cancel`
+
+Cancel a live computer-use round by its retained handle:
+
+```sh
+agent-delegate cancel computer-use-20260913T120000Z-01ab
+```
+
+Cancellation is explicit and handle-scoped. It validates the recorded child
+PID, process group, process-start identity, and owner token before signaling;
+an already terminal run is left unchanged, and a stale identity is refused.
+
+### Close a retained playground
+
+Close a playground retained by a terminal computer-use run:
+
+    agent-delegate close HANDLE
+
+The close operation is handle-scoped and refuses an active worker. A warm
+resume reuses a retained playground only when the follow-up requests
+--playground or --retain-playground. The supervisor verifies the playground
+PID, process group, process-start identity and owner token before stopping it.
+An ownership mismatch leaves the process untouched and records uncertain
+cleanup in the run state.
+
 ### `wait`
 
 Wait for a run and print its final report or log tail:
@@ -176,6 +239,11 @@ and OpenCode. Successful-run prose is never a terminal verdict. A wait timeout
 reports the deadline and does not kill the child. When no first artifact
 appears by its deadline, the default `--on-stall report` reports the stall
 without killing; `--on-stall kill` explicitly kills it.
+
+For computer-use workers, round and first-output deadlines belong to the
+supervisor rather than to `wait`: an expired round is terminated and recorded
+with its lifecycle reason. `wait --timeout` remains a caller-side observation
+deadline and does not cancel either kind of run.
 
 The exit status separates the three outcomes a poller must act on
 differently: the child's own status once the run finishes, `124` when
@@ -224,6 +292,14 @@ run, `status`, `end_timestamp`, and any terminal `reason`. The field names are
 the ones in `meta.json` and `exit`, so a monitor can diff the listing against
 the records themselves.
 
+Computer-use JSON listings additionally expose `lifecycle_state`, `round_state`,
+`round_deadline`, `termination_reason`, `outcome`, `cleanup`,
+`cu_session_id`, `cu_reservation_cleanup`, and any `cu_reservation_error`.
+When a playground was requested they also expose `playground_state`,
+`playground_id`, `playground_url`, `playground_retention`,
+`playground_lifetime_deadline`, `playground_cleanup`, `playground_pid`,
+and any `playground_error`.
+
 ### `log`
 
 Read or follow a run log:
@@ -261,7 +337,9 @@ Each run directory contains:
 ```text
 meta.json
 .meta.lock              # internal metadata-write lock
+.lifecycle.lock         # at-most-once terminal-record lock
 log
+playground.log          # foreground cu playground output, when requested
 brief
 report                 # optional Codex report
 exit                   # written after the child exits
@@ -272,10 +350,14 @@ exit                   # written after the child exits
   cwd, repository, brief provenance, session ID, child PID, timestamps,
   isolation-related arguments, first-artifact observation, parent handle,
   reroute links, an optional stall reason, and optional Arc change,
-  `on_behalf_of`, `dispatch_event_id`, and `end_recorded` state.
+  `on_behalf_of`, `dispatch_event_id`, and `end_recorded` state. Computer-use
+  lifecycle metadata also records any supervisor-owned playground identity,
+  URL, readiness, lifetime, retention and cleanup state.
 - `.meta.lock` serializes metadata updates from the supervisor and the caller.
 - `log` contains merged backend stdout and stderr.
 - `brief` is the retained prompt sent to the backend.
+- `playground.log` contains the foreground playground's announcement and
+  diagnostics; its durable identity and cleanup state remain in `meta.json`.
 - `report` holds Codex's `-o` output or Claude's final stream-json result.
 - `exit` records the numeric status, end timestamp, and detected terminal
   reason.

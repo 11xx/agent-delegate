@@ -88,6 +88,7 @@ pub struct StatusSignals {
     pub harness_status: String,
     pub backend_session_file: String,
     pub exit: String,
+    pub lifecycle: Option<String>,
 }
 
 /// Inspect one run using live process, harness, and backend-session probes.
@@ -151,7 +152,7 @@ pub fn inspect_status_with_observations(
 
 /// Render the independent status sources in a shell-readable form.
 pub fn render_status(signals: &StatusSignals) -> String {
-    format!(
+    let mut report = format!(
         "handle: {}\nprocess: {}\nlog: {}\nfirst artifact: {}\nharness-status: {}\nbackend session file: {}\nexit: {}\n",
         signals.handle,
         signals.process,
@@ -160,7 +161,11 @@ pub fn render_status(signals: &StatusSignals) -> String {
         signals.harness_status,
         signals.backend_session_file,
         signals.exit,
-    )
+    );
+    if let Some(lifecycle) = &signals.lifecycle {
+        report.push_str(&format!("lifecycle: {lifecycle}\n"));
+    }
+    report
 }
 
 fn build_status_signals(
@@ -232,6 +237,57 @@ fn build_status_signals(
         harness_status: harness.render_for_backend(&meta.backend),
         backend_session_file: session_file.to_string(),
         exit,
+        lifecycle: meta.lifecycle.as_ref().map(|lifecycle| {
+            format!(
+                "state={} round={} deadline={} outcome={} cleanup={} cu-session={} cu-reservation-cleanup={}{}{}{}",
+                lifecycle.state.as_str(),
+                lifecycle.round.as_str(),
+                lifecycle.round_deadline.to_rfc3339(),
+                lifecycle
+                    .outcome
+                    .map(|outcome| outcome.as_str())
+                    .unwrap_or("pending"),
+                lifecycle.cleanup.as_str(),
+                lifecycle.cu_session_id.as_deref().unwrap_or("not-acquired"),
+                lifecycle
+                    .cu_reservation_cleanup
+                    .map(|cleanup| cleanup.as_str())
+                    .unwrap_or("not-acquired"),
+                lifecycle
+                    .termination_reason
+                    .map(|reason| format!(" reason={}", reason.as_str()))
+                    .unwrap_or_default(),
+                lifecycle
+                    .cu_reservation_error
+                    .as_deref()
+                    .map(|error| format!(" cu-reservation-error={error}"))
+                    .unwrap_or_default(),
+                lifecycle
+                    .playground
+                    .as_ref()
+                    .map(|playground| {
+                        format!(
+                            " playground={} playground-id={} playground-retention={} playground-deadline={} playground-cleanup={}{}{}",
+                            playground.state.as_str(),
+                            playground.id,
+                            playground.retention.as_str(),
+                            playground.lifetime_deadline.to_rfc3339(),
+                            playground.cleanup.as_str(),
+                            playground
+                                .url
+                                .as_deref()
+                                .map(|url| format!(" playground-url={url}"))
+                                .unwrap_or_default(),
+                            playground
+                                .error
+                                .as_deref()
+                                .map(|error| format!(" playground-error={error}"))
+                                .unwrap_or_default()
+                        )
+                    })
+                    .unwrap_or_default(),
+            )
+        }),
     })
 }
 
@@ -808,6 +864,7 @@ mod tests {
                 prompt_on_stdin: false,
                 report_path: None,
                 arc: None,
+                lifecycle: None,
             })
             .unwrap();
         (store, paths)
