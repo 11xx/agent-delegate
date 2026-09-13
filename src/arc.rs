@@ -92,6 +92,13 @@ pub fn arc_outcome(exit: &ExitRecord) -> (ArcOutcome, Option<String>) {
     {
         return (ArcOutcome::Stopped, Some(reason.to_owned()));
     }
+    if let Some(reason) = exit
+        .reason
+        .as_deref()
+        .filter(|reason| is_computer_use_stop_reason(reason))
+    {
+        return (ArcOutcome::Stopped, Some(reason.to_owned()));
+    }
     if exit.status == 0 {
         (ArcOutcome::Completed, None)
     } else {
@@ -207,11 +214,30 @@ fn clean_event_id(value: &str) -> Option<String> {
 }
 
 fn is_terminal_backend_reason(reason: &str) -> bool {
-    let Some(reason) = reason.strip_prefix("terminal backend error:") else {
+    let reason = reason.strip_prefix("terminal backend error:").or_else(|| {
+        reason
+            .split_once("terminal backend error:")
+            .map(|(_, rest)| rest)
+    });
+    let Some(reason) = reason else {
         return false;
     };
     let reason = reason.trim_start();
     reason.starts_with("authentication:") || reason.starts_with("usage-limit:")
+}
+
+fn is_computer_use_stop_reason(reason: &str) -> bool {
+    matches!(
+        reason.split(':').next(),
+        Some(
+            "first-output-timeout"
+                | "user-cancellation"
+                | "task-timeout"
+                | "failed-startup"
+                | "supervisor-crash"
+                | "ownership-mismatch"
+        )
+    )
 }
 
 fn command_detail(output: &std::process::Output) -> String {
@@ -327,6 +353,22 @@ mod tests {
         assert_eq!(
             arc_outcome(&failed),
             (ArcOutcome::Unknown, Some("status 7".to_owned()))
+        );
+
+        let computer_use_terminal = ExitRecord {
+            status: 137,
+            end_timestamp: Utc::now(),
+            reason: Some(
+                "model-failure: status 137; terminal backend error: authentication: expired"
+                    .to_owned(),
+            ),
+        };
+        assert_eq!(
+            arc_outcome(&computer_use_terminal),
+            (
+                ArcOutcome::Stopped,
+                Some(computer_use_terminal.reason.clone().unwrap())
+            )
         );
     }
 

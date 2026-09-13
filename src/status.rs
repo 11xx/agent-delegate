@@ -88,6 +88,7 @@ pub struct StatusSignals {
     pub harness_status: String,
     pub backend_session_file: String,
     pub exit: String,
+    pub lifecycle: Option<String>,
 }
 
 /// Inspect one run using live process, harness, and backend-session probes.
@@ -151,7 +152,7 @@ pub fn inspect_status_with_observations(
 
 /// Render the independent status sources in a shell-readable form.
 pub fn render_status(signals: &StatusSignals) -> String {
-    format!(
+    let mut report = format!(
         "handle: {}\nprocess: {}\nlog: {}\nfirst artifact: {}\nharness-status: {}\nbackend session file: {}\nexit: {}\n",
         signals.handle,
         signals.process,
@@ -160,7 +161,11 @@ pub fn render_status(signals: &StatusSignals) -> String {
         signals.harness_status,
         signals.backend_session_file,
         signals.exit,
-    )
+    );
+    if let Some(lifecycle) = &signals.lifecycle {
+        report.push_str(&format!("lifecycle: {lifecycle}\n"));
+    }
+    report
 }
 
 fn build_status_signals(
@@ -232,6 +237,23 @@ fn build_status_signals(
         harness_status: harness.render_for_backend(&meta.backend),
         backend_session_file: session_file.to_string(),
         exit,
+        lifecycle: meta.lifecycle.as_ref().map(|lifecycle| {
+            format!(
+                "state={} round={} deadline={} outcome={} cleanup={}{}",
+                lifecycle.state.as_str(),
+                lifecycle.round.as_str(),
+                lifecycle.round_deadline.to_rfc3339(),
+                lifecycle
+                    .outcome
+                    .map(|outcome| outcome.as_str())
+                    .unwrap_or("pending"),
+                lifecycle.cleanup.as_str(),
+                lifecycle
+                    .termination_reason
+                    .map(|reason| format!(" reason={}", reason.as_str()))
+                    .unwrap_or_default(),
+            )
+        }),
     })
 }
 
@@ -808,6 +830,7 @@ mod tests {
                 prompt_on_stdin: false,
                 report_path: None,
                 arc: None,
+                lifecycle: None,
             })
             .unwrap();
         (store, paths)

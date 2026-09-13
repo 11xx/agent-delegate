@@ -17,7 +17,9 @@ An explicit task directory is required; it is not an OS confinement boundary. No
 
 ```sh
 agent-delegate run --profile computer-use --backend codex --allow-experimental \
-  --sandbox danger-full-access --repo /path/to/task --brief task.md
+  --sandbox danger-full-access --repo /path/to/task --round-timeout 300 \
+  --brief task.md
+agent-delegate cancel HANDLE
 agent-delegate resume HANDLE --brief next-step.md
 ```
 
@@ -28,6 +30,25 @@ Use a retained handle for context-rich follow-ups. The caller verifies results;
 uncertain actions are not blindly replayed. Record tokens, monetary/allowance
 usage when reported, speed, failures and recovery separately. CU capabilities
 are independent of the worker's selected model or reasoning tier.
+
+Each computer-use dispatch requires a positive `--round-timeout`. The supervisor
+starts a monotonic round deadline at backend dispatch and owns the identified
+child process group through normal exit, signal, cancellation, failed startup,
+or timeout. The existing first-artifact deadline remains separate: silence is
+recorded as `first-output-timeout`, while a started round that exceeds its
+declared budget is `task-timeout`. `cancel HANDLE` is the explicit user
+cancellation path.
+
+Computer-use metadata records `created`, `running-round`, `stopping`,
+`completed`, `failed`, or `aborted` lifecycle states and the current round
+state. Terminal records distinguish first-output timeout, user cancellation,
+task timeout, model failure, failed startup, and supervisor crash. Output
+observed before interruption is retained as partial or uncertain; cleanup is a
+separate idempotent record. Cancellation validates the recorded PID, process
+group, process start identity, and owner token before signaling, so stale
+handles and another worker's process are refused without a kill. The
+computer-use lifecycle does not acquire CU reservations, launch playground
+resources, clear abort state, or delete retained state files.
 
 ## Boundaries
 
@@ -103,7 +124,8 @@ agent-delegate run --profile implement --backend claude \
 It prints the handle, resolved route, log and retained-brief paths, child PID,
 program, and exact argument vector. An Arc-enabled run also prints its dispatch
 event when Arc returns one. The brief is copied into the run directory before
-the child is detached.
+the child is detached. A computer-use run also prints its round budget and
+handle-specific cancellation command.
 
 ### `resume`
 
@@ -152,6 +174,18 @@ When an Arc-enabled run has exited, the first `status` observation records its
 Arc end outcome. The call is best effort and never changes the status command's
 answer.
 
+### `cancel`
+
+Cancel a live computer-use round by its retained handle:
+
+```sh
+agent-delegate cancel computer-use-20260913T120000Z-01ab
+```
+
+Cancellation is explicit and handle-scoped. It validates the recorded child
+PID, process group, process-start identity, and owner token before signaling;
+an already terminal run is left unchanged, and a stale identity is refused.
+
 ### `wait`
 
 Wait for a run and print its final report or log tail:
@@ -176,6 +210,11 @@ and OpenCode. Successful-run prose is never a terminal verdict. A wait timeout
 reports the deadline and does not kill the child. When no first artifact
 appears by its deadline, the default `--on-stall report` reports the stall
 without killing; `--on-stall kill` explicitly kills it.
+
+For computer-use workers, round and first-output deadlines belong to the
+supervisor rather than to `wait`: an expired round is terminated and recorded
+with its lifecycle reason. `wait --timeout` remains a caller-side observation
+deadline and does not cancel either kind of run.
 
 The exit status separates the three outcomes a poller must act on
 differently: the child's own status once the run finishes, `124` when
@@ -224,6 +263,9 @@ run, `status`, `end_timestamp`, and any terminal `reason`. The field names are
 the ones in `meta.json` and `exit`, so a monitor can diff the listing against
 the records themselves.
 
+Computer-use JSON listings additionally expose `lifecycle_state`, `round_state`,
+`round_deadline`, `termination_reason`, `outcome`, and `cleanup`.
+
 ### `log`
 
 Read or follow a run log:
@@ -261,6 +303,7 @@ Each run directory contains:
 ```text
 meta.json
 .meta.lock              # internal metadata-write lock
+.lifecycle.lock         # at-most-once terminal-record lock
 log
 brief
 report                 # optional Codex report

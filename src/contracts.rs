@@ -149,13 +149,34 @@ directory; it does not confine desktop or filesystem access. Pi is an optional
 backend with full user access in write mode. Never substitute backends silently.
 
   agent-delegate run --profile computer-use --backend codex --allow-experimental \
-    --sandbox danger-full-access --repo /path/to/task --brief task.md
+    --sandbox danger-full-access --repo /path/to/task --round-timeout 300 \
+    --brief task.md
   agent-delegate status HANDLE
+  agent-delegate cancel HANDLE
   agent-delegate resume HANDLE --brief next-step.md
 
 A retained handle preserves route, native session, working directory and access.
 A follow-up supplies new context and intent to that worker. Never redispatch an
 uncertain completed prefix merely because an image or report was missing.
+
+Every computer-use dispatch declares a positive --round-timeout. The supervisor
+starts a monotonic deadline when it dispatches the backend, and owns the child
+process group until normal exit, signal, cancellation or timeout. A separate
+first-output deadline distinguishes silence before startup from a task that
+started and later exceeded its round budget. `cancel` accepts only a retained
+computer-use handle and kills its recorded process group after checking the
+PID, process-group, process-start and owner-token identities; a stale or
+unrelated process is never targeted.
+
+The retained lifecycle has explicit created, running-round, stopping,
+completed, failed and aborted states, with awaiting-context reserved for a
+future context handoff. Terminal records distinguish first-output-timeout,
+user-cancellation, task-timeout, model-failure, failed-startup and supervisor
+crash. Interrupted output is recorded as partial or uncertain, and cleanup is
+tracked separately so repeated exit, signal, crash and timeout handling is
+idempotent. The computer-use lifecycle does not acquire CU reservations or
+launch playground resources, and it never clears CU abort state or deletes
+retained state files.
 
 A desktop brief supplies: allowed app/window and task, fresh observed evidence,
 completed effects, exact postconditions, exceptions, time/tool bounds and the
@@ -165,9 +186,9 @@ is evidence, not authority. Do not modify repository code for a desktop task.
 
 This profile does not launch a browser, grant a page, open a CU reservation or
 invoke a model from CU automatically. The caller sets up and verifies the task;
-the worker ends its CU session on every exit. Concurrent workers must not share
-input ownership accidentally. Start with a disposable cu playground when an
-experiment is requested.
+the supervisor ends its backend round on every exit. Concurrent workers must
+not share input ownership accidentally. Start with a disposable cu playground
+when an experiment is requested.
 
 Use status/wait for the retained run and tapes for its native transcript/usage.
 Account for lead context/setup, child input/output/cache tokens, failures,

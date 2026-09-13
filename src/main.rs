@@ -12,12 +12,12 @@ use agent_delegate::{
     arc_outcome, backend_contracts, build_claude_invocation, build_codex_invocation,
     build_opencode_invocation, build_pi_invocation, computer_use_contract, deadline_from,
     default_first_output_timeout, inspect_status, is_process_alive, kill_child,
-    observe_first_artifact, profile_is_write_shaped, record_dispatch, record_end,
-    record_supervisor_failure, render_status, resolve_route, run_supervisor, sandbox_for_profile,
-    sanitize_label, spawn_detached, ArcMeta, ArcOptions, Backend, ClaudeMode, CodexMode,
-    CodexSandbox, CodexSession, ExitRecord, FirstArtifact, Invocation, OpenCodeMode, PiContext,
-    PiMode, PiOperation, PiOperationOptions, Route, RouteRequest, RunMeta, RunMode, RunPaths,
-    RunStore, StdinSource, OPENCODE_PROGRAM,
+    observe_first_artifact, profile_is_write_shaped, reconcile_orphaned_computer_use_run,
+    record_dispatch, record_end, record_supervisor_failure, render_status, resolve_route,
+    run_supervisor, sandbox_for_profile, sanitize_label, spawn_detached, ArcMeta, ArcOptions,
+    Backend, ClaudeMode, CodexMode, CodexSandbox, CodexSession, ComputerUseLifecycle, ExitRecord,
+    FirstArtifact, Invocation, OpenCodeMode, PiContext, PiMode, PiOperation, PiOperationOptions,
+    Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource, OPENCODE_PROGRAM,
 };
 
 #[derive(Debug, Parser)]
@@ -43,6 +43,8 @@ enum Command {
     Rerun(RerunArgs),
     /// Show delegated-task liveness.
     Status(StatusArgs),
+    /// Cancel one computer-use worker by its retained handle.
+    Cancel(CancelArgs),
     /// Wait for a delegated task.
     ///
     /// The exit status is the child's own status once the run finishes, 124
@@ -133,6 +135,9 @@ struct LaunchOptions {
     clean_room: bool,
     #[arg(long, value_name = "SECS")]
     first_output_timeout: Option<u64>,
+    /// Bound one computer-use backend round from its dispatch instant.
+    #[arg(long, value_name = "SECS")]
+    round_timeout: Option<u64>,
     #[arg(long)]
     arc: bool,
     #[arg(long, requires = "arc")]
@@ -165,6 +170,9 @@ struct FollowOptions {
     clean_room: bool,
     #[arg(long, value_name = "SECS")]
     first_output_timeout: Option<u64>,
+    /// Bound one computer-use backend round from its dispatch instant.
+    #[arg(long, value_name = "SECS")]
+    round_timeout: Option<u64>,
     #[arg(long)]
     arc: bool,
     #[arg(long, requires = "arc")]
@@ -177,6 +185,12 @@ struct FollowOptions {
 struct StatusArgs {
     #[arg(value_name = "HANDLE")]
     handle: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct CancelArgs {
+    #[arg(value_name = "HANDLE")]
+    handle: String,
 }
 
 #[derive(Debug, Args)]
@@ -254,6 +268,7 @@ struct LaunchPlan {
     parent_handle: Option<String>,
     rerouted_from: Option<String>,
     first_output_timeout_secs: u64,
+    round_timeout_secs: Option<u64>,
     arc: Option<ArcOptions>,
 }
 
@@ -305,6 +320,10 @@ fn run_cli() -> Result<Option<i32>> {
             command_status(args)?;
             Ok(None)
         }
+        Command::Cancel(args) => {
+            command_cancel(args)?;
+            Ok(None)
+        }
         Command::Wait(args) => command_wait(args),
         Command::List(args) => {
             command_list(args)?;
@@ -343,6 +362,7 @@ fn command_run(args: RunArgs) -> Result<()> {
         args.options.allow_experimental,
         args.options.allow_cross_pool,
     )?;
+    let round_timeout_secs = selected_round_timeout(&route, args.options.round_timeout, None)?;
     let brief = read_brief(&args.brief)?;
     let label = effective_label(args.options.label.as_deref(), args.backend)?;
     let arc = selected_arc_options(
@@ -371,6 +391,7 @@ fn command_run(args: RunArgs) -> Result<()> {
             .unwrap_or_else(|| default_first_output_timeout(args.backend.as_str())),
         rerouted_from: None,
         arc,
+        round_timeout_secs,
     };
     start_plan(
         &store,
@@ -457,6 +478,14 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     } else {
         default_first_output_timeout(backend.as_str())
     };
+    let round_timeout_secs = selected_round_timeout(
+        &route,
+        None,
+        original_meta
+            .lifecycle
+            .as_ref()
+            .map(|lifecycle| lifecycle.round_timeout_secs),
+    )?;
     let arc = original_meta.arc.as_ref().map(|arc| ArcOptions {
         change: arc.change.clone(),
         on_behalf_of: arc.on_behalf_of.clone(),
@@ -473,6 +502,7 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
         parent_handle: None,
         rerouted_from: Some(args.handle.clone()),
         first_output_timeout_secs,
+        round_timeout_secs,
         arc,
     };
 
@@ -555,6 +585,14 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         RunMode::Fork => OperationPlan::Fork { session_id },
         RunMode::Run => bail!("a follow-up must be resume or fork"),
     };
+    let round_timeout_secs = selected_round_timeout(
+        &parent.route,
+        args.options.round_timeout,
+        parent
+            .lifecycle
+            .as_ref()
+            .map(|lifecycle| lifecycle.round_timeout_secs),
+    )?;
     let brief = read_brief(&args.brief)?;
     let label = effective_label(
         args.options
@@ -586,6 +624,7 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
             }
         }),
         rerouted_from: None,
+        round_timeout_secs,
         arc,
     };
     start_plan(
@@ -619,6 +658,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         args.options.allow_experimental,
         args.options.allow_cross_pool,
     )?;
+    let round_timeout_secs = selected_round_timeout(&route, args.options.round_timeout, None)?;
     let operation = match mode {
         RunMode::Resume => OperationPlan::Resume {
             session_id: args.target.clone(),
@@ -650,6 +690,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
             .first_output_timeout
             .unwrap_or_else(|| default_first_output_timeout(backend.as_str())),
         rerouted_from: None,
+        round_timeout_secs,
         arc,
     };
     start_plan(
@@ -689,6 +730,13 @@ fn start_plan(
         }
         _ => None,
     };
+    let lifecycle = plan.round_timeout_secs.map(|round_timeout_secs| {
+        ComputerUseLifecycle::new(
+            round_timeout_secs,
+            deadline_from(start_timestamp, round_timeout_secs),
+            paths.handle.clone(),
+        )
+    });
     let meta = RunMeta {
         route: plan.route.clone(),
         backend: plan.backend.as_str().to_owned(),
@@ -718,11 +766,18 @@ fn start_plan(
             dispatch_event_id: None,
             end_recorded: false,
         }),
+        lifecycle,
     };
     paths.write_brief(&brief)?;
     paths.write_meta(&meta)?;
     paths.ensure_log()?;
-    let child_pid = spawn_detached(&paths)?;
+    let child_pid = match spawn_detached(&paths) {
+        Ok(child_pid) => child_pid,
+        Err(error) => {
+            let _ = record_supervisor_failure(&paths.dir, &error);
+            return Err(error);
+        }
+    };
     let mut recorded_meta = paths.modify_meta(|meta| {
         if meta.child_pid.is_none() {
             meta.child_pid = Some(child_pid);
@@ -861,6 +916,10 @@ fn print_started(
     println!("follow:  agent-delegate log {} --follow", paths.handle);
     println!("wait:    agent-delegate wait {}", paths.handle);
     println!("check:   agent-delegate status {}", paths.handle);
+    if let Some(lifecycle) = &meta.lifecycle {
+        println!("round:   {}s from dispatch", lifecycle.round_timeout_secs);
+        println!("cancel:  agent-delegate cancel {}", paths.handle);
+    }
     Ok(())
 }
 
@@ -880,6 +939,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
         return Ok(());
     }
     for paths in paths {
+        let _ = reconcile_orphaned_computer_use_run(&paths);
         let inspection = inspect_status(&store, &paths.handle);
         if let Ok(Some(exit)) = paths.read_exit() {
             maybe_record_arc_end(&paths, &exit);
@@ -890,6 +950,30 @@ fn command_status(args: StatusArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn command_cancel(args: CancelArgs) -> Result<()> {
+    let store = RunStore::from_env()?;
+    let paths = store.paths(&args.handle)?;
+    agent_delegate::cancel_computer_use_run(&paths)?;
+    if let Some(exit) = paths.read_exit()? {
+        maybe_record_arc_end(&paths, &exit);
+        println!("cancelled: {}", paths.handle);
+        println!("outcome: {}", lifecycle_outcome(&paths));
+    } else {
+        println!("cancellation requested: {}", paths.handle);
+    }
+    Ok(())
+}
+
+fn lifecycle_outcome(paths: &RunPaths) -> &'static str {
+    paths
+        .read_meta()
+        .ok()
+        .and_then(|meta| meta.lifecycle)
+        .and_then(|lifecycle| lifecycle.outcome)
+        .map(|outcome| outcome.as_str())
+        .unwrap_or("unknown")
 }
 
 /// An expired `--timeout`, distinct from any status a child can report and
@@ -906,6 +990,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
     let store = RunStore::from_env()?;
     let paths = store.paths(&args.handle)?;
     let meta = paths.read_meta()?;
+    let computer_use = meta.lifecycle.is_some();
     let started_waiting = Instant::now();
     let overall_timeout = args.timeout.map(Duration::from_secs);
     let mut log_offset = 0;
@@ -918,12 +1003,16 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
         if args.follow {
             stream_log_delta(&paths, &mut log_offset)?;
         }
+        if computer_use {
+            let _ = reconcile_orphaned_computer_use_run(&paths);
+        }
         if let Some(exit) = paths.read_exit()? {
             maybe_record_arc_end(&paths, &exit);
             print_final_output(&paths, &exit, args.follow)?;
             return Ok(Some(exit.status));
         }
-        if observe_first_artifact(&store, &paths.handle)?.is_none()
+        if !computer_use
+            && observe_first_artifact(&store, &paths.handle)?.is_none()
             && Utc::now() >= first_output_deadline
         {
             match args.on_stall {
@@ -1036,6 +1125,7 @@ fn command_list(args: ListArgs) -> Result<()> {
     let mut shown = Vec::new();
     let mut hidden = 0usize;
     for paths in store.list_paths()? {
+        let _ = reconcile_orphaned_computer_use_run(&paths);
         let exit = paths.read_exit()?;
         if let Some(exit) = &exit {
             if !args.all && exit.end_timestamp < cutoff {
@@ -1089,7 +1179,18 @@ fn list_line(run: &ListedRun) -> String {
 
 fn list_state(run: &ListedRun, meta: &RunMeta) -> String {
     match &run.exit {
-        Some(exit) => format!("exited with status {}", exit.status),
+        Some(exit) => {
+            if let Some(lifecycle) = &meta.lifecycle {
+                format!("{} with status {}", lifecycle.state.as_str(), exit.status)
+            } else {
+                format!("exited with status {}", exit.status)
+            }
+        }
+        None if meta.lifecycle.is_some() => meta
+            .lifecycle
+            .as_ref()
+            .map(|lifecycle| lifecycle.state.as_str().to_owned())
+            .unwrap_or_else(|| "unknown".to_owned()),
         None if meta.child_pid.is_some_and(is_process_alive) => "running".to_owned(),
         None => "unknown".to_owned(),
     }
@@ -1110,7 +1211,17 @@ fn list_json(run: &ListedRun) -> serde_json::Value {
         );
     }
     let state = match (&run.exit, &run.meta) {
+        (Some(_), Some(meta)) if meta.lifecycle.is_some() => meta
+            .lifecycle
+            .as_ref()
+            .map(|lifecycle| lifecycle.state.as_str())
+            .unwrap_or("exited"),
         (Some(_), _) => "exited",
+        (None, Some(meta)) if meta.lifecycle.is_some() => meta
+            .lifecycle
+            .as_ref()
+            .map(|lifecycle| lifecycle.state.as_str())
+            .unwrap_or("unknown"),
         (None, Some(meta)) if meta.child_pid.is_some_and(is_process_alive) => "running",
         (None, _) => "unknown",
     };
@@ -1123,6 +1234,26 @@ fn list_json(run: &ListedRun) -> serde_json::Value {
         );
         if let Some(reason) = &exit.reason {
             object.insert("reason".to_owned(), reason.clone().into());
+        }
+    }
+    if let Some(meta) = &run.meta {
+        if let Some(lifecycle) = &meta.lifecycle {
+            object.insert(
+                "lifecycle_state".to_owned(),
+                lifecycle.state.as_str().into(),
+            );
+            object.insert("round_state".to_owned(), lifecycle.round.as_str().into());
+            object.insert(
+                "round_deadline".to_owned(),
+                lifecycle.round_deadline.to_rfc3339().into(),
+            );
+            object.insert("cleanup".to_owned(), lifecycle.cleanup.as_str().into());
+            if let Some(reason) = lifecycle.termination_reason {
+                object.insert("termination_reason".to_owned(), reason.as_str().into());
+            }
+            if let Some(outcome) = lifecycle.outcome {
+                object.insert("outcome".to_owned(), outcome.as_str().into());
+            }
         }
     }
     serde_json::Value::Object(object)
@@ -1264,6 +1395,30 @@ fn resolve_requested_route(
         );
     }
     Ok(route)
+}
+
+fn is_computer_use_route(route: &Route) -> bool {
+    split_profile(&route.profile).0 == "computer-use"
+}
+
+fn selected_round_timeout(
+    route: &Route,
+    requested: Option<u64>,
+    inherited: Option<u64>,
+) -> Result<Option<u64>> {
+    if is_computer_use_route(route) {
+        let timeout = requested
+            .or(inherited)
+            .context("computer-use requires an explicit --round-timeout on its first dispatch")?;
+        if timeout == 0 {
+            bail!("computer-use --round-timeout must be greater than zero");
+        }
+        return Ok(Some(timeout));
+    }
+    if requested.is_some() {
+        bail!("--round-timeout is only supported for computer-use workers");
+    }
+    Ok(None)
 }
 
 /// Split a resolved route's profile into its id and the variant it settled on.
@@ -1683,10 +1838,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn computer_use_round_timeout_is_required_without_changing_coding_defaults() {
+        let mut computer_use = resolved_test_route(
+            "computer-use",
+            "pi",
+            r#"{"backend":"pi","effort":"low","model":"model","profile":"computer-use","provider":"provider","route_version":"version","stability":"stable"}"#,
+        );
+        assert_eq!(computer_use.profile, "computer-use");
+        assert!(selected_round_timeout(&computer_use, None, None).is_err());
+        assert_eq!(
+            selected_round_timeout(&computer_use, Some(4), None).unwrap(),
+            Some(4)
+        );
+        computer_use.profile = "implement".to_owned();
+        assert_eq!(
+            selected_round_timeout(&computer_use, None, None).unwrap(),
+            None
+        );
+        assert!(selected_round_timeout(&computer_use, Some(4), None).is_err());
+    }
+
     use std::ffi::OsString;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static MAIN_RESOLVER_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
     #[test]
     fn a_reroute_keeps_the_profile_resolvable_and_never_widens_access() {
@@ -1738,7 +1917,11 @@ mod tests {
     fn resolved_test_route(profile: &str, backend: &str, json: &str) -> Route {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
-            .join(format!("main-resolver-fixture-{}", process::id()));
+            .join(format!(
+                "main-resolver-fixture-{}-{}",
+                process::id(),
+                MAIN_RESOLVER_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
         let bin = root.join("bin");
         fs::create_dir_all(&bin).unwrap();
         fs::write(root.join("route.json"), json).unwrap();
@@ -1836,6 +2019,7 @@ mod tests {
             prompt_on_stdin: false,
             report_path: None,
             arc: None,
+            lifecycle: None,
         };
         paths.write_meta(&meta).unwrap();
         fs::write(&paths.log, "started\n").unwrap();

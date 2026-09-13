@@ -78,6 +78,186 @@ pub struct ArcMeta {
     pub end_recorded: bool,
 }
 
+/// The host-owned lifecycle of an experimental computer-use worker.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkerLifecycleState {
+    Created,
+    RunningRound,
+    AwaitingContext,
+    Stopping,
+    Completed,
+    Failed,
+    Aborted,
+}
+
+impl WorkerLifecycleState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::RunningRound => "running-round",
+            Self::AwaitingContext => "awaiting-context",
+            Self::Stopping => "stopping",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Aborted => "aborted",
+        }
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Aborted)
+    }
+}
+
+/// The state of the currently dispatched computer-use round.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkerRoundState {
+    Pending,
+    Running,
+    AwaitingContext,
+    Stopping,
+    Completed,
+    Failed,
+    Aborted,
+}
+
+impl WorkerRoundState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::AwaitingContext => "awaiting-context",
+            Self::Stopping => "stopping",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Aborted => "aborted",
+        }
+    }
+}
+
+/// The reason a computer-use round stopped or failed.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkerTerminationReason {
+    FirstOutputTimeout,
+    UserCancellation,
+    TaskTimeout,
+    ModelFailure,
+    FailedStartup,
+    SupervisorCrash,
+    OwnershipMismatch,
+}
+
+impl WorkerTerminationReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FirstOutputTimeout => "first-output-timeout",
+            Self::UserCancellation => "user-cancellation",
+            Self::TaskTimeout => "task-timeout",
+            Self::ModelFailure => "model-failure",
+            Self::FailedStartup => "failed-startup",
+            Self::SupervisorCrash => "supervisor-crash",
+            Self::OwnershipMismatch => "ownership-mismatch",
+        }
+    }
+}
+
+/// The strongest outcome statement the host can make about a round.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkerOutcome {
+    None,
+    Complete,
+    Partial,
+    Uncertain,
+}
+
+impl WorkerOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+            Self::Uncertain => "uncertain",
+        }
+    }
+}
+
+/// Cleanup status is retained separately from the worker's task outcome.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkerCleanupState {
+    Pending,
+    Complete,
+    Uncertain,
+}
+
+impl WorkerCleanupState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Complete => "complete",
+            Self::Uncertain => "uncertain",
+        }
+    }
+}
+
+/// Durable host-owned state for one computer-use backend round.
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub struct ComputerUseLifecycle {
+    pub state: WorkerLifecycleState,
+    pub round: WorkerRoundState,
+    pub round_timeout_secs: u64,
+    pub round_deadline: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatched_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_start_time_ticks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_group_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_start_time_ticks: Option<u64>,
+    pub ownership_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination_reason: Option<WorkerTerminationReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<WorkerOutcome>,
+    #[serde(default)]
+    pub observed_output_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_report_bytes: Option<u64>,
+    pub cleanup: WorkerCleanupState,
+}
+
+impl ComputerUseLifecycle {
+    pub fn new(
+        round_timeout_secs: u64,
+        round_deadline: DateTime<Utc>,
+        ownership_token: String,
+    ) -> Self {
+        Self {
+            state: WorkerLifecycleState::Created,
+            round: WorkerRoundState::Pending,
+            round_timeout_secs,
+            round_deadline,
+            dispatched_at: None,
+            supervisor_pid: None,
+            supervisor_start_time_ticks: None,
+            process_group_id: None,
+            child_start_time_ticks: None,
+            ownership_token,
+            termination_reason: None,
+            outcome: None,
+            observed_output_bytes: 0,
+            observed_report_bytes: None,
+            cleanup: WorkerCleanupState::Pending,
+        }
+    }
+}
+
 /// The durable record of the exact child invocation.
 #[derive(Debug, Clone, Serialize, Eq, PartialEq)]
 pub struct RunMeta {
@@ -121,6 +301,9 @@ pub struct RunMeta {
     pub report_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arc: Option<ArcMeta>,
+    /// Present only for the separately bounded computer-use lifecycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<ComputerUseLifecycle>,
 }
 
 /// The on-disk run record. Route deserialization stays private so persisted
@@ -163,6 +346,8 @@ struct RunMetaJson {
     report_path: Option<PathBuf>,
     #[serde(default)]
     arc: Option<ArcMeta>,
+    #[serde(default)]
+    lifecycle: Option<ComputerUseLifecycle>,
 }
 
 impl From<RunMetaJson> for RunMeta {
@@ -191,6 +376,7 @@ impl From<RunMetaJson> for RunMeta {
             prompt_on_stdin: meta.prompt_on_stdin,
             report_path: meta.report_path,
             arc: meta.arc,
+            lifecycle: meta.lifecycle,
         }
     }
 }
@@ -360,6 +546,17 @@ impl RunPaths {
         write_json_atomic(&self.exit, exit)
     }
 
+    /// Record the first terminal result and preserve it on repeated cleanup.
+    pub fn write_exit_once(&self, exit: &ExitRecord) -> Result<ExitRecord> {
+        self.with_lifecycle_lock(|| {
+            if let Some(existing) = self.read_exit()? {
+                return Ok(existing);
+            }
+            self.write_exit(exit)?;
+            Ok(exit.clone())
+        })
+    }
+
     pub fn read_exit(&self) -> Result<Option<ExitRecord>> {
         match read_json(&self.exit) {
             Ok(exit) => Ok(Some(exit)),
@@ -408,6 +605,22 @@ impl RunPaths {
             .write(true)
             .open(&lock_path)
             .with_context(|| format!("open metadata lock {}", lock_path.display()))?;
+        lock_metadata(&lock)?;
+        operation()
+    }
+
+    fn with_lifecycle_lock<T, F>(&self, operation: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        let lock_path = self.dir.join(".lifecycle.lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("open lifecycle lock {}", lock_path.display()))?;
         lock_metadata(&lock)?;
         operation()
     }
@@ -657,6 +870,7 @@ mod tests {
             prompt_on_stdin: false,
             report_path: None,
             arc: None,
+            lifecycle: None,
         };
         paths.write_meta(&meta).unwrap();
         assert_eq!(paths.read_meta().unwrap(), meta);
@@ -695,6 +909,7 @@ mod tests {
             prompt_on_stdin: false,
             report_path: None,
             arc: None,
+            lifecycle: None,
         };
         original.write_meta(&meta).unwrap();
         rerouted
@@ -729,6 +944,26 @@ mod tests {
         assert!(!paths.claim_arc_end().unwrap());
         assert!(paths.dir.join(".arc-end-claimed").is_file());
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn terminal_exit_record_is_preserved_on_repeated_cleanup() {
+        let root = test_root();
+        let store = RunStore::new(&root);
+        let paths = store.create_run(Some("once"), "pi").unwrap();
+        let first = ExitRecord {
+            status: 137,
+            end_timestamp: Utc::now(),
+            reason: Some("task-timeout: round deadline elapsed".to_owned()),
+        };
+        let second = ExitRecord {
+            status: 1,
+            end_timestamp: Utc::now(),
+            reason: Some("model-failure: status 1".to_owned()),
+        };
+        assert_eq!(paths.write_exit_once(&first).unwrap(), first);
+        assert_eq!(paths.write_exit_once(&second).unwrap(), first);
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -20,8 +20,8 @@ pub use invocation::{
     PiOperation, PiOperationOptions, StdinSource, OPENCODE_PROGRAM,
 };
 pub use process::{
-    kill_child, record_supervisor_failure, run_supervisor, spawn_detached,
-    spawn_detached_with_supervisor,
+    cancel_computer_use_run, kill_child, reconcile_orphaned_computer_use_run,
+    record_supervisor_failure, run_supervisor, spawn_detached, spawn_detached_with_supervisor,
 };
 pub use route::{resolve_route, route_command_args, Route, RouteRequest};
 pub use status::{
@@ -32,8 +32,9 @@ pub use status::{
 };
 pub use store::{
     deadline_from, default_first_output_timeout, format_handle, sanitize_label, ArcMeta,
-    ExitRecord, FirstArtifact, FirstArtifactKind, RunMeta, RunMode, RunPaths, RunStore,
-    CODEX_FIRST_OUTPUT_TIMEOUT, DEFAULT_FIRST_OUTPUT_TIMEOUT, OPENCODE_FIRST_OUTPUT_TIMEOUT,
-    PI_FIRST_OUTPUT_TIMEOUT,
+    ComputerUseLifecycle, ExitRecord, FirstArtifact, FirstArtifactKind, RunMeta, RunMode, RunPaths,
+    RunStore, WorkerCleanupState, WorkerLifecycleState, WorkerOutcome, WorkerRoundState,
+    WorkerTerminationReason, CODEX_FIRST_OUTPUT_TIMEOUT, DEFAULT_FIRST_OUTPUT_TIMEOUT,
+    OPENCODE_FIRST_OUTPUT_TIMEOUT, PI_FIRST_OUTPUT_TIMEOUT,
 };
 pub use terminal::{detect_backend_terminal_error, detect_terminal_error, TerminalError};
