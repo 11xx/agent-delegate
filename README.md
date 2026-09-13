@@ -18,19 +18,34 @@ An explicit task directory is required; it is not an OS confinement boundary. Th
 ```sh
 agent-delegate run --profile computer-use --backend codex --allow-experimental \
   --sandbox danger-full-access --repo /path/to/task --round-timeout 300 \
-  --playground --retain-playground --brief task.md
+  --context context.json --playground --retain-playground --brief task.md
 agent-delegate cancel HANDLE
 agent-delegate close HANDLE
-agent-delegate resume HANDLE --brief next-step.md
+agent-delegate resume HANDLE --context next-context.json --brief next-step.md
 ```
 
-The brief carries authorized intent, exact window/task identity, recent context,
-verified effects, postconditions and execution bounds. The supervisor appends
-the current `CU_SESSION=<id>` as host runtime data to the retained brief and
-sets the same value in the backend environment. When requested, it also binds
+The optional versioned context envelope carries operator intent, lead-resolved
+assumptions, current container identity, permitted targets/effects, task
+version/attempt, evidence-backed completed effects, pending exceptions,
+postconditions and stable resource references. The supervisor appends the
+current `CU_SESSION=<id>` as host runtime data to the retained brief and sets
+the same value in the backend environment. When requested, it also binds
 `CU_PLAYGROUND_ID`, `CU_PLAYGROUND_URL` and the bounded lifetime deadline in
-both the environment and retained brief. The worker uses CU's normal frame/input
-and abort contracts and does not implement repository code.
+both the environment and retained brief. These fresh lease/frame/resource
+bindings are runtime facts, not durable context claims.
+
+The brief should name the current queue versus the global catalog, the inner
+pane versus the page, and the current document versus another window. Record
+omitted assumptions explicitly. A mismatch caused by an omitted container
+detail is not evidence about model ability. One backend tool call is
+indivisible, so corrections apply to the next round.
+
+An active computer-use round queues a follow-up instead of racing a second
+native resume. Queue order is durable; `--supersedes HANDLE` marks an older
+queued follow-up as obsolete. A cancelled or interrupted round marks uncertain
+in-flight effects for fresh observation. A completed prefix is reused only
+when relevant evidence and task, intent and stable-resource identity are
+unchanged. Usage and cost accounting remain a separate consumer concern.
 Use a retained handle for context-rich follow-ups. The caller verifies results;
 uncertain actions are not blindly replayed. Record tokens, monetary/allowance
 usage when reported, speed, failures and recovery separately. CU capabilities
@@ -103,11 +118,15 @@ may be rerouted, while a run that produced one is reported and never restarted.
 
 ## Follow-up decisions
 
-There are three follow-up shapes:
+There are three native follow-up shapes:
 
 - Resume a session while its cache is warm.
 - Fork a session when two directions must run from one prefix.
 - Write a fresh, self-contained brief when the session has gone cold.
+
+An active computer-use handle adds a fourth caller-visible state: the follow-up
+is retained as `awaiting-context` until its parent and earlier queued siblings
+are terminal. It receives a fresh CU reservation when dispatched.
 
 A cold resume resends the whole history at full input price. One hour of
 inactivity is the only horizon worth planning against. Providers describe
@@ -341,6 +360,9 @@ meta.json
 log
 playground.log          # foreground cu playground output, when requested
 brief
+context.json             # versioned caller-managed computer-use context
+follow-up.json           # ordered parent/supersession link, when queued
+queue.json               # parent-owned ordered follow-up entries
 report                 # optional Codex report
 exit                   # written after the child exits
 .arc-end-claimed       # Arc-enabled runs only, after end recording is claimed
@@ -356,6 +378,12 @@ exit                   # written after the child exits
 - `.meta.lock` serializes metadata updates from the supervisor and the caller.
 - `log` contains merged backend stdout and stderr.
 - `brief` is the retained prompt sent to the backend.
+- `context.json` is the versioned task-scoped handoff envelope. It excludes
+  fresh CU lease, frame and playground identifiers.
+- `follow-up.json` records the parent handle, queue order and explicit
+  supersession link for a queued computer-use round.
+- `queue.json` is the parent-owned ordered queue; it is not a general task
+  scheduler or recipe engine.
 - `playground.log` contains the foreground playground's announcement and
   diagnostics; its durable identity and cleanup state remain in `meta.json`.
 - `report` holds Codex's `-o` output or Claude's final stream-json result.
@@ -380,6 +408,8 @@ eligible `rerun` operations.
 ## Deliberate omissions
 
 This tool does not retry a usage-limit or authentication failure, kill another
-agent's run on an ordinary wait timeout, provide a queue or scheduler, or
-express an opinion about which model should do the work. Those decisions
-belong to the caller or to the sibling tool that owns them.
+agent's run on an ordinary wait timeout, provide a general task scheduler or
+recipe engine, or express an opinion about which model should do the work.
+The ordered queue exists only to serialize explicitly requested computer-use
+follow-ups behind an active round. Model selection belongs to the caller or
+the sibling tool that owns it.

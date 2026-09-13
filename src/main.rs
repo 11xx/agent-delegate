@@ -14,12 +14,14 @@ use agent_delegate::{
     computer_use_contract, deadline_from, default_first_output_timeout, inspect_status,
     is_process_alive, kill_child, observe_first_artifact, profile_is_write_shaped,
     reconcile_orphaned_computer_use_run, record_dispatch, record_end, record_supervisor_failure,
-    render_status, resolve_route, run_supervisor, sandbox_for_profile, sanitize_label,
-    spawn_detached, ArcMeta, ArcOptions, Backend, ClaudeMode, CodexMode, CodexSandbox,
-    CodexSession, ComputerUseLifecycle, ExitRecord, FirstArtifact, Invocation, OpenCodeMode,
-    PiContext, PiMode, PiOperation, PiOperationOptions, PlaygroundResource, PlaygroundRetention,
-    PlaygroundState, Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource,
-    WorkerCleanupState, OPENCODE_PROGRAM,
+    render_status, resolve_route, run_queued_follow_up, run_supervisor, sandbox_for_profile,
+    sanitize_label, spawn_detached, spawn_queue_keeper, with_computer_use_context, ArcMeta,
+    ArcOptions, Backend, ClaudeMode, CodexMode, CodexSandbox, CodexSession, ComputerUseContext,
+    ComputerUseFollowUp, ComputerUseLifecycle, ComputerUseQueueEntry, ExitRecord, FirstArtifact,
+    Invocation, OpenCodeMode, PiContext, PiMode, PiOperation, PiOperationOptions,
+    PlaygroundResource, PlaygroundRetention, PlaygroundState, Route, RouteRequest, RunMeta,
+    RunMode, RunPaths, RunStore, StdinSource, WorkerCleanupState, WorkerLifecycleState,
+    WorkerRoundState, WorkerTerminationReason, COMPUTER_USE_QUEUE_VERSION, OPENCODE_PROGRAM,
 };
 
 #[derive(Debug, Parser)]
@@ -67,6 +69,9 @@ enum Command {
     /// Internal Rust supervisor for a detached backend child.
     #[command(name = "__supervise", hide = true)]
     Supervise(SuperviseArgs),
+    /// Internal keeper for an ordered computer-use follow-up.
+    #[command(name = "__queue", hide = true)]
+    Queue(QueueArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -103,7 +108,7 @@ struct RunArgs {
     profile: String,
     #[arg(long)]
     backend: Backend,
-    #[arg(long, value_name = "FILE|-")]
+    #[arg(long, value_name = "FILE")]
     brief: PathBuf,
     #[command(flatten)]
     options: LaunchOptions,
@@ -113,7 +118,7 @@ struct RunArgs {
 struct FollowArgs {
     #[arg(value_name = "HANDLE|SESSION-ID")]
     target: String,
-    #[arg(long, value_name = "FILE|-")]
+    #[arg(long, value_name = "FILE")]
     brief: PathBuf,
     #[command(flatten)]
     options: FollowOptions,
@@ -142,6 +147,9 @@ struct LaunchOptions {
     /// Bound one computer-use backend round from its dispatch instant.
     #[arg(long, value_name = "SECS")]
     round_timeout: Option<u64>,
+    /// Read a versioned computer-use context envelope from this JSON file.
+    #[arg(long, value_name = "FILE|-")]
+    context: Option<PathBuf>,
     /// Ask the supervisor to launch or reuse its foreground cu playground.
     #[arg(long)]
     playground: bool,
@@ -183,6 +191,12 @@ struct FollowOptions {
     /// Bound one computer-use backend round from its dispatch instant.
     #[arg(long, value_name = "SECS")]
     round_timeout: Option<u64>,
+    /// Read a versioned computer-use context envelope from this JSON file.
+    #[arg(long, value_name = "FILE|-")]
+    context: Option<PathBuf>,
+    /// Explicitly supersede an earlier queued follow-up under the same parent.
+    #[arg(long, value_name = "HANDLE")]
+    supersedes: Option<String>,
     /// Ask the supervisor to launch or reuse its foreground cu playground.
     #[arg(long)]
     playground: bool,
@@ -277,6 +291,12 @@ struct SuperviseArgs {
     run_dir: PathBuf,
 }
 
+#[derive(Debug, Args)]
+struct QueueArgs {
+    #[arg(long)]
+    run_dir: PathBuf,
+}
+
 #[derive(Debug, Clone)]
 struct LaunchPlan {
     route: Route,
@@ -293,6 +313,9 @@ struct LaunchPlan {
     round_timeout_secs: Option<u64>,
     playground: Option<PlaygroundPlan>,
     arc: Option<ArcOptions>,
+    context: Option<ComputerUseContext>,
+    queue_parent: Option<String>,
+    supersedes: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -378,6 +401,13 @@ fn run_cli() -> Result<Option<i32>> {
                 Err(error)
             }
         },
+        Command::Queue(args) => match run_queued_follow_up(&args.run_dir) {
+            Ok(()) => Ok(None),
+            Err(error) => {
+                let _ = record_supervisor_failure(&args.run_dir, &error);
+                Err(error)
+            }
+        },
     }
 }
 
@@ -407,6 +437,7 @@ fn command_run(args: RunArgs) -> Result<()> {
         args.options.retain_playground,
     )?;
     let brief = read_brief(&args.brief)?;
+    let context = context_for_route(&route, args.options.context.as_deref(), &brief)?;
     let label = effective_label(args.options.label.as_deref(), args.backend)?;
     let arc = selected_arc_options(
         args.options.arc,
@@ -436,6 +467,9 @@ fn command_run(args: RunArgs) -> Result<()> {
         arc,
         round_timeout_secs,
         playground,
+        context,
+        queue_parent: None,
+        supersedes: None,
     };
     start_plan(
         &store,
@@ -549,6 +583,9 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
         round_timeout_secs,
         playground: None,
         arc,
+        context: original_paths.read_context()?,
+        queue_parent: None,
+        supersedes: None,
     };
 
     let stalled_exit = kill_stalled_run(&original_paths, &original_meta)?;
@@ -650,6 +687,25 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         round_timeout_secs,
     )?;
     let brief = read_brief(&args.brief)?;
+    let requested_context =
+        context_for_route(&parent.route, args.options.context.as_deref(), &brief)?;
+    let context = requested_context
+        .map(|requested| follow_up_context(&parent_paths, &parent, requested))
+        .transpose()?;
+    let queue_parent = if parent.lifecycle.is_some()
+        && parent_paths.read_exit()?.is_none()
+        && parent
+            .lifecycle
+            .as_ref()
+            .is_some_and(|lifecycle| !lifecycle.state.is_terminal())
+    {
+        Some(args.target.clone())
+    } else {
+        None
+    };
+    if queue_parent.is_none() && args.options.supersedes.is_some() {
+        bail!("--supersedes requires an active computer-use parent round");
+    }
     let label = effective_label(
         args.options
             .label
@@ -683,6 +739,9 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         round_timeout_secs,
         playground,
         arc,
+        context,
+        queue_parent,
+        supersedes: args.options.supersedes.clone(),
     };
     start_plan(
         store,
@@ -694,6 +753,9 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
 }
 
 fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Result<()> {
+    if args.options.supersedes.is_some() {
+        bail!("--supersedes requires a stored active computer-use parent handle");
+    }
     let backend = args
         .options
         .backend
@@ -731,6 +793,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         RunMode::Run => bail!("a follow-up must be resume or fork"),
     };
     let brief = read_brief(&args.brief)?;
+    let context = context_for_route(&route, args.options.context.as_deref(), &brief)?;
     let label = effective_label(args.options.label.as_deref(), backend)?;
     let arc = selected_arc_options(
         args.options.arc,
@@ -755,6 +818,9 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         round_timeout_secs,
         playground,
         arc,
+        context,
+        queue_parent: None,
+        supersedes: None,
     };
     start_plan(
         store,
@@ -772,6 +838,10 @@ fn start_plan(
     brief_source: String,
 ) -> Result<RunPaths> {
     let paths = store.create_run(Some(&plan.label), plan.backend.as_str())?;
+    let brief = match plan.context.as_ref() {
+        Some(context) => with_computer_use_context(&brief, context)?,
+        None => brief,
+    };
     let report_path =
         matches!(plan.backend, Backend::Claude | Backend::Codex).then(|| paths.report.clone());
     let fresh_session_id = (plan.backend == Backend::Pi
@@ -803,6 +873,13 @@ fn start_plan(
             paths.handle.clone(),
         )
     });
+    if plan.queue_parent.is_some() {
+        let lifecycle = lifecycle
+            .as_mut()
+            .context("queued follow-ups require a computer-use lifecycle")?;
+        lifecycle.state = WorkerLifecycleState::AwaitingContext;
+        lifecycle.round = WorkerRoundState::AwaitingContext;
+    }
     if let Some(playground_plan) = &plan.playground {
         let lifecycle = lifecycle
             .as_mut()
@@ -862,20 +939,37 @@ fn start_plan(
         lifecycle,
     };
     paths.write_brief(&brief)?;
+    if let Some(context) = &plan.context {
+        paths.write_context(context)?;
+    }
     paths.write_meta(&meta)?;
     paths.ensure_log()?;
-    let child_pid = match spawn_detached(&paths) {
-        Ok(child_pid) => child_pid,
-        Err(error) => {
+    let printed_child_pid = if let Some(parent_handle) = &plan.queue_parent {
+        if let Err(error) =
+            enqueue_follow_up(store, parent_handle, &paths, plan.supersedes.as_deref())
+                .and_then(|_| spawn_queue_keeper(&paths).map(|_| ()))
+        {
             let _ = record_supervisor_failure(&paths.dir, &error);
             return Err(error);
         }
+        None
+    } else {
+        let child_pid = match spawn_detached(&paths) {
+            Ok(child_pid) => child_pid,
+            Err(error) => {
+                let _ = record_supervisor_failure(&paths.dir, &error);
+                return Err(error);
+            }
+        };
+        let recorded = paths.modify_meta(|meta| {
+            if meta.child_pid.is_none() {
+                meta.child_pid = Some(child_pid);
+            }
+        })?;
+        let _ = recorded;
+        Some(child_pid)
     };
-    let mut recorded_meta = paths.modify_meta(|meta| {
-        if meta.child_pid.is_none() {
-            meta.child_pid = Some(child_pid);
-        }
-    })?;
+    let mut recorded_meta = paths.read_meta()?;
     if let Some(options) = plan.arc.as_ref() {
         if let Some(event_id) = record_dispatch(&plan.route, &plan.repo, options, &paths.handle) {
             match paths.modify_meta(|meta| {
@@ -891,7 +985,7 @@ fn start_plan(
             }
         }
     }
-    print_started(&paths, &recorded_meta, &invocation, child_pid)?;
+    print_started(&paths, &recorded_meta, &invocation, printed_child_pid)?;
     Ok(paths)
 }
 
@@ -975,7 +1069,7 @@ fn print_started(
     paths: &RunPaths,
     meta: &RunMeta,
     invocation: &Invocation,
-    child_pid: u32,
+    child_pid: Option<u32>,
 ) -> Result<()> {
     println!("handle: {}", paths.handle);
     println!(
@@ -989,7 +1083,22 @@ fn print_started(
     );
     println!("log: {}", paths.log.display());
     println!("brief: {}", paths.brief.display());
-    println!("child pid: {child_pid}");
+    if let Some(child_pid) = child_pid {
+        println!("child pid: {child_pid}");
+    } else {
+        let follow_up = paths.read_follow_up()?;
+        println!(
+            "queued: parent={} order={}",
+            follow_up
+                .as_ref()
+                .map(|follow_up| follow_up.parent_handle.as_str())
+                .unwrap_or("unknown"),
+            follow_up
+                .as_ref()
+                .map(|follow_up| follow_up.order)
+                .unwrap_or(0)
+        );
+    }
     println!("program: {}", invocation.program);
     println!(
         "argv: {}",
@@ -1566,6 +1675,133 @@ fn read_brief(path: &Path) -> Result<String> {
     fs::read_to_string(path).with_context(|| format!("read brief {}", path.display()))
 }
 
+fn read_context_file(path: &Path) -> Result<ComputerUseContext> {
+    if path == Path::new("-") {
+        bail!("computer-use context must be a JSON file; stdin is reserved for the brief");
+    }
+    let bytes =
+        fs::read(path).with_context(|| format!("read computer-use context {}", path.display()))?;
+    let context: ComputerUseContext =
+        serde_json::from_slice(&bytes).context("parse computer-use context JSON")?;
+    context.validate()?;
+    Ok(context)
+}
+
+fn context_for_route(
+    route: &Route,
+    path: Option<&Path>,
+    brief: &str,
+) -> Result<Option<ComputerUseContext>> {
+    if !is_computer_use_route(route) {
+        if path.is_some() {
+            bail!("--context is only supported for computer-use workers");
+        }
+        return Ok(None);
+    }
+    path.map(read_context_file)
+        .transpose()
+        .map(|context| Some(context.unwrap_or_else(|| ComputerUseContext::from_brief(brief))))
+}
+
+fn follow_up_context(
+    parent_paths: &RunPaths,
+    parent: &RunMeta,
+    requested: ComputerUseContext,
+) -> Result<ComputerUseContext> {
+    let base = parent_paths
+        .read_context()?
+        .unwrap_or_else(|| ComputerUseContext::from_brief(&requested.operator_intent));
+    let uncertain_in_flight = parent.lifecycle.as_ref().is_some_and(|lifecycle| {
+        matches!(
+            lifecycle.termination_reason,
+            Some(
+                WorkerTerminationReason::UserCancellation
+                    | WorkerTerminationReason::TaskTimeout
+                    | WorkerTerminationReason::SupervisorCrash
+                    | WorkerTerminationReason::OwnershipMismatch
+            )
+        ) || lifecycle.outcome == Some(agent_delegate::WorkerOutcome::Uncertain)
+    });
+    let next = base.for_follow_up(&requested, uncertain_in_flight);
+    next.validate()?;
+    Ok(next)
+}
+
+fn enqueue_follow_up(
+    store: &RunStore,
+    parent_handle: &str,
+    child_paths: &RunPaths,
+    supersedes: Option<&str>,
+) -> Result<ComputerUseFollowUp> {
+    let parent_paths = store.paths(parent_handle)?;
+    let superseded_paths = if let Some(handle) = supersedes {
+        let paths = store.paths(handle)?;
+        let follow_up = paths
+            .read_follow_up()?
+            .context("superseded handle is not a queued computer-use follow-up")?;
+        if follow_up.parent_handle != parent_handle {
+            bail!("--supersedes must name a follow-up under the same parent");
+        }
+        if follow_up.superseded_by.is_some() || paths.read_exit()?.is_some() {
+            bail!("--supersedes names a follow-up that is already terminal or superseded");
+        }
+        let meta = paths.read_meta()?;
+        if meta.lifecycle.as_ref().map(|lifecycle| lifecycle.state)
+            != Some(WorkerLifecycleState::AwaitingContext)
+        {
+            bail!("--supersedes may name only a queued follow-up");
+        }
+        Some(paths)
+    } else {
+        None
+    };
+
+    let mut order = None;
+    parent_paths.modify_queue(|queue| {
+        if queue.version != COMPUTER_USE_QUEUE_VERSION {
+            bail!(
+                "unsupported computer-use queue version {}; expected {}",
+                queue.version,
+                COMPUTER_USE_QUEUE_VERSION
+            );
+        }
+        let next_order = queue.next_order.max(1);
+        order = Some(next_order);
+        queue.next_order = next_order.saturating_add(1);
+        queue.entries.push(ComputerUseQueueEntry {
+            handle: child_paths.handle.clone(),
+            order: next_order,
+            superseded_by: None,
+        });
+        Ok(())
+    })?;
+    let follow_up = ComputerUseFollowUp {
+        version: COMPUTER_USE_QUEUE_VERSION,
+        parent_handle: parent_handle.to_owned(),
+        order: order.context("queue did not allocate an order")?,
+        supersedes: supersedes.map(str::to_owned),
+        superseded_by: None,
+    };
+    child_paths.write_follow_up(&follow_up)?;
+    if let Some(paths) = superseded_paths {
+        let mut old_follow_up = paths
+            .read_follow_up()?
+            .context("superseded follow-up disappeared")?;
+        old_follow_up.superseded_by = Some(child_paths.handle.clone());
+        paths.write_follow_up(&old_follow_up)?;
+        parent_paths.modify_queue(|queue| {
+            let entry = queue
+                .entries
+                .iter_mut()
+                .find(|entry| entry.handle == paths.handle)
+                .context("superseded follow-up is missing from its parent queue")?;
+            entry.superseded_by = Some(child_paths.handle.clone());
+            Ok(())
+        })?;
+    }
+    Ok(follow_up)
+}
+
 fn resolve_repo(repo: Option<&Path>) -> Result<PathBuf> {
     let path = repo
         .map(Path::to_path_buf)
@@ -1660,7 +1896,10 @@ fn follow_playground_plan(
     };
 
     if parent_paths.read_exit()?.is_none() {
-        bail!("refused: a warm follow-up requires the parent worker to be terminal");
+        // An active parent cannot lend its playground identity. An explicitly
+        // requested queued round starts its own resource after the parent is
+        // terminal; only a retained warm resource needs a terminal parent.
+        return selected_playground_plan(&parent.route, playground, retain);
     }
 
     if mode == RunMode::Fork {

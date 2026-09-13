@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 
 use crate::cu::{self, BoundaryError, Reservation};
 use crate::store::{
+    with_computer_use_context, without_computer_use_context, ComputerUseContext,
     ComputerUseLifecycle, ExitRecord, FirstArtifact, FirstArtifactKind, PlaygroundResource,
-    PlaygroundRetention, PlaygroundState, RunMeta, RunPaths, WorkerCleanupState,
+    PlaygroundRetention, PlaygroundState, RunMeta, RunPaths, RunStore, WorkerCleanupState,
     WorkerLifecycleState, WorkerOutcome, WorkerRoundState, WorkerTerminationReason,
 };
 use crate::terminal::detect_backend_terminal_error;
-use crate::{extract_claude_result, extract_claude_session_id, extract_codex_session_id, RunStore};
+use crate::{extract_claude_result, extract_claude_session_id, extract_codex_session_id};
 use chrono::Utc;
 
 const OWNER_TOKEN_ENV: &str = "AGENT_DELEGATE_WORKER_OWNER";
@@ -109,6 +110,190 @@ pub fn spawn_detached_with_supervisor(supervisor_program: &Path, paths: &RunPath
     // already in its own session and the supervisor has its own null stdio.
     drop(supervisor);
     Ok(pid)
+}
+
+/// Spawn the small ordered-follow-up keeper. It does not acquire CU access or
+/// start a backend; it waits until the parent queue says this handle is next.
+pub fn spawn_queue_keeper(paths: &RunPaths) -> Result<u32> {
+    let supervisor = std::env::current_exe().context("locate agent-delegate queue keeper")?;
+    let mut command = Command::new(supervisor);
+    command
+        .arg("__queue")
+        .arg("--run-dir")
+        .arg(&paths.dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    install_new_session(&mut command, false)?;
+    let child = command
+        .spawn()
+        .with_context(|| format!("spawn queue keeper for {}", paths.handle))?;
+    Ok(child.id())
+}
+
+/// Wait for an active parent and earlier queued siblings, then dispatch the
+/// one fresh backend round represented by `run_dir`.
+pub fn run_queued_follow_up(run_dir: &Path) -> Result<()> {
+    let paths = paths_for_directory(run_dir)?;
+    let follow_up = paths
+        .read_follow_up()?
+        .context("queued computer-use run has no follow-up link")?;
+    let store = RunStore::from_env()?;
+    let parent_paths = store.paths(&follow_up.parent_handle)?;
+
+    loop {
+        if paths.read_exit()?.is_some() {
+            return Ok(());
+        }
+        if parent_paths.read_exit()?.is_none() {
+            let _ = reconcile_orphaned_computer_use_run(&parent_paths);
+        }
+        if parent_paths.read_exit()?.is_none() {
+            thread::sleep(SUPERVISOR_POLL);
+            continue;
+        }
+
+        enum QueueDecision {
+            Wait,
+            Start,
+            Superseded(String),
+        }
+        let decision = parent_paths.with_queue_lock(|| {
+            let queue = parent_paths
+                .read_queue()?
+                .context("queued computer-use parent has no queue")?;
+            let current = queue
+                .entries
+                .iter()
+                .find(|entry| entry.handle == paths.handle && entry.order == follow_up.order)
+                .context("queued computer-use run is absent from its parent queue")?;
+            if let Some(replacement) = &current.superseded_by {
+                return Ok(QueueDecision::Superseded(replacement.clone()));
+            }
+            for earlier in queue
+                .entries
+                .iter()
+                .filter(|entry| entry.order < follow_up.order)
+            {
+                if earlier.superseded_by.is_some() {
+                    continue;
+                }
+                let earlier_paths = store.paths(&earlier.handle)?;
+                if earlier_paths.read_exit()?.is_none() {
+                    return Ok(QueueDecision::Wait);
+                }
+            }
+            Ok(QueueDecision::Start)
+        })?;
+
+        match decision {
+            QueueDecision::Wait => {
+                thread::sleep(SUPERVISOR_POLL);
+            }
+            QueueDecision::Superseded(replacement) => {
+                finish_queued_superseded(&paths, &replacement)?;
+                return Ok(());
+            }
+            QueueDecision::Start => {
+                let final_decision = parent_paths.with_queue_lock(|| {
+                    let queue = parent_paths
+                        .read_queue()?
+                        .context("queued computer-use parent has no queue")?;
+                    let current = queue
+                        .entries
+                        .iter()
+                        .find(|entry| {
+                            entry.handle == paths.handle && entry.order == follow_up.order
+                        })
+                        .context("queued computer-use run is absent from its parent queue")?;
+                    if let Some(replacement) = &current.superseded_by {
+                        return Ok(Some(replacement.clone()));
+                    }
+                    prepare_queued_context(&parent_paths, &paths)?;
+                    spawn_detached(&paths)?;
+                    Ok(None)
+                })?;
+                if let Some(replacement) = final_decision {
+                    finish_queued_superseded(&paths, &replacement)?;
+                    return Ok(());
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn finish_queued_superseded(paths: &RunPaths, replacement: &str) -> Result<()> {
+    paths.modify_meta(|meta| {
+        if let Some(lifecycle) = meta.lifecycle.as_mut() {
+            lifecycle.state = WorkerLifecycleState::Aborted;
+            lifecycle.round = WorkerRoundState::Aborted;
+            lifecycle.termination_reason = Some(WorkerTerminationReason::Superseded);
+            lifecycle.outcome = Some(WorkerOutcome::None);
+            lifecycle.cleanup = WorkerCleanupState::Complete;
+        }
+    })?;
+    paths.write_exit_once(&ExitRecord {
+        status: 0,
+        end_timestamp: Utc::now(),
+        reason: Some(format!(
+            "superseded: queued follow-up replaced by {replacement}"
+        )),
+    })?;
+    Ok(())
+}
+
+fn prepare_queued_context(parent_paths: &RunPaths, child_paths: &RunPaths) -> Result<()> {
+    let parent_meta = parent_paths.read_meta()?;
+    let requested = child_paths
+        .read_context()?
+        .context("queued computer-use run has no context envelope")?;
+    let parent_context = parent_paths
+        .read_context()?
+        .unwrap_or_else(|| ComputerUseContext::from_brief(&requested.operator_intent));
+    let uncertain_in_flight = parent_meta.lifecycle.as_ref().is_some_and(|lifecycle| {
+        matches!(
+            lifecycle.termination_reason,
+            Some(
+                WorkerTerminationReason::UserCancellation
+                    | WorkerTerminationReason::TaskTimeout
+                    | WorkerTerminationReason::SupervisorCrash
+                    | WorkerTerminationReason::OwnershipMismatch
+            )
+        ) || lifecycle.outcome == Some(WorkerOutcome::Uncertain)
+    });
+    let context = parent_context.for_follow_up(&requested, uncertain_in_flight);
+    context.validate()?;
+
+    let brief = child_paths.read_brief()?;
+    let base_brief = without_computer_use_context(&cu::without_runtime_context(
+        &cu::without_playground_runtime_context(&brief),
+    ));
+    let rendered_brief = with_computer_use_context(&base_brief, &context)?;
+    child_paths.write_context(&context)?;
+    child_paths.write_brief(&rendered_brief)?;
+    child_paths.modify_meta(|meta| {
+        if !meta.prompt_on_stdin {
+            if let Some(prompt) = meta.argv.last_mut() {
+                *prompt = rendered_brief.clone();
+            }
+        }
+        meta.child_pid = None;
+        meta.first_output_deadline =
+            crate::deadline_from(Utc::now(), meta.first_output_timeout_secs);
+        if let Some(lifecycle) = meta.lifecycle.as_mut() {
+            lifecycle.state = WorkerLifecycleState::Created;
+            lifecycle.round = WorkerRoundState::Pending;
+            lifecycle.dispatched_at = None;
+            lifecycle.round_deadline =
+                crate::deadline_from(Utc::now(), lifecycle.round_timeout_secs);
+            lifecycle.runtime_bindings = None;
+            lifecycle.termination_reason = None;
+            lifecycle.outcome = None;
+            lifecycle.cleanup = WorkerCleanupState::Pending;
+        }
+    })?;
+    Ok(())
 }
 
 /// Run the hidden intermediate process that owns the backend child and any
@@ -427,6 +612,15 @@ fn bind_reservation(paths: &RunPaths, reservation: &Reservation) -> Result<()> {
             .expect("computer-use reservation requires lifecycle metadata");
         lifecycle.cu_session_id = Some(reservation.session_id.clone());
         lifecycle.cu_session_owner = Some(reservation.owner_tag.clone());
+        lifecycle.runtime_bindings = Some(crate::store::ComputerUseRuntimeBindings {
+            cu_session_id: reservation.session_id.clone(),
+            frame_id: None,
+            resource_ids: lifecycle
+                .playground
+                .as_ref()
+                .map(|resource| vec![resource.id.clone()])
+                .unwrap_or_default(),
+        });
         lifecycle.cu_reservation_cleanup = Some(WorkerCleanupState::Pending);
         lifecycle.cu_reservation_error = None;
         if !stored.prompt_on_stdin {
@@ -1846,6 +2040,29 @@ pub fn cancel_computer_use_run(paths: &RunPaths) -> Result<()> {
         wait_for_host_cleanup(paths)?;
         return Ok(());
     }
+    if meta
+        .lifecycle
+        .as_ref()
+        .is_some_and(|lifecycle| lifecycle.state == WorkerLifecycleState::AwaitingContext)
+    {
+        paths.modify_meta(|stored| {
+            if let Some(lifecycle) = stored.lifecycle.as_mut() {
+                lifecycle.state = WorkerLifecycleState::Aborted;
+                lifecycle.round = WorkerRoundState::Aborted;
+                lifecycle.termination_reason = Some(WorkerTerminationReason::UserCancellation);
+                lifecycle.outcome = Some(WorkerOutcome::None);
+                lifecycle.cleanup = WorkerCleanupState::Complete;
+            }
+        })?;
+        paths.write_exit_once(&ExitRecord {
+            status: 130,
+            end_timestamp: Utc::now(),
+            reason: Some(
+                "user-cancellation: queued follow-up cancelled before dispatch".to_owned(),
+            ),
+        })?;
+        return Ok(());
+    }
     let attempt = request_owned_stop(paths, WorkerTerminationReason::UserCancellation)?;
     let cleanup = match &attempt {
         StopAttempt::Terminated | StopAttempt::AlreadyGone => WorkerCleanupState::Complete,
@@ -2114,6 +2331,7 @@ fn computer_use_reason_text(
         WorkerTerminationReason::StaleSession => {
             "CU session ownership could not be proven".to_owned()
         }
+        WorkerTerminationReason::Superseded => "replaced by a newer queued follow-up".to_owned(),
     };
     format!("{}: {detail}", reason.as_str())
 }

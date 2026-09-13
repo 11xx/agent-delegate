@@ -125,7 +125,10 @@ follow-ups
   `resume` and `fork` accept a stored handle or a raw session id. A handle
   reuses its recorded backend, route, cwd, and isolation; a raw id requires
   both `--backend` and `--profile`. Each follow-up receives a new run
-  directory and records `parent_handle` when it came from the store.
+  directory and records `parent_handle` when it came from the store. An
+  active computer-use parent queues the follow-up with an explicit order;
+  `--supersedes <handle>` replaces an older queued follow-up before dispatch.
+  The queue is a bounded serialization record, not a general scheduler.
 
 terminal output
   Authentication and usage-limit markers, including Pi's
@@ -157,17 +160,20 @@ closed after the round.
 
   agent-delegate run --profile computer-use --backend codex --allow-experimental \
     --sandbox danger-full-access --repo /path/to/task --round-timeout 300 \
-    --playground --retain-playground --brief task.md
+    --context context.json --playground --retain-playground --brief task.md
   agent-delegate status HANDLE
   agent-delegate cancel HANDLE
   agent-delegate close HANDLE
-  agent-delegate resume HANDLE --brief next-step.md
+  agent-delegate resume HANDLE --context next-context.json --brief next-step.md
 
 A retained handle preserves route, native session, working directory and access.
 A follow-up supplies new context and intent to that worker. The supervisor still
 opens a fresh CU session for the follow-up; the backend's native conversational
-session remains a separate recorded fact. Never redispatch an uncertain
-completed prefix merely because an image or report was missing.
+session remains a separate recorded fact. A completed prefix is reusable only
+with relevant evidence and unchanged task, intent and stable-resource identity.
+Cancellation or interruption records uncertain in-flight effects that require
+fresh observation; it never replays them. A backend tool call is indivisible,
+so a correction is applied by a later round rather than interactive steering.
 
 Every computer-use dispatch declares a positive --round-timeout. The supervisor
 starts a monotonic deadline when it dispatches the backend, and owns the child
@@ -183,7 +189,7 @@ completed, failed and aborted states, with awaiting-context reserved for a
 future context handoff. Terminal records distinguish first-output-timeout,
 user-cancellation, task-timeout, model-failure, failed-startup, playground-startup-failed,
 playground-readiness-failed, playground-ownership-mismatch, supervisor
-crash, reservation-unavailable and stale-session. Interrupted output is
+crash, reservation-unavailable, stale-session and superseded. Interrupted output is
 recorded as partial or uncertain, and process and reservation cleanup are
 tracked separately so repeated exit, signal, crash and timeout handling is
 idempotent. An unavailable or unverified CU boundary fails visibly and retains
@@ -191,9 +197,13 @@ uncertain reservation cleanup; no cleanup command is issued without a matching
 CU status owner. The worker never clears CU abort state or deletes retained
 state files.
 
-A desktop brief supplies: allowed app/window and task, fresh observed evidence,
-completed effects, exact postconditions, exceptions, time/tool bounds and the
-CU session/reservation policy. Read the current cu guide. At dispatch the host
+A desktop brief supplies: allowed app/window and task, current container
+(current queue versus global catalog, inner pane versus page, current document
+versus another window), fresh observed evidence, completed effects, exact
+postconditions, exceptions, time/tool bounds and the CU session/reservation
+policy. Omitted assumptions are retained as omissions; scope mismatches are not
+attributed to model ability without that layer's evidence. Read the current cu
+guide. At dispatch the host
 calls `cu session begin --exclusive --why ... --pid <supervisor-pid> --json` and
 verifies the returned driver. It sets that fresh ID in the backend environment
 as `CU_SESSION=<id>` and appends a host-runtime block to the retained brief:
@@ -224,5 +234,40 @@ Account for lead context/setup, child input/output/cache tokens, failures,
 follow-ups, wall time and outcome quality. Monetary billing and quota use are
 separate evidence; unavailable values stay unknown. Higher cost may be justified
 by faster or better completion. Never silently escalate or retry a quota limit.
+
+Computer-use brief template
+  Operator intent: <what the operator wants changed>
+  Current container: <current queue or catalog; inner pane or page; current document or another window>
+  Lead-resolved assumptions: <assumptions supported by current evidence>
+  Omitted assumptions: <what was not observed or supplied, and why it matters>
+  Permitted targets/effects: <the named targets and allowed effects>
+  Verified completed prefix: <effect plus relevant evidence, or none>
+  Pending exceptions: <uncertain or undecided effects requiring fresh observation>
+  Requested postconditions: <what the caller will verify>
+  Stable resource references: <task-scoped identities only>
+
+The host supplies fresh CU lease, frame and playground bindings at dispatch.
+They are runtime facts, not durable task instructions. A follow-up is ordered
+after the active round and may supersede an older queued follow-up. A changed
+task, intent or stable resource identity invalidates the completed prefix.
+An omitted container assumption is recorded as an omission; a scope mismatch
+does not by itself establish a model-ability failure. Corrections apply to the
+next round because one backend tool call is indivisible.
 "#
+}
+
+/// A concise caller-facing template for constructing a computer-use context.
+pub fn computer_use_brief_template() -> &'static str {
+    r#"Operator intent: <what the operator wants changed>
+Current container: <current queue or catalog; inner pane or page; current document or another window>
+Lead-resolved assumptions: <assumptions supported by current evidence>
+Omitted assumptions: <what was not observed or supplied, and why it matters>
+Permitted targets/effects: <the named targets and allowed effects>
+Verified completed prefix: <effect plus relevant evidence, or none>
+Pending exceptions: <uncertain or undecided effects requiring fresh observation>
+Requested postconditions: <what the caller will verify>
+Stable resource references: <task-scoped identities only>
+
+Fresh CU lease, frame and playground identifiers are host runtime bindings.
+A backend tool call is indivisible; corrections apply to the next round."#
 }
