@@ -17,7 +17,8 @@ use agent_delegate::{
     run_supervisor, sandbox_for_profile, sanitize_label, spawn_detached, ArcMeta, ArcOptions,
     Backend, ClaudeMode, CodexMode, CodexSandbox, CodexSession, ComputerUseLifecycle, ExitRecord,
     FirstArtifact, Invocation, OpenCodeMode, PiContext, PiMode, PiOperation, PiOperationOptions,
-    Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource, OPENCODE_PROGRAM,
+    Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource, WorkerCleanupState,
+    OPENCODE_PROGRAM,
 };
 
 #[derive(Debug, Parser)]
@@ -1007,6 +1008,18 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
             let _ = reconcile_orphaned_computer_use_run(&paths);
         }
         if let Some(exit) = paths.read_exit()? {
+            let reservation_pending = computer_use
+                && paths
+                    .read_meta()?
+                    .lifecycle
+                    .as_ref()
+                    .is_some_and(|lifecycle| {
+                        lifecycle.cu_reservation_cleanup == Some(WorkerCleanupState::Pending)
+                    });
+            if reservation_pending {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
             maybe_record_arc_end(&paths, &exit);
             print_final_output(&paths, &exit, args.follow)?;
             return Ok(Some(exit.status));
@@ -1248,6 +1261,20 @@ fn list_json(run: &ListedRun) -> serde_json::Value {
                 lifecycle.round_deadline.to_rfc3339().into(),
             );
             object.insert("cleanup".to_owned(), lifecycle.cleanup.as_str().into());
+            object.insert(
+                "cu_reservation_cleanup".to_owned(),
+                lifecycle
+                    .cu_reservation_cleanup
+                    .map(|cleanup| cleanup.as_str())
+                    .unwrap_or("not-acquired")
+                    .into(),
+            );
+            if let Some(session_id) = &lifecycle.cu_session_id {
+                object.insert("cu_session_id".to_owned(), session_id.clone().into());
+            }
+            if let Some(error) = &lifecycle.cu_reservation_error {
+                object.insert("cu_reservation_error".to_owned(), error.clone().into());
+            }
             if let Some(reason) = lifecycle.termination_reason {
                 object.insert("termination_reason".to_owned(), reason.as_str().into());
             }

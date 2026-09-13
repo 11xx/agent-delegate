@@ -239,7 +239,7 @@ fn build_status_signals(
         exit,
         lifecycle: meta.lifecycle.as_ref().map(|lifecycle| {
             format!(
-                "state={} round={} deadline={} outcome={} cleanup={}{}",
+                "state={} round={} deadline={} outcome={} cleanup={} cu-session={} cu-reservation-cleanup={}{}{}",
                 lifecycle.state.as_str(),
                 lifecycle.round.as_str(),
                 lifecycle.round_deadline.to_rfc3339(),
@@ -248,9 +248,19 @@ fn build_status_signals(
                     .map(|outcome| outcome.as_str())
                     .unwrap_or("pending"),
                 lifecycle.cleanup.as_str(),
+                lifecycle.cu_session_id.as_deref().unwrap_or("not-acquired"),
+                lifecycle
+                    .cu_reservation_cleanup
+                    .map(|cleanup| cleanup.as_str())
+                    .unwrap_or("not-acquired"),
                 lifecycle
                     .termination_reason
                     .map(|reason| format!(" reason={}", reason.as_str()))
+                    .unwrap_or_default(),
+                lifecycle
+                    .cu_reservation_error
+                    .as_deref()
+                    .map(|error| format!(" cu-reservation-error={error}"))
                     .unwrap_or_default(),
             )
         }),

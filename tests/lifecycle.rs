@@ -37,6 +37,7 @@ impl ComputerUseFixture {
         let state = root.join("state");
         let task = root.join("task");
         fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(&task).unwrap();
         fs::write(
             bin.join("agent-routing"),
@@ -45,10 +46,113 @@ impl ComputerUseFixture {
         .unwrap();
         fs::write(
             bin.join("pi"),
-            "#!/bin/sh\ncase \"${FAKE_WORKER_MODE:-loop}\" in\n  fast) printf 'completed fake round\\n'; exit 0 ;;\n  fail) printf 'partial fake round\\n'; exit 7 ;;\n  silent) sleep 30 ;;\n  *) counter=0; while :; do counter=$((counter + 1)); printf 'active fake output %s\\n' \"$counter\"; sleep 0.05; done ;;\nesac\n",
+            "#!/bin/sh\nprintf 'CU_SESSION=%s ARGV=%s\\n' \"${CU_SESSION-<unset>}\" \"$*\" >> \"${P06_WORKER_LOG:?}\"\ncase \"${FAKE_WORKER_MODE:-loop}\" in\n  fast) printf 'completed fake round\\n'; exit 0 ;;\n  fail) printf 'partial fake round\\n'; exit 7 ;;\n  silent) sleep 30 ;;\n  *) counter=0; while :; do counter=$((counter + 1)); printf 'active fake output %s\\n' \"$counter\"; sleep 0.05; done ;;\nesac\n",
         )
         .unwrap();
-        for name in ["agent-routing", "pi"] {
+        fs::write(
+            bin.join("cu"),
+            r#"#!/bin/sh
+set -eu
+state=${P06_CU_STATE:?}
+log=${P06_CU_LOG:?}
+mkdir -p "$(dirname "$state")"
+touch "$state" "$log"
+printf '%s\n' "$*" >> "$log"
+lock="$state.lock"
+while ! mkdir "$lock" 2>/dev/null; do sleep 0.005; done
+trap 'rmdir "$lock" 2>/dev/null || true' EXIT
+mode=${FAKE_CU_MODE:-normal}
+prune() {
+  [ "${FAKE_CU_KEEP_DEAD:-0}" = 1 ] && return
+  [ -s "$state" ] || return 0
+  temporary="$state.prune.$$"
+  : > "$temporary"
+  while IFS='|' read -r id pid detail; do
+    [ -n "$id" ] || continue
+    if kill -0 "$pid" 2>/dev/null; then
+      printf '%s|%s|%s\n' "$id" "$pid" "$detail" >> "$temporary"
+    fi
+  done < "$state"
+  mv "$temporary" "$state"
+}
+
+if [ "$#" -ge 2 ] && [ "$1" = session ] && [ "$2" = begin ]; then
+  detail=
+  pid=
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --why) detail=$2; shift 2 ;;
+      --pid) pid=$2; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  prune
+  case "$mode" in
+    unavailable|acquire-fails) printf '%s\n' 'reservation unavailable' >&2; exit 45 ;;
+  esac
+  if [ -s "$state" ]; then
+    printf '%s\n' 'another reservation owns the desktop' >&2
+    exit 44
+  fi
+  counter="$state.counter"
+  number=0
+  [ -f "$counter" ] && number=$(awk 'NR == 1 { print $1 }' "$counter")
+  number=$((number + 1))
+  printf '%s\n' "$number" > "$counter"
+  id="fake-cu-$number"
+  printf '%s|%s|%s\n' "$id" "$pid" "$detail" >> "$state"
+  printf '{"id":"%s","session":true,"exclusive":true,"agent_pid":%s,"detail":"%s"}\n' "$id" "$pid" "$detail"
+  exit 0
+fi
+
+if [ "$#" -ge 2 ] && [ "$1" = session ] && [ "$2" = end ]; then
+  session=
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --session) session=$2; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  case "$mode" in
+    release-fails) printf '%s\n' 'release unavailable' >&2; exit 45 ;;
+  esac
+  temporary="$state.end.$$"
+  : > "$temporary"
+  found=false
+  while IFS='|' read -r id pid detail; do
+    [ -n "$id" ] || continue
+    if [ "$id" = "$session" ]; then
+      found=true
+    else
+      printf '%s|%s|%s\n' "$id" "$pid" "$detail" >> "$temporary"
+    fi
+  done < "$state"
+  mv "$temporary" "$state"
+  printf '{"ended":"%s","was_open":%s,"remaining":0}\n' "$session" "$found"
+  exit 0
+fi
+
+if [ "$1" = status ]; then
+  prune
+  printf '{"active":'
+  [ -s "$state" ] && printf true || printf false
+  printf ',"aborted":false,"drivers":['
+  separator=
+  while IFS='|' read -r id pid detail; do
+    [ -n "$id" ] || continue
+    printf '%s{"id":"%s","session":true,"exclusive":true,"agent_pid":%s,"detail":"%s"}' "$separator" "$id" "$pid" "$detail"
+    separator=,
+  done < "$state"
+  printf ']}\n'
+  exit 0
+fi
+
+printf '%s\n' 'unexpected fake cu command' >&2
+exit 2
+"#,
+        )
+        .unwrap();
+        for name in ["agent-routing", "pi", "cu"] {
             fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
         }
         let brief = root.join("brief.md");
@@ -72,13 +176,29 @@ impl ComputerUseFixture {
             .env("PATH", path)
             .env("XDG_STATE_HOME", &self.state)
             .env("FAKE_WORKER_MODE", mode)
+            .env("P06_CU_STATE", self.state.join("reservations"))
+            .env("P06_CU_LOG", self.state.join("cu.log"))
+            .env("P06_WORKER_LOG", self.state.join("worker.log"))
+            .env("CU_SESSION", "stale-inherited-session")
+            .env("FAKE_CU_KEEP_DEAD", "1")
             .env_remove("AGENT_DELEGATE_WORKER_OWNER");
         command
     }
 
     fn launch(&mut self, mode: &str, round_timeout: u64, first_output_timeout: u64) -> String {
+        self.launch_with_cu_mode(mode, "normal", round_timeout, first_output_timeout)
+    }
+
+    fn launch_with_cu_mode(
+        &mut self,
+        mode: &str,
+        cu_mode: &str,
+        round_timeout: u64,
+        first_output_timeout: u64,
+    ) -> String {
         let output = self
             .command(mode)
+            .env("FAKE_CU_MODE", cu_mode)
             .arg("run")
             .args(["--profile", "computer-use", "--backend", "pi"])
             .arg("--allow-experimental")
@@ -107,14 +227,17 @@ impl ComputerUseFixture {
         handle
     }
 
-    fn launch_output(
+    fn launch_output_with_cu_mode(
         &self,
         mode: &str,
+        cu_mode: &str,
         round_timeout: u64,
         first_output_timeout: u64,
     ) -> std::process::Output {
         let mut command = self.command(mode);
-        command.env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()));
+        command
+            .env("FAKE_CU_MODE", cu_mode)
+            .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()));
         command
             .arg("run")
             .args(["--profile", "computer-use", "--backend", "pi"])
@@ -131,8 +254,22 @@ impl ComputerUseFixture {
             .unwrap()
     }
 
+    fn launch_output(
+        &self,
+        mode: &str,
+        round_timeout: u64,
+        first_output_timeout: u64,
+    ) -> std::process::Output {
+        self.launch_output_with_cu_mode(mode, "normal", round_timeout, first_output_timeout)
+    }
+
     fn wait(&self, handle: &str, timeout: u64) -> std::process::Output {
+        self.wait_with_cu_mode(handle, "normal", timeout)
+    }
+
+    fn wait_with_cu_mode(&self, handle: &str, cu_mode: &str, timeout: u64) -> std::process::Output {
         self.command("ignored")
+            .env("FAKE_CU_MODE", cu_mode)
             .args(["wait", handle, "--timeout"])
             .arg(timeout.to_string())
             .output()
@@ -880,12 +1017,9 @@ fn computer_use_round_deadline_records_uncertain_output_and_is_idempotent() {
 }
 
 #[test]
-fn computer_use_cancel_is_owned_and_does_not_stop_another_worker() {
+fn computer_use_cancel_releases_before_the_next_worker() {
     let mut fixture = ComputerUseFixture::new();
     let cancelled = fixture.launch("loop", 30, 5);
-    let retained = fixture.launch("loop", 30, 5);
-    thread::sleep(Duration::from_millis(150));
-    let retained_before = fs::metadata(&fixture.paths(&retained).log).unwrap().len();
 
     let cancel = fixture
         .command("ignored")
@@ -915,6 +1049,9 @@ fn computer_use_cancel_is_owned_and_does_not_stop_another_worker() {
         Some("user-cancellation")
     );
 
+    let retained = fixture.launch("loop", 30, 5);
+    thread::sleep(Duration::from_millis(150));
+    let retained_before = fs::metadata(&fixture.paths(&retained).log).unwrap().len();
     thread::sleep(Duration::from_millis(150));
     let retained_after = fs::metadata(&fixture.paths(&retained).log).unwrap().len();
     assert!(retained_after > retained_before);
@@ -926,6 +1063,99 @@ fn computer_use_cancel_is_owned_and_does_not_stop_another_worker() {
         .output()
         .unwrap();
     assert!(cancel_retained.status.success());
+}
+
+#[test]
+fn computer_use_two_workers_do_not_share_an_exclusive_reservation() {
+    let mut fixture = ComputerUseFixture::new();
+    let first = fixture.launch("loop", 30, 5);
+    let second = fixture.launch_output("loop", 30, 5);
+
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("reservation-unavailable"));
+    assert!(fixture.paths(&first).read_exit().unwrap().is_none());
+    let calls = fs::read_to_string(fixture.state.join("cu.log")).unwrap();
+    assert_eq!(
+        calls.matches("session begin").count(),
+        2,
+        "CU calls before cancellation: {calls}"
+    );
+    assert_eq!(calls.matches("session end").count(), 0);
+
+    let cancel = fixture
+        .command("ignored")
+        .args(["cancel", &first])
+        .output()
+        .unwrap();
+    assert!(cancel.status.success());
+    let calls = fs::read_to_string(fixture.state.join("cu.log")).unwrap();
+    assert_eq!(
+        calls.matches("session end").count(),
+        1,
+        "CU calls after cancellation: {calls}"
+    );
+}
+
+#[test]
+fn computer_use_rounds_get_fresh_cu_sessions_without_losing_backend_context() {
+    let mut fixture = ComputerUseFixture::new();
+    let parent = fixture.launch("fast", 3, 2);
+    assert_eq!(fixture.wait(&parent, 5).status.code(), Some(0));
+    let parent_meta = fixture.paths(&parent).read_meta().unwrap();
+    let parent_cu_session = parent_meta
+        .lifecycle
+        .as_ref()
+        .unwrap()
+        .cu_session_id
+        .clone()
+        .unwrap();
+    let parent_backend_session = parent_meta.session_id.clone().unwrap();
+    let parent_brief = fixture.paths(&parent).read_brief().unwrap();
+    assert!(parent_brief.contains(&format!("CU_SESSION={parent_cu_session}")));
+
+    let output = fixture
+        .command("fast")
+        .args(["resume", &parent, "--brief"])
+        .arg(&fixture.brief)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let child = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: "))
+        .unwrap()
+        .to_owned();
+    fixture.handles.push(child.clone());
+    assert_eq!(fixture.wait(&child, 5).status.code(), Some(0));
+
+    let child_meta = fixture.paths(&child).read_meta().unwrap();
+    let child_lifecycle = child_meta.lifecycle.as_ref().unwrap();
+    let child_cu_session = child_lifecycle.cu_session_id.clone().unwrap();
+    assert_ne!(child_cu_session, parent_cu_session);
+    assert_eq!(
+        child_meta.session_id.as_deref(),
+        Some(parent_backend_session.as_str())
+    );
+    assert!(child_meta
+        .argv
+        .windows(2)
+        .any(|pair| pair[0] == "--session" && pair[1] == parent_backend_session));
+    let child_brief = fixture.paths(&child).read_brief().unwrap();
+    assert!(child_brief.contains(&format!("CU_SESSION={child_cu_session}")));
+    assert!(!child_brief.contains(&format!("CU_SESSION={parent_cu_session}")));
+
+    let worker_log = fs::read_to_string(fixture.state.join("worker.log")).unwrap();
+    assert!(worker_log.contains(&format!("CU_SESSION={parent_cu_session}")));
+    assert!(worker_log.contains(&format!("CU_SESSION={child_cu_session}")));
+    assert!(!worker_log.contains("CU_SESSION=stale-inherited-session"));
+    let calls = fs::read_to_string(fixture.state.join("cu.log")).unwrap();
+    assert_eq!(calls.matches("session begin").count(), 2);
+    assert_eq!(calls.matches("session end").count(), 2);
 }
 
 #[test]
@@ -966,6 +1196,237 @@ fn computer_use_resume_starts_a_new_owned_round() {
         child_lifecycle.ownership_token,
         parent_meta.lifecycle.unwrap().ownership_token
     );
+}
+
+#[test]
+fn computer_use_releases_cu_session_on_every_terminal_path() {
+    let mut fixture = ComputerUseFixture::new();
+    let complete = fixture.launch("fast", 5, 2);
+    assert_eq!(fixture.wait(&complete, 5).status.code(), Some(0));
+    let model_failure = fixture.launch("fail", 5, 2);
+    assert_eq!(fixture.wait(&model_failure, 5).status.code(), Some(7));
+    let first_output_timeout = fixture.launch("silent", 5, 1);
+    assert_eq!(
+        fixture.wait(&first_output_timeout, 5).status.code(),
+        Some(137)
+    );
+    let task_timeout = fixture.launch("loop", 1, 5);
+    assert_eq!(fixture.wait(&task_timeout, 5).status.code(), Some(137));
+
+    let cancelled = fixture.launch("loop", 30, 5);
+    let cancel = fixture
+        .command("ignored")
+        .args(["cancel", &cancelled])
+        .output()
+        .unwrap();
+    assert!(cancel.status.success());
+
+    fs::remove_file(fixture.bin.join("pi")).unwrap();
+    let startup = fixture.launch_output("fast", 5, 2);
+    assert!(!startup.status.success());
+    assert!(String::from_utf8_lossy(&startup.stderr).contains("failed-startup"));
+
+    for _ in 0..100 {
+        let paths = RunStore::new(fixture.state.join("agent-delegate"))
+            .list_paths()
+            .unwrap();
+        if paths.iter().all(|paths| {
+            paths
+                .read_meta()
+                .ok()
+                .and_then(|meta| meta.lifecycle)
+                .is_some_and(|lifecycle| {
+                    lifecycle.cu_reservation_cleanup != Some(WorkerCleanupState::Pending)
+                })
+        }) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let calls = fs::read_to_string(fixture.state.join("cu.log")).unwrap();
+    assert_eq!(calls.matches("session begin").count(), 6);
+    assert_eq!(calls.matches("session end").count(), 6);
+    assert!(!fs::read_to_string(fixture.state.join("reservations"))
+        .unwrap()
+        .contains("fake-cu"));
+
+    for paths in RunStore::new(fixture.state.join("agent-delegate"))
+        .list_paths()
+        .unwrap()
+    {
+        let lifecycle = paths.read_meta().unwrap().lifecycle.unwrap();
+        assert_eq!(
+            lifecycle.cu_reservation_cleanup,
+            Some(WorkerCleanupState::Complete),
+            "{} did not retain complete CU cleanup",
+            paths.handle
+        );
+    }
+}
+
+#[test]
+fn computer_use_reservation_unavailability_is_typed_and_abort_is_preserved() {
+    let mut fixture = ComputerUseFixture::new();
+    let abort = fixture.root.join("runtime/abort");
+    fs::create_dir_all(abort.parent().unwrap()).unwrap();
+    fs::write(&abort, "user-aborted\n").unwrap();
+
+    let unavailable = fixture.launch_output_with_cu_mode("fast", "acquire-fails", 5, 2);
+    assert!(!unavailable.status.success());
+    let unavailable_paths = RunStore::new(fixture.state.join("agent-delegate"))
+        .list_paths()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let unavailable_meta = unavailable_paths.read_meta().unwrap();
+    let unavailable_lifecycle = unavailable_meta.lifecycle.unwrap();
+    assert_eq!(
+        unavailable_lifecycle.termination_reason,
+        Some(WorkerTerminationReason::ReservationUnavailable)
+    );
+    assert_eq!(
+        unavailable_lifecycle.cu_reservation_cleanup,
+        Some(WorkerCleanupState::Uncertain)
+    );
+    assert!(unavailable_paths
+        .read_exit()
+        .unwrap()
+        .unwrap()
+        .reason
+        .unwrap()
+        .starts_with("reservation-unavailable:"));
+
+    let completed = fixture.launch("fast", 5, 2);
+    assert_eq!(fixture.wait(&completed, 5).status.code(), Some(0));
+    assert!(
+        abort.is_file(),
+        "CU cleanup must not clear the user abort flag"
+    );
+    let calls = fs::read_to_string(fixture.state.join("cu.log")).unwrap();
+    assert!(!calls.contains("abort"));
+}
+
+#[test]
+fn computer_use_release_unavailability_is_visible_and_uncertain() {
+    let mut fixture = ComputerUseFixture::new();
+    let handle = fixture.launch_with_cu_mode("fast", "release-fails", 5, 2);
+    assert_eq!(
+        fixture
+            .wait_with_cu_mode(&handle, "release-fails", 5)
+            .status
+            .code(),
+        Some(0)
+    );
+
+    let paths = fixture.paths(&handle);
+    for _ in 0..100 {
+        if paths
+            .read_meta()
+            .unwrap()
+            .lifecycle
+            .unwrap()
+            .cu_reservation_cleanup
+            == Some(WorkerCleanupState::Uncertain)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let meta = paths.read_meta().unwrap();
+    let lifecycle = meta.lifecycle.unwrap();
+    assert_eq!(
+        lifecycle.cu_reservation_cleanup,
+        Some(WorkerCleanupState::Uncertain)
+    );
+    let exit = paths.read_exit().unwrap().unwrap();
+    assert!(exit
+        .reason
+        .unwrap()
+        .contains("cu-reservation-cleanup-uncertain: reservation-unavailable"));
+    assert!(fs::read_to_string(fixture.state.join("cu.log"))
+        .unwrap()
+        .contains("session end --session fake-cu-1 --json"));
+}
+
+#[test]
+fn computer_use_pending_reservation_after_exit_is_reconciled() {
+    let mut fixture = ComputerUseFixture::new();
+    let handle = fixture.launch("fast", 5, 2);
+    assert_eq!(fixture.wait(&handle, 5).status.code(), Some(0));
+    let paths = fixture.paths(&handle);
+    paths
+        .modify_meta(|meta| {
+            meta.lifecycle.as_mut().unwrap().cu_reservation_cleanup =
+                Some(WorkerCleanupState::Pending);
+        })
+        .unwrap();
+
+    let output = fixture
+        .command("ignored")
+        .args(["status", &handle])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        paths
+            .read_meta()
+            .unwrap()
+            .lifecycle
+            .unwrap()
+            .cu_reservation_cleanup,
+        Some(WorkerCleanupState::Complete)
+    );
+}
+
+#[test]
+fn computer_use_stale_reservation_refuses_to_end_another_owner() {
+    let mut fixture = ComputerUseFixture::new();
+    let handle = fixture.launch("loop", 30, 5);
+    let paths = fixture.paths(&handle);
+    let supervisor_pid = paths
+        .read_meta()
+        .unwrap()
+        .lifecycle
+        .as_ref()
+        .unwrap()
+        .supervisor_pid
+        .unwrap();
+    assert!(Command::new("kill")
+        .args(["-KILL", &supervisor_pid.to_string()])
+        .status()
+        .unwrap()
+        .success());
+
+    let reservations = fixture.state.join("reservations");
+    let mut state = fs::read_to_string(&reservations).unwrap();
+    state.push_str("foreign-cu-1|1|other-owner\n");
+    fs::write(&reservations, state).unwrap();
+    paths
+        .modify_meta(|meta| {
+            let lifecycle = meta.lifecycle.as_mut().unwrap();
+            lifecycle.cu_session_id = Some("foreign-cu-1".to_owned());
+        })
+        .unwrap();
+
+    let output = fixture
+        .command("ignored")
+        .env("FAKE_CU_KEEP_DEAD", "1")
+        .args(["status", &handle])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("stale-session"));
+    let lifecycle = paths.read_meta().unwrap().lifecycle.unwrap();
+    assert_eq!(
+        lifecycle.cu_reservation_cleanup,
+        Some(WorkerCleanupState::Uncertain)
+    );
+    let calls = fs::read_to_string(fixture.state.join("cu.log")).unwrap();
+    assert!(!calls.contains("session end --session foreign-cu-1 --json"));
+    assert!(fs::read_to_string(&reservations)
+        .unwrap()
+        .contains("foreign-cu-1|1|other-owner"));
 }
 
 #[test]
@@ -1077,6 +1538,7 @@ fn computer_use_supervisor_crash_is_reconciled_without_process_listing() {
     for _ in 0..100 {
         let output = fixture
             .command("ignored")
+            .env("FAKE_CU_KEEP_DEAD", "1")
             .args(["status", &handle])
             .output()
             .unwrap();
@@ -1095,4 +1557,6 @@ fn computer_use_supervisor_crash_is_reconciled_without_process_listing() {
         Some(WorkerTerminationReason::SupervisorCrash)
     );
     assert_eq!(lifecycle.cleanup, WorkerCleanupState::Complete);
+    let calls = fs::read_to_string(fixture.state.join("cu.log")).unwrap();
+    assert!(calls.contains("session end --session fake-cu-1 --json"));
 }

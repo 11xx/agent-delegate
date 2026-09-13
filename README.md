@@ -13,7 +13,7 @@ named `computer-use` routing profile supports explicitly requested experiments
 through Codex or Pi; it requires `--allow-experimental`. Codex requires an
 explicit `--sandbox danger-full-access`, available only for computer-use, and
 accepts task directories outside Git. Pi write mode also has full user access.
-An explicit task directory is required; it is not an OS confinement boundary. No desktop reservation, browser launch, or page grant is automatic.
+An explicit task directory is required; it is not an OS confinement boundary. The supervisor opens a fresh exclusive CU reservation for each authorized input round; browser, page and playground setup are not automatic.
 
 ```sh
 agent-delegate run --profile computer-use --backend codex --allow-experimental \
@@ -24,8 +24,10 @@ agent-delegate resume HANDLE --brief next-step.md
 ```
 
 The brief carries authorized intent, exact window/task identity, recent context,
-verified effects, postconditions and execution bounds. The worker uses CU's
-normal frame/input and abort contracts and does not implement repository code.
+verified effects, postconditions and execution bounds. The supervisor appends
+the current `CU_SESSION=<id>` as host runtime data to the retained brief and
+sets the same value in the backend environment. The worker uses CU's normal
+frame/input and abort contracts and does not implement repository code.
 Use a retained handle for context-rich follow-ups. The caller verifies results;
 uncertain actions are not blindly replayed. Record tokens, monetary/allowance
 usage when reported, speed, failures and recovery separately. CU capabilities
@@ -42,13 +44,17 @@ cancellation path.
 Computer-use metadata records `created`, `running-round`, `stopping`,
 `completed`, `failed`, or `aborted` lifecycle states and the current round
 state. Terminal records distinguish first-output timeout, user cancellation,
-task timeout, model failure, failed startup, and supervisor crash. Output
-observed before interruption is retained as partial or uncertain; cleanup is a
-separate idempotent record. Cancellation validates the recorded PID, process
-group, process start identity, and owner token before signaling, so stale
-handles and another worker's process are refused without a kill. The
-computer-use lifecycle does not acquire CU reservations, launch playground
-resources, clear abort state, or delete retained state files.
+task timeout, model failure, failed startup, supervisor crash,
+reservation-unavailable, and stale-session. Output observed before interruption
+is retained as partial or uncertain; process and CU reservation cleanup are
+separate idempotent records. The supervisor uses `cu session begin --exclusive
+--pid <supervisor-pid> --json`, validates the returned driver, and ends it with
+`cu session end --session <id>`. A crash relies on the supported PID-bound
+expiry or status reconciliation. Cancellation validates the recorded PID,
+process group, process start identity, and owner token before signaling, so
+stale handles and another worker's process are refused without a kill. CU
+boundary failures remain visible as typed uncertainty. The lifecycle never
+clears abort, starts playground resources, or deletes retained CU state files.
 
 ## Boundaries
 
@@ -264,7 +270,8 @@ the ones in `meta.json` and `exit`, so a monitor can diff the listing against
 the records themselves.
 
 Computer-use JSON listings additionally expose `lifecycle_state`, `round_state`,
-`round_deadline`, `termination_reason`, `outcome`, and `cleanup`.
+`round_deadline`, `termination_reason`, `outcome`, `cleanup`,
+`cu_session_id`, `cu_reservation_cleanup`, and any `cu_reservation_error`.
 
 ### `log`
 

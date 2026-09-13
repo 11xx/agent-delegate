@@ -147,6 +147,8 @@ pub enum WorkerTerminationReason {
     FailedStartup,
     SupervisorCrash,
     OwnershipMismatch,
+    ReservationUnavailable,
+    StaleSession,
 }
 
 impl WorkerTerminationReason {
@@ -159,6 +161,8 @@ impl WorkerTerminationReason {
             Self::FailedStartup => "failed-startup",
             Self::SupervisorCrash => "supervisor-crash",
             Self::OwnershipMismatch => "ownership-mismatch",
+            Self::ReservationUnavailable => "reservation-unavailable",
+            Self::StaleSession => "stale-session",
         }
     }
 }
@@ -222,6 +226,14 @@ pub struct ComputerUseLifecycle {
     pub child_start_time_ticks: Option<u64>,
     pub ownership_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cu_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cu_session_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cu_reservation_cleanup: Option<WorkerCleanupState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cu_reservation_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination_reason: Option<WorkerTerminationReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<WorkerOutcome>,
@@ -249,6 +261,10 @@ impl ComputerUseLifecycle {
             process_group_id: None,
             child_start_time_ticks: None,
             ownership_token,
+            cu_session_id: None,
+            cu_session_owner: None,
+            cu_reservation_cleanup: None,
+            cu_reservation_error: None,
             termination_reason: None,
             outcome: None,
             observed_output_bytes: 0,

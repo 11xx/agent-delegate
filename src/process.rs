@@ -6,6 +6,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::cu::{self, BoundaryError, Reservation};
 use crate::store::{
     ComputerUseLifecycle, ExitRecord, FirstArtifact, FirstArtifactKind, RunMeta, RunPaths,
     WorkerCleanupState, WorkerLifecycleState, WorkerOutcome, WorkerRoundState,
@@ -110,6 +111,72 @@ pub fn run_supervisor(run_dir: &Path) -> Result<()> {
     let paths = paths_for_directory(run_dir)?;
     let initial_meta = paths.read_meta()?;
     let computer_use = initial_meta.lifecycle.is_some();
+    if !computer_use {
+        return run_supervisor_round(&paths);
+    }
+    if paths.read_exit()?.is_some() {
+        return Ok(());
+    }
+    let supervisor_pid = std::process::id();
+    let supervisor_start_time = process_start_time_ticks(supervisor_pid);
+    paths.modify_meta(|meta| {
+        if let Some(lifecycle) = meta.lifecycle.as_mut() {
+            if !lifecycle.state.is_terminal() && lifecycle.termination_reason.is_none() {
+                lifecycle.state = WorkerLifecycleState::Created;
+                lifecycle.round = WorkerRoundState::Pending;
+                lifecycle.supervisor_pid = Some(supervisor_pid);
+                lifecycle.supervisor_start_time_ticks = supervisor_start_time;
+            }
+        }
+    })?;
+    if paths.read_exit()?.is_some()
+        || paths
+            .read_meta()?
+            .lifecycle
+            .as_ref()
+            .is_some_and(|lifecycle| lifecycle.termination_reason.is_some())
+    {
+        return Ok(());
+    }
+
+    let owner_tag = format!(
+        "agent-delegate:{}:pid={supervisor_pid}:start={}",
+        paths.handle,
+        supervisor_start_time
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "unknown".to_owned())
+    );
+    let reservation = match cu::acquire(supervisor_pid, owner_tag) {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            let _ = finish_reservation_failure(&paths, &error);
+            let _ = announce_supervisor_error(&error.to_string());
+            return Err(error.into());
+        }
+    };
+
+    let round_result = match bind_reservation(&paths, &reservation) {
+        Ok(()) => run_supervisor_round(&paths),
+        Err(error) => {
+            let _ = finish_startup_failure(&paths, &error);
+            let _ = announce_supervisor_error(&format!("failed-startup: {error:#}"));
+            Err(error)
+        }
+    };
+    let release_result = release_reservation(&paths, &reservation);
+    match (round_result, release_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Err(error), Err(release_error)) => Err(error.context(format!(
+            "release CU reservation after supervisor round: {release_error:#}"
+        ))),
+    }
+}
+
+fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
+    let initial_meta = paths.read_meta()?;
+    let computer_use = initial_meta.lifecycle.is_some();
     if computer_use {
         if paths.read_exit()?.is_some() {
             return Ok(());
@@ -152,6 +219,13 @@ pub fn run_supervisor(run_dir: &Path) -> Result<()> {
     }
     if let Some(lifecycle) = &initial_meta.lifecycle {
         command.env(OWNER_TOKEN_ENV, &lifecycle.ownership_token);
+        if computer_use {
+            let session_id = lifecycle
+                .cu_session_id
+                .as_deref()
+                .context("computer-use run has no CU reservation session")?;
+            command.env(cu::SESSION_ENV, session_id);
+        }
     }
 
     let dispatch_started = Instant::now();
@@ -188,7 +262,7 @@ pub fn run_supervisor(run_dir: &Path) -> Result<()> {
     }) {
         Ok(child) => child,
         Err(error) => {
-            finish_startup_failure(&paths, &error)?;
+            finish_startup_failure(paths, &error)?;
             println!("supervisor-error: failed-startup: {error:#}");
             std::io::stdout()
                 .flush()
@@ -211,11 +285,11 @@ pub fn run_supervisor(run_dir: &Path) -> Result<()> {
                     .try_wait()
                     .context("check backend after identity failure")?
                 {
-                    Some(status) => return finish_run(&paths, status),
+                    Some(status) => return finish_run(paths, status),
                     None => {
                         let _ = kill_child(child_pid);
                         let _ = child.wait();
-                        finish_startup_failure(&paths, &error)?;
+                        finish_startup_failure(paths, &error)?;
                         return Err(error);
                     }
                 }
@@ -269,7 +343,7 @@ pub fn run_supervisor(run_dir: &Path) -> Result<()> {
 
     if computer_use {
         run_computer_use_round(
-            &paths,
+            paths,
             &mut child,
             dispatch_started,
             initial_meta.first_output_timeout_secs,
@@ -281,8 +355,161 @@ pub fn run_supervisor(run_dir: &Path) -> Result<()> {
             let _ = writer.join();
         }
 
-        finish_run(&paths, status)
+        finish_run(paths, status)
     }
+}
+
+fn bind_reservation(paths: &RunPaths, reservation: &Reservation) -> Result<()> {
+    let meta = paths.read_meta()?;
+    let brief = paths.read_brief()?;
+    let runtime_brief = cu::with_runtime_context(&brief, &reservation.session_id);
+    if !meta.prompt_on_stdin && meta.argv.last() != Some(&brief) {
+        bail!(
+            "computer-use invocation prompt does not match its retained brief; refusing to bind CU session"
+        );
+    }
+
+    paths.modify_meta(|stored| {
+        let lifecycle = stored
+            .lifecycle
+            .as_mut()
+            .expect("computer-use reservation requires lifecycle metadata");
+        lifecycle.cu_session_id = Some(reservation.session_id.clone());
+        lifecycle.cu_session_owner = Some(reservation.owner_tag.clone());
+        lifecycle.cu_reservation_cleanup = Some(WorkerCleanupState::Pending);
+        lifecycle.cu_reservation_error = None;
+        if !stored.prompt_on_stdin {
+            *stored
+                .argv
+                .last_mut()
+                .expect("validated computer-use invocation prompt") = runtime_brief.clone();
+        }
+    })?;
+    paths.write_brief(&runtime_brief)
+}
+
+fn announce_supervisor_error(detail: &str) -> Result<()> {
+    println!("supervisor-error: {detail}");
+    std::io::stdout().flush().context("flush supervisor error")
+}
+
+fn finish_reservation_failure(paths: &RunPaths, error: &BoundaryError) -> Result<()> {
+    let reason = error.to_string();
+    if let Ok(mut log) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&paths.log)
+    {
+        let _ = writeln!(log, "{reason}");
+    }
+    paths.modify_meta(|meta| {
+        if let Some(lifecycle) = meta.lifecycle.as_mut() {
+            lifecycle.state = WorkerLifecycleState::Failed;
+            lifecycle.round = WorkerRoundState::Failed;
+            lifecycle.termination_reason = Some(match error {
+                BoundaryError::Unavailable(_) => WorkerTerminationReason::ReservationUnavailable,
+                BoundaryError::StaleSession(_) => WorkerTerminationReason::StaleSession,
+            });
+            lifecycle.outcome = Some(WorkerOutcome::None);
+            lifecycle.cleanup = WorkerCleanupState::Complete;
+            lifecycle.cu_reservation_cleanup = Some(WorkerCleanupState::Uncertain);
+            lifecycle.cu_reservation_error = Some(reason.clone());
+        }
+    })?;
+    paths.write_exit_once(&ExitRecord {
+        status: 1,
+        end_timestamp: Utc::now(),
+        reason: Some(reason),
+    })?;
+    Ok(())
+}
+
+fn release_reservation(paths: &RunPaths, reservation: &Reservation) -> Result<()> {
+    match cu::release(reservation) {
+        Ok(cu::Release::Ended | cu::Release::AlreadyGone) => {
+            paths.modify_meta(|meta| {
+                if let Some(lifecycle) = meta.lifecycle.as_mut() {
+                    lifecycle.cu_reservation_cleanup = Some(WorkerCleanupState::Complete);
+                    lifecycle.cu_reservation_error = None;
+                }
+            })?;
+            Ok(())
+        }
+        Err(error) => {
+            record_reservation_uncertainty(paths, &error.to_string())?;
+            Err(error.into())
+        }
+    }
+}
+
+fn recorded_reservation(meta: &RunMeta) -> Result<Option<Reservation>> {
+    let Some(lifecycle) = meta.lifecycle.as_ref() else {
+        return Ok(None);
+    };
+    if lifecycle.cu_reservation_cleanup != Some(WorkerCleanupState::Pending) {
+        return Ok(None);
+    }
+    let Some(session_id) = lifecycle.cu_session_id.clone() else {
+        return Ok(None);
+    };
+    let owner_pid = lifecycle
+        .supervisor_pid
+        .context("CU reservation has no supervisor owner pid")?;
+    let owner_tag = lifecycle
+        .cu_session_owner
+        .clone()
+        .context("CU reservation has no owner tag")?;
+    Ok(Some(Reservation {
+        session_id,
+        owner_pid,
+        owner_tag,
+    }))
+}
+
+fn release_recorded_reservation(paths: &RunPaths) -> Result<()> {
+    let meta = paths.read_meta()?;
+    let Some(reservation) = recorded_reservation(&meta)? else {
+        return Ok(());
+    };
+    release_reservation(paths, &reservation)
+}
+
+fn record_reservation_uncertainty(paths: &RunPaths, detail: &str) -> Result<()> {
+    annotate_exit_with_reservation_uncertainty(paths, detail)?;
+    paths.modify_meta(|meta| {
+        if let Some(lifecycle) = meta.lifecycle.as_mut() {
+            lifecycle.cu_reservation_cleanup = Some(WorkerCleanupState::Uncertain);
+            lifecycle.cu_reservation_error = Some(detail.to_owned());
+        }
+    })?;
+    if let Ok(mut log) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&paths.log)
+    {
+        let _ = writeln!(log, "cu-reservation-cleanup-uncertain: {detail}");
+    }
+    Ok(())
+}
+
+fn annotate_exit_with_reservation_uncertainty(paths: &RunPaths, detail: &str) -> Result<()> {
+    let Some(mut exit) = paths.read_exit()? else {
+        return Ok(());
+    };
+    const PREFIX: &str = "cu-reservation-cleanup-uncertain: ";
+    if exit
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains(PREFIX))
+    {
+        return Ok(());
+    }
+    let note = format!("{PREFIX}{detail}");
+    exit.reason = Some(match exit.reason.take() {
+        Some(reason) => format!("{reason}; {note}"),
+        None => note,
+    });
+    paths.write_exit(&exit)
 }
 
 fn finish_run(paths: &RunPaths, status: ExitStatus) -> Result<()> {
@@ -887,15 +1114,28 @@ pub fn cancel_computer_use_run(paths: &RunPaths) -> Result<()> {
     Ok(())
 }
 
-/// Reconcile a computer-use run whose supervisor disappeared without writing
-/// an exit record. The recorded child identity is checked before cleanup.
+/// Reconcile a computer-use run whose supervisor disappeared before all
+/// child and reservation cleanup was recorded. Recorded identities are checked
+/// before cleanup.
 pub fn reconcile_orphaned_computer_use_run(paths: &RunPaths) -> Result<Option<ExitRecord>> {
     let meta = paths.read_meta()?;
     let Some(lifecycle) = meta.lifecycle.as_ref() else {
         return Ok(None);
     };
-    if let Some(exit) = paths.read_exit()? {
-        return Ok(Some(exit));
+    if paths.read_exit()?.is_some() {
+        let supervisor_alive = lifecycle
+            .supervisor_pid
+            .zip(lifecycle.supervisor_start_time_ticks)
+            .is_some_and(|(pid, start)| process_start_time_ticks(pid) == Some(start));
+        if !supervisor_alive {
+            let reservation_error = release_recorded_reservation(paths)
+                .err()
+                .map(|error| format!("{error:#}"));
+            if let Some(detail) = reservation_error {
+                annotate_exit_with_reservation_uncertainty(paths, &detail)?;
+            }
+        }
+        return paths.read_exit();
     }
     let Some(supervisor_pid) = lifecycle.supervisor_pid else {
         return Ok(None);
@@ -908,6 +1148,9 @@ pub fn reconcile_orphaned_computer_use_run(paths: &RunPaths) -> Result<Option<Ex
         return Ok(None);
     }
 
+    let reservation_error = release_recorded_reservation(paths)
+        .err()
+        .map(|error| format!("{error:#}"));
     let cleanup = match kill_owned_process(&meta)? {
         StopAttempt::Terminated => WorkerCleanupState::Complete,
         StopAttempt::AlreadyGone => match kill_recorded_process_group(&meta)? {
@@ -923,6 +1166,9 @@ pub fn reconcile_orphaned_computer_use_run(paths: &RunPaths) -> Result<Option<Ex
         cleanup,
         Some("supervisor disappeared before writing an exit record"),
     )?;
+    if let Some(detail) = reservation_error {
+        annotate_exit_with_reservation_uncertainty(paths, &detail)?;
+    }
     paths.read_exit()
 }
 
@@ -1004,6 +1250,12 @@ fn computer_use_reason_text(
         WorkerTerminationReason::SupervisorCrash => "supervisor disappeared".to_owned(),
         WorkerTerminationReason::OwnershipMismatch => {
             "recorded process identity was not found".to_owned()
+        }
+        WorkerTerminationReason::ReservationUnavailable => {
+            "CU reservation could not be acquired".to_owned()
+        }
+        WorkerTerminationReason::StaleSession => {
+            "CU session ownership could not be proven".to_owned()
         }
     };
     format!("{}: {detail}", reason.as_str())
