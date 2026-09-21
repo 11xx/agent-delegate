@@ -232,27 +232,10 @@ fn build_status_signals(
         },
         None => "not recorded".to_owned(),
     };
-    let completion_watch = paths.read_completion_watch()?.map(|watch| {
-        let delivery = match watch.state.as_str() {
-            "armed" => "pending",
-            "notifying" => "outcome uncertain until rearmed",
-            "queued" => "queued; delivery unverified",
-            "delivered" => "delivered",
-            "failed" => "failed; explicit rearm required",
-            "uncertain" => "uncertain; explicit rearm required",
-            _ => "unknown",
-        };
-        format!(
-            "state={} notify-codex={} attempt={} delivery={delivery}{}",
-            watch.state.as_str(),
-            watch.notify_codex,
-            watch.attempt,
-            watch
-                .terminal_status
-                .map(|status| format!(" terminal-status={status}"))
-                .unwrap_or_default()
-        )
-    });
+    let completion_watch = paths
+        .read_completion_watch()?
+        .as_ref()
+        .map(crate::watch::render_completion_watch);
 
     Ok(StatusSignals {
         handle: paths.handle.clone(),
@@ -609,7 +592,7 @@ fn parse_harness_status_for_backend(
         if let Some(thread) = snapshot
             .threads
             .iter()
-            .find(|thread| thread.id == session_id && backend_matches(thread, backend))
+            .find(|thread| thread.id == session_id && !declares_other_backend(thread, backend))
         {
             return harness_state(thread.state.clone(), RegistryMatch::SessionId);
         }
@@ -638,6 +621,16 @@ struct HarnessThread {
     harness: String,
 }
 
+/// An exact session id is unique on its own, so it matches unless the
+/// snapshot positively attributes that thread to another harness.
+fn declares_other_backend(thread: &HarnessThread, backend: &str) -> bool {
+    !backend.is_empty()
+        && !thread.harness.is_empty()
+        && !thread.harness.eq_ignore_ascii_case(backend)
+}
+
+/// A working directory is shared by every harness running there, so the
+/// fallback matches only a thread that declares this backend.
 fn backend_matches(thread: &HarnessThread, backend: &str) -> bool {
     backend.is_empty() || thread.harness.eq_ignore_ascii_case(backend)
 }
@@ -1127,6 +1120,27 @@ mod tests {
             HarnessObservation::Idle {
                 matched_by: RegistryMatch::Cwd
             }
+        );
+    }
+
+    #[test]
+    fn session_id_match_survives_a_snapshot_without_harness_attribution() {
+        let raw = r#"{"threads":[{"id":"session","state":"idle","cwd":"/repo","model":"model"}]}"#;
+
+        assert_eq!(
+            parse_harness_status_for_backend(
+                raw,
+                "codex",
+                Some("session"),
+                Path::new("/elsewhere")
+            ),
+            HarnessObservation::Idle {
+                matched_by: RegistryMatch::SessionId
+            }
+        );
+        assert_eq!(
+            parse_harness_status_for_backend(raw, "codex", Some("missing"), Path::new("/repo")),
+            HarnessObservation::NotRegistered
         );
     }
 

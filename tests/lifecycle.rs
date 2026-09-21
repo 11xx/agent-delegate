@@ -2179,10 +2179,7 @@ fn wait_for_watch(paths: &RunPaths) -> agent_delegate::CompletionWatch {
         if let Some(watch) = paths.read_completion_watch().unwrap() {
             if matches!(
                 watch.state,
-                CompletionWatchState::Queued
-                    | CompletionWatchState::Delivered
-                    | CompletionWatchState::Failed
-                    | CompletionWatchState::Uncertain
+                CompletionWatchState::Queued | CompletionWatchState::Failed
             ) {
                 return watch;
             }
@@ -2304,6 +2301,71 @@ fn watch_notifies_a_finished_nonzero_run_with_metadata_only_status() {
 }
 
 #[test]
+fn watch_returns_only_after_its_watcher_subscribes() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.record("armed", Utc::now());
+    let bin = fake_codex_for_watch(&fixture);
+    let calls = fixture.root.join("codex-calls");
+
+    let output = watch_command(
+        &fixture,
+        &bin,
+        &calls,
+        &paths.handle,
+        "parent-armed",
+        false,
+        false,
+    )
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let marker = fs::read_to_string(paths.dir.join(".watch.ready")).expect(
+        "watch reported an armed contract, so its watcher had already published a subscription",
+    );
+    assert_eq!(marker.trim(), "1 ready");
+    let watch = paths.read_completion_watch().unwrap().unwrap();
+    assert_eq!(watch.state, CompletionWatchState::Armed);
+    assert!(watch.watcher_pid.is_some());
+}
+
+#[test]
+fn watch_reports_a_watcher_that_cannot_publish_a_subscription() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.record("unpublishable", Utc::now());
+    // Occupying the readiness path makes the detached watcher unable to
+    // publish a subscription it would otherwise establish.
+    fs::create_dir(paths.dir.join(".watch.ready")).unwrap();
+    let bin = fake_codex_for_watch(&fixture);
+    let calls = fixture.root.join("codex-calls");
+
+    let output = watch_command(
+        &fixture,
+        &bin,
+        &calls,
+        &paths.handle,
+        "parent-unpublishable",
+        false,
+        false,
+    )
+    .output()
+    .unwrap();
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("watch armed"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("completion watcher"));
+    assert_eq!(
+        paths.read_completion_watch().unwrap().unwrap().state,
+        CompletionWatchState::Failed
+    );
+    assert_eq!(queue_call_count(&calls), 0);
+}
+
+#[test]
 fn watch_queue_failure_is_visible_and_requires_explicit_rearm() {
     let fixture = StoreFixture::new();
     let paths = fixture.record("queue-fails", Utc::now());
@@ -2331,7 +2393,17 @@ fn watch_queue_failure_is_visible_and_requires_explicit_rearm() {
     assert!(output.status.success());
     let failed = wait_for_watch(&paths);
     assert_eq!(failed.state, CompletionWatchState::Failed);
+    assert!(failed.delivery_uncertain);
     assert!(failed.error.unwrap().contains("codex queue exited"));
+
+    let status = fixture
+        .command()
+        .args(["status", paths.handle.as_str()])
+        .output()
+        .unwrap();
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    assert!(status_text.contains("rearm may duplicate a queued message"));
+    assert!(status_text.contains("codex queue exited"));
 
     let duplicate = watch_command(
         &fixture,
@@ -2366,6 +2438,7 @@ fn watch_queue_failure_is_visible_and_requires_explicit_rearm() {
     );
     let queued = wait_for_watch(&paths);
     assert_eq!(queued.state, CompletionWatchState::Queued);
+    assert!(queued.delivery_uncertain);
     assert_eq!(queued.attempt, 2);
     assert_eq!(queue_call_count(&calls), 2);
 }

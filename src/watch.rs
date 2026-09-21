@@ -1,15 +1,12 @@
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
-#[cfg(target_os = "linux")]
 use std::ffi::CString;
-#[cfg(target_os = "linux")]
+use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
-use std::process::{Command, Stdio};
-#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread;
-#[cfg(target_os = "linux")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::process::spawn_completion_watcher;
 use crate::status::is_process_alive;
@@ -19,6 +16,16 @@ use crate::store::{
 
 #[cfg(target_os = "linux")]
 const WATCH_RECONNECT_DELAY: Duration = Duration::from_millis(50);
+/// How long `watch` waits for its detached child to confirm that the run
+/// directory is subscribed. A watcher that never confirms is reported as a
+/// failed arm rather than a silent success.
+const WATCHER_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const WATCHER_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Bounds for the external Codex calls, so neither the foreground arm nor the
+/// detached watcher can wait on a hung CLI forever.
+const CODEX_CAPABILITY_TIMEOUT: Duration = Duration::from_secs(10);
+const CODEX_QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
+const READY_MARKER: &str = ".watch.ready";
 
 /// The result of arming a completion watcher. Existing terminal notification
 /// state is returned without starting another watcher.
@@ -46,10 +53,7 @@ pub fn arm_completion_watch(
                 existing.notify_codex
             );
         }
-        if matches!(
-            existing.state,
-            CompletionWatchState::Queued | CompletionWatchState::Delivered
-        ) {
+        if existing.state == CompletionWatchState::Queued {
             return Ok(WatchArmResult::Existing(existing));
         }
     }
@@ -68,7 +72,6 @@ pub fn arm_completion_watch(
                 terminal_status: None,
                 terminal_end_timestamp: None,
                 queued_at: None,
-                delivered_at: None,
                 error: None,
                 attempt: 1,
                 delivery_uncertain: false,
@@ -81,11 +84,14 @@ pub fn arm_completion_watch(
                         existing.notify_codex
                     );
                 }
-                if matches!(
-                    existing.state,
-                    CompletionWatchState::Queued | CompletionWatchState::Delivered
-                ) {
+                if existing.state == CompletionWatchState::Queued {
                     return Ok(WatchArmResult::Existing(existing));
+                }
+                if let Some(pid) = existing.watcher_pid.filter(|pid| is_process_alive(*pid)) {
+                    bail!(
+                        "completion watch for {} is still held by watcher pid {pid}; refusing a duplicate",
+                        paths.handle
+                    );
                 }
                 if !rearm {
                     bail!(
@@ -94,18 +100,8 @@ pub fn arm_completion_watch(
                         existing.state.as_str()
                     );
                 }
-                if existing
-                    .watcher_pid
-                    .is_some_and(is_process_alive)
-                {
-                    bail!(
-                        "completion watch for {} is still armed by watcher pid {}; refusing a duplicate",
-                        paths.handle,
-                        existing.watcher_pid.expect("watcher pid was checked")
-                    );
-                }
                 let delivery_uncertain = existing.delivery_uncertain
-                    || matches!(existing.state, CompletionWatchState::Notifying | CompletionWatchState::Uncertain);
+                    || existing.state == CompletionWatchState::Notifying;
                 CompletionWatch {
                     version: COMPLETION_WATCH_VERSION,
                     handle: paths.handle.clone(),
@@ -116,7 +112,6 @@ pub fn arm_completion_watch(
                     terminal_status: None,
                     terminal_end_timestamp: None,
                     queued_at: None,
-                    delivered_at: None,
                     error: delivery_uncertain.then(|| {
                         "a prior notification attempt was uncertain; an explicit rearm may duplicate a queued message"
                             .to_owned()
@@ -139,6 +134,13 @@ pub fn arm_completion_watch(
         };
         watch.watcher_pid = Some(watcher_pid);
         paths.write_completion_watch_locked(&watch)?;
+        if let Err(error) = await_watcher_ready(paths, watch.attempt) {
+            watch.state = CompletionWatchState::Failed;
+            watch.error = Some(format!("{error:#}"));
+            watch.watcher_pid = None;
+            paths.write_completion_watch_locked(&watch)?;
+            return Err(error);
+        }
         Ok(WatchArmResult::Armed(watch))
     })
 }
@@ -155,13 +157,14 @@ pub fn run_completion_watcher(run_dir: &Path, attempt: u32) -> Result<()> {
         return Ok(());
     }
 
-    let exit = match wait_for_exit(&paths) {
+    let exit = match wait_for_exit(&paths, attempt) {
         Ok(exit) => exit,
         Err(error) => {
             record_watch_failure(
                 &paths,
                 attempt,
                 &format!("filesystem watcher failed: {error:#}"),
+                DeliveryOutcome::NothingSent,
             )?;
             return Err(error);
         }
@@ -175,7 +178,14 @@ pub fn run_completion_watcher(run_dir: &Path, attempt: u32) -> Result<()> {
     match enqueue_codex(&notify_codex, &message) {
         Ok(()) => record_queued(&paths, attempt, &exit),
         Err(error) => {
-            record_watch_failure(&paths, attempt, &format!("Codex queue failed: {error:#}"))?;
+            // A queue command that fails after it was invoked may still have
+            // been accepted, so the attempt is retained as uncertain.
+            record_watch_failure(
+                &paths,
+                attempt,
+                &format!("Codex queue failed: {error:#}"),
+                DeliveryOutcome::Uncertain,
+            )?;
             Err(error)
         }
     }
@@ -188,9 +198,10 @@ pub fn render_completion_watch(watch: &CompletionWatch) -> String {
         CompletionWatchState::Armed => "pending",
         CompletionWatchState::Notifying => "outcome uncertain until rearmed",
         CompletionWatchState::Queued => "queued; delivery unverified",
-        CompletionWatchState::Delivered => "delivered",
+        CompletionWatchState::Failed if watch.delivery_uncertain => {
+            "failed; rearm may duplicate a queued message"
+        }
         CompletionWatchState::Failed => "failed; explicit rearm required",
-        CompletionWatchState::Uncertain => "uncertain; explicit rearm required",
     };
     let mut result = format!(
         "state={} notify-codex={} attempt={} delivery={delivery}",
@@ -229,15 +240,13 @@ fn validate_codex_thread(thread: &str) -> Result<()> {
 }
 
 fn ensure_codex_queue_supported() -> Result<()> {
-    let output = Command::new("codex")
-        .args(["queue", "--help"])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "Codex completion notification unsupported: cannot run `codex queue --help`: {error}"
-            )
-        })?;
+    let mut command = Command::new("codex");
+    command.args(["queue", "--help"]);
+    let output = bounded_output(command, CODEX_CAPABILITY_TIMEOUT).map_err(|error| {
+        anyhow::anyhow!(
+            "Codex completion notification unsupported: cannot run `codex queue --help`: {error:#}"
+        )
+    })?;
     let help = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
@@ -268,24 +277,49 @@ fn begin_notification(paths: &RunPaths, attempt: u32, exit: &ExitRecord) -> Resu
                 paths.write_completion_watch_locked(&watch)?;
                 Ok(Some(watch.notify_codex))
             }
-            CompletionWatchState::Queued | CompletionWatchState::Delivered => Ok(None),
-            CompletionWatchState::Notifying
-            | CompletionWatchState::Failed
-            | CompletionWatchState::Uncertain => Ok(None),
+            CompletionWatchState::Queued
+            | CompletionWatchState::Notifying
+            | CompletionWatchState::Failed => Ok(None),
         }
     })
 }
 
 fn enqueue_codex(thread: &str, message: &str) -> Result<()> {
-    let output = Command::new("codex")
-        .args(["queue", "--thread", thread, "--message", message])
-        .stdin(Stdio::null())
-        .output()
-        .context("run Codex completion queue")?;
+    let mut command = Command::new("codex");
+    command.args(["queue", "--thread", thread, "--message", message]);
+    let output =
+        bounded_output(command, CODEX_QUEUE_TIMEOUT).context("run Codex completion queue")?;
     if output.status.success() {
         return Ok(());
     }
     bail!("codex queue exited with {}", output.status)
+}
+
+/// Run one external command to completion under a deadline, so a hung CLI
+/// becomes a reported outcome instead of an unbounded wait.
+fn bounded_output(mut command: Command, timeout: Duration) -> Result<Output> {
+    let started = Instant::now();
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start command")?;
+    loop {
+        match child.try_wait().context("read command status")? {
+            Some(_) => return child.wait_with_output().context("collect command output"),
+            None if started.elapsed() >= timeout => {
+                terminate(&mut child);
+                bail!("command did not finish within {timeout:?}")
+            }
+            None => thread::sleep(WATCHER_POLL_INTERVAL),
+        }
+    }
+}
+
+fn terminate(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn record_queued(paths: &RunPaths, attempt: u32, exit: &ExitRecord) -> Result<()> {
@@ -308,7 +342,19 @@ fn record_queued(paths: &RunPaths, attempt: u32, exit: &ExitRecord) -> Result<()
     })
 }
 
-fn record_watch_failure(paths: &RunPaths, attempt: u32, detail: &str) -> Result<()> {
+/// Whether a failed attempt can have left a message with Codex.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum DeliveryOutcome {
+    NothingSent,
+    Uncertain,
+}
+
+fn record_watch_failure(
+    paths: &RunPaths,
+    attempt: u32,
+    detail: &str,
+    outcome: DeliveryOutcome,
+) -> Result<()> {
     paths.with_watch_lock(|| {
         let mut watch = paths
             .read_completion_watch()?
@@ -316,12 +362,11 @@ fn record_watch_failure(paths: &RunPaths, attempt: u32, detail: &str) -> Result<
         if watch.attempt != attempt {
             return Ok(());
         }
-        if watch.state == CompletionWatchState::Queued
-            || watch.state == CompletionWatchState::Delivered
-        {
+        if watch.state == CompletionWatchState::Queued {
             return Ok(());
         }
         watch.state = CompletionWatchState::Failed;
+        watch.delivery_uncertain |= outcome == DeliveryOutcome::Uncertain;
         watch.error = Some(detail.to_owned());
         watch.watcher_pid = None;
         paths.write_completion_watch_locked(&watch)
@@ -337,16 +382,75 @@ fn paths_for_directory(run_dir: &Path) -> Result<RunPaths> {
     Ok(RunPaths::from_dir(handle.to_owned(), run_dir.to_owned()))
 }
 
-fn wait_for_exit(paths: &RunPaths) -> Result<ExitRecord> {
+/// The marker the detached watcher publishes once the run directory is
+/// subscribed, or once it knows it cannot subscribe. `watch` reports an armed
+/// contract only after reading it, so an armed result means a live
+/// subscription rather than a spawned process.
+fn ready_marker(paths: &RunPaths) -> PathBuf {
+    paths.dir.join(READY_MARKER)
+}
+
+fn announce_watcher(paths: &RunPaths, attempt: u32, outcome: Result<(), &str>) -> Result<()> {
+    let line = match outcome {
+        Ok(()) => format!("{attempt} ready\n"),
+        Err(detail) => format!("{attempt} failed: {detail}\n"),
+    };
+    let marker = ready_marker(paths);
+    let temporary = marker.with_extension(format!("tmp-{}", std::process::id()));
+    fs::write(&temporary, line).with_context(|| {
+        format!(
+            "publish completion watcher readiness {}",
+            temporary.display()
+        )
+    })?;
+    fs::rename(&temporary, &marker)
+        .with_context(|| format!("publish completion watcher readiness {}", marker.display()))
+}
+
+fn await_watcher_ready(paths: &RunPaths, attempt: u32) -> Result<()> {
+    let marker = ready_marker(paths);
+    let started = Instant::now();
+    loop {
+        if let Ok(published) = fs::read_to_string(&marker) {
+            if let Some(detail) = published.trim().strip_prefix(&format!("{attempt} ")) {
+                if detail == "ready" {
+                    return Ok(());
+                }
+                bail!("completion watcher could not subscribe: {detail}");
+            }
+        }
+        if started.elapsed() >= WATCHER_READY_TIMEOUT {
+            bail!("completion watcher did not confirm a subscription within {WATCHER_READY_TIMEOUT:?}")
+        }
+        thread::sleep(WATCHER_POLL_INTERVAL);
+    }
+}
+
+fn wait_for_exit(paths: &RunPaths, attempt: u32) -> Result<ExitRecord> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = paths;
-        bail!("completion watching requires Linux inotify support")
+        let detail = "completion watching requires Linux inotify support";
+        announce_watcher(paths, attempt, Err(detail))?;
+        bail!("{detail}")
     }
 
     #[cfg(target_os = "linux")]
+    let mut announced = false;
+    #[cfg(target_os = "linux")]
     loop {
-        let monitor = InotifyMonitor::new(&paths.dir)?;
+        let monitor = match InotifyMonitor::new(&paths.dir) {
+            Ok(monitor) => monitor,
+            Err(error) => {
+                if !announced {
+                    announce_watcher(paths, attempt, Err(&format!("{error:#}")))?;
+                }
+                return Err(error);
+            }
+        };
+        if !announced {
+            announce_watcher(paths, attempt, Ok(()))?;
+            announced = true;
+        }
         if let Some(exit) = paths.read_exit()? {
             return Ok(exit);
         }

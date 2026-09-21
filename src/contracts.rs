@@ -10,7 +10,8 @@ The completion-friendly order is:
        agent-delegate run --profile <profile> --backend <backend> --brief <file>
   2. Arm one explicit Codex parent notification:
        agent-delegate watch <HANDLE> --notify-codex <PARENT-THREAD>
-     watch returns after arming. Its detached watcher listens for the
+     watch returns once its detached watcher has confirmed that it is
+     subscribed to the run directory. That watcher listens for the
      supervisor's atomically published exit record and queues only a compact
      handle/status message.
   3. Yield the supervising turn. Do not turn wait into a sleep-and-poll
@@ -22,9 +23,9 @@ The completion-friendly order is:
 wait keeps its existing timeout and first-artifact stall semantics. status
 answers live run observations; a completion watch answers notification state.
 queued means Codex accepted the queue request, not that the parent received
-it. Delivery is never claimed without a separate receipt. A failed or
-uncertain watch requires an explicit --rearm after inspecting watch.json;
-that choice may duplicate a message whose prior enqueue outcome was uncertain.
+it; there is no receipt channel, so delivery is never recorded. A failed watch
+requires an explicit --rearm after inspecting watch.json, and a failure that
+happened after the queue command started may duplicate an accepted message.
 
 Automatic wakeup currently supports Codex parents only, and only when this
 installed CLI exposes codex queue --thread ... --message .... Other parent
@@ -143,15 +144,20 @@ run lifecycle
 
 completion watch
   watch <HANDLE> --notify-codex <THREAD> arms one detached Linux filesystem
-  watcher and returns immediately. The watcher subscribes to the run directory
-  before rechecking the atomically published exit record, so an already
-  finished run and a completion racing the arm are both observable. It reads
-  no log, prompt or harness-status data and never polls model state.
+  watcher. The watcher subscribes to the run directory before rechecking the
+  atomically published exit record, so an already finished run and a
+  completion racing the arm are both observable, and it publishes that
+  subscription before watch reports an armed contract. A watcher that cannot
+  subscribe is a failed arm, not a silent one. It reads no log, prompt or
+  harness-status data and never polls model state.
   The Codex capability check is codex queue --help; absence of both
-  --thread and --message is an explicit unsupported result. A successful
-  queue command records queued, not delivered. Failure is retained in
-  watch.json, and an uncertain notifying state requires explicit --rearm;
-  no crash boundary can promise exactly-once delivery. Concurrent or
+  --thread and --message is an explicit unsupported result. Both Codex calls
+  run under a deadline, so a hung CLI is reported rather than waited on. A
+  successful queue command records queued; there is no receipt channel and
+  delivery is never recorded. Failure is retained in watch.json with whether
+  the queue command had already started, because no crash boundary between an
+  external enqueue and a local record can promise exactly-once delivery. A
+  failed or interrupted attempt requires an explicit --rearm. Concurrent or
   duplicate watches are refused, and the watcher never starts or reruns a
   backend. Other parent harnesses have no automatic wakeup adapter.
 

@@ -904,16 +904,17 @@ pub struct ExitRecord {
     pub reason: Option<String>,
 }
 
-/// The durable state of a completion notification watcher.
+/// The durable state of a completion notification watcher. There is no
+/// delivery receipt channel, so `Queued` is the terminal success state: it
+/// records that the Codex CLI accepted the message, never that the parent
+/// session received it.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum CompletionWatchState {
     Armed,
     Notifying,
     Queued,
-    Delivered,
     Failed,
-    Uncertain,
 }
 
 impl CompletionWatchState {
@@ -922,9 +923,7 @@ impl CompletionWatchState {
             Self::Armed => "armed",
             Self::Notifying => "notifying",
             Self::Queued => "queued",
-            Self::Delivered => "delivered",
             Self::Failed => "failed",
-            Self::Uncertain => "uncertain",
         }
     }
 }
@@ -945,8 +944,6 @@ pub struct CompletionWatch {
     pub terminal_end_timestamp: Option<DateTime<Utc>>,
     #[serde(default)]
     pub queued_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub delivered_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
