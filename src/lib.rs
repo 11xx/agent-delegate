@@ -50,6 +50,7 @@ pub use store::{
 };
 pub use terminal::{detect_backend_terminal_error, detect_terminal_error, TerminalError};
 pub use watch::{
-    arm_completion_watch, completion_notification_message, render_completion_watch,
-    run_completion_watcher, WatchArmResult,
+    arm_completion_watch, classify_watcher_identity, completion_notification_message,
+    inspect_completion_watch, render_completion_watch, run_completion_watcher,
+    CompletionWatchEvidence, WatchArmResult, WatcherLiveness,
 };

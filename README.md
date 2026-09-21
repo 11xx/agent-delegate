@@ -23,9 +23,10 @@ once the watcher has published its subscription to the run directory. The
 watcher subscribes before rechecking the supervisor's atomically published
 exit record, and a watcher that cannot subscribe makes the arm fail instead of
 reporting a watch nothing is behind. It watches only that terminal record: it
-does not query process state, harness-status, cwd fallbacks, logs, or prompts.
-Both Codex calls run under a deadline, so a hung CLI is reported rather than
-waited on.
+does not query backend process state, harness-status, cwd fallbacks, logs, or
+prompts. The arm and the wait guard do inspect the detached watcher itself
+through its versioned readiness identity. Both Codex calls run under a
+deadline, so a hung CLI is reported rather than waited on.
 
 The notification contains only the handle and terminal status. A successful
 queue call is recorded as queued; that proves acceptance by the Codex CLI, not
@@ -35,10 +36,30 @@ recorded. A failed watch requires an explicit rearm:
     agent-delegate watch HANDLE --notify-codex PARENT-THREAD --rearm
 
 A failure whose queue command had already started is retained as uncertain,
-and rearming it is an explicit acceptance of possible duplicate delivery. Concurrent and duplicate watches are refused, and a watch
-never starts, retries, or reruns the backend task. Automatic wakeup is
+and rearming it is an explicit acceptance of possible duplicate delivery.
+Concurrent and duplicate watches are refused. A duplicate arm trusts a
+watcher only when its PID, Linux boot ID, process start-time ticks, readiness
+marker, run directory and attempt identify the same running internal watcher;
+proved dead or reused identities can be recovered with `--rearm`, while
+unknown identity does not authorize a second watcher. Automatic wakeup is
 Codex-only; other parent harnesses remain unsupported until an adapter has a
 delivery contract.
+
+After an ordinary run has produced its first artifact, `wait` refuses to block
+when a positively verified live watch targets the current `CODEX_THREAD_ID`:
+
+    agent-delegate wait HANDLE --allow-watched-wait --reason TEXT
+
+Use that explicit override for deliberate blocking or recovery. The reason is
+diagnostic context, not authorization. A missing, failed, stopped, dead,
+mismatched, or otherwise uncertain watch permits ordinary wait and reports the
+uncertain evidence; a missing watch needs no warning. Terminal collection,
+`--timeout`, and the ordinary first-artifact stall result keep precedence, and
+`--follow` does not override the guard. Exit 3 is this tool refusal only when
+the final stderr object has schema `agent-delegate-wait-refusal/1`; a child may
+also exit 3. A live identity proves only that the ready attempt's watcher is
+present during the bounded inspection, not that it will complete or deliver a
+future notification.
 
 ## Experimental computer-use workers
 
@@ -150,7 +171,9 @@ do not indicate progress; the documented default deadline is 90 seconds and
 `--first-output-timeout` overrides it. A run with no artifact by its deadline
 may be rerouted, while a run that produced one is reported and never restarted.
 Completion watches are a separate terminal-record observation and do not
-change these liveness or rerun rules.
+change these liveness or rerun rules. The detached watcher does not take over
+first-artifact supervision: a run/watch sequence that never invokes `wait` has
+no asynchronous first-artifact stall notification from this feature.
 
 ## Follow-up decisions
 
@@ -300,11 +323,13 @@ supervisor rather than to `wait`: an expired round is terminated and recorded
 with its lifecycle reason. `wait --timeout` remains a caller-side observation
 deadline and does not cancel either kind of run.
 
-The exit status separates the three outcomes a poller must act on
-differently: the child's own status once the run finishes, `124` when
-`--timeout` expires while the run continues, and `125` when the run produced
-no first artifact by its deadline under `--on-stall report`. A stalled run may
-be rerouted; a run that outlasted a `--timeout` may only be waited on again. The first
+The exit status separates the outcomes a poller must act on differently: the
+child's own status once the run finishes, `124` when `--timeout` expires while
+the run continues, `125` when the run produced no first artifact by its
+deadline under `--on-stall report`, and `3` when a live completion watch for the
+current Codex thread causes a typed refusal. The refusal's final stderr JSON
+object has schema `agent-delegate-wait-refusal/1`, because a child may itself
+exit 3. A stalled run may be rerouted; a run that outlasted a `--timeout` may only be waited on again. The first
 `wait` observation of an Arc-enabled exit records the Arc end outcome.
 Arc maps a zero exit to `completed`, a detected usage-limit or authentication
 failure to `stopped` with the error as its note, and another non-zero exit to
@@ -428,10 +453,12 @@ exit                   # written after the child exits
 - `report` holds Codex's `-o` output or Claude's final stream-json result.
 - `exit` records the numeric status, end timestamp, and detected terminal
   reason.
-- `watch.json` records the explicit Codex parent, watcher attempt, terminal
-  status, and notification state. `queued` is not delivery; `notifying` and
-  `failed` require an explicit rearm after inspection, and a retained
-  uncertainty flag marks an attempt whose enqueue outcome is unknown.
+- `watch.json` records the explicit Codex parent, watcher attempt, watcher PID,
+  Linux boot ID, process start-time ticks, terminal status, and notification
+  state. `.watch.ready` carries the same run, attempt, and watcher identity.
+  `queued` is not delivery; `notifying` and `failed` require an explicit rearm
+  after inspection, and a retained uncertainty flag marks an attempt whose
+  enqueue outcome is unknown.
 - `.arc-end-claimed` is a durable at-most-once marker for the Arc end
   ceremony. It is not backend output.
 

@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -9,7 +10,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::process::spawn_completion_watcher;
-use crate::status::is_process_alive;
 use crate::store::{
     CompletionWatch, CompletionWatchState, ExitRecord, RunPaths, COMPLETION_WATCH_VERSION,
 };
@@ -26,6 +26,43 @@ const WATCHER_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const CODEX_CAPABILITY_TIMEOUT: Duration = Duration::from_secs(10);
 const CODEX_QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
 const READY_MARKER: &str = ".watch.ready";
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum WatcherLiveness {
+    Live,
+    DeadOrMismatched(String),
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum CompletionWatchEvidence {
+    Missing,
+    Live(CompletionWatch),
+    Uncertain(String),
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+struct WatcherIdentity {
+    pid: u32,
+    boot_id: String,
+    start_time_ticks: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WatcherReadyMarker {
+    version: u32,
+    handle: String,
+    attempt: u32,
+    state: String,
+    #[serde(default)]
+    watcher_pid: Option<u32>,
+    #[serde(default)]
+    watcher_boot_id: Option<String>,
+    #[serde(default)]
+    watcher_start_time_ticks: Option<u64>,
+    #[serde(default)]
+    error: Option<String>,
+}
 
 /// The result of arming a completion watcher. Existing terminal notification
 /// state is returned without starting another watcher.
@@ -69,6 +106,8 @@ pub fn arm_completion_watch(
                 state: CompletionWatchState::Armed,
                 armed_at: Utc::now(),
                 watcher_pid: None,
+                watcher_boot_id: None,
+                watcher_start_time_ticks: None,
                 terminal_status: None,
                 terminal_end_timestamp: None,
                 queued_at: None,
@@ -87,11 +126,24 @@ pub fn arm_completion_watch(
                 if existing.state == CompletionWatchState::Queued {
                     return Ok(WatchArmResult::Existing(existing));
                 }
-                if let Some(pid) = existing.watcher_pid.filter(|pid| is_process_alive(*pid)) {
-                    bail!(
-                        "completion watch for {} is still held by watcher pid {pid}; refusing a duplicate",
-                        paths.handle
-                    );
+                match classify_watcher_identity(paths, &existing) {
+                    WatcherLiveness::Live => {
+                        let pid = existing.watcher_pid.expect("live identity has a pid");
+                        bail!(
+                            "completion watch for {} is still held by watcher pid {pid}; refusing a duplicate",
+                            paths.handle
+                        );
+                    }
+                    WatcherLiveness::DeadOrMismatched(_) => {}
+                    WatcherLiveness::Unknown(_detail)
+                        if existing.state == CompletionWatchState::Failed
+                            && existing.watcher_pid.is_none() => {}
+                    WatcherLiveness::Unknown(detail) => {
+                        bail!(
+                            "cannot determine whether completion watch for {} is still live: {detail}; refusing a second watcher",
+                            paths.handle
+                        );
+                    }
                 }
                 if !rearm {
                     bail!(
@@ -109,6 +161,8 @@ pub fn arm_completion_watch(
                     state: CompletionWatchState::Armed,
                     armed_at: Utc::now(),
                     watcher_pid: None,
+                    watcher_boot_id: None,
+                    watcher_start_time_ticks: None,
                     terminal_status: None,
                     terminal_end_timestamp: None,
                     queued_at: None,
@@ -134,12 +188,30 @@ pub fn arm_completion_watch(
         };
         watch.watcher_pid = Some(watcher_pid);
         paths.write_completion_watch_locked(&watch)?;
-        if let Err(error) = await_watcher_ready(paths, watch.attempt) {
+        let readiness = match await_watcher_ready(paths, watch.attempt, watcher_pid) {
+            Ok(readiness) => readiness,
+            Err(error) => {
+                watch.state = CompletionWatchState::Failed;
+                watch.error = Some(format!("{error:#}"));
+                watch.watcher_pid = None;
+                watch.watcher_boot_id = None;
+                watch.watcher_start_time_ticks = None;
+                paths.write_completion_watch_locked(&watch)?;
+                return Err(error);
+            }
+        };
+        watch.watcher_pid = readiness.watcher_pid;
+        watch.watcher_boot_id = readiness.watcher_boot_id;
+        watch.watcher_start_time_ticks = readiness.watcher_start_time_ticks;
+        paths.write_completion_watch_locked(&watch)?;
+        if watch.watcher_pid != Some(watcher_pid) {
             watch.state = CompletionWatchState::Failed;
-            watch.error = Some(format!("{error:#}"));
+            watch.error = Some("watcher readiness identified a different process".to_owned());
             watch.watcher_pid = None;
+            watch.watcher_boot_id = None;
+            watch.watcher_start_time_ticks = None;
             paths.write_completion_watch_locked(&watch)?;
-            return Err(error);
+            bail!("watcher readiness identified a different process");
         }
         Ok(WatchArmResult::Armed(watch))
     })
@@ -215,6 +287,12 @@ pub fn render_completion_watch(watch: &CompletionWatch) -> String {
     if let Some(pid) = watch.watcher_pid {
         result.push_str(&format!(" watcher-pid={pid}"));
     }
+    if let Some(boot_id) = &watch.watcher_boot_id {
+        result.push_str(&format!(" watcher-boot-id={boot_id}"));
+    }
+    if let Some(start_time_ticks) = watch.watcher_start_time_ticks {
+        result.push_str(&format!(" watcher-start-time-ticks={start_time_ticks}"));
+    }
     if watch.delivery_uncertain {
         result.push_str(" prior-uncertainty=true");
     }
@@ -227,6 +305,375 @@ pub fn render_completion_watch(watch: &CompletionWatch) -> String {
 /// Keep the notification metadata-only and stable for parent-side parsing.
 pub fn completion_notification_message(handle: &str, status: i32) -> String {
     format!("agent-delegate completion: handle={handle} status={status}")
+}
+
+/// Classify the persisted watcher identity without treating PID presence as
+/// proof that the intended watcher is still alive.
+pub fn classify_watcher_identity(paths: &RunPaths, watch: &CompletionWatch) -> WatcherLiveness {
+    if watch.handle != paths.handle {
+        return WatcherLiveness::Unknown(format!(
+            "watch record names handle {:?}, expected {:?}",
+            watch.handle, paths.handle
+        ));
+    }
+    if watch.attempt == 0 {
+        return WatcherLiveness::Unknown("watch record has no valid attempt".to_owned());
+    }
+    let Some(pid) = watch.watcher_pid else {
+        return WatcherLiveness::Unknown("watch record has no watcher pid".to_owned());
+    };
+    let Some(boot_id) = watch.watcher_boot_id.as_deref() else {
+        return WatcherLiveness::Unknown("watch record has no Linux boot id".to_owned());
+    };
+    let Some(start_time_ticks) = watch.watcher_start_time_ticks else {
+        return WatcherLiveness::Unknown(
+            "watch record has no watcher process start-time ticks".to_owned(),
+        );
+    };
+    if boot_id.trim().is_empty() || start_time_ticks == 0 {
+        return WatcherLiveness::Unknown("watcher identity is incomplete".to_owned());
+    }
+
+    verify_process_identity(
+        paths,
+        watch.attempt,
+        &WatcherIdentity {
+            pid,
+            boot_id: boot_id.to_owned(),
+            start_time_ticks,
+        },
+    )
+}
+
+/// Inspect the evidence that can authorize a recipient-scoped wait refusal.
+/// This deliberately does not inspect the caller identity, run exit record or
+/// first artifact; those remain owned by the wait command's precedence logic.
+pub fn inspect_completion_watch(paths: &RunPaths) -> Result<CompletionWatchEvidence> {
+    let Some(watch) = paths.read_completion_watch()? else {
+        return Ok(CompletionWatchEvidence::Missing);
+    };
+    if watch.handle != paths.handle {
+        return Ok(CompletionWatchEvidence::Uncertain(format!(
+            "watch record names handle {:?}, expected {:?}",
+            watch.handle, paths.handle
+        )));
+    }
+    if watch.attempt == 0 {
+        return Ok(CompletionWatchEvidence::Uncertain(
+            "watch record has no valid attempt".to_owned(),
+        ));
+    }
+    if watch.state != CompletionWatchState::Armed {
+        return Ok(CompletionWatchEvidence::Uncertain(format!(
+            "watch state is {} rather than armed",
+            watch.state.as_str()
+        )));
+    }
+    if watch.error.is_some() {
+        return Ok(CompletionWatchEvidence::Uncertain(
+            "watch record reports a failure".to_owned(),
+        ));
+    }
+    if watch.delivery_uncertain {
+        return Ok(CompletionWatchEvidence::Uncertain(
+            "watch record reports uncertain notification delivery".to_owned(),
+        ));
+    }
+    if watch.terminal_status.is_some()
+        || watch.terminal_end_timestamp.is_some()
+        || watch.queued_at.is_some()
+    {
+        return Ok(CompletionWatchEvidence::Uncertain(
+            "armed watch record contains terminal notification metadata".to_owned(),
+        ));
+    }
+
+    let marker = match read_ready_marker(paths) {
+        Ok(marker) => marker,
+        Err(detail) => return Ok(CompletionWatchEvidence::Uncertain(detail)),
+    };
+    if marker.version != COMPLETION_WATCH_VERSION {
+        return Ok(CompletionWatchEvidence::Uncertain(format!(
+            "readiness marker has version {}, expected {}",
+            marker.version, COMPLETION_WATCH_VERSION
+        )));
+    }
+    if marker.handle != paths.handle {
+        return Ok(CompletionWatchEvidence::Uncertain(format!(
+            "readiness marker names handle {:?}, expected {:?}",
+            marker.handle, paths.handle
+        )));
+    }
+    if marker.attempt != watch.attempt {
+        return Ok(CompletionWatchEvidence::Uncertain(format!(
+            "readiness marker is for attempt {}, watch is attempt {}",
+            marker.attempt, watch.attempt
+        )));
+    }
+    if marker.state != "ready" {
+        return Ok(CompletionWatchEvidence::Uncertain(format!(
+            "readiness marker reports {}{}",
+            marker.state,
+            marker
+                .error
+                .as_deref()
+                .map(|error| format!(": {error}"))
+                .unwrap_or_default()
+        )));
+    }
+    let marker_identity = match marker_identity(&marker) {
+        Ok(identity) => identity,
+        Err(detail) => return Ok(CompletionWatchEvidence::Uncertain(detail)),
+    };
+    if watch.watcher_pid != Some(marker_identity.pid) {
+        return Ok(CompletionWatchEvidence::Uncertain(
+            "watch record and readiness marker disagree on watcher pid".to_owned(),
+        ));
+    }
+    if watch.watcher_boot_id.as_deref() != Some(marker_identity.boot_id.as_str()) {
+        return Ok(CompletionWatchEvidence::Uncertain(
+            "watch record and readiness marker disagree on watcher boot id".to_owned(),
+        ));
+    }
+    if watch.watcher_start_time_ticks != Some(marker_identity.start_time_ticks) {
+        return Ok(CompletionWatchEvidence::Uncertain(
+            "watch record and readiness marker disagree on watcher start-time ticks".to_owned(),
+        ));
+    }
+
+    match classify_watcher_identity(paths, &watch) {
+        WatcherLiveness::Live => Ok(CompletionWatchEvidence::Live(watch)),
+        WatcherLiveness::DeadOrMismatched(detail) | WatcherLiveness::Unknown(detail) => {
+            Ok(CompletionWatchEvidence::Uncertain(detail))
+        }
+    }
+}
+
+fn marker_identity(marker: &WatcherReadyMarker) -> std::result::Result<WatcherIdentity, String> {
+    let Some(pid) = marker.watcher_pid else {
+        return Err("readiness marker has no watcher pid".to_owned());
+    };
+    let Some(boot_id) = marker.watcher_boot_id.as_deref() else {
+        return Err("readiness marker has no Linux boot id".to_owned());
+    };
+    let Some(start_time_ticks) = marker.watcher_start_time_ticks else {
+        return Err("readiness marker has no watcher process start-time ticks".to_owned());
+    };
+    if pid == 0 || boot_id.trim().is_empty() || start_time_ticks == 0 {
+        return Err("readiness marker has an incomplete watcher identity".to_owned());
+    }
+    Ok(WatcherIdentity {
+        pid,
+        boot_id: boot_id.to_owned(),
+        start_time_ticks,
+    })
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct ProcStat {
+    state: u8,
+    start_time_ticks: u64,
+}
+
+fn verify_process_identity(
+    paths: &RunPaths,
+    attempt: u32,
+    expected: &WatcherIdentity,
+) -> WatcherLiveness {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (paths, attempt, expected);
+        return WatcherLiveness::Unknown(
+            "watcher process identity verification requires Linux /proc".to_owned(),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let first = match read_proc_stat(expected.pid) {
+            Ok(stat) => stat,
+            Err(result) => return result,
+        };
+        if let Some(result) = unhealthy_process_state(expected.pid, first.state) {
+            return result;
+        }
+
+        let current_boot_id = match read_boot_id() {
+            Ok(boot_id) => boot_id,
+            Err(detail) => return WatcherLiveness::Unknown(detail),
+        };
+        if current_boot_id != expected.boot_id {
+            return WatcherLiveness::DeadOrMismatched(format!(
+                "watcher pid {} belongs to boot id {}, expected {}",
+                expected.pid, current_boot_id, expected.boot_id
+            ));
+        }
+        if first.start_time_ticks != expected.start_time_ticks {
+            return WatcherLiveness::DeadOrMismatched(format!(
+                "watcher pid {} has start-time ticks {}, expected {}",
+                expected.pid, first.start_time_ticks, expected.start_time_ticks
+            ));
+        }
+
+        let first_cmdline = match read_proc_cmdline(expected.pid) {
+            Ok(cmdline) => cmdline,
+            Err(result) => return result,
+        };
+        if !matches_watcher_invocation(&first_cmdline, paths, attempt) {
+            return WatcherLiveness::DeadOrMismatched(format!(
+                "watcher pid {} does not have the expected __watch run-directory and attempt arguments",
+                expected.pid
+            ));
+        }
+
+        let second = match read_proc_stat(expected.pid) {
+            Ok(stat) => stat,
+            Err(result) => return result,
+        };
+        if let Some(result) = unhealthy_process_state(expected.pid, second.state) {
+            return result;
+        }
+        if second.start_time_ticks != first.start_time_ticks {
+            return WatcherLiveness::DeadOrMismatched(format!(
+                "watcher pid {} changed process identity while inspected",
+                expected.pid
+            ));
+        }
+        let second_cmdline = match read_proc_cmdline(expected.pid) {
+            Ok(cmdline) => cmdline,
+            Err(result) => return result,
+        };
+        if second_cmdline != first_cmdline
+            || !matches_watcher_invocation(&second_cmdline, paths, attempt)
+        {
+            return WatcherLiveness::DeadOrMismatched(format!(
+                "watcher pid {} changed or lost its expected __watch invocation while inspected",
+                expected.pid
+            ));
+        }
+        WatcherLiveness::Live
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_stat(pid: u32) -> std::result::Result<ProcStat, WatcherLiveness> {
+    let path = format!("/proc/{pid}/stat");
+    let stat = match fs::read_to_string(&path) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(WatcherLiveness::DeadOrMismatched(format!(
+                "watcher pid {pid} is no longer present"
+            )))
+        }
+        Err(error) => {
+            return Err(WatcherLiveness::Unknown(format!(
+                "could not read watcher pid {pid} identity: {error}"
+            )))
+        }
+    };
+    let (_, fields) = stat.rsplit_once(')').ok_or_else(|| {
+        WatcherLiveness::Unknown(format!("watcher pid {pid} has malformed /proc stat"))
+    })?;
+    let mut fields = fields.split_whitespace();
+    let state = fields
+        .next()
+        .and_then(|value| value.as_bytes().first())
+        .ok_or_else(|| WatcherLiveness::Unknown(format!("watcher pid {pid} has no /proc state")))?;
+    let start_time_ticks = fields
+        .nth(19)
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| {
+            WatcherLiveness::Unknown(format!(
+                "watcher pid {pid} has no readable process start-time ticks"
+            ))
+        })?;
+    Ok(ProcStat {
+        state: *state,
+        start_time_ticks,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn unhealthy_process_state(pid: u32, state: u8) -> Option<WatcherLiveness> {
+    match state {
+        b'Z' | b'X' | b'x' => Some(WatcherLiveness::DeadOrMismatched(format!(
+            "watcher pid {pid} is dead or zombie (state {})",
+            state as char
+        ))),
+        b'T' | b't' => Some(WatcherLiveness::DeadOrMismatched(format!(
+            "watcher pid {pid} is stopped (state {})",
+            state as char
+        ))),
+        b'R' | b'S' | b'D' => None,
+        _ => Some(WatcherLiveness::Unknown(format!(
+            "watcher pid {pid} has unrecognized /proc state {}",
+            state as char
+        ))),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_boot_id() -> std::result::Result<String, String> {
+    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map_err(|error| format!("could not read Linux boot id: {error}"))?;
+    let boot_id = boot_id.trim();
+    if boot_id.is_empty() {
+        return Err("Linux boot id is empty".to_owned());
+    }
+    Ok(boot_id.to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_cmdline(pid: u32) -> std::result::Result<Vec<Vec<u8>>, WatcherLiveness> {
+    let path = format!("/proc/{pid}/cmdline");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(WatcherLiveness::DeadOrMismatched(format!(
+                "watcher pid {pid} is no longer present"
+            )))
+        }
+        Err(error) => {
+            return Err(WatcherLiveness::Unknown(format!(
+                "could not read watcher pid {pid} command line: {error}"
+            )))
+        }
+    };
+    let args = bytes
+        .split(|byte| *byte == 0)
+        .filter(|argument| !argument.is_empty())
+        .map(|argument| argument.to_vec())
+        .collect::<Vec<_>>();
+    if args.is_empty() {
+        return Err(WatcherLiveness::DeadOrMismatched(format!(
+            "watcher pid {pid} has no command line"
+        )));
+    }
+    Ok(args)
+}
+
+#[cfg(target_os = "linux")]
+fn matches_watcher_invocation(args: &[Vec<u8>], paths: &RunPaths, attempt: u32) -> bool {
+    let attempt = attempt.to_string();
+    args.len() == 6
+        && args[1] == b"__watch"
+        && args[2] == b"--run-dir"
+        && args[3] == paths.dir.as_os_str().as_bytes()
+        && args[4] == b"--attempt"
+        && args[5] == attempt.as_bytes()
+}
+
+fn read_ready_marker(paths: &RunPaths) -> std::result::Result<WatcherReadyMarker, String> {
+    let marker = ready_marker(paths);
+    let published = fs::read_to_string(&marker).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format!("readiness marker is missing for watch attempt")
+        } else {
+            format!("could not read readiness marker: {error}")
+        }
+    })?;
+    serde_json::from_str(&published)
+        .map_err(|error| format!("readiness marker is malformed: {error}"))
 }
 
 fn validate_codex_thread(thread: &str) -> Result<()> {
@@ -337,7 +784,6 @@ fn record_queued(paths: &RunPaths, attempt: u32, exit: &ExitRecord) -> Result<()
         watch.terminal_status = Some(exit.status);
         watch.terminal_end_timestamp = Some(exit.end_timestamp);
         watch.queued_at = Some(Utc::now());
-        watch.watcher_pid = None;
         paths.write_completion_watch_locked(&watch)
     })
 }
@@ -368,7 +814,6 @@ fn record_watch_failure(
         watch.state = CompletionWatchState::Failed;
         watch.delivery_uncertain |= outcome == DeliveryOutcome::Uncertain;
         watch.error = Some(detail.to_owned());
-        watch.watcher_pid = None;
         paths.write_completion_watch_locked(&watch)
     })
 }
@@ -383,40 +828,124 @@ fn paths_for_directory(run_dir: &Path) -> Result<RunPaths> {
 }
 
 /// The marker the detached watcher publishes once the run directory is
-/// subscribed, or once it knows it cannot subscribe. `watch` reports an armed
-/// contract only after reading it, so an armed result means a live
-/// subscription rather than a spawned process.
+/// subscribed, or once it knows it cannot subscribe. It carries the run,
+/// attempt and process identity that `watch` and `wait` use to verify the
+/// bounded live-watcher contract.
 fn ready_marker(paths: &RunPaths) -> PathBuf {
     paths.dir.join(READY_MARKER)
 }
 
-fn announce_watcher(paths: &RunPaths, attempt: u32, outcome: Result<(), &str>) -> Result<()> {
-    let line = match outcome {
-        Ok(()) => format!("{attempt} ready\n"),
-        Err(detail) => format!("{attempt} failed: {detail}\n"),
+fn current_watcher_identity() -> Result<WatcherIdentity> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        bail!("watcher identity verification requires Linux /proc support");
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let pid = std::process::id();
+        let stat = read_proc_stat(pid).map_err(|liveness| anyhow::anyhow!("{liveness:?}"))?;
+        if let Some(liveness) = unhealthy_process_state(pid, stat.state) {
+            bail!("watcher process is not healthy: {liveness:?}");
+        }
+        Ok(WatcherIdentity {
+            pid,
+            boot_id: read_boot_id().map_err(|detail| anyhow::anyhow!(detail))?,
+            start_time_ticks: stat.start_time_ticks,
+        })
+    }
+}
+
+fn announce_watcher(
+    paths: &RunPaths,
+    attempt: u32,
+    outcome: std::result::Result<WatcherIdentity, String>,
+) -> Result<()> {
+    let marker = match outcome {
+        Ok(identity) => WatcherReadyMarker {
+            version: COMPLETION_WATCH_VERSION,
+            handle: paths.handle.clone(),
+            attempt,
+            state: "ready".to_owned(),
+            watcher_pid: Some(identity.pid),
+            watcher_boot_id: Some(identity.boot_id),
+            watcher_start_time_ticks: Some(identity.start_time_ticks),
+            error: None,
+        },
+        Err(detail) => WatcherReadyMarker {
+            version: COMPLETION_WATCH_VERSION,
+            handle: paths.handle.clone(),
+            attempt,
+            state: "failed".to_owned(),
+            watcher_pid: None,
+            watcher_boot_id: None,
+            watcher_start_time_ticks: None,
+            error: Some(detail),
+        },
     };
-    let marker = ready_marker(paths);
-    let temporary = marker.with_extension(format!("tmp-{}", std::process::id()));
-    fs::write(&temporary, line).with_context(|| {
+    let marker_path = ready_marker(paths);
+    let temporary = marker_path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut encoded = serde_json::to_vec(&marker).context("encode completion watcher readiness")?;
+    encoded.push(b'\n');
+    fs::write(&temporary, encoded).with_context(|| {
         format!(
             "publish completion watcher readiness {}",
             temporary.display()
         )
     })?;
-    fs::rename(&temporary, &marker)
-        .with_context(|| format!("publish completion watcher readiness {}", marker.display()))
+    fs::rename(&temporary, &marker_path).with_context(|| {
+        format!(
+            "publish completion watcher readiness {}",
+            marker_path.display()
+        )
+    })
 }
 
-fn await_watcher_ready(paths: &RunPaths, attempt: u32) -> Result<()> {
-    let marker = ready_marker(paths);
+fn await_watcher_ready(
+    paths: &RunPaths,
+    attempt: u32,
+    expected_pid: u32,
+) -> Result<WatcherReadyMarker> {
     let started = Instant::now();
     loop {
-        if let Ok(published) = fs::read_to_string(&marker) {
-            if let Some(detail) = published.trim().strip_prefix(&format!("{attempt} ")) {
-                if detail == "ready" {
-                    return Ok(());
+        if let Ok(published) = read_ready_marker(paths) {
+            if published.attempt == attempt {
+                if published.handle != paths.handle {
+                    bail!(
+                        "completion watcher readiness named handle {:?}, expected {:?}",
+                        published.handle,
+                        paths.handle
+                    );
                 }
-                bail!("completion watcher could not subscribe: {detail}");
+                if published.version != COMPLETION_WATCH_VERSION {
+                    bail!(
+                        "completion watcher readiness has version {}, expected {}",
+                        published.version,
+                        COMPLETION_WATCH_VERSION
+                    );
+                }
+                if published.state != "ready" {
+                    bail!(
+                        "completion watcher could not subscribe: {}",
+                        published.error.as_deref().unwrap_or("unknown failure")
+                    );
+                }
+                let identity =
+                    marker_identity(&published).map_err(|detail| anyhow::anyhow!(detail))?;
+                if identity.pid != expected_pid {
+                    bail!(
+                        "completion watcher readiness identified pid {}, expected {}",
+                        identity.pid,
+                        expected_pid
+                    );
+                }
+                match verify_process_identity(paths, attempt, &identity) {
+                    WatcherLiveness::Live => return Ok(published),
+                    WatcherLiveness::DeadOrMismatched(detail)
+                    | WatcherLiveness::Unknown(detail) => {
+                        bail!("completion watcher readiness identity is not live: {detail}")
+                    }
+                }
             }
         }
         if started.elapsed() >= WATCHER_READY_TIMEOUT {
@@ -430,7 +959,7 @@ fn wait_for_exit(paths: &RunPaths, attempt: u32) -> Result<ExitRecord> {
     #[cfg(not(target_os = "linux"))]
     {
         let detail = "completion watching requires Linux inotify support";
-        announce_watcher(paths, attempt, Err(detail))?;
+        announce_watcher(paths, attempt, Err(detail.to_owned()))?;
         bail!("{detail}")
     }
 
@@ -442,13 +971,20 @@ fn wait_for_exit(paths: &RunPaths, attempt: u32) -> Result<ExitRecord> {
             Ok(monitor) => monitor,
             Err(error) => {
                 if !announced {
-                    announce_watcher(paths, attempt, Err(&format!("{error:#}")))?;
+                    announce_watcher(paths, attempt, Err(format!("{error:#}")))?;
                 }
                 return Err(error);
             }
         };
         if !announced {
-            announce_watcher(paths, attempt, Ok(()))?;
+            let identity = match current_watcher_identity() {
+                Ok(identity) => identity,
+                Err(error) => {
+                    announce_watcher(paths, attempt, Err(format!("{error:#}")))?;
+                    return Err(error);
+                }
+            };
+            announce_watcher(paths, attempt, Ok(identity))?;
             announced = true;
         }
         if let Some(exit) = paths.read_exit()? {

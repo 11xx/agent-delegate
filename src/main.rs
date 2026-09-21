@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::Serialize;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,18 +13,19 @@ use agent_delegate::{
     arc_outcome, arm_completion_watch, backend_contracts, build_claude_invocation,
     build_codex_invocation, build_opencode_invocation, build_pi_invocation,
     close_computer_use_playground, computer_use_contract, deadline_from,
-    default_first_output_timeout, inspect_status, is_process_alive, kill_child,
-    observe_first_artifact, profile_is_write_shaped, reconcile_orphaned_computer_use_run,
-    record_dispatch, record_end, record_supervisor_failure, render_completion_watch, render_status,
-    resolve_route, run_completion_watcher, run_queued_follow_up, run_supervisor,
-    sandbox_for_profile, sanitize_label, spawn_detached, spawn_queue_keeper,
-    with_computer_use_context, ArcMeta, ArcOptions, Backend, ClaudeMode, CodexMode, CodexSandbox,
-    CodexSession, ComputerUseContext, ComputerUseFollowUp, ComputerUseLifecycle,
-    ComputerUseQueueEntry, ExitRecord, FirstArtifact, Invocation, OpenCodeMode, PiContext, PiMode,
-    PiOperation, PiOperationOptions, PlaygroundResource, PlaygroundRetention, PlaygroundState,
-    Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource, WatchArmResult,
-    WorkerCleanupState, WorkerLifecycleState, WorkerRoundState, WorkerTerminationReason,
-    COMPUTER_USE_QUEUE_VERSION, OPENCODE_PROGRAM,
+    default_first_output_timeout, inspect_completion_watch, inspect_status, is_process_alive,
+    kill_child, observe_first_artifact, profile_is_write_shaped,
+    reconcile_orphaned_computer_use_run, record_dispatch, record_end, record_supervisor_failure,
+    render_completion_watch, render_status, resolve_route, run_completion_watcher,
+    run_queued_follow_up, run_supervisor, sandbox_for_profile, sanitize_label, spawn_detached,
+    spawn_queue_keeper, with_computer_use_context, ArcMeta, ArcOptions, Backend, ClaudeMode,
+    CodexMode, CodexSandbox, CodexSession, CompletionWatchEvidence, ComputerUseContext,
+    ComputerUseFollowUp, ComputerUseLifecycle, ComputerUseQueueEntry, ExitRecord, FirstArtifact,
+    Invocation, OpenCodeMode, PiContext, PiMode, PiOperation, PiOperationOptions,
+    PlaygroundResource, PlaygroundRetention, PlaygroundState, Route, RouteRequest, RunMeta,
+    RunMode, RunPaths, RunStore, StdinSource, WatchArmResult, WorkerCleanupState,
+    WorkerLifecycleState, WorkerRoundState, WorkerTerminationReason, COMPUTER_USE_QUEUE_VERSION,
+    OPENCODE_PROGRAM,
 };
 
 #[derive(Debug, Parser)]
@@ -56,9 +58,11 @@ enum Command {
     /// Wait for a delegated task.
     ///
     /// The exit status is the child's own status once the run finishes, 124
-    /// when `--timeout` expires, and 125 when no first artifact appears by the
-    /// first-output deadline under `--on-stall report`. Neither deadline kills
-    /// the child.
+    /// when `--timeout` expires, 125 when no first artifact appears by the
+    /// first-output deadline under `--on-stall report`, and 3 when a verified
+    /// live completion watch for this Codex thread refuses redundant waiting.
+    /// The refusal is typed by its final stderr JSON object; a child may also
+    /// exit 3. Neither deadline kills the child.
     Wait(WaitArgs),
     /// Arm a detached completion notification for a Codex parent.
     Watch(WatchArgs),
@@ -249,6 +253,13 @@ struct WaitArgs {
     first_output_timeout: Option<u64>,
     #[arg(long, value_enum, default_value_t = StallAction::Report)]
     on_stall: StallAction,
+    /// Deliberately block even when a live completion watch targets this
+    /// caller. The reason is diagnostic context, not authorization.
+    #[arg(long, requires = "reason")]
+    allow_watched_wait: bool,
+    /// Explain why synchronous blocking is deliberate.
+    #[arg(long, value_name = "TEXT", requires = "allow_watched_wait")]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1283,10 +1294,110 @@ const WAIT_TIMEOUT_EXIT: i32 = 124;
 /// caller stopped watching a run that is still going.
 const WAIT_STALL_EXIT: i32 = 125;
 
+/// A watched wait refusal is a tool outcome, not a child outcome. Children
+/// remain free to exit with status 3, so callers use the typed stderr object to
+/// distinguish the two results.
+const WAIT_WATCH_REFUSAL_EXIT: i32 = 3;
+
+#[derive(Debug, Serialize)]
+struct WaitRefusal {
+    schema: &'static str,
+    kind: &'static str,
+    handle: String,
+    notify_codex: String,
+    attempt: u32,
+    child_status: Option<i32>,
+    #[serde(rename = "override")]
+    override_flag: &'static str,
+}
+
+fn current_codex_thread() -> Option<String> {
+    std::env::var("CODEX_THREAD_ID")
+        .ok()
+        .filter(|thread| !thread.is_empty())
+}
+
+fn report_watch_uncertainty(handle: &str, detail: String, last_diagnostic: &mut Option<String>) {
+    if last_diagnostic.as_deref() == Some(detail.as_str()) {
+        return;
+    }
+    eprintln!("completion watch uncertain for {handle}: {detail}");
+    *last_diagnostic = Some(detail);
+}
+
+fn wait_watch_candidate(
+    paths: &RunPaths,
+    caller_thread: Option<&str>,
+    startup_satisfied: bool,
+    diagnostics: &mut Option<String>,
+) -> Result<Option<agent_delegate::CompletionWatch>> {
+    let Some(caller_thread) = caller_thread else {
+        return Ok(None);
+    };
+    if !startup_satisfied {
+        return Ok(None);
+    }
+    match inspect_completion_watch(paths)? {
+        CompletionWatchEvidence::Missing => Ok(None),
+        CompletionWatchEvidence::Live(watch) => {
+            if watch.notify_codex == caller_thread {
+                Ok(Some(watch))
+            } else {
+                Ok(None)
+            }
+        }
+        CompletionWatchEvidence::Uncertain(detail) => {
+            report_watch_uncertainty(&paths.handle, detail, diagnostics);
+            Ok(None)
+        }
+    }
+}
+
+fn emit_wait_refusal(
+    paths: &RunPaths,
+    watch: &agent_delegate::CompletionWatch,
+    thread: &str,
+) -> Result<()> {
+    eprintln!(
+        "wait refused [completion-watch-active]: run {} is unfinished; watch attempt {} is live and targets this Codex thread {}.",
+        paths.handle, watch.attempt, thread
+    );
+    eprintln!(
+        "End this turn and await the completion notification. Do not poll wait or status for this run. Notification delivery is unverified."
+    );
+    eprintln!(
+        "For deliberate blocking or recovery, use: agent-delegate wait {} --allow-watched-wait --reason '<reason>'",
+        paths.handle
+    );
+    eprintln!("This refusal does not stop the child or disarm the completion watch.");
+    let refusal = WaitRefusal {
+        schema: "agent-delegate-wait-refusal/1",
+        kind: "completion-watch-active",
+        handle: paths.handle.clone(),
+        notify_codex: watch.notify_codex.clone(),
+        attempt: watch.attempt,
+        child_status: None,
+        override_flag: "--allow-watched-wait",
+    };
+    eprintln!(
+        "{}",
+        serde_json::to_string(&refusal).context("encode wait refusal")?
+    );
+    Ok(())
+}
+
 fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
     let store = RunStore::from_env()?;
     let paths = store.paths(&args.handle)?;
     let meta = paths.read_meta()?;
+    if args.allow_watched_wait {
+        let reason = args
+            .reason
+            .as_deref()
+            .filter(|reason| !reason.trim().is_empty())
+            .context("--allow-watched-wait requires a nonblank --reason")?;
+        eprintln!("wait override [allow-watched-wait]: {reason}");
+    }
     let computer_use = meta.lifecycle.is_some();
     let started_waiting = Instant::now();
     let overall_timeout = args.timeout.map(Duration::from_secs);
@@ -1295,11 +1406,10 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
         .first_output_timeout
         .map(|seconds| deadline_from(meta.start_timestamp, seconds))
         .unwrap_or(meta.first_output_deadline);
+    let caller_thread = current_codex_thread();
+    let mut last_watch_diagnostic = None;
 
     loop {
-        if args.follow {
-            stream_log_delta(&paths, &mut log_offset)?;
-        }
         if computer_use {
             let _ = reconcile_orphaned_computer_use_run(&paths);
         }
@@ -1326,14 +1436,22 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
                 thread::sleep(Duration::from_millis(20));
                 continue;
             }
+            if args.follow {
+                stream_log_delta(&paths, &mut log_offset)?;
+            }
             maybe_record_arc_end(&paths, &exit);
             print_final_output(&paths, &exit, args.follow)?;
             return Ok(Some(exit.status));
         }
-        if !computer_use
-            && observe_first_artifact(&store, &paths.handle)?.is_none()
-            && Utc::now() >= first_output_deadline
-        {
+        let first_artifact_observed = if computer_use {
+            true
+        } else {
+            observe_first_artifact(&store, &paths.handle)?.is_some()
+        };
+        if !computer_use && !first_artifact_observed && Utc::now() >= first_output_deadline {
+            if paths.read_exit()?.is_some() {
+                continue;
+            }
             match args.on_stall {
                 StallAction::Report => {
                     eprintln!(
@@ -1352,11 +1470,62 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
             }
         }
         if overall_timeout.is_some_and(|timeout| started_waiting.elapsed() >= timeout) {
+            if paths.read_exit()?.is_some() {
+                continue;
+            }
             eprintln!(
                 "wait timeout for {}; the child was not killed",
                 paths.handle
             );
             return Ok(Some(WAIT_TIMEOUT_EXIT));
+        }
+
+        if !args.allow_watched_wait {
+            let startup_satisfied = computer_use || first_artifact_observed;
+            let preliminary = wait_watch_candidate(
+                &paths,
+                caller_thread.as_deref(),
+                startup_satisfied,
+                &mut last_watch_diagnostic,
+            )?;
+            if preliminary.is_some() {
+                // The watch and exit record are deliberately read again at
+                // the return boundary. A terminal record wins if it appeared
+                // during the preliminary inspection.
+                if paths.read_exit()?.is_some()
+                    || overall_timeout.is_some_and(|timeout| started_waiting.elapsed() >= timeout)
+                {
+                    continue;
+                }
+                let final_startup_satisfied = if computer_use {
+                    true
+                } else {
+                    observe_first_artifact(&store, &paths.handle)?.is_some()
+                };
+                if !final_startup_satisfied {
+                    continue;
+                }
+                if let Some(watch) = wait_watch_candidate(
+                    &paths,
+                    caller_thread.as_deref(),
+                    final_startup_satisfied,
+                    &mut last_watch_diagnostic,
+                )? {
+                    if paths.read_exit()?.is_some()
+                        || overall_timeout
+                            .is_some_and(|timeout| started_waiting.elapsed() >= timeout)
+                    {
+                        continue;
+                    }
+                    if let Some(thread) = caller_thread.as_deref() {
+                        emit_wait_refusal(&paths, &watch, thread)?;
+                        return Ok(Some(WAIT_WATCH_REFUSAL_EXIT));
+                    }
+                }
+            }
+        }
+        if args.follow {
+            stream_log_delta(&paths, &mut log_offset)?;
         }
         thread::sleep(Duration::from_millis(200));
     }

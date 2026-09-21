@@ -928,7 +928,10 @@ impl CompletionWatchState {
     }
 }
 
-/// The durable record for one explicit parent notification.
+/// The durable record for one explicit parent notification. The watcher
+/// identity is retained after terminal notification so later duplicate-arm
+/// and wait decisions can distinguish a live process from a stale or reused
+/// PID.
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
 pub struct CompletionWatch {
     pub version: u32,
@@ -938,6 +941,12 @@ pub struct CompletionWatch {
     pub armed_at: DateTime<Utc>,
     #[serde(default)]
     pub watcher_pid: Option<u32>,
+    /// Linux boot identity captured by the subscribed watcher process.
+    #[serde(default)]
+    pub watcher_boot_id: Option<String>,
+    /// Linux process start-time ticks captured by the subscribed watcher.
+    #[serde(default)]
+    pub watcher_start_time_ticks: Option<u64>,
     #[serde(default)]
     pub terminal_status: Option<i32>,
     #[serde(default)]
@@ -952,7 +961,7 @@ pub struct CompletionWatch {
     pub delivery_uncertain: bool,
 }
 
-pub const COMPLETION_WATCH_VERSION: u32 = 1;
+pub const COMPLETION_WATCH_VERSION: u32 = 2;
 
 impl RunStore {
     /// Construct a store at an explicit root. This is useful for hermetic tests.
@@ -1266,14 +1275,18 @@ impl RunPaths {
 
     pub fn read_completion_watch(&self) -> Result<Option<CompletionWatch>> {
         match read_json::<CompletionWatch>(&self.completion_watch) {
-            Ok(watch) => {
-                if watch.version != COMPLETION_WATCH_VERSION {
+            Ok(mut watch) => {
+                if watch.version > COMPLETION_WATCH_VERSION {
                     bail!(
                         "unsupported completion watch version {}; expected {}",
                         watch.version,
                         COMPLETION_WATCH_VERSION
                     );
                 }
+                // Older records can still be inspected and recovered, but
+                // their missing watcher identity is deliberately unknown to
+                // the wait guard. New writes always use the current format.
+                watch.version = COMPLETION_WATCH_VERSION;
                 Ok(Some(watch))
             }
             Err(error) if is_not_found(&error) => Ok(None),

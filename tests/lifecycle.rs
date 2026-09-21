@@ -2197,6 +2197,134 @@ fn queue_call_count(calls: &Path) -> usize {
         .count()
 }
 
+fn arm_live_watch(
+    fixture: &StoreFixture,
+    label: &str,
+    thread: &str,
+) -> (RunPaths, PathBuf, PathBuf) {
+    let paths = fixture.record(label, Utc::now());
+    let bin = fake_codex_for_watch(fixture);
+    let calls = fixture.root.join(format!("{label}-codex-calls"));
+    let output = watch_command(fixture, &bin, &calls, &paths.handle, thread, false, false)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let watch = paths.read_completion_watch().unwrap().unwrap();
+    assert_eq!(watch.state, CompletionWatchState::Armed);
+    assert!(watch.watcher_pid.is_some());
+    assert!(watch.watcher_boot_id.is_some());
+    assert!(watch.watcher_start_time_ticks.is_some());
+    (paths, bin, calls)
+}
+
+fn arm_direct_live_watch(
+    fixture: &StoreFixture,
+    label: &str,
+    thread: &str,
+) -> (RunPaths, std::process::Child) {
+    let paths = fixture.record(label, Utc::now());
+    let bin = fake_codex_for_watch(fixture);
+    let calls = fixture.root.join(format!("{label}-direct-codex-calls"));
+    let initial_watch = agent_delegate::CompletionWatch {
+        version: agent_delegate::COMPLETION_WATCH_VERSION,
+        handle: paths.handle.clone(),
+        notify_codex: thread.to_owned(),
+        state: CompletionWatchState::Armed,
+        armed_at: Utc::now(),
+        watcher_pid: None,
+        watcher_boot_id: None,
+        watcher_start_time_ticks: None,
+        terminal_status: None,
+        terminal_end_timestamp: None,
+        queued_at: None,
+        error: None,
+        attempt: 1,
+        delivery_uncertain: false,
+    };
+    write_watch(&paths, &initial_watch);
+    let mut path = OsString::from(&bin);
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap());
+    let child = Command::new(env!("CARGO_BIN_EXE_agent-delegate"))
+        .env("PATH", path)
+        .env("WATCH_CODEX_CALLS", calls)
+        .env("WATCH_QUEUE_FAIL", "0")
+        .env("WATCH_QUEUE_UNSUPPORTED", "0")
+        .args([
+            "__watch",
+            "--run-dir",
+            paths.dir.to_str().unwrap(),
+            "--attempt",
+            "1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let marker_path = paths.dir.join(".watch.ready");
+    let mut marker = None;
+    for _ in 0..200 {
+        if let Ok(published) = fs::read_to_string(&marker_path) {
+            if let Ok(published) = serde_json::from_str::<serde_json::Value>(&published) {
+                if published["state"] == "ready" {
+                    marker = Some(published);
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let marker = marker.expect("direct watcher published readiness");
+    let mut watch = initial_watch;
+    watch.watcher_pid = marker["watcher_pid"].as_u64().map(|pid| pid as u32);
+    watch.watcher_boot_id = marker["watcher_boot_id"].as_str().map(str::to_owned);
+    watch.watcher_start_time_ticks = marker["watcher_start_time_ticks"].as_u64();
+    write_watch(&paths, &watch);
+    assert_eq!(watch.watcher_pid, Some(child.id()));
+    (paths, child)
+}
+
+fn finish_direct_live_watch(paths: &RunPaths, child: &mut std::process::Child, status: i32) {
+    paths
+        .write_exit(&ExitRecord {
+            status,
+            end_timestamp: Utc::now(),
+            reason: None,
+        })
+        .unwrap();
+    let watch = wait_for_watch(paths);
+    assert_eq!(watch.state, CompletionWatchState::Queued);
+    child.wait().unwrap();
+}
+
+fn finish_live_watch(paths: &RunPaths, status: i32) {
+    paths
+        .write_exit(&ExitRecord {
+            status,
+            end_timestamp: Utc::now(),
+            reason: None,
+        })
+        .unwrap();
+    let watch = wait_for_watch(paths);
+    assert!(matches!(
+        watch.state,
+        CompletionWatchState::Queued | CompletionWatchState::Failed
+    ));
+}
+
+fn write_watch(paths: &RunPaths, watch: &agent_delegate::CompletionWatch) {
+    fs::write(
+        &paths.completion_watch,
+        serde_json::to_vec(watch).expect("serialize completion watch fixture"),
+    )
+    .unwrap();
+}
+
 #[test]
 fn no_argument_cli_teaches_the_completion_workflow() {
     let output = Command::new(env!("CARGO_BIN_EXE_agent-delegate"))
@@ -2209,6 +2337,570 @@ fn no_argument_cli_teaches_the_completion_workflow() {
     assert!(guide.contains("Yield the supervising turn"));
     assert!(guide.contains("agent-delegate wait <HANDLE>"));
     assert!(guide.contains("queued means Codex accepted"));
+}
+
+#[test]
+fn wait_refuses_a_live_watch_for_this_thread_with_typed_stderr() {
+    let fixture = StoreFixture::new();
+    let thread = "wait-refusal-thread";
+    let (paths, mut watcher) = arm_direct_live_watch(&fixture, "wait-refusal", thread);
+
+    let output = fixture
+        .command()
+        .env("CODEX_THREAD_ID", thread)
+        .args(["wait", &paths.handle])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(
+        output.stdout.is_empty(),
+        "refusal must not print a final report"
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines.len(), 5);
+    assert_eq!(
+        lines[0],
+        format!(
+            "wait refused [completion-watch-active]: run {} is unfinished; watch attempt 1 is live and targets this Codex thread {}.",
+            paths.handle, thread
+        )
+    );
+    assert_eq!(
+        lines[1],
+        "End this turn and await the completion notification. Do not poll wait or status for this run. Notification delivery is unverified."
+    );
+    assert_eq!(
+        lines[2],
+        format!(
+            "For deliberate blocking or recovery, use: agent-delegate wait {} --allow-watched-wait --reason '<reason>'",
+            paths.handle
+        )
+    );
+    assert_eq!(
+        lines[3],
+        "This refusal does not stop the child or disarm the completion watch."
+    );
+    let refusal: serde_json::Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+    assert_eq!(refusal["schema"], "agent-delegate-wait-refusal/1");
+    assert_eq!(refusal["kind"], "completion-watch-active");
+    assert_eq!(refusal["handle"], paths.handle);
+    assert_eq!(refusal["notify_codex"], thread);
+    assert_eq!(refusal["attempt"], 1);
+    assert!(refusal["child_status"].is_null());
+    assert_eq!(refusal["override"], "--allow-watched-wait");
+    assert!(paths.read_exit().unwrap().is_none());
+
+    finish_direct_live_watch(&paths, &mut watcher, 0);
+}
+
+#[test]
+fn wait_does_not_refuse_when_the_caller_is_absent_or_different() {
+    let fixture = StoreFixture::new();
+    let (absent, _bin, _calls) = arm_live_watch(&fixture, "missing-caller", "target-thread");
+    let output = fixture
+        .command()
+        .env_remove("CODEX_THREAD_ID")
+        .args(["wait", &absent.handle, "--timeout", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("completion-watch-active"));
+    finish_live_watch(&absent, 0);
+
+    let (different, _bin, _calls) = arm_live_watch(&fixture, "different-caller", "target-thread");
+    let output = fixture
+        .command()
+        .env("CODEX_THREAD_ID", "other-thread")
+        .args(["wait", &different.handle, "--timeout", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("completion-watch-active"));
+    finish_live_watch(&different, 0);
+}
+
+#[test]
+fn wait_collects_a_terminal_run_even_when_a_watch_targets_this_thread() {
+    let fixture = StoreFixture::new();
+    let thread = "terminal-thread";
+    let (paths, _bin, _calls) = arm_live_watch(&fixture, "terminal-watch", thread);
+    paths
+        .write_exit(&ExitRecord {
+            status: 3,
+            end_timestamp: Utc::now(),
+            reason: None,
+        })
+        .unwrap();
+
+    let output = fixture
+        .command()
+        .env("CODEX_THREAD_ID", thread)
+        .args(["wait", &paths.handle])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("completion-watch-active"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("log tail:"));
+    let _ = wait_for_watch(&paths);
+}
+
+#[test]
+fn wait_preserves_startup_stall_before_a_live_watch_refusal() {
+    let fixture = StoreFixture::new();
+    let thread = "startup-thread";
+    let (paths, _bin, _calls) = arm_live_watch(&fixture, "startup-watch", thread);
+    paths
+        .modify_meta(|meta| meta.first_artifact = None)
+        .unwrap();
+    let output = fixture
+        .command()
+        .env("CODEX_THREAD_ID", thread)
+        .args(["wait", &paths.handle, "--first-output-timeout", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("first-artifact stall"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("completion-watch-active"));
+    finish_live_watch(&paths, 0);
+}
+
+#[test]
+fn wait_preserves_a_due_timeout_before_a_live_watch_refusal() {
+    let fixture = StoreFixture::new();
+    let thread = "timeout-thread";
+    let (paths, _bin, _calls) = arm_live_watch(&fixture, "timeout-watch", thread);
+    let output = fixture
+        .command()
+        .env("CODEX_THREAD_ID", thread)
+        .args(["wait", &paths.handle, "--timeout", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("completion-watch-active"));
+    finish_live_watch(&paths, 0);
+}
+
+#[test]
+fn wait_follow_does_not_override_a_live_watch_refusal() {
+    let fixture = StoreFixture::new();
+    let thread = "follow-thread";
+    let (paths, mut watcher) = arm_direct_live_watch(&fixture, "follow-watch", thread);
+    let output = fixture
+        .command()
+        .env("CODEX_THREAD_ID", thread)
+        .args(["wait", &paths.handle, "--follow", "--timeout", "5"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("completion-watch-active"));
+    finish_direct_live_watch(&paths, &mut watcher, 0);
+}
+
+#[test]
+fn allow_watched_wait_requires_reason_and_keeps_synchronous_timeout() {
+    let fixture = StoreFixture::new();
+    let thread = "override-thread";
+    let (paths, _bin, _calls) = arm_live_watch(&fixture, "override-watch", thread);
+    let output = fixture
+        .command()
+        .env("CODEX_THREAD_ID", thread)
+        .args([
+            "wait",
+            &paths.handle,
+            "--allow-watched-wait",
+            "--reason",
+            "operator needs a synchronous result",
+            "--timeout",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("wait override [allow-watched-wait]: operator needs a synchronous result")
+    );
+    assert!(!stderr.contains("completion-watch-active"));
+
+    let missing_reason = fixture
+        .command()
+        .args([
+            "wait",
+            &paths.handle,
+            "--allow-watched-wait",
+            "--timeout",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_reason.status.success());
+    assert!(String::from_utf8_lossy(&missing_reason.stderr).contains("reason"));
+
+    let blank_reason = fixture
+        .command()
+        .args([
+            "wait",
+            &paths.handle,
+            "--allow-watched-wait",
+            "--reason",
+            "   ",
+            "--timeout",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!blank_reason.status.success());
+    assert!(String::from_utf8_lossy(&blank_reason.stderr).contains("nonblank"));
+    finish_live_watch(&paths, 0);
+}
+
+#[test]
+fn wait_does_not_confuse_a_child_status_three_with_a_watch_refusal() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.record("child-status-three", Utc::now());
+    paths
+        .write_exit(&ExitRecord {
+            status: 3,
+            end_timestamp: Utc::now(),
+            reason: None,
+        })
+        .unwrap();
+    let output = fixture
+        .command()
+        .args(["wait", &paths.handle])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("agent-delegate-wait-refusal/1"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("log tail:"));
+}
+
+#[test]
+fn wait_does_not_refuse_before_the_first_artifact_is_observed() {
+    let fixture = StoreFixture::new();
+    let thread = "pending-start-thread";
+    let (paths, _bin, _calls) = arm_live_watch(&fixture, "pending-start", thread);
+    paths
+        .modify_meta(|meta| meta.first_artifact = None)
+        .unwrap();
+    let output = fixture
+        .command()
+        .env("CODEX_THREAD_ID", thread)
+        .args(["wait", &paths.handle, "--timeout", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("completion-watch-active"));
+    finish_live_watch(&paths, 0);
+}
+
+#[test]
+fn wait_reports_uncertain_watch_identity_without_refusing() {
+    let fixture = StoreFixture::new();
+    let thread = "uncertain-watch-thread";
+    let (paths, _bin, _calls) = arm_live_watch(&fixture, "uncertain-watch", thread);
+    let mut watch = paths.read_completion_watch().unwrap().unwrap();
+    watch.watcher_boot_id = None;
+    write_watch(&paths, &watch);
+    let output = fixture
+        .command()
+        .env("CODEX_THREAD_ID", thread)
+        .args(["wait", &paths.handle, "--timeout", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("completion watch uncertain"));
+    assert!(stderr.contains("boot id"));
+    finish_live_watch(&paths, 0);
+}
+
+#[test]
+fn wait_reports_mismatched_watch_identity_without_refusing() {
+    let fixture = StoreFixture::new();
+    let thread = "mismatched-watch-thread";
+    let (paths, _bin, _calls) = arm_live_watch(&fixture, "mismatched-watch", thread);
+    let mut watch = paths.read_completion_watch().unwrap().unwrap();
+    watch.watcher_start_time_ticks = Some(watch.watcher_start_time_ticks.unwrap() + 1);
+    write_watch(&paths, &watch);
+    let output = fixture
+        .command()
+        .env("CODEX_THREAD_ID", thread)
+        .args(["wait", &paths.handle, "--timeout", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("completion watch uncertain"));
+    assert!(stderr.contains("start-time ticks"));
+    finish_live_watch(&paths, 0);
+}
+
+#[test]
+fn wait_reports_a_live_but_wrong_process_without_refusing() {
+    let fixture = StoreFixture::new();
+    let thread = "wrong-process-thread";
+    let (paths, _bin, _calls) = arm_live_watch(&fixture, "wrong-process", thread);
+    let pid = std::process::id();
+    let stat = fs::read_to_string("/proc/self/stat").unwrap();
+    let (_, fields) = stat.rsplit_once(')').unwrap();
+    let start_time_ticks: u64 = fields.split_whitespace().nth(19).unwrap().parse().unwrap();
+    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap()
+        .trim()
+        .to_owned();
+    let mut watch = paths.read_completion_watch().unwrap().unwrap();
+    watch.watcher_pid = Some(pid);
+    watch.watcher_boot_id = Some(boot_id.clone());
+    watch.watcher_start_time_ticks = Some(start_time_ticks);
+    write_watch(&paths, &watch);
+    let marker_path = paths.dir.join(".watch.ready");
+    let mut marker: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&marker_path).unwrap()).unwrap();
+    marker["watcher_pid"] = serde_json::json!(pid);
+    marker["watcher_boot_id"] = serde_json::json!(boot_id);
+    marker["watcher_start_time_ticks"] = serde_json::json!(start_time_ticks);
+    fs::write(&marker_path, serde_json::to_vec(&marker).unwrap()).unwrap();
+
+    let output = fixture
+        .command()
+        .env("CODEX_THREAD_ID", thread)
+        .args(["wait", &paths.handle, "--timeout", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("completion watch uncertain"));
+    assert!(stderr.contains("watcher pid"));
+    finish_live_watch(&paths, 0);
+}
+
+#[test]
+fn wait_reports_a_dead_watcher_without_refusing() {
+    let fixture = StoreFixture::new();
+    let thread = "dead-watch-thread";
+    let (paths, _bin, _calls) = arm_live_watch(&fixture, "dead-watch", thread);
+    let pid = paths
+        .read_completion_watch()
+        .unwrap()
+        .unwrap()
+        .watcher_pid
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+    thread::sleep(Duration::from_millis(50));
+    let output = fixture
+        .command()
+        .env("CODEX_THREAD_ID", thread)
+        .args(["wait", &paths.handle, "--timeout", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("completion watch uncertain"));
+    assert!(stderr.contains("no longer present") || stderr.contains("dead"));
+}
+
+#[test]
+fn wait_reports_a_stopped_watcher_without_refusing() {
+    let fixture = StoreFixture::new();
+    let thread = "stopped-watch-thread";
+    let (paths, _bin, _calls) = arm_live_watch(&fixture, "stopped-watch", thread);
+    let pid = paths
+        .read_completion_watch()
+        .unwrap()
+        .unwrap()
+        .watcher_pid
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) }, 0);
+    thread::sleep(Duration::from_millis(50));
+    let output = fixture
+        .command()
+        .env("CODEX_THREAD_ID", thread)
+        .args(["wait", &paths.handle, "--timeout", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("completion watch uncertain"));
+    assert!(stderr.contains("stopped"));
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) }, 0);
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+}
+
+#[test]
+fn wait_reports_a_ready_marker_from_another_attempt_without_refusing() {
+    let fixture = StoreFixture::new();
+    let thread = "marker-attempt-thread";
+    let (paths, _bin, _calls) = arm_live_watch(&fixture, "marker-attempt", thread);
+    let marker_path = paths.dir.join(".watch.ready");
+    let mut marker: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&marker_path).unwrap()).unwrap();
+    marker["attempt"] = serde_json::json!(99);
+    fs::write(&marker_path, serde_json::to_vec(&marker).unwrap()).unwrap();
+    let output = fixture
+        .command()
+        .env("CODEX_THREAD_ID", thread)
+        .args(["wait", &paths.handle, "--timeout", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("completion watch uncertain"));
+    assert!(stderr.contains("attempt"));
+    finish_live_watch(&paths, 0);
+}
+
+#[test]
+fn wait_reports_a_zombie_watcher_without_refusing() {
+    let fixture = StoreFixture::new();
+    let thread = "zombie-watch-thread";
+    let paths = fixture.record("zombie-watch", Utc::now());
+    let initial_watch = agent_delegate::CompletionWatch {
+        version: agent_delegate::COMPLETION_WATCH_VERSION,
+        handle: paths.handle.clone(),
+        notify_codex: thread.to_owned(),
+        state: CompletionWatchState::Armed,
+        armed_at: Utc::now(),
+        watcher_pid: None,
+        watcher_boot_id: None,
+        watcher_start_time_ticks: None,
+        terminal_status: None,
+        terminal_end_timestamp: None,
+        queued_at: None,
+        error: None,
+        attempt: 1,
+        delivery_uncertain: false,
+    };
+    write_watch(&paths, &initial_watch);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agent-delegate"))
+        .args([
+            "__watch",
+            "--run-dir",
+            paths.dir.to_str().unwrap(),
+            "--attempt",
+            "1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let marker_path = paths.dir.join(".watch.ready");
+    let mut marker = None;
+    for _ in 0..200 {
+        if let Ok(published) = fs::read_to_string(&marker_path) {
+            if let Ok(published) = serde_json::from_str::<serde_json::Value>(&published) {
+                if published["state"] == "ready" {
+                    marker = Some(published);
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let marker = marker.expect("direct watcher published readiness");
+    let mut watch = initial_watch;
+    watch.watcher_pid = marker["watcher_pid"].as_u64().map(|pid| pid as u32);
+    watch.watcher_boot_id = marker["watcher_boot_id"].as_str().map(str::to_owned);
+    watch.watcher_start_time_ticks = marker["watcher_start_time_ticks"].as_u64();
+    write_watch(&paths, &watch);
+    let pid = child.id();
+    assert_eq!(watch.watcher_pid, Some(pid));
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+
+    let mut zombie = false;
+    for _ in 0..100 {
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if stat
+                .rsplit_once(')')
+                .and_then(|(_, fields)| fields.split_whitespace().next())
+                == Some("Z")
+            {
+                zombie = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        zombie,
+        "the direct watcher child should remain a zombie until reaped"
+    );
+
+    let output = fixture
+        .command()
+        .env("CODEX_THREAD_ID", thread)
+        .args(["wait", &paths.handle, "--timeout", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("completion watch uncertain"));
+    assert!(stderr.contains("zombie"));
+    child.wait().unwrap();
+}
+
+#[test]
+fn watch_duplicate_arm_refuses_a_verified_live_identity() {
+    let fixture = StoreFixture::new();
+    let thread = "duplicate-live-thread";
+    let (paths, mut watcher) = arm_direct_live_watch(&fixture, "duplicate-live", thread);
+    let bin = fake_codex_for_watch(&fixture);
+    let calls = fixture.root.join("duplicate-live-arm-calls");
+    let duplicate = watch_command(&fixture, &bin, &calls, &paths.handle, thread, false, false)
+        .output()
+        .unwrap();
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("still held by watcher pid"));
+    finish_direct_live_watch(&paths, &mut watcher, 0);
+}
+
+#[test]
+fn watch_rearm_recovers_a_proved_dead_identity_but_not_unknown_liveness() {
+    let fixture = StoreFixture::new();
+    let thread = "rearm-identity-thread";
+    let (dead, bin, calls) = arm_live_watch(&fixture, "rearm-dead", thread);
+    let old_pid = dead
+        .read_completion_watch()
+        .unwrap()
+        .unwrap()
+        .watcher_pid
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::kill(old_pid as libc::pid_t, libc::SIGKILL) },
+        0
+    );
+    thread::sleep(Duration::from_millis(50));
+    let rearmed = watch_command(&fixture, &bin, &calls, &dead.handle, thread, false, true)
+        .output()
+        .unwrap();
+    assert!(
+        rearmed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rearmed.stderr)
+    );
+    assert_eq!(dead.read_completion_watch().unwrap().unwrap().attempt, 2);
+    finish_live_watch(&dead, 0);
+
+    let (unknown, bin, calls) = arm_live_watch(&fixture, "rearm-unknown", thread);
+    let mut watch = unknown.read_completion_watch().unwrap().unwrap();
+    watch.watcher_boot_id = None;
+    write_watch(&unknown, &watch);
+    let refused = watch_command(&fixture, &bin, &calls, &unknown.handle, thread, false, true)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("cannot determine whether completion watch"));
+    assert!(stderr.contains("refusing a second watcher"));
+    finish_live_watch(&unknown, 0);
 }
 
 #[test]
@@ -2327,10 +3019,19 @@ fn watch_returns_only_after_its_watcher_subscribes() {
     let marker = fs::read_to_string(paths.dir.join(".watch.ready")).expect(
         "watch reported an armed contract, so its watcher had already published a subscription",
     );
-    assert_eq!(marker.trim(), "1 ready");
+    let marker_json: serde_json::Value = serde_json::from_str(&marker).unwrap();
+    assert_eq!(marker_json["version"], 2);
+    assert_eq!(marker_json["handle"], paths.handle);
+    assert_eq!(marker_json["attempt"], 1);
+    assert_eq!(marker_json["state"], "ready");
+    assert!(marker_json["watcher_pid"].as_u64().is_some());
+    assert!(marker_json["watcher_boot_id"].as_str().is_some());
+    assert!(marker_json["watcher_start_time_ticks"].as_u64().is_some());
     let watch = paths.read_completion_watch().unwrap().unwrap();
     assert_eq!(watch.state, CompletionWatchState::Armed);
     assert!(watch.watcher_pid.is_some());
+    assert!(watch.watcher_boot_id.is_some());
+    assert!(watch.watcher_start_time_ticks.is_some());
 }
 
 #[test]

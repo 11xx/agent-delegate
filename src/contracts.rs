@@ -20,12 +20,30 @@ The completion-friendly order is:
        agent-delegate wait <HANDLE>
        agent-delegate status <HANDLE>
 
-wait keeps its existing timeout and first-artifact stall semantics. status
-answers live run observations; a completion watch answers notification state.
-queued means Codex accepted the queue request, not that the parent received
-it; there is no receipt channel, so delivery is never recorded. A failed watch
-requires an explicit --rearm after inspecting watch.json, and a failure that
-happened after the queue command started may duplicate an accepted message.
+wait keeps its existing timeout and first-artifact stall semantics. After an
+ordinary run has produced its first artifact, wait refuses to block when a
+positively verified live watch targets the current CODEX_THREAD_ID. End the
+supervising turn and await the notification. Deliberate blocking or recovery
+uses `wait <HANDLE> --allow-watched-wait --reason TEXT`; the reason is a
+diagnostic, not authorization. A missing, failed, stopped, dead, mismatched,
+or otherwise uncertain watch permits ordinary wait and names the evidence;
+a missing watch needs no warning. Terminal collection, timeout, and startup
+stall outcomes keep precedence, and --follow does not override the guard.
+status answers live run observations; a completion watch answers notification
+state. queued means Codex accepted the queue request, not that the parent
+received it; there is no receipt channel, so delivery is never recorded. A
+failed watch requires an explicit --rearm after inspecting watch.json, and a
+failure that happened after the queue command started may duplicate an
+accepted message.
+
+A watch is live for this guard only while its ready marker and watch.json
+agree on the same run and attempt, and the recorded watcher PID, Linux boot
+ID, and process start-time ticks still identify a running watcher with the
+exact internal __watch run-directory and attempt arguments. This bounded
+evidence proves presence, not future completion or notification delivery.
+Ordinary detached watchers do not own first-artifact supervision: a run/watch
+sequence that never invokes wait has no asynchronous startup watchdog from
+this feature. Computer-use startup deadlines remain with the supervisor.
 
 Automatic wakeup currently supports Codex parents only, and only when this
 installed CLI exposes codex queue --thread ... --message .... Other parent
@@ -134,8 +152,11 @@ run lifecycle
   appears by the deadline. `wait --follow` streams the retained log while the
   dispatcher waits and stops when its exit record appears. `wait` exits with
   the child's own status once the run finishes, 124 when `--timeout` expires,
-  and 125 when the run produced no first artifact by its deadline under
-  `--on-stall report`; neither deadline kills the child. `list` retains a
+  125 when the run produced no first artifact by its deadline under
+  `--on-stall report`, and 3 when it refuses a live completion watch for the
+  current Codex thread. The exit-3 refusal is typed by its final stderr JSON
+  object (`agent-delegate-wait-refusal/1`), because a child may itself exit 3;
+  neither deadline kills the child. `list` retains a
   finished run with its exit status and end time for a window that defaults to
   24 hours and that `--since <duration>` sets, reports how many finished runs
   it hid, and lists everything under `--all`, so a poller can distinguish
@@ -157,9 +178,13 @@ completion watch
   delivery is never recorded. Failure is retained in watch.json with whether
   the queue command had already started, because no crash boundary between an
   external enqueue and a local record can promise exactly-once delivery. A
-  failed or interrupted attempt requires an explicit --rearm. Concurrent or
-  duplicate watches are refused, and the watcher never starts or reruns a
-  backend. Other parent harnesses have no automatic wakeup adapter.
+  failed or interrupted attempt requires an explicit --rearm. watch.json and
+  the ready marker retain the watcher PID, Linux boot ID, process start-time
+  ticks, run handle and attempt. Duplicate arming refuses a positively live
+  matching identity; a proved dead or reused identity can be recovered with
+  --rearm, while unknown liveness does not authorize a second watcher.
+  Concurrent or duplicate watches are refused, and the watcher never starts or
+  reruns a backend. Other parent harnesses have no automatic wakeup adapter.
 
 rerouting
   A run with no first artifact by its deadline never started and may be killed
