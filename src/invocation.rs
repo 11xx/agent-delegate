@@ -1255,7 +1255,7 @@ mod tests {
         assert_eq!(invocation.cwd, Some(Path::new("/repo").to_path_buf()));
         assert_eq!(
             invocation.args,
-            ["run", "-m", "opencode-go/gpt-5.6-luna", "brief"]
+            ["run", "-m", "opencode-go/fixture-model", "brief"]
         );
         assert_eq!(invocation.stdin, StdinSource::Null);
         assert_prompt(&invocation, "brief");
@@ -1308,17 +1308,20 @@ mod tests {
             assert_eq!(
                 error.to_string(),
                 format!(
-                    "refused: opencode2 run cannot honor model \"gpt-5.6-luna\" at requested effort {effort:?}: OpenCode cannot honor any effort currently resolved by agent-routing because provider \"opencode-go\" declares no variants"
+                    "refused: opencode2 run cannot honor model \"fixture-model\" at requested effort {effort:?}: OpenCode cannot honor any effort currently resolved by agent-routing because provider \"opencode-go\" declares no variants"
                 )
             );
         }
     }
 
+    /// The model name is a fixture rather than a roster id: these tests
+    /// assert how a resolved route becomes an invocation, and naming a real
+    /// route here would pin one.
     fn opencode_route(effort: &str) -> Route {
         Route {
             backend: "opencode".to_owned(),
             effort: effort.to_owned(),
-            model: "gpt-5.6-luna".to_owned(),
+            model: "fixture-model".to_owned(),
             profile: "extract:opencode-go".to_owned(),
             provider: "opencode-go".to_owned(),
             route_version: "fixture".to_owned(),

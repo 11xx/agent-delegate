@@ -9,19 +9,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use agent_delegate::{
-    arc_outcome, backend_contracts, build_claude_invocation, build_codex_invocation,
-    build_opencode_invocation, build_pi_invocation, close_computer_use_playground,
-    computer_use_contract, deadline_from, default_first_output_timeout, inspect_status,
-    is_process_alive, kill_child, observe_first_artifact, profile_is_write_shaped,
-    reconcile_orphaned_computer_use_run, record_dispatch, record_end, record_supervisor_failure,
-    render_status, resolve_route, run_queued_follow_up, run_supervisor, sandbox_for_profile,
-    sanitize_label, spawn_detached, spawn_queue_keeper, with_computer_use_context, ArcMeta,
-    ArcOptions, Backend, ClaudeMode, CodexMode, CodexSandbox, CodexSession, ComputerUseContext,
-    ComputerUseFollowUp, ComputerUseLifecycle, ComputerUseQueueEntry, ExitRecord, FirstArtifact,
-    Invocation, OpenCodeMode, PiContext, PiMode, PiOperation, PiOperationOptions,
-    PlaygroundResource, PlaygroundRetention, PlaygroundState, Route, RouteRequest, RunMeta,
-    RunMode, RunPaths, RunStore, StdinSource, WorkerCleanupState, WorkerLifecycleState,
-    WorkerRoundState, WorkerTerminationReason, COMPUTER_USE_QUEUE_VERSION, OPENCODE_PROGRAM,
+    arc_outcome, arm_completion_watch, backend_contracts, build_claude_invocation,
+    build_codex_invocation, build_opencode_invocation, build_pi_invocation,
+    close_computer_use_playground, computer_use_contract, deadline_from,
+    default_first_output_timeout, inspect_status, is_process_alive, kill_child,
+    observe_first_artifact, profile_is_write_shaped, reconcile_orphaned_computer_use_run,
+    record_dispatch, record_end, record_supervisor_failure, render_completion_watch, render_status,
+    resolve_route, run_completion_watcher, run_queued_follow_up, run_supervisor,
+    sandbox_for_profile, sanitize_label, spawn_detached, spawn_queue_keeper,
+    with_computer_use_context, ArcMeta, ArcOptions, Backend, ClaudeMode, CodexMode, CodexSandbox,
+    CodexSession, ComputerUseContext, ComputerUseFollowUp, ComputerUseLifecycle,
+    ComputerUseQueueEntry, ExitRecord, FirstArtifact, Invocation, OpenCodeMode, PiContext, PiMode,
+    PiOperation, PiOperationOptions, PlaygroundResource, PlaygroundRetention, PlaygroundState,
+    Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource, WatchArmResult,
+    WorkerCleanupState, WorkerLifecycleState, WorkerRoundState, WorkerTerminationReason,
+    COMPUTER_USE_QUEUE_VERSION, OPENCODE_PROGRAM,
 };
 
 #[derive(Debug, Parser)]
@@ -32,7 +34,7 @@ use agent_delegate::{
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -58,6 +60,8 @@ enum Command {
     /// first-output deadline under `--on-stall report`. Neither deadline kills
     /// the child.
     Wait(WaitArgs),
+    /// Arm a detached completion notification for a Codex parent.
+    Watch(WatchArgs),
     /// List delegated tasks.
     List(ListArgs),
     /// Show a delegated-task log.
@@ -72,6 +76,9 @@ enum Command {
     /// Internal keeper for an ordered computer-use follow-up.
     #[command(name = "__queue", hide = true)]
     Queue(QueueArgs),
+    /// Internal detached completion watcher.
+    #[command(name = "__watch", hide = true)]
+    WatchInternal(WatchInternalArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -244,6 +251,18 @@ struct WaitArgs {
     on_stall: StallAction,
 }
 
+#[derive(Debug, Args)]
+struct WatchArgs {
+    #[arg(value_name = "HANDLE")]
+    handle: String,
+    /// Queue one metadata-only completion message for this Codex session.
+    #[arg(long = "notify-codex", value_name = "THREAD")]
+    notify_codex: String,
+    /// Re-arm a failed or uncertain watch after checking its persisted state.
+    #[arg(long)]
+    rearm: bool,
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum StallAction {
     Report,
@@ -297,6 +316,14 @@ struct QueueArgs {
     run_dir: PathBuf,
 }
 
+#[derive(Debug, Args)]
+struct WatchInternalArgs {
+    #[arg(long)]
+    run_dir: PathBuf,
+    #[arg(long)]
+    attempt: u32,
+}
+
 #[derive(Debug, Clone)]
 struct LaunchPlan {
     route: Route,
@@ -348,7 +375,11 @@ fn main() {
 }
 
 fn run_cli() -> Result<Option<i32>> {
-    match Cli::parse().command {
+    let Some(command) = Cli::parse().command else {
+        print!("{}", agent_delegate::cli_guide());
+        return Ok(None);
+    };
+    match command {
         Command::ComputerUse => {
             print!("{}", computer_use_contract());
             Ok(None)
@@ -386,6 +417,10 @@ fn run_cli() -> Result<Option<i32>> {
             Ok(None)
         }
         Command::Wait(args) => command_wait(args),
+        Command::Watch(args) => {
+            command_watch(args)?;
+            Ok(None)
+        }
         Command::List(args) => {
             command_list(args)?;
             Ok(None)
@@ -408,6 +443,9 @@ fn run_cli() -> Result<Option<i32>> {
                 Err(error)
             }
         },
+        Command::WatchInternal(args) => {
+            run_completion_watcher(&args.run_dir, args.attempt).map(|_| None)
+        }
     }
 }
 
@@ -1198,6 +1236,29 @@ fn command_close(args: CloseArgs) -> Result<()> {
             println!("playground id: {}", resource.id);
         }
         None => println!("no playground resource for {}", paths.handle),
+    }
+    Ok(())
+}
+
+fn command_watch(args: WatchArgs) -> Result<()> {
+    let store = RunStore::from_env()?;
+    let paths = store.paths(&args.handle)?;
+    if !paths.dir.is_dir() || !paths.meta.is_file() {
+        bail!("unknown run handle {}", args.handle);
+    }
+    let _ = paths.read_meta()?;
+    match arm_completion_watch(&paths, &args.notify_codex, args.rearm)? {
+        WatchArmResult::Armed(watch) => {
+            println!("watch armed: {}", paths.handle);
+            println!("watch state: {}", render_completion_watch(&watch));
+            println!("watch record: {}", paths.completion_watch.display());
+            println!("collect: agent-delegate wait {}", paths.handle);
+        }
+        WatchArmResult::Existing(watch) => {
+            println!("watch already recorded: {}", paths.handle);
+            println!("watch state: {}", render_completion_watch(&watch));
+            println!("collect: agent-delegate wait {}", paths.handle);
+        }
     }
     Ok(())
 }

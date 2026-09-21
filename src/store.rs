@@ -42,6 +42,7 @@ pub struct RunPaths {
     pub queue: PathBuf,
     pub report: PathBuf,
     pub exit: PathBuf,
+    pub completion_watch: PathBuf,
 }
 
 /// The operation that produced a run.
@@ -903,6 +904,56 @@ pub struct ExitRecord {
     pub reason: Option<String>,
 }
 
+/// The durable state of a completion notification watcher. There is no
+/// delivery receipt channel, so `Queued` is the terminal success state: it
+/// records that the Codex CLI accepted the message, never that the parent
+/// session received it.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompletionWatchState {
+    Armed,
+    Notifying,
+    Queued,
+    Failed,
+}
+
+impl CompletionWatchState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Armed => "armed",
+            Self::Notifying => "notifying",
+            Self::Queued => "queued",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// The durable record for one explicit parent notification.
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct CompletionWatch {
+    pub version: u32,
+    pub handle: String,
+    pub notify_codex: String,
+    pub state: CompletionWatchState,
+    pub armed_at: DateTime<Utc>,
+    #[serde(default)]
+    pub watcher_pid: Option<u32>,
+    #[serde(default)]
+    pub terminal_status: Option<i32>,
+    #[serde(default)]
+    pub terminal_end_timestamp: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub queued_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub delivery_uncertain: bool,
+}
+
+pub const COMPLETION_WATCH_VERSION: u32 = 1;
+
 impl RunStore {
     /// Construct a store at an explicit root. This is useful for hermetic tests.
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -1020,6 +1071,7 @@ impl RunPaths {
             queue: dir.join("queue.json"),
             report: dir.join("report"),
             exit: dir.join("exit"),
+            completion_watch: dir.join("watch.json"),
             dir,
         }
     }
@@ -1210,6 +1262,50 @@ impl RunPaths {
             Err(error) if is_not_found(&error) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    pub fn read_completion_watch(&self) -> Result<Option<CompletionWatch>> {
+        match read_json::<CompletionWatch>(&self.completion_watch) {
+            Ok(watch) => {
+                if watch.version != COMPLETION_WATCH_VERSION {
+                    bail!(
+                        "unsupported completion watch version {}; expected {}",
+                        watch.version,
+                        COMPLETION_WATCH_VERSION
+                    );
+                }
+                Ok(Some(watch))
+            }
+            Err(error) if is_not_found(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn write_completion_watch_locked(&self, watch: &CompletionWatch) -> Result<()> {
+        if watch.version != COMPLETION_WATCH_VERSION {
+            bail!(
+                "unsupported completion watch version {}; expected {}",
+                watch.version,
+                COMPLETION_WATCH_VERSION
+            );
+        }
+        write_json_atomic(&self.completion_watch, watch)
+    }
+
+    pub(crate) fn with_watch_lock<T, F>(&self, operation: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        let lock_path = self.dir.join(".watch.lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("open completion watch lock {}", lock_path.display()))?;
+        lock_metadata(&lock)?;
+        operation()
     }
 
     pub fn ensure_log(&self) -> Result<()> {
@@ -1509,6 +1605,7 @@ mod tests {
         assert_eq!(paths.queue.file_name().unwrap(), "queue.json");
         assert_eq!(paths.report.file_name().unwrap(), "report");
         assert_eq!(paths.exit.file_name().unwrap(), "exit");
+        assert_eq!(paths.completion_watch.file_name().unwrap(), "watch.json");
 
         fs::remove_dir_all(root).unwrap();
     }

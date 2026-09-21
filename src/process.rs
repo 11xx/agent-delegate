@@ -131,6 +131,27 @@ pub fn spawn_queue_keeper(paths: &RunPaths) -> Result<u32> {
     Ok(child.id())
 }
 
+/// Spawn the detached completion watcher. The watcher owns only notification
+/// state; the backend supervisor remains the sole owner of run execution.
+pub fn spawn_completion_watcher(paths: &RunPaths, attempt: u32) -> Result<u32> {
+    let supervisor = std::env::current_exe().context("locate agent-delegate completion watcher")?;
+    let mut command = Command::new(supervisor);
+    command
+        .arg("__watch")
+        .arg("--run-dir")
+        .arg(&paths.dir)
+        .arg("--attempt")
+        .arg(attempt.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    install_new_session(&mut command, false)?;
+    let child = command
+        .spawn()
+        .with_context(|| format!("spawn completion watcher for {}", paths.handle))?;
+    Ok(child.id())
+}
+
 /// Wait for an active parent and earlier queued siblings, then dispatch the
 /// one fresh backend round represented by `run_dir`.
 pub fn run_queued_follow_up(run_dir: &Path) -> Result<()> {

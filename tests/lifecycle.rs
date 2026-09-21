@@ -2,9 +2,9 @@ mod common;
 
 use agent_delegate::{
     build_codex_invocation, cancel_computer_use_run, deadline_from, spawn_detached_with_supervisor,
-    CodexMode, CodexSandbox, ComputerUseContext, ComputerUseLifecycle, ComputerUseScope,
-    ExitRecord, FirstArtifact, FirstArtifactKind, PlaygroundResource, PlaygroundRetention,
-    PlaygroundState, Route, RunMeta, RunMode, RunPaths, RunStore, StdinSource,
+    CodexMode, CodexSandbox, CompletionWatchState, ComputerUseContext, ComputerUseLifecycle,
+    ComputerUseScope, ExitRecord, FirstArtifact, FirstArtifactKind, PlaygroundResource,
+    PlaygroundRetention, PlaygroundState, Route, RunMeta, RunMode, RunPaths, RunStore, StdinSource,
     VerifiedCompletedEffect, WorkerCleanupState, WorkerLifecycleState, WorkerOutcome,
     WorkerTerminationReason, DEFAULT_FIRST_OUTPUT_TIMEOUT,
 };
@@ -13,9 +13,9 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static TEST_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -2115,4 +2115,426 @@ fn computer_use_playground_readiness_failure_is_separate_from_startup() {
     let status_text = String::from_utf8_lossy(&status.stdout);
     assert!(status_text.contains("playground=failed"));
     assert!(status_text.contains("playground-url=http://127.0.0.1:43123/"));
+}
+
+fn fake_codex_for_watch(fixture: &StoreFixture) -> PathBuf {
+    let bin = fixture.root.join("watch-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(
+        &codex,
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$WATCH_CODEX_CALLS"
+if [ "$1" = queue ] && [ "$2" = --help ]; then
+  if [ "$WATCH_QUEUE_UNSUPPORTED" = 1 ]; then
+    printf '%s\n' 'legacy codex queue has no thread target'
+    exit 0
+  fi
+  printf '%s\n' 'Usage: codex queue [OPTIONS] --thread <THREAD> --message <TEXT>'
+  exit 0
+fi
+if [ "$1" = queue ]; then
+  if [ "$WATCH_QUEUE_FAIL" = 1 ]; then
+    exit 9
+  fi
+  printf '%s\n' 'queued message id=fixture'
+  exit 0
+fi
+exit 2
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn watch_command(
+    fixture: &StoreFixture,
+    bin: &Path,
+    calls: &Path,
+    handle: &str,
+    thread: &str,
+    queue_fail: bool,
+    rearm: bool,
+) -> Command {
+    let mut path = OsString::from(bin);
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap());
+    let mut command = fixture.command();
+    command
+        .env("PATH", path)
+        .env("WATCH_CODEX_CALLS", calls)
+        .env("WATCH_QUEUE_FAIL", if queue_fail { "1" } else { "0" })
+        .env("WATCH_QUEUE_UNSUPPORTED", "0")
+        .args(["watch", handle, "--notify-codex", thread]);
+    if rearm {
+        command.arg("--rearm");
+    }
+    command
+}
+
+fn wait_for_watch(paths: &RunPaths) -> agent_delegate::CompletionWatch {
+    for _ in 0..200 {
+        if let Some(watch) = paths.read_completion_watch().unwrap() {
+            if matches!(
+                watch.state,
+                CompletionWatchState::Queued | CompletionWatchState::Failed
+            ) {
+                return watch;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("completion watcher did not record a terminal notification state");
+}
+
+fn queue_call_count(calls: &Path) -> usize {
+    fs::read_to_string(calls)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.starts_with("queue --thread "))
+        .count()
+}
+
+#[test]
+fn no_argument_cli_teaches_the_completion_workflow() {
+    let output = Command::new(env!("CARGO_BIN_EXE_agent-delegate"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let guide = String::from_utf8(output.stdout).unwrap();
+    assert!(guide.contains("agent-delegate workflow guide"));
+    assert!(guide.contains("agent-delegate watch <HANDLE> --notify-codex"));
+    assert!(guide.contains("Yield the supervising turn"));
+    assert!(guide.contains("agent-delegate wait <HANDLE>"));
+    assert!(guide.contains("queued means Codex accepted"));
+}
+
+#[test]
+fn watch_handles_a_completion_racing_the_arm_and_notifies_once() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.record("race", Utc::now());
+    let bin = fake_codex_for_watch(&fixture);
+    let calls = fixture.root.join("codex-calls");
+
+    let started = Instant::now();
+    let output = watch_command(
+        &fixture,
+        &bin,
+        &calls,
+        &paths.handle,
+        "parent-race",
+        false,
+        false,
+    )
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    paths
+        .write_exit(&ExitRecord {
+            status: 0,
+            end_timestamp: Utc::now(),
+            reason: Some("private failure detail".to_owned()),
+        })
+        .unwrap();
+    let watch = wait_for_watch(&paths);
+    assert_eq!(watch.state, CompletionWatchState::Queued);
+    assert_eq!(watch.terminal_status, Some(0));
+    assert_eq!(queue_call_count(&calls), 1);
+    let calls_text = fs::read_to_string(calls).unwrap();
+    assert!(calls_text.contains("status=0"));
+    assert!(!calls_text.contains("private failure detail"));
+}
+
+#[test]
+fn watch_notifies_a_finished_nonzero_run_with_metadata_only_status() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.record("failed", Utc::now());
+    paths
+        .write_exit(&ExitRecord {
+            status: 7,
+            end_timestamp: Utc::now(),
+            reason: Some("backend prompt and log content".to_owned()),
+        })
+        .unwrap();
+    let bin = fake_codex_for_watch(&fixture);
+    let calls = fixture.root.join("codex-calls");
+
+    let output = watch_command(
+        &fixture,
+        &bin,
+        &calls,
+        &paths.handle,
+        "parent-failed",
+        false,
+        false,
+    )
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let watch = wait_for_watch(&paths);
+    assert_eq!(watch.state, CompletionWatchState::Queued);
+    assert_eq!(watch.terminal_status, Some(7));
+    let calls_text = fs::read_to_string(calls).unwrap();
+    assert!(calls_text.contains("status=7"));
+    assert!(!calls_text.contains("backend prompt and log content"));
+    let status = fixture
+        .command()
+        .args(["status", paths.handle.as_str()])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    assert!(status_text.contains("completion watch:"));
+    assert!(status_text.contains("queued; delivery unverified"));
+}
+
+#[test]
+fn watch_returns_only_after_its_watcher_subscribes() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.record("armed", Utc::now());
+    let bin = fake_codex_for_watch(&fixture);
+    let calls = fixture.root.join("codex-calls");
+
+    let output = watch_command(
+        &fixture,
+        &bin,
+        &calls,
+        &paths.handle,
+        "parent-armed",
+        false,
+        false,
+    )
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let marker = fs::read_to_string(paths.dir.join(".watch.ready")).expect(
+        "watch reported an armed contract, so its watcher had already published a subscription",
+    );
+    assert_eq!(marker.trim(), "1 ready");
+    let watch = paths.read_completion_watch().unwrap().unwrap();
+    assert_eq!(watch.state, CompletionWatchState::Armed);
+    assert!(watch.watcher_pid.is_some());
+}
+
+#[test]
+fn watch_reports_a_watcher_that_cannot_publish_a_subscription() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.record("unpublishable", Utc::now());
+    // Occupying the readiness path makes the detached watcher unable to
+    // publish a subscription it would otherwise establish.
+    fs::create_dir(paths.dir.join(".watch.ready")).unwrap();
+    let bin = fake_codex_for_watch(&fixture);
+    let calls = fixture.root.join("codex-calls");
+
+    let output = watch_command(
+        &fixture,
+        &bin,
+        &calls,
+        &paths.handle,
+        "parent-unpublishable",
+        false,
+        false,
+    )
+    .output()
+    .unwrap();
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("watch armed"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("completion watcher"));
+    assert_eq!(
+        paths.read_completion_watch().unwrap().unwrap().state,
+        CompletionWatchState::Failed
+    );
+    assert_eq!(queue_call_count(&calls), 0);
+}
+
+#[test]
+fn watch_queue_failure_is_visible_and_requires_explicit_rearm() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.record("queue-fails", Utc::now());
+    paths
+        .write_exit(&ExitRecord {
+            status: 3,
+            end_timestamp: Utc::now(),
+            reason: None,
+        })
+        .unwrap();
+    let bin = fake_codex_for_watch(&fixture);
+    let calls = fixture.root.join("codex-calls");
+
+    let output = watch_command(
+        &fixture,
+        &bin,
+        &calls,
+        &paths.handle,
+        "parent-retry",
+        true,
+        false,
+    )
+    .output()
+    .unwrap();
+    assert!(output.status.success());
+    let failed = wait_for_watch(&paths);
+    assert_eq!(failed.state, CompletionWatchState::Failed);
+    assert!(failed.delivery_uncertain);
+    assert!(failed.error.unwrap().contains("codex queue exited"));
+
+    let status = fixture
+        .command()
+        .args(["status", paths.handle.as_str()])
+        .output()
+        .unwrap();
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    assert!(status_text.contains("rearm may duplicate a queued message"));
+    assert!(status_text.contains("codex queue exited"));
+
+    let duplicate = watch_command(
+        &fixture,
+        &bin,
+        &calls,
+        &paths.handle,
+        "parent-retry",
+        false,
+        false,
+    )
+    .output()
+    .unwrap();
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("--rearm"));
+    assert_eq!(queue_call_count(&calls), 1);
+
+    let retry = watch_command(
+        &fixture,
+        &bin,
+        &calls,
+        &paths.handle,
+        "parent-retry",
+        false,
+        true,
+    )
+    .output()
+    .unwrap();
+    assert!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    let queued = wait_for_watch(&paths);
+    assert_eq!(queued.state, CompletionWatchState::Queued);
+    assert!(queued.delivery_uncertain);
+    assert_eq!(queued.attempt, 2);
+    assert_eq!(queue_call_count(&calls), 2);
+}
+
+#[test]
+fn concurrent_watch_arms_at_most_one_notification() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.record("concurrent", Utc::now());
+    paths
+        .write_exit(&ExitRecord {
+            status: 0,
+            end_timestamp: Utc::now(),
+            reason: None,
+        })
+        .unwrap();
+    let bin = fake_codex_for_watch(&fixture);
+    let calls = fixture.root.join("codex-calls");
+
+    let mut first = watch_command(
+        &fixture,
+        &bin,
+        &calls,
+        &paths.handle,
+        "parent-concurrent",
+        false,
+        false,
+    );
+    first.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let first = first.spawn().unwrap();
+    let mut second = watch_command(
+        &fixture,
+        &bin,
+        &calls,
+        &paths.handle,
+        "parent-concurrent",
+        false,
+        false,
+    );
+    second.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let second = second.spawn().unwrap();
+    let first = first.wait_with_output().unwrap();
+    let second = second.wait_with_output().unwrap();
+    assert!(first.status.success() || second.status.success());
+    let armed = [first.stdout, second.stdout]
+        .into_iter()
+        .filter(|stdout| String::from_utf8_lossy(stdout).contains("watch armed"))
+        .count();
+    assert!(armed <= 1);
+    assert_eq!(wait_for_watch(&paths).state, CompletionWatchState::Queued);
+    assert_eq!(queue_call_count(&calls), 1);
+}
+
+#[test]
+fn watch_rejects_unknown_and_invalid_parent_targets() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.record("invalid-watch", Utc::now());
+    let unknown = fixture
+        .command()
+        .args([
+            "watch",
+            "unknown-20260921T000000Z-0001",
+            "--notify-codex",
+            "parent",
+        ])
+        .output()
+        .unwrap();
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown run handle"));
+
+    let invalid = fixture
+        .command()
+        .args(["watch", &paths.handle, "--notify-codex", ""])
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("non-empty"));
+}
+
+#[test]
+fn watch_refuses_a_codex_cli_without_queue_capability() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.record("unsupported-watch", Utc::now());
+    let bin = fake_codex_for_watch(&fixture);
+    let calls = fixture.root.join("codex-calls");
+    let mut command = watch_command(
+        &fixture,
+        &bin,
+        &calls,
+        &paths.handle,
+        "parent-unsupported",
+        false,
+        false,
+    );
+    command.env("WATCH_QUEUE_UNSUPPORTED", "1");
+    let output = command.output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported"));
+    assert!(paths.read_completion_watch().unwrap().is_none());
 }

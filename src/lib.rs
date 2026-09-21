@@ -7,12 +7,15 @@ mod route;
 mod status;
 mod store;
 mod terminal;
+mod watch;
 
 pub use arc::{
     arc_outcome, build_arc_dispatch_args, build_arc_end_args, parse_dispatch_event_id,
     record_dispatch, record_end, ArcOptions, ArcOutcome,
 };
-pub use contracts::{backend_contracts, computer_use_brief_template, computer_use_contract};
+pub use contracts::{
+    backend_contracts, cli_guide, computer_use_brief_template, computer_use_contract,
+};
 pub use invocation::{
     build_claude_invocation, build_codex_invocation, build_opencode_invocation,
     build_pi_invocation, extract_claude_result, extract_claude_session_id,
@@ -23,7 +26,8 @@ pub use invocation::{
 pub use process::{
     cancel_computer_use_run, close_computer_use_playground, kill_child,
     reconcile_orphaned_computer_use_run, record_supervisor_failure, run_queued_follow_up,
-    run_supervisor, spawn_detached, spawn_detached_with_supervisor, spawn_queue_keeper,
+    run_supervisor, spawn_completion_watcher, spawn_detached, spawn_detached_with_supervisor,
+    spawn_queue_keeper,
 };
 pub use route::{resolve_route, route_command_args, Route, RouteRequest};
 pub use status::{
@@ -34,14 +38,18 @@ pub use status::{
 };
 pub use store::{
     deadline_from, default_first_output_timeout, format_handle, sanitize_label,
-    with_computer_use_context, without_computer_use_context, ArcMeta, ComputerUseContext,
-    ComputerUseFollowUp, ComputerUseLifecycle, ComputerUseQueue, ComputerUseQueueEntry,
-    ComputerUseResourceReference, ComputerUseRuntimeBindings, ComputerUseScope, ExitRecord,
-    FirstArtifact, FirstArtifactKind, PendingException, PlaygroundResource, PlaygroundRetention,
-    PlaygroundState, RunMeta, RunMode, RunPaths, RunStore, VerifiedCompletedEffect,
-    WorkerCleanupState, WorkerLifecycleState, WorkerOutcome, WorkerRoundState,
-    WorkerTerminationReason, CODEX_FIRST_OUTPUT_TIMEOUT, COMPUTER_USE_CONTEXT_VERSION,
-    COMPUTER_USE_QUEUE_VERSION, DEFAULT_FIRST_OUTPUT_TIMEOUT, OPENCODE_FIRST_OUTPUT_TIMEOUT,
-    PI_FIRST_OUTPUT_TIMEOUT,
+    with_computer_use_context, without_computer_use_context, ArcMeta, CompletionWatch,
+    CompletionWatchState, ComputerUseContext, ComputerUseFollowUp, ComputerUseLifecycle,
+    ComputerUseQueue, ComputerUseQueueEntry, ComputerUseResourceReference,
+    ComputerUseRuntimeBindings, ComputerUseScope, ExitRecord, FirstArtifact, FirstArtifactKind,
+    PendingException, PlaygroundResource, PlaygroundRetention, PlaygroundState, RunMeta, RunMode,
+    RunPaths, RunStore, VerifiedCompletedEffect, WorkerCleanupState, WorkerLifecycleState,
+    WorkerOutcome, WorkerRoundState, WorkerTerminationReason, CODEX_FIRST_OUTPUT_TIMEOUT,
+    COMPLETION_WATCH_VERSION, COMPUTER_USE_CONTEXT_VERSION, COMPUTER_USE_QUEUE_VERSION,
+    DEFAULT_FIRST_OUTPUT_TIMEOUT, OPENCODE_FIRST_OUTPUT_TIMEOUT, PI_FIRST_OUTPUT_TIMEOUT,
 };
 pub use terminal::{detect_backend_terminal_error, detect_terminal_error, TerminalError};
+pub use watch::{
+    arm_completion_watch, completion_notification_message, render_completion_watch,
+    run_completion_watcher, WatchArmResult,
+};
