@@ -6,6 +6,37 @@ detaching, retaining, and inspecting that run. A caller supplies the task
 profile and backend; the resolved route and the child invocation are retained
 as facts.
 
+With no arguments, the CLI prints the workflow guide. The completion-friendly
+sequence is start, arm one Codex watch, yield the supervising turn, receive the
+event, then collect with wait and status. The guide is the point-of-use
+contract; it does not turn a yielding wait into a polling recipe.
+
+## Completion watch
+
+Arm a detached completion notification for an explicit Codex parent:
+
+    agent-delegate watch HANDLE --notify-codex PARENT-THREAD
+
+The command validates that the installed Codex CLI exposes
+codex queue --thread THREAD --message TEXT, persists watch.json, and returns
+after the watcher is armed. The watcher subscribes to the run directory before
+rechecking the supervisor's atomically published exit record. It watches only
+that terminal record: it does not query process state, harness-status, cwd
+fallbacks, logs, or prompts.
+
+The notification contains only the handle and terminal status. A successful
+queue call is recorded as queued; that proves acceptance by the Codex CLI, not
+delivery to the parent. A delivered state requires a separate receipt and is
+never inferred here. Failed or uncertain state requires an explicit rearm:
+
+    agent-delegate watch HANDLE --notify-codex PARENT-THREAD --rearm
+
+Rearming after an uncertain enqueue is an explicit acceptance of possible
+duplicate delivery. Concurrent and duplicate watches are refused, and a watch
+never starts, retries, or reruns the backend task. Automatic wakeup is
+Codex-only; other parent harnesses remain unsupported until an adapter has a
+delivery contract.
+
 ## Experimental computer-use workers
 
 `agent-delegate computer-use` explains the desktop-worker contract. A separately
@@ -115,6 +146,8 @@ a backend session file, or a registry entry—because process state and CPU time
 do not indicate progress; the documented default deadline is 90 seconds and
 `--first-output-timeout` overrides it. A run with no artifact by its deadline
 may be rerouted, while a run that produced one is reported and never restarted.
+Completion watches are a separate terminal-record observation and do not
+change these liveness or rerun rules.
 
 ## Follow-up decisions
 
@@ -357,6 +390,7 @@ Each run directory contains:
 meta.json
 .meta.lock              # internal metadata-write lock
 .lifecycle.lock         # at-most-once terminal-record lock
+.watch.lock             # concurrent completion-watch arm lock
 log
 playground.log          # foreground cu playground output, when requested
 brief
@@ -364,6 +398,7 @@ context.json             # versioned caller-managed computer-use context
 follow-up.json           # ordered parent/supersession link, when queued
 queue.json               # parent-owned ordered follow-up entries
 report                 # optional Codex report
+watch.json             # durable completion notification state, when armed
 exit                   # written after the child exits
 .arc-end-claimed       # Arc-enabled runs only, after end recording is claimed
 ```
@@ -389,6 +424,9 @@ exit                   # written after the child exits
 - `report` holds Codex's `-o` output or Claude's final stream-json result.
 - `exit` records the numeric status, end timestamp, and detected terminal
   reason.
+- `watch.json` records the explicit Codex parent, watcher attempt, terminal
+  status, and notification state. `queued` is not delivery; `notifying`,
+  `failed`, and `uncertain` require an explicit rearm after inspection.
 - `.arc-end-claimed` is a durable at-most-once marker for the Arc end
   ceremony. It is not backend output.
 

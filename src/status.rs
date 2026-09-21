@@ -88,6 +88,7 @@ pub struct StatusSignals {
     pub harness_status: String,
     pub backend_session_file: String,
     pub exit: String,
+    pub completion_watch: Option<String>,
     pub lifecycle: Option<String>,
 }
 
@@ -162,6 +163,9 @@ pub fn render_status(signals: &StatusSignals) -> String {
         signals.backend_session_file,
         signals.exit,
     );
+    if let Some(completion_watch) = &signals.completion_watch {
+        report.push_str(&format!("completion watch: {completion_watch}\n"));
+    }
     if let Some(lifecycle) = &signals.lifecycle {
         report.push_str(&format!("lifecycle: {lifecycle}\n"));
     }
@@ -228,6 +232,27 @@ fn build_status_signals(
         },
         None => "not recorded".to_owned(),
     };
+    let completion_watch = paths.read_completion_watch()?.map(|watch| {
+        let delivery = match watch.state.as_str() {
+            "armed" => "pending",
+            "notifying" => "outcome uncertain until rearmed",
+            "queued" => "queued; delivery unverified",
+            "delivered" => "delivered",
+            "failed" => "failed; explicit rearm required",
+            "uncertain" => "uncertain; explicit rearm required",
+            _ => "unknown",
+        };
+        format!(
+            "state={} notify-codex={} attempt={} delivery={delivery}{}",
+            watch.state.as_str(),
+            watch.notify_codex,
+            watch.attempt,
+            watch
+                .terminal_status
+                .map(|status| format!(" terminal-status={status}"))
+                .unwrap_or_default()
+        )
+    });
 
     Ok(StatusSignals {
         handle: paths.handle.clone(),
@@ -237,6 +262,7 @@ fn build_status_signals(
         harness_status: harness.render_for_backend(&meta.backend),
         backend_session_file: session_file.to_string(),
         exit,
+        completion_watch,
         lifecycle: meta.lifecycle.as_ref().map(|lifecycle| {
             format!(
                 "state={} round={} deadline={} outcome={} cleanup={} cu-session={} cu-reservation-cleanup={}{}{}{}",
@@ -528,7 +554,12 @@ fn query_harness_status(meta: &RunMeta) -> HarnessObservation {
                     };
                 }
                 let output = String::from_utf8_lossy(&output.stdout);
-                return parse_harness_status(&output, meta.session_id.as_deref(), &meta.cwd);
+                return parse_harness_status_for_backend(
+                    &output,
+                    &meta.backend,
+                    meta.session_id.as_deref(),
+                    &meta.cwd,
+                );
             }
             Ok(None) if started.elapsed() >= HARNESS_STATUS_TIMEOUT => {
                 let _ = child.kill();
@@ -556,6 +587,15 @@ pub fn parse_harness_status(
     session_id: Option<&str>,
     cwd: &Path,
 ) -> HarnessObservation {
+    parse_harness_status_for_backend(raw_json, "", session_id, cwd)
+}
+
+fn parse_harness_status_for_backend(
+    raw_json: &str,
+    backend: &str,
+    session_id: Option<&str>,
+    cwd: &Path,
+) -> HarnessObservation {
     let snapshot = match serde_json::from_str::<HarnessStatusSnapshot>(raw_json) {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -569,7 +609,7 @@ pub fn parse_harness_status(
         if let Some(thread) = snapshot
             .threads
             .iter()
-            .find(|thread| thread.id == session_id)
+            .find(|thread| thread.id == session_id && backend_matches(thread, backend))
         {
             return harness_state(thread.state.clone(), RegistryMatch::SessionId);
         }
@@ -577,7 +617,7 @@ pub fn parse_harness_status(
     if let Some(thread) = snapshot
         .threads
         .iter()
-        .find(|thread| Path::new(&thread.cwd) == cwd)
+        .find(|thread| Path::new(&thread.cwd) == cwd && backend_matches(thread, backend))
     {
         return harness_state(thread.state.clone(), RegistryMatch::Cwd);
     }
@@ -594,6 +634,12 @@ struct HarnessThread {
     id: String,
     state: String,
     cwd: String,
+    #[serde(default)]
+    harness: String,
+}
+
+fn backend_matches(thread: &HarnessThread, backend: &str) -> bool {
+    backend.is_empty() || thread.harness.eq_ignore_ascii_case(backend)
 }
 
 fn harness_state(state: String, matched_by: RegistryMatch) -> HarnessObservation {
@@ -1062,6 +1108,22 @@ mod tests {
 
         assert_eq!(
             parse_harness_status(raw, Some("missing"), Path::new("/repo")),
+            HarnessObservation::Idle {
+                matched_by: RegistryMatch::Cwd
+            }
+        );
+    }
+
+    #[test]
+    fn live_harness_snapshot_does_not_cross_backend_on_cwd_fallback() {
+        let raw = r#"{"threads":[{"id":"other","harness":"pi","state":"idle","cwd":"/repo","model":"model"}]}"#;
+
+        assert_eq!(
+            parse_harness_status_for_backend(raw, "codex", Some("missing"), Path::new("/repo")),
+            HarnessObservation::NotRegistered
+        );
+        assert_eq!(
+            parse_harness_status_for_backend(raw, "pi", Some("missing"), Path::new("/repo")),
             HarnessObservation::Idle {
                 matched_by: RegistryMatch::Cwd
             }

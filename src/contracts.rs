@@ -1,3 +1,38 @@
+pub fn cli_guide() -> &'static str {
+    r#"agent-delegate workflow guide
+
+Use this tool for bounded backend dispatches. The caller chooses the profile,
+backend and follow-up shape; the retained handle is the authority for one run.
+
+The completion-friendly order is:
+
+  1. Start a run and keep its handle:
+       agent-delegate run --profile <profile> --backend <backend> --brief <file>
+  2. Arm one explicit Codex parent notification:
+       agent-delegate watch <HANDLE> --notify-codex <PARENT-THREAD>
+     watch returns after arming. Its detached watcher listens for the
+     supervisor's atomically published exit record and queues only a compact
+     handle/status message.
+  3. Yield the supervising turn. Do not turn wait into a sleep-and-poll
+     recipe when the caller's execution tool yields and re-enters the model.
+  4. Receive the Codex event, then collect the run:
+       agent-delegate wait <HANDLE>
+       agent-delegate status <HANDLE>
+
+wait keeps its existing timeout and first-artifact stall semantics. status
+answers live run observations; a completion watch answers notification state.
+queued means Codex accepted the queue request, not that the parent received
+it. Delivery is never claimed without a separate receipt. A failed or
+uncertain watch requires an explicit --rearm after inspecting watch.json;
+that choice may duplicate a message whose prior enqueue outcome was uncertain.
+
+Automatic wakeup currently supports Codex parents only, and only when this
+installed CLI exposes codex queue --thread ... --message .... Other parent
+harnesses remain unsupported until an adapter establishes their delivery
+contract. A watch never starts, retries, or reruns a backend task.
+"#
+}
+
 pub fn backend_contracts() -> &'static str {
     r#"agent-delegate owns backend invocation mechanics only. The caller selects a
 task profile and whether to start, resume, or fork; agent-routing owns route
@@ -105,6 +140,20 @@ run lifecycle
   it hid, and lists everything under `--all`, so a poller can distinguish
   every-run-finished from no-such-run. `--json` emits the same selection using
   the field names of the `meta.json` and `exit` records.
+
+completion watch
+  watch <HANDLE> --notify-codex <THREAD> arms one detached Linux filesystem
+  watcher and returns immediately. The watcher subscribes to the run directory
+  before rechecking the atomically published exit record, so an already
+  finished run and a completion racing the arm are both observable. It reads
+  no log, prompt or harness-status data and never polls model state.
+  The Codex capability check is codex queue --help; absence of both
+  --thread and --message is an explicit unsupported result. A successful
+  queue command records queued, not delivered. Failure is retained in
+  watch.json, and an uncertain notifying state requires explicit --rearm;
+  no crash boundary can promise exactly-once delivery. Concurrent or
+  duplicate watches are refused, and the watcher never starts or reruns a
+  backend. Other parent harnesses have no automatic wakeup adapter.
 
 rerouting
   A run with no first artifact by its deadline never started and may be killed
