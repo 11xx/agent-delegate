@@ -1,12 +1,13 @@
 mod common;
 
 use agent_delegate::{
-    build_codex_invocation, cancel_computer_use_run, deadline_from, spawn_detached_with_supervisor,
-    CodexMode, CodexSandbox, CompletionWatchState, ComputerUseContext, ComputerUseLifecycle,
-    ComputerUseScope, ExitRecord, FirstArtifact, FirstArtifactKind, PlaygroundResource,
-    PlaygroundRetention, PlaygroundState, Route, RunMeta, RunMode, RunPaths, RunStore, StdinSource,
-    VerifiedCompletedEffect, WorkerCleanupState, WorkerLifecycleState, WorkerOutcome,
-    WorkerTerminationReason, DEFAULT_FIRST_OUTPUT_TIMEOUT,
+    build_codex_invocation, cancel_computer_use_run, classify_watcher_identity, deadline_from,
+    spawn_detached_with_supervisor, CodexMode, CodexSandbox, CompletionWatchState,
+    ComputerUseContext, ComputerUseLifecycle, ComputerUseScope, ExitRecord, FirstArtifact,
+    FirstArtifactKind, PlaygroundResource, PlaygroundRetention, PlaygroundState, Route, RunMeta,
+    RunMode, RunPaths, RunStore, StdinSource, VerifiedCompletedEffect, WatcherLiveness,
+    WorkerCleanupState, WorkerLifecycleState, WorkerOutcome, WorkerTerminationReason,
+    DEFAULT_FIRST_OUTPUT_TIMEOUT,
 };
 use chrono::Utc;
 use std::ffi::OsString;
@@ -2277,22 +2278,7 @@ fn arm_direct_live_watch(
     let paths = fixture.record(label, Utc::now());
     let bin = fake_codex_for_watch(fixture);
     let calls = fixture.root.join(format!("{label}-direct-codex-calls"));
-    let initial_watch = agent_delegate::CompletionWatch {
-        version: agent_delegate::COMPLETION_WATCH_VERSION,
-        handle: paths.handle.clone(),
-        notify_codex: thread.to_owned(),
-        state: CompletionWatchState::Armed,
-        armed_at: Utc::now(),
-        watcher_pid: None,
-        watcher_boot_id: None,
-        watcher_start_time_ticks: None,
-        terminal_status: None,
-        terminal_end_timestamp: None,
-        queued_at: None,
-        error: None,
-        attempt: 1,
-        delivery_uncertain: false,
-    };
+    let initial_watch = armed_watch(&paths, thread, 1);
     write_watch(&paths, &initial_watch);
     let mut path = OsString::from(&bin);
     path.push(":");
@@ -2371,6 +2357,95 @@ fn write_watch(paths: &RunPaths, watch: &agent_delegate::CompletionWatch) {
         serde_json::to_vec(watch).expect("serialize completion watch fixture"),
     )
     .unwrap();
+}
+
+fn armed_watch(paths: &RunPaths, thread: &str, attempt: u32) -> agent_delegate::CompletionWatch {
+    agent_delegate::CompletionWatch {
+        version: agent_delegate::COMPLETION_WATCH_VERSION,
+        handle: paths.handle.clone(),
+        notify_codex: thread.to_owned(),
+        state: CompletionWatchState::Armed,
+        armed_at: Utc::now(),
+        watcher_pid: None,
+        watcher_boot_id: None,
+        watcher_start_time_ticks: None,
+        terminal_status: None,
+        terminal_end_timestamp: None,
+        queued_at: None,
+        error: None,
+        attempt,
+        delivery_uncertain: false,
+    }
+}
+
+/// Read the single-character process state from `/proc`, when the process
+/// still exists.
+fn process_state(pid: u32) -> Option<char> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, fields) = stat.rsplit_once(')')?;
+    fields.split_whitespace().next()?.chars().next()
+}
+
+/// Spawn one detached watcher stopped before its first instruction, so a test
+/// can record a failed startup before the delayed child acknowledges it.
+fn spawn_stopped_watcher(paths: &RunPaths) -> std::process::Child {
+    let mut child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("kill -STOP $$; exec \"$0\" \"$@\"")
+        .arg(env!("CARGO_BIN_EXE_agent-delegate"))
+        .args([
+            "__watch",
+            "--run-dir",
+            paths.dir.to_str().unwrap(),
+            "--attempt",
+            "1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stopped = false;
+    for _ in 0..200 {
+        if process_state(child.id()) == Some('T') {
+            stopped = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    if !stopped {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("fixture watcher did not stop before its first instruction");
+    }
+    child
+}
+
+/// Record failed startup for one attempt the way the foreground arm does when
+/// its readiness deadline expires.
+fn record_failed_startup(paths: &RunPaths, attempt: u32, detail: &str) {
+    agent_delegate::revoke_completion_watch_attempt(paths, attempt, detail).unwrap();
+}
+
+/// Release a stopped fixture watcher and report whether it exited in time.
+fn release_and_await_exit(child: &mut std::process::Child, bound: Duration) -> bool {
+    assert_eq!(
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGCONT) },
+        0
+    );
+    let deadline = Instant::now() + bound;
+    while Instant::now() < deadline {
+        if child.try_wait().unwrap().is_some() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if child.try_wait().unwrap().is_some() {
+        return true;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
 }
 
 #[test]
@@ -3112,6 +3187,107 @@ fn watch_reports_a_watcher_that_cannot_publish_a_subscription() {
         CompletionWatchState::Failed
     );
     assert_eq!(queue_call_count(&calls), 0);
+}
+
+#[test]
+fn watch_startup_timeout_exits_a_delayed_watcher_acknowledgement() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.record("delayed-ack", Utc::now());
+    write_watch(&paths, &armed_watch(&paths, "parent-delayed", 1));
+    let mut delayed = spawn_stopped_watcher(&paths);
+
+    record_failed_startup(
+        &paths,
+        1,
+        "completion watcher did not confirm a subscription within 5s",
+    );
+
+    assert!(
+        release_and_await_exit(&mut delayed, Duration::from_secs(3)),
+        "a watcher whose startup acknowledgement arrives after the failed arm must exit instead of waiting for the run to end"
+    );
+    assert!(paths.read_exit().unwrap().is_none());
+}
+
+#[test]
+fn watch_startup_timeout_exits_an_already_subscribed_watcher() {
+    let fixture = StoreFixture::new();
+    let (paths, _bin, _calls) = arm_live_watch(&fixture, "subscribed-failure", "subscribed-thread");
+    let armed = paths.read_completion_watch().unwrap().unwrap();
+    assert_eq!(armed.state, CompletionWatchState::Armed);
+    assert!(armed.watcher_pid.is_some());
+
+    record_failed_startup(
+        &paths,
+        1,
+        "completion watcher did not confirm a subscription within 5s",
+    );
+
+    let mut released = false;
+    for _ in 0..150 {
+        if !matches!(
+            classify_watcher_identity(&paths, &armed),
+            WatcherLiveness::Live
+        ) {
+            released = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        released,
+        "a subscribed watcher must observe the failed attempt and exit instead of waiting for the run to end"
+    );
+    assert!(paths.read_exit().unwrap().is_none());
+}
+
+#[test]
+fn watch_startup_timeout_does_not_cancel_a_rearmed_attempt() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.record("rearm-after-failure", Utc::now());
+    write_watch(&paths, &armed_watch(&paths, "rearm-thread", 1));
+    let mut delayed = spawn_stopped_watcher(&paths);
+
+    record_failed_startup(
+        &paths,
+        1,
+        "completion watcher did not confirm a subscription within 5s",
+    );
+    let bin = fake_codex_for_watch(&fixture);
+    let calls = fixture.root.join("rearm-after-failure-calls");
+    let rearmed = watch_command(
+        &fixture,
+        &bin,
+        &calls,
+        &paths.handle,
+        "rearm-thread",
+        false,
+        true,
+    )
+    .output()
+    .unwrap();
+    assert!(
+        rearmed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rearmed.stderr)
+    );
+    let current = paths.read_completion_watch().unwrap().unwrap();
+    assert_eq!(current.attempt, 2);
+    assert_eq!(current.state, CompletionWatchState::Armed);
+
+    assert!(
+        release_and_await_exit(&mut delayed, Duration::from_secs(3)),
+        "the superseded first attempt must exit instead of waiting for the run to end"
+    );
+    let current = paths.read_completion_watch().unwrap().unwrap();
+    assert_eq!(current.attempt, 2);
+    assert_eq!(current.state, CompletionWatchState::Armed);
+    assert!(current.watcher_pid.is_some());
+
+    finish_live_watch(&paths, 0);
+    let queued = wait_for_watch(&paths);
+    assert_eq!(queued.state, CompletionWatchState::Queued);
+    assert_eq!(queued.attempt, 2);
 }
 
 #[test]

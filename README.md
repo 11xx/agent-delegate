@@ -22,7 +22,9 @@ codex queue --thread THREAD --message TEXT, persists watch.json, and returns
 once the watcher has published its subscription to the run directory. The
 watcher subscribes before rechecking the supervisor's atomically published
 exit record, and a watcher that cannot subscribe makes the arm fail instead of
-reporting a watch nothing is behind. It watches only that terminal record: it
+reporting a watch nothing is behind. A failed arm revokes its attempt, so a
+watcher that acknowledges after the arm deadline exits instead of waiting for
+the run to end. It watches only that terminal record: it
 does not query backend process state, harness-status, cwd fallbacks, logs, or
 prompts. The arm and the wait guard do inspect the detached watcher itself
 through its versioned readiness identity. Both Codex calls run under a
