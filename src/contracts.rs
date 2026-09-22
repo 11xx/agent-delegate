@@ -20,6 +20,17 @@ The completion-friendly order is:
        agent-delegate wait <HANDLE>
        agent-delegate status <HANDLE>
 
+The verified wait path depends on the supervising harness. Only Codex has a
+watch adapter here; Claude Code and pi rely on their harness's own
+backgrounding.
+
+  Codex: watch <HANDLE> --notify-codex <PARENT-THREAD>, then yield the turn
+    and collect when the notification arrives (steps 2-4).
+  Claude Code: run `agent-delegate wait <HANDLE>` as a backgrounded Bash call;
+    the harness re-invokes the model when it exits, and nothing polls.
+  pi: background the same `agent-delegate wait <HANDLE>` call; pi's own
+    completion notice re-enters the model when it exits.
+
 wait keeps its existing timeout and first-artifact stall semantics. After an
 ordinary run has produced its first artifact, wait refuses to block when a
 positively verified live watch targets the current CODEX_THREAD_ID. End the
@@ -45,10 +56,24 @@ Ordinary detached watchers do not own first-artifact supervision: a run/watch
 sequence that never invokes wait has no asynchronous startup watchdog from
 this feature. Computer-use startup deadlines remain with the supervisor.
 
-Automatic wakeup currently supports Codex parents only, and only when this
-installed CLI exposes codex queue --thread ... --message .... Other parent
-harnesses remain unsupported until an adapter establishes their delivery
-contract. A watch never starts, retries, or reruns a backend task.
+Automatic wakeup requires an installed CLI that exposes codex queue --thread
+... --message .... A watch never starts, retries, or reruns a backend task.
+
+Delegation and session liveness
+
+agent-delegate owns dispatch mechanics; agent-routing owns route policy. The
+caller picks the profile, and the resolver names the model. A follow-up has
+three shapes: resume in place while the cache is warm, fork when two
+directions must run from one prefix, or write a fresh self-contained brief
+once it has gone cold. A cold resume re-sends the whole history at full input
+price; warmth is inactivity, with an hour the horizon to plan against.
+
+harness-status is the authority on session liveness; tapes reads its
+transcript. Never infer liveness from a process listing: an idling
+network-bound harness burns no CPU, and a live process proves nothing about
+progress. Registry absence is evidence only for a harness known to report;
+Claude, Codex, and Pi report their non-interactive runs, and other backends
+have unknown reporting.
 "#
 }
 
