@@ -28,8 +28,8 @@ backgrounding.
     and collect when the notification arrives (steps 2-4).
   Claude Code: run `agent-delegate wait <HANDLE>` as a backgrounded Bash call;
     the harness re-invokes the model when it exits, and nothing polls.
-  pi: background the same `agent-delegate wait <HANDLE>` call; pi's own
-    completion notice re-enters the model when it exits.
+  pi: its bash tool cannot background a call, so wait through the subagent
+    tool, whose supervised background job wakes the parent on completion.
 
 wait keeps its existing timeout and first-artifact stall semantics. After an
 ordinary run has produced its first artifact, wait refuses to block when a

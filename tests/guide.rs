@@ -19,7 +19,7 @@ fn guide_names_a_wait_path_for_every_supervisor_and_the_follow_up_shapes() {
         "Only Codex has a watch adapter here",
         "Codex: watch <HANDLE> --notify-codex <PARENT-THREAD>",
         "Claude Code: run `agent-delegate wait <HANDLE>` as a backgrounded Bash call",
-        "pi: background the same `agent-delegate wait <HANDLE>` call",
+        "pi: its bash tool cannot background a call, so wait through the subagent tool",
         "resume in place while the cache is warm",
         "fork when two directions must run from one prefix",
         "harness-status is the authority",
