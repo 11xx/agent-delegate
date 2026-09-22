@@ -727,7 +727,7 @@ mod tests {
         let mut request = DirectedRequest::new(
             "implement",
             "claude",
-            "opus-5.5",
+            "fixture-model",
             "medium",
             "anthropic",
             "operator directed",
@@ -737,7 +737,7 @@ mod tests {
         for pair in [
             ["--profile", "implement"],
             ["--backend", "claude"],
-            ["--model", "opus-5.5"],
+            ["--model", "fixture-model"],
             ["--effort", "medium"],
             ["--provider", "anthropic"],
             ["--reason", "operator directed"],
@@ -756,15 +756,21 @@ mod tests {
         assert!(args.contains(&"--allow-cross-pool".to_owned()));
     }
 
-    const DIRECTED_JSON: &str = r#"{"allow_cross_pool":false,"allow_experimental":true,"backend":"claude","backend_model":"claude-opus-5-5","base_profile":"implement","canonical_model":"opus-5.5","effort":"medium","model":"opus-5.5","profile":"implement","provider":"anthropic","reason":"operator directed","rostered":false,"route_version":"6157ec39341d","selection_kind":"operator-directed","stability":"experimental"}"#;
+    const DIRECTED_JSON: &str = r#"{"allow_cross_pool":false,"allow_experimental":true,"backend":"claude","backend_model":"fixture-backend-model","base_profile":"implement","canonical_model":"fixture-model","effort":"medium","model":"fixture-model","profile":"implement","provider":"anthropic","reason":"operator directed","rostered":false,"route_version":"6157ec39341d","selection_kind":"operator-directed","stability":"experimental"}"#;
 
     #[test]
     fn a_validated_selection_keeps_both_model_identities() {
         let route = parse_selection(DIRECTED_JSON).unwrap();
         assert_eq!(route.selection_kind, SelectionKind::OperatorDirected);
-        assert_eq!(route.canonical_model.as_deref(), Some("opus-5.5"));
-        assert_eq!(route.backend_model.as_deref(), Some("claude-opus-5-5"));
-        assert_eq!(route.model, "claude-opus-5-5", "the backend gets its id");
+        assert_eq!(route.canonical_model.as_deref(), Some("fixture-model"));
+        assert_eq!(
+            route.backend_model.as_deref(),
+            Some("fixture-backend-model")
+        );
+        assert_eq!(
+            route.model, "fixture-backend-model",
+            "the backend gets its id"
+        );
         assert_eq!(route.base_profile.as_deref(), Some("implement"));
         assert_eq!(route.profile, "implement", "and no variant is invented");
         assert_eq!(route.reason.as_deref(), Some("operator directed"));
@@ -781,7 +787,7 @@ mod tests {
         let request = route.directed_request().unwrap();
         assert_eq!(request.profile, "implement");
         assert_eq!(request.backend, "claude");
-        assert_eq!(request.model, "opus-5.5");
+        assert_eq!(request.model, "fixture-model");
         assert_eq!(request.effort, "medium");
         assert_eq!(request.provider, "anthropic");
         assert_eq!(request.reason, "operator directed");
@@ -795,13 +801,13 @@ mod tests {
         );
         assert_eq!(
             route.directed_tuple(),
-            "opus-5.5#medium on anthropic via claude"
+            "fixture-model#medium on anthropic via claude"
         );
     }
 
     #[test]
     fn a_recorded_crossing_is_reproduced_as_a_deliberate_opt_in() {
-        let raw = r#"{"allow_cross_pool":true,"allow_experimental":true,"backend":"pi","backend_model":"gpt-6-astra","base_profile":"implement","canonical_model":"gpt-6-astra","cross_pool":"a small flat subscription","effort":"medium","model":"gpt-6-astra","profile":"implement","provider":"openai-codex","reason":"operator directed","rostered":false,"route_version":"6157ec39341d","selection_kind":"operator-directed","stability":"experimental"}"#;
+        let raw = r#"{"allow_cross_pool":true,"allow_experimental":true,"backend":"pi","backend_model":"fixture-model-b","base_profile":"implement","canonical_model":"fixture-model-b","cross_pool":"a small flat subscription","effort":"medium","model":"fixture-model-b","profile":"implement","provider":"openai-codex","reason":"operator directed","rostered":false,"route_version":"6157ec39341d","selection_kind":"operator-directed","stability":"experimental"}"#;
         let route = parse_selection(raw).unwrap();
         assert_eq!(
             route.cross_pool.as_deref(),
@@ -846,13 +852,13 @@ mod tests {
     fn a_selection_refusal_reads_as_its_kind_and_message() {
         let stderr = concat!(
             "agent-routing: cannot validate operator-directed selection\n",
-            r#"{"schema":"agent-routing-refusal/1","kind":"prohibited","message":"prohibited: gpt-6-astra at max"}"#,
+            r#"{"schema":"agent-routing-refusal/1","kind":"prohibited","message":"prohibited: fixture-model-b at max"}"#,
             "\n"
         );
         let rendered = describe_selection_refusal(&parse_refusal(stderr).unwrap());
         assert!(rendered.contains("(prohibited)"), "{rendered}");
         assert!(
-            rendered.contains("prohibited: gpt-6-astra at max"),
+            rendered.contains("prohibited: fixture-model-b at max"),
             "{rendered}"
         );
     }
