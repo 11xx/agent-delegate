@@ -1,0 +1,17 @@
+# agent-delegate's integration gates. Its sources must name routing profiles and
+# never concrete models, and routing's consumer lint is what enforces that, so
+# it gates here beside the crate's own checks.
+[gates.build]
+command = "cargo build --all-targets"
+
+[gates.test]
+command = "cargo test"
+
+[gates.lint]
+command = "cargo clippy --all-targets -- -D warnings && cargo fmt --check"
+
+[gates.consumers]
+# The lint resolves this repository under AI_AGENT_CODE_ROOT, so the gate
+# builds a root whose ai-agent-delegate entry is the tree being gated rather
+# than the main checkout.
+command = 'root=$(mktemp -d) && for r in "$HOME"/code/*/; do ln -s "$r" "$root/$(basename "$r")"; done && ln -sfn "$PWD" "$root/ai-agent-delegate" && AI_AGENT_CODE_ROOT="$root" "$HOME/code/ai-agent-routing/bin/lint-consumers"; rc=$?; rm -rf "$root"; exit $rc'
