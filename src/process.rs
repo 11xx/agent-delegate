@@ -26,6 +26,27 @@ const PLAYGROUND_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const PLAYGROUND_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
 const PLAYGROUND_READINESS_POLL: Duration = Duration::from_millis(50);
 
+/// Session variables a harness sets for itself and for the children it
+/// launches. A delegated backend is its own harness session, so a child that
+/// inherits one of these reports the caller's harness, session, and model in
+/// its own records — an attribution that outlives the run. Delegate sets none
+/// of these for a child, so all of them are cleared.
+const HARNESS_SESSION_ENV: [&str; 5] = [
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "OPENCODE_SESSION",
+    "PI_SESSION_ID",
+];
+
+/// Clear the caller's harness session variables from a backend child's
+/// environment. Variables delegate sets deliberately are applied afterwards.
+fn scrub_harness_session_env(command: &mut Command) {
+    for name in HARNESS_SESSION_ENV {
+        command.env_remove(name);
+    }
+}
+
 /// Spawn the Rust supervisor and return the backend child pid without waiting
 /// for either process. The supervisor remains responsible for writing `exit`.
 pub fn spawn_detached(paths: &RunPaths) -> Result<u32> {
@@ -463,6 +484,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
     } else {
         command.stdin(Stdio::null());
     }
+    scrub_harness_session_env(&mut command);
     if let Some(lifecycle) = &initial_meta.lifecycle {
         command.env(OWNER_TOKEN_ENV, &lifecycle.ownership_token);
         if computer_use {

@@ -3463,3 +3463,151 @@ fn watch_refuses_a_codex_cli_without_queue_capability() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported"));
     assert!(paths.read_completion_watch().unwrap().is_none());
 }
+
+/// Harness session variables a launch must not pass to a delegated child.
+const HARNESS_SESSION_ENV: [&str; 5] = [
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "OPENCODE_SESSION",
+    "PI_SESSION_ID",
+];
+
+/// A launch fixture whose fake `pi` records the harness session variables it
+/// can see and whose fake `agent-routing` answers the resolve a run performs
+/// before any child exists.
+struct ChildEnvironmentFixture {
+    root: PathBuf,
+    bin: PathBuf,
+    state: PathBuf,
+    task: PathBuf,
+    brief: PathBuf,
+    observed: PathBuf,
+}
+
+impl ChildEnvironmentFixture {
+    fn new() -> Self {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/child-environment-tests-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let bin = root.join("bin");
+        let state = root.join("state");
+        let task = root.join("task");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&task).unwrap();
+        fs::write(
+            bin.join("agent-routing"),
+            "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"pi\",\"effort\":\"low\",\"model\":\"environment-model\",\"profile\":\"implement\",\"provider\":\"fixture-provider\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n",
+        )
+        .unwrap();
+        let observed = root.join("child-environment");
+        let names = HARNESS_SESSION_ENV.join(" ");
+        fs::write(
+            bin.join("pi"),
+            format!(
+                concat!(
+                    "#!/bin/sh\n",
+                    "{{\n",
+                    "  for name in {}; do\n",
+                    "    eval \"value=\\${{$name-<unset>}}\"\n",
+                    "    printf '%s=%s\\n' \"$name\" \"$value\"\n",
+                    "  done\n",
+                    "  printf 'CONTROL=%s\\n' \"${{DELEGATE_CHILD_CONTROL-<unset>}}\"\n",
+                    "}} > \"${{CHILD_ENVIRONMENT_LOG:?}}\"\n",
+                    "exit 0\n"
+                ),
+                names
+            ),
+        )
+        .unwrap();
+        for name in ["agent-routing", "pi"] {
+            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let brief = root.join("brief.md");
+        fs::write(
+            &brief,
+            "Record the environment this child was launched with.\n",
+        )
+        .unwrap();
+        Self {
+            root,
+            bin,
+            state,
+            task,
+            brief,
+            observed,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut path = OsString::from(&self.bin);
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-delegate"));
+        command
+            .env("PATH", path)
+            .env("XDG_STATE_HOME", &self.state)
+            .env("CHILD_ENVIRONMENT_LOG", &self.observed);
+        for name in HARNESS_SESSION_ENV {
+            command.env_remove(name);
+        }
+        command
+    }
+
+    fn observed(&self) -> String {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if let Ok(recorded) = fs::read_to_string(&self.observed) {
+                if recorded.contains("CONTROL=") {
+                    return recorded;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!(
+            "the fake backend never recorded its environment under {}",
+            self.root.display()
+        );
+    }
+}
+
+#[test]
+fn a_backend_child_does_not_inherit_the_parent_harness_session() {
+    let fixture = ChildEnvironmentFixture::new();
+    let output = fixture
+        .command()
+        .env("CLAUDE_CODE_SESSION_ID", "parent-claude-session")
+        .env("CLAUDE_SESSION_ID", "parent-claude-session-legacy")
+        .env("CODEX_THREAD_ID", "parent-codex-thread")
+        .env("OPENCODE_SESSION", "parent-opencode-session")
+        .env("PI_SESSION_ID", "parent-pi-session")
+        .env("DELEGATE_CHILD_CONTROL", "inherited")
+        .arg("run")
+        .args(["--profile", "implement", "--backend", "pi"])
+        .arg("--repo")
+        .arg(&fixture.task)
+        .arg("--brief")
+        .arg(&fixture.brief)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "launch failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let observed = fixture.observed();
+    assert!(
+        observed.contains("CONTROL=inherited"),
+        "the child did not inherit the launch environment at all: {observed}"
+    );
+    for name in HARNESS_SESSION_ENV {
+        assert!(
+            observed.contains(&format!("{name}=<unset>")),
+            "the child inherited {name}: {observed}"
+        );
+    }
+}
