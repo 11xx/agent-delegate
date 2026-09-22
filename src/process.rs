@@ -2551,7 +2551,7 @@ pub fn record_supervisor_failure(run_dir: &Path, error: &anyhow::Error) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::route::Resolved;
+    use crate::route::Validated;
     use crate::store::RunMode;
     use chrono::Duration as ChronoDuration;
     use std::fs;
@@ -2607,7 +2607,8 @@ mod tests {
             PlaygroundRetention::Job,
         ));
         let route = crate::Route {
-            resolved: Resolved,
+            validated: Validated,
+            selection_kind: crate::SelectionKind::Resolved,
             backend: "pi".to_owned(),
             effort: "low".to_owned(),
             model: "fake".to_owned(),
@@ -2616,6 +2617,10 @@ mod tests {
             route_version: "test".to_owned(),
             stability: "stable".to_owned(),
             cross_pool: None,
+            base_profile: None,
+            canonical_model: None,
+            backend_model: None,
+            reason: None,
         };
         paths.write_brief("playground test\n").unwrap();
         paths

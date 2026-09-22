@@ -2,24 +2,56 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::process::{Command, Stdio};
 
-/// A witness that a route came from the resolver. It carries no data; its
-/// only job is to be unnameable outside this crate.
+/// Present on every [`Route`] so it cannot be built outside this crate. It
+/// carries no data; its only job is to be unnameable outside this crate.
 #[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
-pub(crate) struct Resolved;
+pub(crate) struct Validated;
 
-/// The route selected by `agent-routing` for one task-shape profile.
+/// How a route's model was chosen.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SelectionKind {
+    /// The profile was resolved by `agent-routing` into a provider, model,
+    /// and effort.
+    #[default]
+    Resolved,
+    /// A caller named the model and `agent-routing` validated the explicit
+    /// tuple against the profile's execution shape.
+    OperatorDirected,
+}
+
+impl SelectionKind {
+    /// The name this kind carries in a run record.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Resolved => "resolved",
+            Self::OperatorDirected => "operator-directed",
+        }
+    }
+}
+
+/// A validated selection for one task.
+///
+/// A resolved route comes from `agent-routing resolve`, which maps the
+/// profile to a model. An operator-directed route comes from `agent-routing
+/// validate`, which checks an explicit tuple and resolves nothing. Both paths
+/// end in this type, which carries a private witness, so a caller cannot hand
+/// a model of its choosing straight to an invocation builder: a route is
+/// something the routing CLI returned, never something a caller asserts.
 #[derive(Debug, Clone, Serialize, Eq, PartialEq)]
 pub struct Route {
-    /// Present so a `Route` cannot be built outside this crate. Every field
-    /// below is public to read, and a caller that could also write them could
+    /// Present so a `Route` cannot be built outside this crate. Every other
+    /// field is public to read, and a caller that could also write them could
     /// hand a model of its choosing straight to an invocation builder — which
-    /// is the pool guard bypassed, since the guard lives in resolution. A
-    /// route is therefore something the resolver returns, never something a
-    /// caller asserts.
+    /// is the pool guard bypassed, since the guard lives in the routing CLI.
     #[serde(skip_serializing)]
-    pub(crate) resolved: Resolved,
+    pub(crate) validated: Validated,
+    pub selection_kind: SelectionKind,
     pub backend: String,
     pub effort: String,
+    /// The model identity handed to the backend CLI. For an
+    /// operator-directed route this is the validated `backend_model`, which is
+    /// not always the roster id the caller named.
     pub model: String,
     pub profile: String,
     pub provider: String,
@@ -31,9 +63,26 @@ pub struct Route {
     /// looking for exactly that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_pool: Option<String>,
+    /// Operator-directed only: the base execution-shape profile. It is the
+    /// profile the caller named, with no variant, and it supplies sandbox and
+    /// lifecycle setup rather than a model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_profile: Option<String>,
+    /// Operator-directed only: the roster identity the caller named, which
+    /// `model` may spell differently for the backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_model: Option<String>,
+    /// Operator-directed only: the backend identity held in `model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_model: Option<String>,
+    /// Operator-directed only: the claimed instruction that named this tuple.
+    /// It records provenance, not proof that a human issued it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
-/// The JSON shape emitted by `agent-routing resolve --json`.
+/// The JSON shape emitted by `agent-routing resolve --json`, and the route
+/// shape retained in a stored run record.
 #[derive(Debug, Deserialize)]
 pub(crate) struct RouteJson {
     backend: String,
@@ -45,12 +94,23 @@ pub(crate) struct RouteJson {
     stability: String,
     #[serde(default)]
     cross_pool: Option<String>,
+    #[serde(default)]
+    selection_kind: SelectionKind,
+    #[serde(default)]
+    base_profile: Option<String>,
+    #[serde(default)]
+    canonical_model: Option<String>,
+    #[serde(default)]
+    backend_model: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 impl From<RouteJson> for Route {
     fn from(route: RouteJson) -> Self {
         Self {
-            resolved: Resolved,
+            validated: Validated,
+            selection_kind: route.selection_kind,
             backend: route.backend,
             effort: route.effort,
             model: route.model,
@@ -59,6 +119,51 @@ impl From<RouteJson> for Route {
             route_version: route.route_version,
             stability: route.stability,
             cross_pool: route.cross_pool,
+            base_profile: route.base_profile,
+            canonical_model: route.canonical_model,
+            backend_model: route.backend_model,
+            reason: route.reason,
+        }
+    }
+}
+
+/// The JSON shape emitted by `agent-routing validate --json`. `profile`
+/// repeats `base_profile` on a validated selection, because validation accepts
+/// no variant; the base id is the one a route records.
+#[derive(Debug, Deserialize)]
+pub(crate) struct SelectionJson {
+    backend: String,
+    backend_model: String,
+    base_profile: String,
+    canonical_model: String,
+    effort: String,
+    provider: String,
+    reason: String,
+    route_version: String,
+    stability: String,
+    #[serde(default)]
+    cross_pool: Option<String>,
+}
+
+impl From<SelectionJson> for Route {
+    fn from(selection: SelectionJson) -> Self {
+        Self {
+            validated: Validated,
+            selection_kind: SelectionKind::OperatorDirected,
+            backend: selection.backend,
+            effort: selection.effort,
+            // `model` is what the backend CLI receives; the roster identity
+            // the caller named is retained beside it.
+            model: selection.backend_model.clone(),
+            profile: selection.base_profile.clone(),
+            provider: selection.provider,
+            route_version: selection.route_version,
+            stability: selection.stability,
+            cross_pool: selection.cross_pool,
+            base_profile: Some(selection.base_profile),
+            canonical_model: Some(selection.canonical_model),
+            backend_model: Some(selection.backend_model),
+            reason: Some(selection.reason),
         }
     }
 }
@@ -97,6 +202,118 @@ pub fn route_command_args(request: &RouteRequest) -> Vec<String> {
     if let Some(variant) = &request.variant {
         args.extend(["--variant".to_owned(), variant.clone()]);
     }
+    if request.allow_experimental {
+        args.push("--allow-experimental".to_owned());
+    }
+    if request.allow_cross_pool {
+        args.push("--allow-cross-pool".to_owned());
+    }
+    args.push("--json".to_owned());
+    args
+}
+
+/// Inputs for one `agent-routing validate` call: an explicit model tuple
+/// checked against a base execution-shape profile. Nothing here is resolved
+/// from the profile; the profile supplies permissions, sandbox and lifecycle
+/// defaults only.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct DirectedRequest {
+    pub profile: String,
+    pub backend: String,
+    pub model: String,
+    pub effort: String,
+    pub provider: String,
+    pub reason: String,
+    pub allow_experimental: bool,
+    pub allow_cross_pool: bool,
+}
+
+impl DirectedRequest {
+    pub fn new(
+        profile: impl Into<String>,
+        backend: impl Into<String>,
+        model: impl Into<String>,
+        effort: impl Into<String>,
+        provider: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            profile: profile.into(),
+            backend: backend.into(),
+            model: model.into(),
+            effort: effort.into(),
+            provider: provider.into(),
+            reason: reason.into(),
+            allow_experimental: false,
+            allow_cross_pool: false,
+        }
+    }
+}
+
+impl Route {
+    /// Reproduce the request that validates this route's explicit tuple.
+    ///
+    /// Present only for an operator-directed route: a resolved route has no
+    /// explicit tuple to reproduce, and a stored record missing part of one
+    /// cannot be revalidated.
+    ///
+    /// The two opt-ins are derived from the recorded selection rather than
+    /// stored again: an unrostered selection was accepted as experimental, and
+    /// a recorded pool crossing was accepted deliberately. Revalidating with
+    /// them rechecks the fences against current policy without turning an old
+    /// approval into a new one.
+    pub fn directed_request(&self) -> Result<DirectedRequest> {
+        if self.selection_kind != SelectionKind::OperatorDirected {
+            bail!(
+                "route {:?} was resolved from profile {:?}, not selected directly",
+                self.model,
+                self.profile
+            );
+        }
+        let required = |name: &str, value: &Option<String>| -> Result<String> {
+            value
+                .clone()
+                .with_context(|| format!("operator-directed route is missing its {name}"))
+        };
+        Ok(DirectedRequest {
+            profile: required("base profile", &self.base_profile)?,
+            backend: self.backend.clone(),
+            model: required("canonical model", &self.canonical_model)?,
+            effort: self.effort.clone(),
+            provider: self.provider.clone(),
+            reason: required("reason", &self.reason)?,
+            allow_experimental: self.stability != "stable",
+            allow_cross_pool: self.cross_pool.is_some(),
+        })
+    }
+
+    /// Render the validated tuple the way a refusal or a log line names it.
+    pub fn directed_tuple(&self) -> String {
+        let model = self.canonical_model.as_deref().unwrap_or(&self.model);
+        format!(
+            "{model}#{} on {} via {}",
+            self.effort, self.provider, self.backend
+        )
+    }
+}
+
+/// Build the argument vector for `agent-routing validate` without running it.
+pub fn validate_command_args(request: &DirectedRequest) -> Vec<String> {
+    let mut args = vec![
+        "validate".to_owned(),
+        "--profile".to_owned(),
+        request.profile.clone(),
+        "--backend".to_owned(),
+        request.backend.clone(),
+        "--model".to_owned(),
+        request.model.clone(),
+        "--effort".to_owned(),
+        request.effort.clone(),
+        "--provider".to_owned(),
+        request.provider.clone(),
+        "--reason".to_owned(),
+        request.reason.clone(),
+    ];
     if request.allow_experimental {
         args.push("--allow-experimental".to_owned());
     }
@@ -257,11 +474,38 @@ pub fn describe_refusal(refusal: &Refusal) -> String {
     }
 }
 
+/// Render a directed-selection refusal as its kind and its message.
+///
+/// A caller branches on the kind — a prohibited tier is not an unknown model,
+/// and the two call for different actions — so a prose-only rendering would
+/// leave it nothing to branch on.
+pub fn describe_selection_refusal(refusal: &Refusal) -> String {
+    format!(
+        "refused by routing policy ({}): {}",
+        refusal.kind, refusal.message
+    )
+}
+
 /// Parse JSON obtained directly from the resolver process.
 pub(crate) fn parse_route(raw_json: &str) -> Result<Route> {
     let route: RouteJson =
         serde_json::from_str(raw_json).context("parse agent-routing route JSON")?;
-    Ok(route.into())
+    let mut route: Route = route.into();
+    // `resolve` chooses the tuple from the profile and reports no explicit
+    // selection, whatever a foreign JSON body claims.
+    route.selection_kind = SelectionKind::Resolved;
+    route.base_profile = None;
+    route.canonical_model = None;
+    route.backend_model = None;
+    route.reason = None;
+    Ok(route)
+}
+
+/// Parse JSON obtained directly from the selection validator.
+pub(crate) fn parse_selection(raw_json: &str) -> Result<Route> {
+    let selection: SelectionJson =
+        serde_json::from_str(raw_json).context("parse agent-routing selection JSON")?;
+    Ok(selection.into())
 }
 
 /// Resolve a route through the separate `agent-routing` policy CLI.
@@ -293,6 +537,42 @@ pub fn resolve_route(request: &RouteRequest) -> Result<Route> {
     let stdout =
         String::from_utf8(output.stdout).context("agent-routing returned non-UTF-8 JSON")?;
     parse_route(&stdout)
+}
+
+/// Validate an explicit model selection through `agent-routing validate`.
+///
+/// The routing CLI owns every fence this selection crosses — prohibited
+/// tiers, unknown models and efforts, backend support, model role, pool
+/// membership, stability — and reports each refusal as a kind and a message.
+/// Delegate adds no policy of its own here.
+pub fn validate_selection(request: &DirectedRequest) -> Result<Route> {
+    let output = Command::new("agent-routing")
+        .args(validate_command_args(request))
+        .stdin(Stdio::null())
+        .output()
+        .context("run agent-routing selection validator")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if let Some(refusal) = parse_refusal(&stderr) {
+            bail!("{}", describe_selection_refusal(&refusal));
+        }
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!(
+                "agent-routing selection validation failed with {}",
+                output.status
+            );
+        }
+        bail!(
+            "agent-routing selection validation failed with {}: {detail}",
+            output.status
+        );
+    }
+
+    let stdout =
+        String::from_utf8(output.stdout).context("agent-routing returned non-UTF-8 JSON")?;
+    parse_selection(&stdout)
 }
 
 #[cfg(test)]
@@ -437,5 +717,143 @@ mod tests {
         assert!(route_command_args(&request).contains(&"--allow-cross-pool".to_owned()));
         assert!(!route_command_args(&RouteRequest::new("review", "pi"))
             .contains(&"--allow-cross-pool".to_owned()));
+    }
+
+    /// Validation is a different question from resolution, and it is the only
+    /// request that names a model. It carries the whole tuple, so a caller
+    /// cannot reach `validate` with a partial selection.
+    #[test]
+    fn a_directed_request_carries_the_whole_tuple_to_the_validator() {
+        let mut request = DirectedRequest::new(
+            "implement",
+            "claude",
+            "opus-5.5",
+            "medium",
+            "anthropic",
+            "operator directed",
+        );
+        let args = validate_command_args(&request);
+        assert_eq!(args[0], "validate");
+        for pair in [
+            ["--profile", "implement"],
+            ["--backend", "claude"],
+            ["--model", "opus-5.5"],
+            ["--effort", "medium"],
+            ["--provider", "anthropic"],
+            ["--reason", "operator directed"],
+        ] {
+            assert!(
+                args.windows(2).any(|window| window == pair),
+                "missing {pair:?} in {args:?}"
+            );
+        }
+        assert!(!args.contains(&"--variant".to_owned()));
+
+        request.allow_experimental = true;
+        request.allow_cross_pool = true;
+        let args = validate_command_args(&request);
+        assert!(args.contains(&"--allow-experimental".to_owned()));
+        assert!(args.contains(&"--allow-cross-pool".to_owned()));
+    }
+
+    const DIRECTED_JSON: &str = r#"{"allow_cross_pool":false,"allow_experimental":true,"backend":"claude","backend_model":"claude-opus-5-5","base_profile":"implement","canonical_model":"opus-5.5","effort":"medium","model":"opus-5.5","profile":"implement","provider":"anthropic","reason":"operator directed","rostered":false,"route_version":"6157ec39341d","selection_kind":"operator-directed","stability":"experimental"}"#;
+
+    #[test]
+    fn a_validated_selection_keeps_both_model_identities() {
+        let route = parse_selection(DIRECTED_JSON).unwrap();
+        assert_eq!(route.selection_kind, SelectionKind::OperatorDirected);
+        assert_eq!(route.canonical_model.as_deref(), Some("opus-5.5"));
+        assert_eq!(route.backend_model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(route.model, "claude-opus-5-5", "the backend gets its id");
+        assert_eq!(route.base_profile.as_deref(), Some("implement"));
+        assert_eq!(route.profile, "implement", "and no variant is invented");
+        assert_eq!(route.reason.as_deref(), Some("operator directed"));
+        assert_eq!(route.effort, "medium");
+        assert_eq!(route.provider, "anthropic");
+        assert_eq!(route.backend, "claude");
+        assert_eq!(route.route_version, "6157ec39341d");
+        assert_eq!(route.stability, "experimental");
+    }
+
+    #[test]
+    fn a_stored_directed_route_reproduces_its_validation_request() {
+        let route = parse_selection(DIRECTED_JSON).unwrap();
+        let request = route.directed_request().unwrap();
+        assert_eq!(request.profile, "implement");
+        assert_eq!(request.backend, "claude");
+        assert_eq!(request.model, "opus-5.5");
+        assert_eq!(request.effort, "medium");
+        assert_eq!(request.provider, "anthropic");
+        assert_eq!(request.reason, "operator directed");
+        assert!(
+            request.allow_experimental,
+            "an unrostered selection was accepted as experimental"
+        );
+        assert!(
+            !request.allow_cross_pool,
+            "no crossing was recorded, so none is requested"
+        );
+        assert_eq!(
+            route.directed_tuple(),
+            "opus-5.5#medium on anthropic via claude"
+        );
+    }
+
+    #[test]
+    fn a_recorded_crossing_is_reproduced_as_a_deliberate_opt_in() {
+        let raw = r#"{"allow_cross_pool":true,"allow_experimental":true,"backend":"pi","backend_model":"gpt-6-astra","base_profile":"implement","canonical_model":"gpt-6-astra","cross_pool":"a small flat subscription","effort":"medium","model":"gpt-6-astra","profile":"implement","provider":"openai-codex","reason":"operator directed","rostered":false,"route_version":"6157ec39341d","selection_kind":"operator-directed","stability":"experimental"}"#;
+        let route = parse_selection(raw).unwrap();
+        assert_eq!(
+            route.cross_pool.as_deref(),
+            Some("a small flat subscription")
+        );
+        assert!(route.directed_request().unwrap().allow_cross_pool);
+    }
+
+    #[test]
+    fn a_resolved_route_has_no_explicit_tuple_to_reproduce() {
+        let route = parse_route(
+            r#"{"backend":"codex","effort":"low","model":"example-model-1","profile":"extract","provider":"openai-codex","route_version":"v","stability":"stable"}"#,
+        )
+        .unwrap();
+        assert_eq!(route.selection_kind, SelectionKind::Resolved);
+        assert!(route.directed_request().is_err());
+    }
+
+    /// `resolve` chooses the tuple, so its output can never claim an explicit
+    /// selection, however the resolver body is written.
+    #[test]
+    fn resolver_json_cannot_claim_an_operator_directed_selection() {
+        let route = parse_route(DIRECTED_JSON).unwrap();
+        assert_eq!(route.selection_kind, SelectionKind::Resolved);
+        assert!(route.base_profile.is_none());
+        assert!(route.canonical_model.is_none());
+        assert!(route.backend_model.is_none());
+        assert!(route.reason.is_none());
+    }
+
+    #[test]
+    fn a_selection_kind_renders_as_its_recorded_name() {
+        for kind in [SelectionKind::Resolved, SelectionKind::OperatorDirected] {
+            assert_eq!(
+                serde_json::to_value(kind).unwrap(),
+                serde_json::json!(kind.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn a_selection_refusal_reads_as_its_kind_and_message() {
+        let stderr = concat!(
+            "agent-routing: cannot validate operator-directed selection\n",
+            r#"{"schema":"agent-routing-refusal/1","kind":"prohibited","message":"prohibited: gpt-6-astra at max"}"#,
+            "\n"
+        );
+        let rendered = describe_selection_refusal(&parse_refusal(stderr).unwrap());
+        assert!(rendered.contains("(prohibited)"), "{rendered}");
+        assert!(
+            rendered.contains("prohibited: gpt-6-astra at max"),
+            "{rendered}"
+        );
     }
 }

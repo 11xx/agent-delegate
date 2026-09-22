@@ -267,7 +267,8 @@ mod tests {
 
     fn route() -> Route {
         Route {
-            resolved: Default::default(),
+            validated: Default::default(),
+            selection_kind: crate::SelectionKind::Resolved,
             backend: "codex".to_owned(),
             effort: "high".to_owned(),
             model: "example-model-1".to_owned(),
@@ -276,6 +277,10 @@ mod tests {
             route_version: "route".to_owned(),
             stability: "stable".to_owned(),
             cross_pool: None,
+            base_profile: None,
+            canonical_model: None,
+            backend_model: None,
+            reason: None,
         }
     }
 

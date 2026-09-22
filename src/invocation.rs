@@ -630,7 +630,8 @@ mod tests {
 
     fn route(backend: &str) -> Route {
         Route {
-            resolved: Default::default(),
+            validated: Default::default(),
+            selection_kind: crate::SelectionKind::Resolved,
             backend: backend.to_owned(),
             effort: "high".to_owned(),
             model: "example-model-1".to_owned(),
@@ -639,6 +640,10 @@ mod tests {
             route_version: "5bf2abc9a675".to_owned(),
             stability: "stable".to_owned(),
             cross_pool: None,
+            base_profile: None,
+            canonical_model: None,
+            backend_model: None,
+            reason: None,
         }
     }
 
@@ -1319,6 +1324,8 @@ mod tests {
     /// route here would pin one.
     fn opencode_route(effort: &str) -> Route {
         Route {
+            validated: crate::route::Validated,
+            selection_kind: crate::SelectionKind::Resolved,
             backend: "opencode".to_owned(),
             effort: effort.to_owned(),
             model: "fixture-model".to_owned(),
@@ -1327,7 +1334,10 @@ mod tests {
             route_version: "fixture".to_owned(),
             stability: "experimental".to_owned(),
             cross_pool: None,
-            resolved: crate::route::Resolved,
+            base_profile: None,
+            canonical_model: None,
+            backend_model: None,
+            reason: None,
         }
     }
 }
