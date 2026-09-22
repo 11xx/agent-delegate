@@ -200,6 +200,8 @@ struct LaunchOptions {
 
 #[derive(Debug, Args, Clone)]
 struct FollowOptions {
+    #[command(flatten)]
+    directed: DirectedArgs,
     #[arg(long)]
     profile: Option<String>,
     #[arg(long)]
@@ -731,7 +733,9 @@ fn kill_stalled_run(paths: &RunPaths, meta: &RunMeta) -> Result<ExitRecord> {
 }
 
 fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Result<()> {
-    reject_recorded_route_overrides(&args.options)?;
+    let direct_selection =
+        directed_values(&args.options.directed, args.options.variant.as_deref())?.is_some();
+    reject_recorded_route_overrides(&args.options, direct_selection)?;
     let parent_paths = store.paths(&args.target)?;
     let parent = parent_paths.read_meta()?;
     let backend = parse_backend(&parent.backend)?;
@@ -741,7 +745,23 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         .context("recorded run has no backend session id yet")?;
     let sandbox = recorded_sandbox(backend, &parent)?;
     check_preconditions(backend, sandbox, true, recorded_clean_room(&parent))?;
-    let route = follow_up_route(&parent.route)?;
+    let route = if direct_selection {
+        let profile = parent
+            .route
+            .base_profile
+            .as_deref()
+            .unwrap_or_else(|| split_profile(&parent.route.profile).0);
+        requested_follow_route(
+            profile,
+            backend,
+            &args.options.directed,
+            args.options.variant.as_deref(),
+            args.options.allow_experimental,
+            args.options.allow_cross_pool,
+        )?
+    } else {
+        follow_up_route(&parent.route)?
+    };
     let operation = match mode {
         RunMode::Resume => OperationPlan::Resume { session_id },
         RunMode::Fork => OperationPlan::Fork { session_id },
@@ -846,10 +866,11 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
     let sandbox = sandbox_for_backend(backend, profile, args.options.sandbox)?;
     warn_sandbox_profile_mismatch(backend, profile, args.options.sandbox, sandbox);
     check_preconditions(backend, sandbox, repo_supplied, args.options.clean_room)?;
-    let route = resolve_requested_route(
+    let route = requested_follow_route(
         profile,
         backend,
-        args.options.variant.clone(),
+        &args.options.directed,
+        args.options.variant.as_deref(),
         args.options.allow_experimental,
         args.options.allow_cross_pool,
     )?;
@@ -2117,24 +2138,38 @@ fn resolve_requested_route(
 /// The selection a `run` was asked for: an explicit tuple when the caller
 /// named one, and a resolved profile otherwise.
 fn requested_route(args: &RunArgs) -> Result<Route> {
-    let Some(mut request) = directed_request(
+    requested_follow_route(
         &args.profile,
         args.backend,
         &args.directed,
         args.options.variant.as_deref(),
-    )?
-    else {
+        args.options.allow_experimental,
+        args.options.allow_cross_pool,
+    )
+}
+
+/// Resolve or validate one explicit selection while retaining its execution
+/// shape. Runs and follow-ups that name a tuple share this validation path.
+fn requested_follow_route(
+    profile: &str,
+    backend: Backend,
+    directed: &DirectedArgs,
+    variant: Option<&str>,
+    allow_experimental: bool,
+    allow_cross_pool: bool,
+) -> Result<Route> {
+    let Some(mut request) = directed_request(profile, backend, directed, variant)? else {
         return resolve_requested_route(
-            &args.profile,
-            args.backend,
-            args.options.variant.clone(),
-            args.options.allow_experimental,
-            args.options.allow_cross_pool,
+            profile,
+            backend,
+            variant.map(str::to_owned),
+            allow_experimental,
+            allow_cross_pool,
         );
     };
-    request.allow_experimental = args.options.allow_experimental;
-    request.allow_cross_pool = args.options.allow_cross_pool;
-    validate_directed_route(&request, args.backend)
+    request.allow_experimental = allow_experimental;
+    request.allow_cross_pool = allow_cross_pool;
+    validate_directed_route(&request, backend)
 }
 
 /// Read a directed selection off the command line, if the caller named one.
@@ -2149,6 +2184,29 @@ fn directed_request(
     directed: &DirectedArgs,
     variant: Option<&str>,
 ) -> Result<Option<DirectedRequest>> {
+    let Some((model, effort, provider, reason)) = directed_values(directed, variant)? else {
+        return Ok(None);
+    };
+    if profile.contains(':') {
+        bail!(
+            "refused: a directed selection takes a base --profile, and {profile:?} names a variant"
+        );
+    }
+    Ok(Some(DirectedRequest::new(
+        profile,
+        backend.as_str(),
+        model,
+        effort,
+        provider,
+        reason,
+    )))
+}
+
+/// Return the named tuple only when all four values are present and exclusive.
+fn directed_values<'a>(
+    directed: &'a DirectedArgs,
+    variant: Option<&str>,
+) -> Result<Option<(&'a str, &'a str, &'a str, &'a str)>> {
     let named = [
         ("--model", directed.model.as_deref()),
         ("--effort", directed.effort.as_deref()),
@@ -2177,19 +2235,7 @@ fn directed_request(
             "refused: --variant resolves a model from the profile and --model names one; pass one, not both"
         );
     }
-    if profile.contains(':') {
-        bail!(
-            "refused: a directed selection takes a base --profile, and {profile:?} names a variant"
-        );
-    }
-    Ok(Some(DirectedRequest::new(
-        profile,
-        backend.as_str(),
-        model,
-        effort,
-        provider,
-        reason,
-    )))
+    Ok(Some((model, effort, provider, reason)))
 }
 
 fn validate_directed_route(request: &DirectedRequest, backend: Backend) -> Result<Route> {
@@ -2631,13 +2677,13 @@ fn recorded_clean_room(meta: &RunMeta) -> bool {
         .all(|flag| meta.argv.iter().any(|argument| argument == flag))
 }
 
-fn reject_recorded_route_overrides(options: &FollowOptions) -> Result<()> {
+fn reject_recorded_route_overrides(options: &FollowOptions, direct_selection: bool) -> Result<()> {
     if options.profile.is_some()
         || options.backend.is_some()
         || options.repo.is_some()
         || options.sandbox.is_some()
         || options.variant.is_some()
-        || options.allow_experimental
+        || (options.allow_experimental && !direct_selection)
         || options.clean_room
     {
         bail!("refused: a stored handle supplies its original route, cwd, and isolation")
