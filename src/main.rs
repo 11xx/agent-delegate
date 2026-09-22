@@ -2985,14 +2985,19 @@ mod tests {
         let request = directed_request(
             "implement",
             Backend::Codex,
-            &directed("gpt-6-astra", "medium", "openai-codex", "operator directed"),
+            &directed(
+                "fixture-model",
+                "medium",
+                "openai-codex",
+                "operator directed",
+            ),
             None,
         )
         .unwrap()
         .expect("a named tuple");
         assert_eq!(request.profile, "implement");
         assert_eq!(request.backend, "codex");
-        assert_eq!(request.model, "gpt-6-astra");
+        assert_eq!(request.model, "fixture-model");
         assert_eq!(request.effort, "medium");
         assert_eq!(request.provider, "openai-codex");
         assert_eq!(request.reason, "operator directed");
@@ -3009,7 +3014,12 @@ mod tests {
 
     #[test]
     fn a_partial_directed_group_names_what_is_missing() {
-        let mut args = directed("gpt-6-astra", "medium", "openai-codex", "operator directed");
+        let mut args = directed(
+            "fixture-model",
+            "medium",
+            "openai-codex",
+            "operator directed",
+        );
         args.provider = None;
         args.reason = None;
         let error = directed_request("implement", Backend::Codex, &args, None)
@@ -3022,12 +3032,17 @@ mod tests {
 
     #[test]
     fn a_named_model_excludes_the_other_ways_to_name_one() {
-        let args = directed("gpt-6-astra", "medium", "openai-codex", "operator directed");
-        let variant = directed_request("implement", Backend::Codex, &args, Some("astra"))
+        let args = directed(
+            "fixture-model",
+            "medium",
+            "openai-codex",
+            "operator directed",
+        );
+        let variant = directed_request("implement", Backend::Codex, &args, Some("fixture-variant"))
             .unwrap_err()
             .to_string();
         assert!(variant.contains("--variant"), "{variant}");
-        let qualified = directed_request("implement:astra", Backend::Codex, &args, None)
+        let qualified = directed_request("implement:fixture-variant", Backend::Codex, &args, None)
             .unwrap_err()
             .to_string();
         assert!(qualified.contains("base --profile"), "{qualified}");
