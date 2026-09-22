@@ -61,7 +61,19 @@ mkdir -p "$(dirname "$state")"
 touch "$state" "$log"
 printf '%s\n' "$*" >> "$log"
 lock="$state.lock"
-while ! mkdir "$lock" 2>/dev/null; do sleep 0.005; done
+waited=0
+while ! mkdir "$lock" 2>/dev/null; do
+  if [ ! -d "$(dirname "$lock")" ]; then
+    printf '%s\n' 'fake cu: state directory is gone' >&2
+    exit 70
+  fi
+  waited=$((waited + 1))
+  if [ "$waited" -gt 2000 ]; then
+    printf '%s\n' 'fake cu: gave up waiting for the state lock' >&2
+    exit 71
+  fi
+  sleep 0.005
+done
 trap 'rmdir "$lock" 2>/dev/null || true' EXIT
 mode=${FAKE_CU_MODE:-normal}
 prune() {
@@ -328,7 +340,43 @@ impl Drop for ComputerUseFixture {
             let paths = self.paths(handle);
             let _ = cancel_computer_use_run(&paths);
         }
+        reap_processes_under(&self.root);
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Kill every process still referencing `root` in its command line.
+///
+/// A cancel only reaches runs whose metadata is readable, so a worker that died
+/// before writing it stays alive and reparents to init. Removing the tree under
+/// such a process strands it on paths that can never resolve, so the tree is
+/// cleared of processes before it is deleted.
+fn reap_processes_under(root: &Path) {
+    // Anchored with a separator so fixture `…-8` cannot match `…-80`.
+    let Some(needle) = root.to_str().map(|root| format!("{root}/")) else {
+        return;
+    };
+    let mut killed = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if !String::from_utf8_lossy(&cmdline).contains(needle.as_str()) {
+            continue;
+        }
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        killed.push(pid);
+    }
+    // Reparented processes are not ours to wait on; give init a moment to reap
+    // them so the directory removal that follows cannot race a live child.
+    if !killed.is_empty() {
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
