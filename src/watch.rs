@@ -667,7 +667,7 @@ fn read_ready_marker(paths: &RunPaths) -> std::result::Result<WatcherReadyMarker
     let marker = ready_marker(paths);
     let published = fs::read_to_string(&marker).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            format!("readiness marker is missing for watch attempt")
+            "readiness marker is missing for watch attempt".to_owned()
         } else {
             format!("could not read readiness marker: {error}")
         }
