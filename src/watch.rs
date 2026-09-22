@@ -180,9 +180,11 @@ pub fn arm_completion_watch(
         let watcher_pid = match spawn_completion_watcher(paths, watch.attempt) {
             Ok(pid) => pid,
             Err(error) => {
-                watch.state = CompletionWatchState::Failed;
-                watch.error = Some("could not start detached watcher".to_owned());
-                paths.write_completion_watch_locked(&watch)?;
+                revoke_failed_startup_locked(
+                    paths,
+                    watch.attempt,
+                    "could not start detached watcher",
+                )?;
                 return Err(error);
             }
         };
@@ -191,12 +193,7 @@ pub fn arm_completion_watch(
         let readiness = match await_watcher_ready(paths, watch.attempt, watcher_pid) {
             Ok(readiness) => readiness,
             Err(error) => {
-                watch.state = CompletionWatchState::Failed;
-                watch.error = Some(format!("{error:#}"));
-                watch.watcher_pid = None;
-                watch.watcher_boot_id = None;
-                watch.watcher_start_time_ticks = None;
-                paths.write_completion_watch_locked(&watch)?;
+                revoke_failed_startup_locked(paths, watch.attempt, &format!("{error:#}"))?;
                 return Err(error);
             }
         };
@@ -217,6 +214,30 @@ pub fn arm_completion_watch(
     })
 }
 
+/// Record failed startup for the attempt that owns the persisted record and
+/// revoke its detached child. The failed record is the handshake a delayed
+/// child checks before it subscribes and whenever its run-directory
+/// subscription wakes: it exits without notifying and without disturbing a
+/// later rearm.
+pub fn revoke_completion_watch_attempt(paths: &RunPaths, attempt: u32, detail: &str) -> Result<()> {
+    paths.with_watch_lock(|| revoke_failed_startup_locked(paths, attempt, detail))
+}
+
+fn revoke_failed_startup_locked(paths: &RunPaths, attempt: u32, detail: &str) -> Result<()> {
+    let Some(mut watch) = paths.read_completion_watch()? else {
+        return Ok(());
+    };
+    if watch.attempt != attempt || watch.state != CompletionWatchState::Armed {
+        return Ok(());
+    }
+    watch.state = CompletionWatchState::Failed;
+    watch.error = Some(detail.to_owned());
+    watch.watcher_pid = None;
+    watch.watcher_boot_id = None;
+    watch.watcher_start_time_ticks = None;
+    paths.write_completion_watch_locked(&watch)
+}
+
 /// Run the detached watcher for one attempt. Only the exit record is a
 /// terminal input; process state, cwd and harness registry observations are
 /// intentionally outside this path.
@@ -225,12 +246,13 @@ pub fn run_completion_watcher(run_dir: &Path, attempt: u32) -> Result<()> {
     let watch = paths
         .read_completion_watch()?
         .context("completion watcher has no persisted watch")?;
-    if watch.attempt != attempt {
+    if !watch_authorizes_attempt(&paths, &watch, attempt) {
         return Ok(());
     }
 
     let exit = match wait_for_exit(&paths, attempt) {
-        Ok(exit) => exit,
+        Ok(WaitOutcome::Exited(exit)) => exit,
+        Ok(WaitOutcome::Revoked) => return Ok(()),
         Err(error) => {
             record_watch_failure(
                 &paths,
@@ -667,7 +689,7 @@ fn read_ready_marker(paths: &RunPaths) -> std::result::Result<WatcherReadyMarker
     let marker = ready_marker(paths);
     let published = fs::read_to_string(&marker).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            format!("readiness marker is missing for watch attempt")
+            "readiness marker is missing for watch attempt".to_owned()
         } else {
             format!("could not read readiness marker: {error}")
         }
@@ -955,7 +977,35 @@ fn await_watcher_ready(
     }
 }
 
-fn wait_for_exit(paths: &RunPaths, attempt: u32) -> Result<ExitRecord> {
+/// Whether a persisted record still grants this process the right to wait for
+/// the run's exit record. Failed startup revokes its detached child, a rearm
+/// supersedes the attempt with a new number, and only an armed record for the
+/// same run authorizes notification.
+fn watch_authorizes_attempt(paths: &RunPaths, watch: &CompletionWatch, attempt: u32) -> bool {
+    watch.handle == paths.handle
+        && watch.attempt == attempt
+        && watch.state == CompletionWatchState::Armed
+}
+
+/// A missing or unreadable record cannot authorize a watcher that could no
+/// longer notify from it.
+#[cfg(target_os = "linux")]
+fn attempt_authorizes_waiting(paths: &RunPaths, attempt: u32) -> bool {
+    paths
+        .read_completion_watch()
+        .ok()
+        .flatten()
+        .is_some_and(|watch| watch_authorizes_attempt(paths, &watch, attempt))
+}
+
+/// How one wait for the run's exit record ended. A revoked attempt exits
+/// without notifying, so it needs no exit record.
+enum WaitOutcome {
+    Exited(ExitRecord),
+    Revoked,
+}
+
+fn wait_for_exit(paths: &RunPaths, attempt: u32) -> Result<WaitOutcome> {
     #[cfg(not(target_os = "linux"))]
     {
         let detail = "completion watching requires Linux inotify support";
@@ -976,6 +1026,12 @@ fn wait_for_exit(paths: &RunPaths, attempt: u32) -> Result<ExitRecord> {
                 return Err(error);
             }
         };
+        // The subscription precedes this read, so a revocation written before
+        // the read is visible here and one written after it raises the event
+        // the subscription drains.
+        if !attempt_authorizes_waiting(paths, attempt) {
+            return Ok(WaitOutcome::Revoked);
+        }
         if !announced {
             let identity = match current_watcher_identity() {
                 Ok(identity) => identity,
@@ -988,14 +1044,15 @@ fn wait_for_exit(paths: &RunPaths, attempt: u32) -> Result<ExitRecord> {
             announced = true;
         }
         if let Some(exit) = paths.read_exit()? {
-            return Ok(exit);
+            return Ok(WaitOutcome::Exited(exit));
         }
-        match monitor.wait_for_change(paths) {
-            Ok(Some(exit)) => return Ok(exit),
-            Ok(None) => thread::sleep(WATCH_RECONNECT_DELAY),
+        match monitor.wait_for_change(paths, attempt) {
+            Ok(WaitProgress::Exited(exit)) => return Ok(WaitOutcome::Exited(exit)),
+            Ok(WaitProgress::Revoked) => return Ok(WaitOutcome::Revoked),
+            Ok(WaitProgress::Reconnect) => thread::sleep(WATCH_RECONNECT_DELAY),
             Err(error) => {
                 if let Some(exit) = paths.read_exit()? {
-                    return Ok(exit);
+                    return Ok(WaitOutcome::Exited(exit));
                 }
                 let _ = error;
                 thread::sleep(WATCH_RECONNECT_DELAY);
@@ -1007,6 +1064,14 @@ fn wait_for_exit(paths: &RunPaths, attempt: u32) -> Result<ExitRecord> {
 #[cfg(target_os = "linux")]
 struct InotifyMonitor {
     fd: libc::c_int,
+}
+
+/// How one wake of the run-directory subscription ended.
+#[cfg(target_os = "linux")]
+enum WaitProgress {
+    Exited(ExitRecord),
+    Revoked,
+    Reconnect,
 }
 
 #[cfg(target_os = "linux")]
@@ -1036,7 +1101,7 @@ impl InotifyMonitor {
         Ok(Self { fd })
     }
 
-    fn wait_for_change(&self, paths: &RunPaths) -> Result<Option<ExitRecord>> {
+    fn wait_for_change(&self, paths: &RunPaths, attempt: u32) -> Result<WaitProgress> {
         let mut buffer = [0u8; 4096];
         loop {
             let read = unsafe { libc::read(self.fd, buffer.as_mut_ptr().cast(), buffer.len()) };
@@ -1077,10 +1142,13 @@ impl InotifyMonitor {
                 bail!("inotify returned an invalid completion event size")
             }
             if let Some(exit) = paths.read_exit()? {
-                return Ok(Some(exit));
+                return Ok(WaitProgress::Exited(exit));
+            }
+            if !attempt_authorizes_waiting(paths, attempt) {
+                return Ok(WaitProgress::Revoked);
             }
             if reconnect {
-                return Ok(None);
+                return Ok(WaitProgress::Reconnect);
             }
         }
     }
