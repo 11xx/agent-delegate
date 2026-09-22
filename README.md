@@ -154,9 +154,10 @@ question:
 `agent-delegate` shells out to sibling command-line tools at these boundaries
 and keeps their answers separate from its own process and log evidence. An
 absent or failing optional sibling becomes a warning or an explicit
-`unavailable` result; it does not change the backend invocation. Route
-resolution is a required launch precondition because a run cannot be built
-without a resolved route.
+`unavailable` result; it does not change the backend invocation. A validated
+route is a required launch precondition because a run cannot be built without
+one: either the resolver maps the chosen profile to a model, or the caller
+names the tuple directly and routing validates it.
 
 The caller chooses the profile. `agent-delegate` never chooses a profile,
 classifies a task from prompt text, or decides whether to resume a session or
@@ -217,7 +218,32 @@ agent-delegate run --profile implement --backend claude \
 `--arc` is opt-in on `run`, `resume`, and `fork`; `--change` and
 `--on-behalf-of` are accepted only with it.
 
-It prints the handle, resolved route, log and retained-brief paths, child PID,
+A caller that already knows which model to use names it instead of resolving
+one. `--profile` and `--backend` still supply the execution shape, permissions
+and lifecycle, while `--model`, `--effort`, `--provider` and `--reason` are
+added together as one all-or-none group:
+
+```sh
+agent-delegate run --profile implement --backend codex \
+  --sandbox read-only --repo ./project --brief ./brief.md \
+  --model gpt-6-astra --effort medium --provider openai-codex \
+  --reason "operator directed" --allow-experimental
+```
+
+Resolution is skipped, validation is not: `agent-routing` still refuses a
+prohibited tier, an unknown model or effort, an unsupported provider/backend
+pair, a model role the profile excludes, unknown pool membership, and an
+unrostered selection without `--allow-experimental`. `--variant` and a
+variant-qualified `--profile` are refused alongside a named model, because
+both name the model a second way. The run record carries
+`selection_kind: operator-directed` with the base profile, canonical and
+backend model, effort, provider, backend, reason, and the routing version it
+was validated against, so a route no profile produces reads as a deliberate
+choice rather than drift. Resume and fork keep that tuple and validate it
+again before each launch, so a fence that moved refuses the follow-up instead
+of inheriting an old approval or resolving a different model.
+
+It prints the handle, validated route, log and retained-brief paths, child PID,
 program, and exact argument vector. An Arc-enabled run also prints its dispatch
 event when Arc returns one. The brief is copied into the run directory before
 the child is detached. A computer-use run also prints its round budget and
@@ -234,8 +260,10 @@ agent-delegate resume implement-20260828T120000Z-01ab \
 
 It prints the same launch record as `run`, with `mode` retained as `resume` in
 `meta.json`. A stored handle supplies its original backend, route, repository,
-and isolation. A raw session ID additionally requires `--backend`, `--profile`,
-and the repository and isolation options required by that backend.
+and isolation; a directed selection keeps its recorded tuple and is validated
+again before the new launch. A raw session ID additionally requires
+`--backend`, `--profile`, and the repository and isolation options required by
+that backend.
 
 ### `fork`
 
@@ -348,7 +376,9 @@ agent-delegate rerun implement-20260828T120000Z-01ab --backend pi
 The command kills the stalled child, records the stall, resolves the selected
 route afresh, and starts a new run from the retained brief. `--backend` and
 `--profile` select the next route; no fallback is chosen automatically. A run
-with any artifact is refused and is never restarted.
+whose route was operator-directed keeps that tuple and validates it again
+unless `--backend` or `--profile` asks for an explicit reroute. A run with any
+artifact is refused and is never restarted.
 
 ### `list`
 

@@ -18,14 +18,14 @@ use agent_delegate::{
     reconcile_orphaned_computer_use_run, record_dispatch, record_end, record_supervisor_failure,
     render_completion_watch, render_status, resolve_route, run_completion_watcher,
     run_queued_follow_up, run_supervisor, sandbox_for_profile, sanitize_label, spawn_detached,
-    spawn_queue_keeper, with_computer_use_context, ArcMeta, ArcOptions, Backend, ClaudeMode,
-    CodexMode, CodexSandbox, CodexSession, CompletionWatchEvidence, ComputerUseContext,
-    ComputerUseFollowUp, ComputerUseLifecycle, ComputerUseQueueEntry, ExitRecord, FirstArtifact,
-    Invocation, OpenCodeMode, PiContext, PiMode, PiOperation, PiOperationOptions,
-    PlaygroundResource, PlaygroundRetention, PlaygroundState, Route, RouteRequest, RunMeta,
-    RunMode, RunPaths, RunStore, StdinSource, WatchArmResult, WorkerCleanupState,
-    WorkerLifecycleState, WorkerRoundState, WorkerTerminationReason, COMPUTER_USE_QUEUE_VERSION,
-    OPENCODE_PROGRAM,
+    spawn_queue_keeper, validate_selection, with_computer_use_context, ArcMeta, ArcOptions,
+    Backend, ClaudeMode, CodexMode, CodexSandbox, CodexSession, CompletionWatchEvidence,
+    ComputerUseContext, ComputerUseFollowUp, ComputerUseLifecycle, ComputerUseQueueEntry,
+    DirectedRequest, ExitRecord, FirstArtifact, Invocation, OpenCodeMode, PiContext, PiMode,
+    PiOperation, PiOperationOptions, PlaygroundResource, PlaygroundRetention, PlaygroundState,
+    Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, SelectionKind, StdinSource,
+    WatchArmResult, WorkerCleanupState, WorkerLifecycleState, WorkerRoundState,
+    WorkerTerminationReason, COMPUTER_USE_QUEUE_VERSION, OPENCODE_PROGRAM,
 };
 
 #[derive(Debug, Parser)]
@@ -122,7 +122,30 @@ struct RunArgs {
     #[arg(long, value_name = "FILE")]
     brief: PathBuf,
     #[command(flatten)]
+    directed: DirectedArgs,
+    #[command(flatten)]
     options: LaunchOptions,
+}
+
+/// A model tuple named directly instead of resolved from the profile.
+///
+/// The four values are one all-or-none group: a caller that names a model
+/// states the whole route, and delegate fills in no part of it from policy.
+#[derive(Debug, Args, Clone, Default)]
+struct DirectedArgs {
+    /// Name the model instead of resolving one from the profile.
+    #[arg(long, value_name = "MODEL")]
+    model: Option<String>,
+    /// Effort the named model runs at.
+    #[arg(long, value_name = "EFFORT")]
+    effort: Option<String>,
+    /// The provider whose allowance pays for this model.
+    #[arg(long, value_name = "PROVIDER")]
+    provider: Option<String>,
+    /// The claimed instruction that named this tuple. It is recorded as
+    /// provenance, not as proof that a human issued it.
+    #[arg(long, value_name = "TEXT")]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -472,13 +495,7 @@ fn command_run(args: RunArgs) -> Result<()> {
         repo_supplied,
         args.options.clean_room,
     )?;
-    let route = resolve_requested_route(
-        &args.profile,
-        args.backend,
-        args.options.variant.clone(),
-        args.options.allow_experimental,
-        args.options.allow_cross_pool,
-    )?;
+    let route = requested_route(&args)?;
     let round_timeout_secs = selected_round_timeout(&route, args.options.round_timeout, None)?;
     let playground = selected_playground_plan(
         &route,
@@ -584,8 +601,18 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     check_preconditions(backend, sandbox, true, clean_room)?;
     // A reroute re-resolves under the standing policy rather than inheriting
     // an opt-in the original run was given: an override is a decision about
-    // one dispatch, not a property the handle carries forward.
-    let route = resolve_requested_route(profile, backend, variant, false, false)?;
+    // one dispatch, not a property the handle carries forward. A directed
+    // selection is not a profile to resolve, so a rerun that names no new
+    // profile or backend keeps its tuple and revalidates it; either override
+    // is the explicit reroute that returns to resolution.
+    let route = if original_meta.route.selection_kind == SelectionKind::OperatorDirected
+        && args.profile.is_none()
+        && args.backend.is_none()
+    {
+        follow_up_route(&original_meta.route)?
+    } else {
+        resolve_requested_route(profile, backend, variant, false, false)?
+    };
     let brief = original_paths.read_brief()?;
 
     // Route resolution can take long enough for the original child to emit an
@@ -714,13 +741,14 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         .context("recorded run has no backend session id yet")?;
     let sandbox = recorded_sandbox(backend, &parent)?;
     check_preconditions(backend, sandbox, true, recorded_clean_room(&parent))?;
+    let route = follow_up_route(&parent.route)?;
     let operation = match mode {
         RunMode::Resume => OperationPlan::Resume { session_id },
         RunMode::Fork => OperationPlan::Fork { session_id },
         RunMode::Run => bail!("a follow-up must be resume or fork"),
     };
     let round_timeout_secs = selected_round_timeout(
-        &parent.route,
+        &route,
         args.options.round_timeout,
         parent
             .lifecycle
@@ -736,8 +764,7 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         round_timeout_secs,
     )?;
     let brief = read_brief(&args.brief)?;
-    let requested_context =
-        context_for_route(&parent.route, args.options.context.as_deref(), &brief)?;
+    let requested_context = context_for_route(&route, args.options.context.as_deref(), &brief)?;
     let context = requested_context
         .map(|requested| follow_up_context(&parent_paths, &parent, requested))
         .transpose()?;
@@ -768,7 +795,7 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         args.options.on_behalf_of.clone(),
     );
     let plan = LaunchPlan {
-        route: parent.route.clone(),
+        route,
         backend,
         repo: parent.repo.clone(),
         sandbox,
@@ -1132,6 +1159,23 @@ fn print_started(
     );
     println!("log: {}", paths.log.display());
     println!("brief: {}", paths.brief.display());
+    // A directed run's route line names the backend model; the roster identity
+    // and the claimed instruction are the rest of what the caller selected.
+    if meta.route.selection_kind == SelectionKind::OperatorDirected {
+        println!(
+            "selection: {} canonical_model={} base_profile={} reason={:?}",
+            meta.route.selection_kind.as_str(),
+            meta.route
+                .canonical_model
+                .as_deref()
+                .unwrap_or(&meta.route.model),
+            meta.route
+                .base_profile
+                .as_deref()
+                .unwrap_or(&meta.route.profile),
+            meta.route.reason.as_deref().unwrap_or("")
+        );
+    }
     if let Some(child_pid) = child_pid {
         println!("child pid: {child_pid}");
     } else {
@@ -1692,6 +1736,10 @@ fn list_json(run: &ListedRun) -> serde_json::Value {
     if let Some(meta) = &run.meta {
         object.insert("backend".to_owned(), meta.backend.clone().into());
         object.insert("model".to_owned(), meta.route.model.clone().into());
+        object.insert(
+            "selection_kind".to_owned(),
+            meta.route.selection_kind.as_str().into(),
+        );
         object.insert("mode".to_owned(), run_mode_name(meta.mode).into());
         object.insert(
             "start_timestamp".to_owned(),
@@ -2064,6 +2112,119 @@ fn resolve_requested_route(
         );
     }
     Ok(route)
+}
+
+/// The selection a `run` was asked for: an explicit tuple when the caller
+/// named one, and a resolved profile otherwise.
+fn requested_route(args: &RunArgs) -> Result<Route> {
+    let Some(mut request) = directed_request(
+        &args.profile,
+        args.backend,
+        &args.directed,
+        args.options.variant.as_deref(),
+    )?
+    else {
+        return resolve_requested_route(
+            &args.profile,
+            args.backend,
+            args.options.variant.clone(),
+            args.options.allow_experimental,
+            args.options.allow_cross_pool,
+        );
+    };
+    request.allow_experimental = args.options.allow_experimental;
+    request.allow_cross_pool = args.options.allow_cross_pool;
+    validate_directed_route(&request, args.backend)
+}
+
+/// Read a directed selection off the command line, if the caller named one.
+///
+/// All-or-none and exclusive by construction: a partial tuple, a `--variant`,
+/// and a variant-qualified `--profile` each name the model a second way, and
+/// none of the three reaches the routing CLI. Whether the values themselves
+/// are valid stays with `agent-routing`, which owns the policy.
+fn directed_request(
+    profile: &str,
+    backend: Backend,
+    directed: &DirectedArgs,
+    variant: Option<&str>,
+) -> Result<Option<DirectedRequest>> {
+    let named = [
+        ("--model", directed.model.as_deref()),
+        ("--effort", directed.effort.as_deref()),
+        ("--provider", directed.provider.as_deref()),
+        ("--reason", directed.reason.as_deref()),
+    ];
+    let (Some(model), Some(effort), Some(provider), Some(reason)) =
+        (named[0].1, named[1].1, named[2].1, named[3].1)
+    else {
+        let missing = named
+            .iter()
+            .filter(|(_, value)| value.is_none())
+            .map(|(flag, _)| *flag)
+            .collect::<Vec<_>>();
+        if missing.len() == named.len() {
+            return Ok(None);
+        }
+        bail!(
+            "refused: a directed selection names --model, --effort, --provider and --reason together; missing {}",
+            missing.join(", ")
+        );
+    };
+    // Every value was present; the partial case returned above.
+    if variant.is_some() {
+        bail!(
+            "refused: --variant resolves a model from the profile and --model names one; pass one, not both"
+        );
+    }
+    if profile.contains(':') {
+        bail!(
+            "refused: a directed selection takes a base --profile, and {profile:?} names a variant"
+        );
+    }
+    Ok(Some(DirectedRequest::new(
+        profile,
+        backend.as_str(),
+        model,
+        effort,
+        provider,
+        reason,
+    )))
+}
+
+fn validate_directed_route(request: &DirectedRequest, backend: Backend) -> Result<Route> {
+    let route = validate_selection(request)?;
+    if route.backend != backend.as_str() {
+        bail!(
+            "agent-routing validated backend {:?} for requested {}",
+            route.backend,
+            backend
+        );
+    }
+    Ok(route)
+}
+
+/// The route a follow-up launches with.
+///
+/// A resolved route is reused as recorded. A directed selection keeps its
+/// tuple and is validated again, so a fence that moved since the original
+/// launch refuses the follow-up instead of inheriting an old approval, and a
+/// tuple the current policy spells differently refuses instead of switching
+/// models under the same handle.
+fn follow_up_route(recorded: &Route) -> Result<Route> {
+    if recorded.selection_kind != SelectionKind::OperatorDirected {
+        return Ok(recorded.clone());
+    }
+    let request = recorded.directed_request()?;
+    let revalidated = validate_selection(&request)?;
+    if revalidated.directed_request()? != request {
+        bail!(
+            "refused: routing policy now validates this run's directed selection as {} instead of {}; a follow-up keeps its recorded tuple rather than switching models",
+            revalidated.directed_tuple(),
+            recorded.directed_tuple()
+        );
+    }
+    Ok(revalidated)
 }
 
 fn is_computer_use_route(route: &Route) -> bool {
@@ -2808,5 +2969,67 @@ mod tests {
             .to_string()
             .contains("already started; its first artifact was log bytes"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn directed(model: &str, effort: &str, provider: &str, reason: &str) -> DirectedArgs {
+        DirectedArgs {
+            model: Some(model.to_owned()),
+            effort: Some(effort.to_owned()),
+            provider: Some(provider.to_owned()),
+            reason: Some(reason.to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_complete_directed_group_becomes_one_request() {
+        let request = directed_request(
+            "implement",
+            Backend::Codex,
+            &directed("gpt-6-astra", "medium", "openai-codex", "operator directed"),
+            None,
+        )
+        .unwrap()
+        .expect("a named tuple");
+        assert_eq!(request.profile, "implement");
+        assert_eq!(request.backend, "codex");
+        assert_eq!(request.model, "gpt-6-astra");
+        assert_eq!(request.effort, "medium");
+        assert_eq!(request.provider, "openai-codex");
+        assert_eq!(request.reason, "operator directed");
+        assert!(!request.allow_experimental);
+        assert!(!request.allow_cross_pool);
+    }
+
+    #[test]
+    fn an_absent_directed_group_leaves_resolution_alone() {
+        let absent =
+            directed_request("implement", Backend::Codex, &DirectedArgs::default(), None).unwrap();
+        assert!(absent.is_none());
+    }
+
+    #[test]
+    fn a_partial_directed_group_names_what_is_missing() {
+        let mut args = directed("gpt-6-astra", "medium", "openai-codex", "operator directed");
+        args.provider = None;
+        args.reason = None;
+        let error = directed_request("implement", Backend::Codex, &args, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--provider"), "{error}");
+        assert!(error.contains("--reason"), "{error}");
+        assert!(error.contains("missing --provider, --reason"), "{error}");
+    }
+
+    #[test]
+    fn a_named_model_excludes_the_other_ways_to_name_one() {
+        let args = directed("gpt-6-astra", "medium", "openai-codex", "operator directed");
+        let variant = directed_request("implement", Backend::Codex, &args, Some("astra"))
+            .unwrap_err()
+            .to_string();
+        assert!(variant.contains("--variant"), "{variant}");
+        let qualified = directed_request("implement:astra", Backend::Codex, &args, None)
+            .unwrap_err()
+            .to_string();
+        assert!(qualified.contains("base --profile"), "{qualified}");
     }
 }
