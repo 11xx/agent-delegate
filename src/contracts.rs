@@ -62,11 +62,19 @@ Automatic wakeup requires an installed CLI that exposes codex queue --thread
 Delegation and session liveness
 
 agent-delegate owns dispatch mechanics; agent-routing owns route policy. The
-caller picks the profile, and the resolver names the model. A follow-up has
-three shapes: resume in place while the cache is warm, fork when two
-directions must run from one prefix, or write a fresh self-contained brief
-once it has gone cold. A cold resume re-sends the whole history at full input
-price; warmth is inactivity, with an hour the horizon to plan against.
+caller picks the profile, and the resolver names the model, unless the caller
+names one directly. Directed mode keeps --profile and --backend as the
+execution shape and adds --model, --effort, --provider and a --reason
+together; --variant is refused with them. Resolution is skipped and
+validation is not, so a prohibited tier, an unknown model, an unsupported
+provider/backend pair and unknown pool membership still refuse before launch.
+The run records selection_kind=operator-directed with the named tuple, and a
+resume or fork revalidates that tuple instead of resolving a different model.
+
+A follow-up has three shapes: resume in place while the cache is warm, fork
+when two directions must run from one prefix, or write a fresh self-contained
+brief once it has gone cold. A cold resume re-sends the whole history at full
+input price; warmth is inactivity, with an hour the horizon to plan against.
 
 harness-status is the authority on session liveness; tapes reads its
 transcript. Never infer liveness from a process listing: an idling
@@ -160,8 +168,8 @@ registry reporting
   registry is evidence of a missing run only for those three backends.
 
 run lifecycle
-  `run` resolves a route, stores a copy of the brief, and returns a sortable
-  handle immediately. State lives under
+  `run` resolves a route (or validates a directed tuple), stores a copy of
+  the brief, and returns a sortable handle immediately. State lives under
   `${XDG_STATE_HOME:-$HOME/.local/state}/agent-delegate/runs/<handle>/` with
   `meta.json`, `log`, `brief`, an optional Codex or Claude `report`, and `exit`.
   A Rust supervisor owns the backend child; the child starts a new Unix session,

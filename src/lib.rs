@@ -29,7 +29,10 @@ pub use process::{
     run_supervisor, spawn_completion_watcher, spawn_detached, spawn_detached_with_supervisor,
     spawn_queue_keeper,
 };
-pub use route::{resolve_route, route_command_args, Route, RouteRequest};
+pub use route::{
+    resolve_route, route_command_args, validate_command_args, validate_selection, DirectedRequest,
+    Route, RouteRequest, SelectionKind,
+};
 pub use status::{
     detect_first_artifact, inspect_status, inspect_status_with_observations, is_process_alive,
     observe_first_artifact, parse_harness_status, registry_expectation, render_status,
