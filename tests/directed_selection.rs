@@ -188,6 +188,37 @@ exit 0
         command
     }
 
+    fn resolved_command(&self) -> Command {
+        let mut command = self.command();
+        command
+            .arg("run")
+            .args([
+                "--profile",
+                "implement",
+                "--backend",
+                "codex",
+                "--sandbox",
+                "read-only",
+            ])
+            .arg("--repo")
+            .arg(&self.task)
+            .arg("--brief")
+            .arg(&self.brief);
+        command
+    }
+
+    fn start_resolved_run(&self) -> String {
+        let output = self.resolved_command().output().unwrap();
+        assert!(
+            output.status.success(),
+            "resolved launch failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let handle = self.handle(&output);
+        self.wait_for_session(&handle);
+        handle
+    }
+
     fn runs_dir(&self) -> PathBuf {
         self.state.join("agent-delegate").join("runs")
     }
@@ -258,6 +289,31 @@ exit 0
         assert!(
             !self.runs_dir().exists() || fs::read_dir(self.runs_dir()).unwrap().next().is_none(),
             "a refused launch created a run record"
+        );
+    }
+
+    fn assert_stored_follow_up_refused_before_launch(
+        &self,
+        output: &Output,
+        parent_handle: &str,
+        backend_calls_before: &str,
+        expected: &[&str],
+    ) {
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!output.status.success(), "expected a refusal: {stderr}");
+        for needle in expected {
+            assert!(stderr.contains(needle), "missing {needle:?} in {stderr}");
+        }
+        assert_eq!(
+            self.backend_calls(),
+            backend_calls_before,
+            "the backend launched despite the refusal"
+        );
+        assert!(self.run_dir(parent_handle).exists());
+        assert_eq!(
+            fs::read_dir(self.runs_dir()).unwrap().count(),
+            1,
+            "a refused follow-up created a run record"
         );
     }
 }
@@ -538,6 +594,183 @@ fn a_follow_up_keeps_a_directed_tuple_and_revalidates_its_fences() {
         calls_before,
         "a follow-up launched after its fence refused"
     );
+}
+
+#[test]
+fn a_stored_handle_can_reselect_a_complete_directed_tuple_and_revalidates_it() {
+    let fixture = DirectedFixture::new();
+    let parent_handle = fixture.start_resolved_run();
+
+    let resumed = fixture
+        .command()
+        .args(["resume", &parent_handle])
+        .args(["--model", "directed-model-1", "--effort", "high"])
+        .args(["--provider", "fixture-provider"])
+        .args([
+            "--reason",
+            "operator directed probe",
+            "--allow-experimental",
+        ])
+        .arg("--brief")
+        .arg(&fixture.follow_up_brief)
+        .output()
+        .unwrap();
+    assert!(
+        resumed.status.success(),
+        "directed reselection failed: {}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+
+    let handle = fixture.handle(&resumed);
+    let meta = fixture.meta(&handle);
+    assert_eq!(meta["mode"], "resume");
+    assert_eq!(meta["parent_handle"], parent_handle);
+    assert_eq!(meta["route"]["selection_kind"], "operator-directed");
+    assert_eq!(meta["route"]["base_profile"], "implement");
+    assert_eq!(meta["route"]["canonical_model"], "directed-model-1");
+    assert_eq!(meta["route"]["effort"], "high");
+    assert_eq!(meta["route"]["provider"], "fixture-provider");
+    assert_eq!(meta["route"]["reason"], "operator directed probe");
+    let calls = DirectedFixture::wait_for(&fixture.routing_calls, "validate");
+    assert!(calls.contains("validate --profile implement --backend codex"));
+    assert!(calls.contains("--model directed-model-1"));
+    assert!(calls.contains("--effort high"));
+    assert!(calls.contains("--provider fixture-provider"));
+    assert!(calls.contains("--reason operator directed probe"));
+    assert!(calls.contains("--allow-experimental"));
+    assert!(
+        DirectedFixture::wait_for(&fixture.backend_calls, "resume").contains("directed-model-1")
+    );
+}
+
+#[test]
+fn a_stored_handle_refuses_a_partial_directed_reselection_before_launch() {
+    let fixture = DirectedFixture::new();
+    let parent_handle = fixture.start_resolved_run();
+    let backend_calls_before = fixture.backend_calls();
+
+    let refused = fixture
+        .command()
+        .args(["resume", &parent_handle])
+        .args(["--model", "directed-model-1", "--allow-experimental"])
+        .arg("--brief")
+        .arg(&fixture.follow_up_brief)
+        .output()
+        .unwrap();
+    fixture.assert_stored_follow_up_refused_before_launch(
+        &refused,
+        &parent_handle,
+        &backend_calls_before,
+        &["--effort", "--provider", "--reason"],
+    );
+}
+
+#[test]
+fn a_stored_handle_refuses_a_variant_mixed_with_directed_reselection() {
+    let fixture = DirectedFixture::new();
+    let parent_handle = fixture.start_resolved_run();
+    let backend_calls_before = fixture.backend_calls();
+
+    let refused = fixture
+        .command()
+        .args(["resume", &parent_handle])
+        .args(["--model", "directed-model-1", "--effort", "high"])
+        .args(["--provider", "fixture-provider"])
+        .args([
+            "--reason",
+            "operator directed probe",
+            "--allow-experimental",
+        ])
+        .args(["--variant", "opus"])
+        .arg("--brief")
+        .arg(&fixture.follow_up_brief)
+        .output()
+        .unwrap();
+    fixture.assert_stored_follow_up_refused_before_launch(
+        &refused,
+        &parent_handle,
+        &backend_calls_before,
+        &["--variant", "--model"],
+    );
+    assert!(
+        !fixture.routing_calls().contains("validate "),
+        "a contradictory selection reached agent-routing: {}",
+        fixture.routing_calls()
+    );
+}
+
+#[test]
+fn a_prohibited_tier_on_a_stored_follow_up_refuses_before_launch() {
+    let fixture = DirectedFixture::new();
+    let parent_handle = fixture.start_resolved_run();
+    let backend_calls_before = fixture.backend_calls();
+
+    let refused = fixture
+        .command()
+        .args(["resume", &parent_handle])
+        .args(["--model", "directed-model-1", "--effort", "max"])
+        .args(["--provider", "fixture-provider"])
+        .args([
+            "--reason",
+            "operator directed probe",
+            "--allow-experimental",
+        ])
+        .arg("--brief")
+        .arg(&fixture.follow_up_brief)
+        .output()
+        .unwrap();
+    fixture.assert_stored_follow_up_refused_before_launch(
+        &refused,
+        &parent_handle,
+        &backend_calls_before,
+        &["(prohibited)", "prohibited: directed-model-1 at max"],
+    );
+}
+
+#[test]
+fn a_raw_session_resume_accepts_a_directed_tuple_and_records_its_selection() {
+    let fixture = DirectedFixture::new();
+    let output = fixture
+        .command()
+        .args(["resume", CODEX_SESSION])
+        .args(["--profile", "implement", "--backend", "codex"])
+        .args(["--sandbox", "read-only"])
+        .args(["--model", "directed-model-1", "--effort", "high"])
+        .args(["--provider", "fixture-provider"])
+        .args([
+            "--reason",
+            "operator directed probe",
+            "--allow-experimental",
+        ])
+        .arg("--repo")
+        .arg(&fixture.task)
+        .arg("--brief")
+        .arg(&fixture.follow_up_brief)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "directed raw-session resume failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let handle = fixture.handle(&output);
+    let meta = fixture.meta(&handle);
+    assert_eq!(meta["mode"], "resume");
+    assert_eq!(meta["session_id"], CODEX_SESSION);
+    assert_eq!(meta["route"]["selection_kind"], "operator-directed");
+    assert_eq!(meta["route"]["base_profile"], "implement");
+    assert_eq!(meta["route"]["canonical_model"], "directed-model-1");
+    assert_eq!(meta["route"]["effort"], "high");
+    assert_eq!(meta["route"]["provider"], "fixture-provider");
+    assert_eq!(meta["route"]["reason"], "operator directed probe");
+    let calls = DirectedFixture::wait_for(&fixture.routing_calls, "validate");
+    assert!(calls.contains("validate --profile implement --backend codex"));
+    assert!(calls.contains("--model directed-model-1"));
+    assert!(calls.contains("--effort high"));
+    assert!(calls.contains("--provider fixture-provider"));
+    assert!(calls.contains("--reason operator directed probe"));
+    assert!(DirectedFixture::wait_for(&fixture.backend_calls, "resume").contains(CODEX_SESSION));
 }
 
 #[test]
