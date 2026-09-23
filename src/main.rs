@@ -2398,15 +2398,21 @@ fn sandbox_for_backend(
 ) -> Result<Option<CodexSandbox>> {
     let explicit = sandbox.map(SandboxArg::into_codex_sandbox);
     let desktop = split_profile(profile).0 == "computer-use";
-    if explicit == Some(CodexSandbox::DangerFullAccess) && (backend != Backend::Codex || !desktop) {
-        bail!("--sandbox danger-full-access is only supported for Codex computer-use");
+    if explicit == Some(CodexSandbox::DangerFullAccess) && backend != Backend::Codex {
+        bail!("--sandbox danger-full-access is only supported for codex");
     }
-    if backend == Backend::Codex && desktop && explicit != Some(CodexSandbox::DangerFullAccess) {
-        bail!("Codex computer-use requires explicit --sandbox danger-full-access for the desktop");
+    if backend == Backend::Codex
+        && desktop
+        && explicit.is_some_and(|s| s != CodexSandbox::DangerFullAccess)
+    {
+        bail!("Codex computer-use requires full access; omit --sandbox or pass danger-full-access");
     }
     match backend {
         Backend::Claude | Backend::Pi => Ok(Some(sandbox_for_profile(profile, explicit))),
-        Backend::Codex | Backend::OpenCode => Ok(explicit),
+        // Codex runs with the same unfenced user access the other backends'
+        // write runs have; an explicit read-only or workspace-write narrows it.
+        Backend::Codex => Ok(Some(explicit.unwrap_or(CodexSandbox::DangerFullAccess))),
+        Backend::OpenCode => Ok(explicit),
     }
 }
 
@@ -2427,15 +2433,11 @@ fn sandbox_profile_mismatch(
     explicit_sandbox: Option<SandboxArg>,
     sandbox: Option<CodexSandbox>,
 ) -> Option<String> {
-    if backend == Backend::Codex
-        && split_profile(profile).0 == "computer-use"
-        && sandbox == Some(CodexSandbox::DangerFullAccess)
-    {
-        return None;
-    }
     let explicit_sandbox = explicit_sandbox?;
     let sandbox = sandbox?;
-    if backend == Backend::OpenCode {
+    // Codex access does not follow the profile's shape, so no flag can
+    // contradict it; OpenCode takes no flag at all.
+    if matches!(backend, Backend::Codex | Backend::OpenCode) {
         return None;
     }
 
@@ -2455,7 +2457,7 @@ fn sandbox_profile_mismatch(
     let access = match sandbox {
         CodexSandbox::ReadOnly => "read-only",
         CodexSandbox::WorkspaceWrite => "write-capable",
-        CodexSandbox::DangerFullAccess => "full desktop access",
+        CodexSandbox::DangerFullAccess => "full access",
     };
     Some(format!(
         "{shape} profile {profile:?} is dispatched {access} via --sandbox {}; the explicit flag overrides the profile default",
@@ -2472,10 +2474,9 @@ fn check_preconditions(
     match backend {
         Backend::Codex => {
             if sandbox == Some(CodexSandbox::DangerFullAccess) && !repo_supplied {
-                bail!("Codex desktop access requires an explicit --repo task directory");
-            }
-            if sandbox.is_none() {
-                bail!("refused: codex requires --sandbox read-only or --sandbox workspace-write")
+                bail!(
+                    "refused: a full-access codex run requires --repo; pass --sandbox read-only or workspace-write to narrow it instead"
+                )
             }
             if clean_room {
                 bail!("refused: --clean-room is only supported for pi")
@@ -2746,35 +2747,59 @@ mod tests {
     };
 
     #[test]
-    fn desktop_access_requires_codex_computer_use_and_explicit_choice() {
-        assert!(sandbox_for_backend(Backend::Codex, "computer-use", None).is_err());
+    fn codex_defaults_to_full_access_and_narrows_on_request() {
+        for profile in ["plan", "review", "implement", "computer-use"] {
+            assert_eq!(
+                sandbox_for_backend(Backend::Codex, profile, None).unwrap(),
+                Some(CodexSandbox::DangerFullAccess)
+            );
+            assert_eq!(
+                sandbox_for_backend(Backend::Codex, profile, Some(SandboxArg::DangerFullAccess))
+                    .unwrap(),
+                Some(CodexSandbox::DangerFullAccess)
+            );
+        }
+        assert_eq!(
+            sandbox_for_backend(Backend::Codex, "execute", Some(SandboxArg::ReadOnly)).unwrap(),
+            Some(CodexSandbox::ReadOnly)
+        );
         assert!(sandbox_for_backend(
             Backend::Codex,
             "computer-use",
             Some(SandboxArg::WorkspaceWrite)
         )
         .is_err());
-        assert!(sandbox_for_backend(
+        for backend in [Backend::Pi, Backend::Claude, Backend::OpenCode] {
+            assert!(
+                sandbox_for_backend(backend, "implement", Some(SandboxArg::DangerFullAccess))
+                    .is_err()
+            );
+        }
+
+        assert!(check_preconditions(
             Backend::Codex,
-            "execute",
-            Some(SandboxArg::DangerFullAccess)
+            Some(CodexSandbox::DangerFullAccess),
+            false,
+            false
         )
         .is_err());
-        assert!(sandbox_for_backend(
-            Backend::Pi,
-            "computer-use",
-            Some(SandboxArg::DangerFullAccess)
+        assert!(check_preconditions(
+            Backend::Codex,
+            Some(CodexSandbox::DangerFullAccess),
+            true,
+            false
         )
-        .is_err());
-        assert_eq!(
-            sandbox_for_backend(
-                Backend::Codex,
-                "computer-use",
-                Some(SandboxArg::DangerFullAccess)
-            )
-            .unwrap(),
-            Some(CodexSandbox::DangerFullAccess)
+        .is_ok());
+        assert!(
+            check_preconditions(Backend::Codex, Some(CodexSandbox::ReadOnly), false, false).is_ok()
         );
+        assert!(sandbox_profile_mismatch(
+            Backend::Codex,
+            "review",
+            Some(SandboxArg::DangerFullAccess),
+            Some(CodexSandbox::DangerFullAccess)
+        )
+        .is_none());
         assert_eq!(
             narrower(
                 Some(CodexSandbox::DangerFullAccess),
@@ -2876,7 +2901,7 @@ mod tests {
         for (backend, expected) in [
             (Backend::Claude, Some(CodexSandbox::ReadOnly)),
             (Backend::Pi, Some(CodexSandbox::ReadOnly)),
-            (Backend::Codex, None),
+            (Backend::Codex, Some(CodexSandbox::DangerFullAccess)),
         ] {
             assert_eq!(
                 sandbox_for_backend(backend, "review", None).unwrap(),

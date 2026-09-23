@@ -98,9 +98,11 @@ codex
   Fresh: codex exec -s <sandbox> -C <repo>
          [--add-dir <git-common-dir>] -m <model>
          -c model_reasoning_effort="<effort>" [-o <report>] -
-  Coding sandbox modes are read-only or workspace-write. Computer-use requires
-  explicit danger-full-access and supports task directories outside Git. The directory is
-  supplied with -C and the brief is supplied on stdin through the final '-'.
+  The sandbox defaults to danger-full-access, the unfenced user access the
+  other backends' write runs have, and adds --skip-git-repo-check so the task
+  directory need not be a Git repository. --sandbox read-only or
+  workspace-write narrows a run; computer-use accepts only full access. The
+  directory is supplied with -C and the brief is supplied on stdin through the final '-'.
   A workspace-write linked worktree receives exactly one canonical Git common
   directory through --add-dir so Git refs, objects, locks, and Arc state remain
   writable. Read-only runs and ordinary repositories whose Git directory is
@@ -230,8 +232,9 @@ rerouting
   selects a fallback route on its own.
 
 preconditions
-  Codex refuses a run without an explicit `read-only` or `workspace-write`
-  sandbox. Claude and Pi derive access from the profile when `--sandbox` is
+  Codex runs with full access unless `--sandbox read-only` or
+  `workspace-write` narrows it, and a full-access run requires an explicit
+  `--repo`. Claude and Pi derive access from the profile when `--sandbox` is
   omitted; a write-capable run requires an explicit `--repo` because neither
   has an OS sandbox. OpenCode refuses
   unless `opencode2 auth list` contains `OpenCode Go`, and its lack of an OS
@@ -261,10 +264,10 @@ pub fn computer_use_contract() -> &'static str {
 
 Start only for an explicitly authorized desktop task. The computer-use profile
 is separate from coding implementation and requires --allow-experimental.
-Resolve it through agent-routing. Codex requires --sandbox danger-full-access
-because native desktop devices and runtime state lie outside a coding worktree.
-This mode is restricted to computer-use and requires an explicit --repo task
-directory; it does not confine desktop or filesystem access. Pi is an optional
+Resolve it through agent-routing. Codex runs it with full access, its default,
+because native desktop devices and runtime state lie outside a coding worktree;
+a narrower --sandbox is refused. An explicit --repo task directory is required;
+it does not confine desktop or filesystem access. Pi is an optional
 backend with full user access in write mode. Never substitute backends silently.
 The supervisor acquires one exclusive CU session for each authorized input
 round. Add --playground when the worker needs the packaged native playground;
