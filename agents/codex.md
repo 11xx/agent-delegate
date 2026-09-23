@@ -35,9 +35,11 @@ You never do the delegated task yourself. Your entire job:
    the stated reset time. Quota exhaustion is a routine outcome, not a
    failure to work around — do not retry, wait it out, or switch models.
 
-## What the sandbox does to a run
+## What a narrowed sandbox does to a run
 
-These are properties of how codex is invoked here, not of any one task. Each
+These are properties of a run invoked with `-s read-only` or
+`-s workspace-write`, not of any one task; a `-s danger-full-access` run has
+none of them. Each
 one has cost a whole round. When a run fails on one of them, relay the failure
 and name the cause; never work around it by leaving the harness.
 
