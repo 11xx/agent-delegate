@@ -8,12 +8,14 @@ The completion-friendly order is:
 
   1. Start a run and keep its handle:
        agent-delegate run --profile <profile> --backend <backend> --brief <file>
-  2. Arm one explicit Codex parent notification:
-       agent-delegate watch <HANDLE> --notify-codex <PARENT-THREAD>
-     watch returns once its detached watcher has confirmed that it is
-     subscribed to the run directory. That watcher listens for the
+  2. Arm one notification for a native session:
+       agent-delegate watch <HANDLE> --notify <SESSION-ID>
+     The full ID or unambiguous prefix resolves through tapes-discovery at arm
+     time. The watcher pins the canonical ID and harness without storing a
+     store path or transcript content, then listens for the
      supervisor's atomically published exit record and queues only a compact
-     handle/status message.
+     handle/status message. Only Codex delivery is currently supported;
+     unsupported harnesses and incomplete discovery fail before arming.
   3. Yield the supervising turn. Do not turn wait into a sleep-and-poll
      recipe when the caller's execution tool yields and re-enters the model.
   4. Receive the Codex event, then collect the run:
@@ -21,10 +23,10 @@ The completion-friendly order is:
        agent-delegate status <HANDLE>
 
 The verified wait path depends on the supervising harness. Only Codex has a
-watch adapter here; Claude Code and pi rely on their harness's own
-backgrounding.
+delivery adapter here; Claude Code, pi, and OpenCode rely on their harness's
+own backgrounding. Native discovery does not imply delivery support.
 
-  Codex: watch <HANDLE> --notify-codex <PARENT-THREAD>, then yield the turn
+  Codex: watch <HANDLE> --notify <SESSION-ID>, then yield the turn
     and collect when the notification arrives (steps 2-4).
   Claude Code: run `agent-delegate wait <HANDLE>` as a backgrounded Bash call;
     the harness re-invokes the model when it exits, and nothing polls.
@@ -33,7 +35,8 @@ backgrounding.
 
 wait keeps its existing timeout and first-artifact stall semantics. After an
 ordinary run has produced its first artifact, wait refuses to block when a
-positively verified live watch targets the current CODEX_THREAD_ID. End the
+positively verified live watch has harness `codex` and its canonical session
+ID matches the current CODEX_THREAD_ID. End the
 supervising turn and await the notification. Deliberate blocking or recovery
 uses `wait <HANDLE> --allow-watched-wait --reason TEXT`; the reason is a
 diagnostic, not authorization. A missing, failed, stopped, dead, mismatched,
@@ -192,8 +195,8 @@ run lifecycle
   the child's own status once the run finishes, 124 when `--timeout` expires,
   125 when the run produced no first artifact by its deadline under
   `--on-stall report`, and 3 when it refuses a live completion watch for the
-  current Codex thread. The exit-3 refusal is typed by its final stderr JSON
-  object (`agent-delegate-wait-refusal/1`), because a child may itself exit 3;
+  current Codex session. The exit-3 refusal is typed by its final stderr JSON
+  object (`agent-delegate-wait-refusal/2`), because a child may itself exit 3;
   neither deadline kills the child. `list` retains a
   finished run with its exit status and end time for a window that defaults to
   24 hours and that `--since <duration>` sets, reports how many finished runs
@@ -202,9 +205,17 @@ run lifecycle
   the field names of the `meta.json` and `exit` records.
 
 completion watch
-  watch <HANDLE> --notify-codex <THREAD> arms one detached Linux filesystem
-  watcher. The watcher subscribes to the run directory before rechecking the
-  atomically published exit record, so an already finished run and a
+  watch <HANDLE> --notify <SESSION-ID> resolves a native session ID or
+  unambiguous prefix through tapes-discovery at arm time, then pins the
+  canonical ID and harness in one typed target. Discovery uses native Claude,
+  Codex, Pi, and OpenCode stores and refuses unknown, ambiguous, incomplete,
+  and unreadable results; supplied recordings do not establish native
+  identity. Delivery currently supports Codex only, and an unsupported
+  harness is rejected before the watch is persisted or a watcher starts.
+  Completion dispatch reads the pinned target and never resolves it again.
+  watch.json version 3 is required; stale records are refused without
+  migration. The watcher subscribes to the run directory before rechecking
+  the atomically published exit record, so an already finished run and a
   completion racing the arm are both observable, and it publishes that
   subscription before watch reports an armed contract. A watcher that cannot
   subscribe is a failed arm, not a silent one. It reads no log, prompt or
@@ -222,7 +233,7 @@ completion watch
   matching identity; a proved dead or reused identity can be recovered with
   --rearm, while unknown liveness does not authorize a second watcher.
   Concurrent or duplicate watches are refused, and the watcher never starts or
-  reruns a backend. Other parent harnesses have no automatic wakeup adapter.
+  reruns a backend.
 
 rerouting
   A run with no first artifact by its deadline never started and may be killed

@@ -11,8 +11,10 @@ use std::time::{Duration, Instant};
 
 use crate::process::spawn_completion_watcher;
 use crate::store::{
-    CompletionWatch, CompletionWatchState, ExitRecord, RunPaths, COMPLETION_WATCH_VERSION,
+    CompletionWatch, CompletionWatchState, ExitRecord, NotificationTarget, RunPaths,
+    COMPLETION_WATCH_VERSION,
 };
+use tapes_discovery::Discovery;
 
 #[cfg(target_os = "linux")]
 const WATCH_RECONNECT_DELAY: Duration = Duration::from_millis(50);
@@ -72,22 +74,30 @@ pub enum WatchArmResult {
     Existing(CompletionWatch),
 }
 
-/// Arm one explicit Codex parent notification and detach its filesystem
-/// watcher. The lock covers both the durable arm and child creation so two
-/// concurrent callers cannot create duplicate watchers.
+/// Resolve one native session query, validate its delivery adapter, and
+/// detach a filesystem watcher. The lock covers both the durable arm and
+/// child creation so two concurrent callers cannot create duplicate watchers.
 pub fn arm_completion_watch(
     paths: &RunPaths,
-    notify_codex: &str,
+    session_query: &str,
     rearm: bool,
 ) -> Result<WatchArmResult> {
-    validate_codex_thread(notify_codex)?;
+    let session = Discovery::from_env()
+        .resolve(session_query)
+        .with_context(|| format!("resolve native session for --notify {session_query:?}"))?;
+    let target = NotificationTarget {
+        session_id: session.id().to_owned(),
+        harness: session.harness().as_str().to_owned(),
+    };
+    ensure_codex_target(&target)?;
 
     if let Some(existing) = paths.read_completion_watch()? {
-        if existing.notify_codex != notify_codex {
+        if existing.notify_target != target {
             bail!(
-                "run {} already has a completion watch for Codex thread {:?}",
+                "run {} already has a completion watch for native session {}:{}",
                 paths.handle,
-                existing.notify_codex
+                existing.notify_target.harness,
+                existing.notify_target.session_id
             );
         }
         if existing.state == CompletionWatchState::Queued {
@@ -102,7 +112,7 @@ pub fn arm_completion_watch(
             None => CompletionWatch {
                 version: COMPLETION_WATCH_VERSION,
                 handle: paths.handle.clone(),
-                notify_codex: notify_codex.to_owned(),
+                notify_target: target.clone(),
                 state: CompletionWatchState::Armed,
                 armed_at: Utc::now(),
                 watcher_pid: None,
@@ -116,11 +126,12 @@ pub fn arm_completion_watch(
                 delivery_uncertain: false,
             },
             Some(existing) => {
-                if existing.notify_codex != notify_codex {
+                if existing.notify_target != target {
                     bail!(
-                        "run {} already has a completion watch for Codex thread {:?}",
+                        "run {} already has a completion watch for native session {}:{}",
                         paths.handle,
-                        existing.notify_codex
+                        existing.notify_target.harness,
+                        existing.notify_target.session_id
                     );
                 }
                 if existing.state == CompletionWatchState::Queued {
@@ -157,7 +168,7 @@ pub fn arm_completion_watch(
                 CompletionWatch {
                     version: COMPLETION_WATCH_VERSION,
                     handle: paths.handle.clone(),
-                    notify_codex: notify_codex.to_owned(),
+                    notify_target: target.clone(),
                     state: CompletionWatchState::Armed,
                     armed_at: Utc::now(),
                     watcher_pid: None,
@@ -264,12 +275,21 @@ pub fn run_completion_watcher(run_dir: &Path, attempt: u32) -> Result<()> {
         }
     };
 
-    let notify_codex = match begin_notification(&paths, attempt, &exit)? {
-        Some(thread) => thread,
+    let notify_target = match begin_notification(&paths, attempt, &exit)? {
+        Some(target) => target,
         None => return Ok(()),
     };
     let message = completion_notification_message(&paths.handle, exit.status);
-    match enqueue_codex(&notify_codex, &message) {
+    if let Err(error) = ensure_codex_target(&notify_target) {
+        record_watch_failure(
+            &paths,
+            attempt,
+            &format!("completion notification refused: {error:#}"),
+            DeliveryOutcome::NothingSent,
+        )?;
+        return Err(error);
+    }
+    match enqueue_codex(&notify_target, &message) {
         Ok(()) => record_queued(&paths, attempt, &exit),
         Err(error) => {
             // A queue command that fails after it was invoked may still have
@@ -298,9 +318,10 @@ pub fn render_completion_watch(watch: &CompletionWatch) -> String {
         CompletionWatchState::Failed => "failed; explicit rearm required",
     };
     let mut result = format!(
-        "state={} notify-codex={} attempt={} delivery={delivery}",
+        "state={} notify={}:{} attempt={} delivery={delivery}",
         watch.state.as_str(),
-        watch.notify_codex,
+        watch.notify_target.harness,
+        watch.notify_target.session_id,
         watch.attempt
     );
     if let Some(status) = watch.terminal_status {
@@ -698,12 +719,16 @@ fn read_ready_marker(paths: &RunPaths) -> std::result::Result<WatcherReadyMarker
         .map_err(|error| format!("readiness marker is malformed: {error}"))
 }
 
-fn validate_codex_thread(thread: &str) -> Result<()> {
-    if thread.trim().is_empty() {
-        bail!("--notify-codex requires a non-empty Codex thread target");
+fn ensure_codex_target(target: &NotificationTarget) -> Result<()> {
+    if target.session_id.trim().is_empty() || target.session_id.contains('\0') {
+        bail!("native notification target has an invalid session ID");
     }
-    if thread.contains('\0') {
-        bail!("--notify-codex must not contain a NUL byte");
+    if target.harness != "codex" {
+        bail!(
+            "completion notification delivery is unsupported for native harness {:?} (session {:?}); only Codex delivery is currently available",
+            target.harness,
+            target.session_id
+        );
     }
     Ok(())
 }
@@ -729,7 +754,11 @@ fn ensure_codex_queue_supported() -> Result<()> {
     Ok(())
 }
 
-fn begin_notification(paths: &RunPaths, attempt: u32, exit: &ExitRecord) -> Result<Option<String>> {
+fn begin_notification(
+    paths: &RunPaths,
+    attempt: u32,
+    exit: &ExitRecord,
+) -> Result<Option<NotificationTarget>> {
     paths.with_watch_lock(|| {
         let mut watch = paths
             .read_completion_watch()?
@@ -744,7 +773,7 @@ fn begin_notification(paths: &RunPaths, attempt: u32, exit: &ExitRecord) -> Resu
                 watch.terminal_end_timestamp = Some(exit.end_timestamp);
                 watch.watcher_pid = Some(std::process::id());
                 paths.write_completion_watch_locked(&watch)?;
-                Ok(Some(watch.notify_codex))
+                Ok(Some(watch.notify_target))
             }
             CompletionWatchState::Queued
             | CompletionWatchState::Notifying
@@ -753,9 +782,16 @@ fn begin_notification(paths: &RunPaths, attempt: u32, exit: &ExitRecord) -> Resu
     })
 }
 
-fn enqueue_codex(thread: &str, message: &str) -> Result<()> {
+fn enqueue_codex(target: &NotificationTarget, message: &str) -> Result<()> {
+    ensure_codex_target(target)?;
     let mut command = Command::new("codex");
-    command.args(["queue", "--thread", thread, "--message", message]);
+    command.args([
+        "queue",
+        "--thread",
+        &target.session_id,
+        "--message",
+        message,
+    ]);
     let output =
         bounded_output(command, CODEX_QUEUE_TIMEOUT).context("run Codex completion queue")?;
     if output.status.success() {

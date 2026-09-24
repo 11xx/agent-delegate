@@ -12,6 +12,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tapes-discovery",
 ]
 
 [[package]]
@@ -369,6 +370,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "tapes-discovery"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
 ]
 
 [[package]]

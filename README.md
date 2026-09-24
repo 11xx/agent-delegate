@@ -7,35 +7,46 @@ profile and backend; the resolved route and the child invocation are retained
 as facts.
 
 With no arguments, the CLI prints the workflow guide. The completion-friendly
-sequence is start, arm one Codex watch, yield the supervising turn, receive the
-event, then collect with wait and status. The guide is the point-of-use
-contract; it does not turn a yielding wait into a polling recipe.
+sequence is start, arm one native-session notification, yield the supervising
+turn, receive the event, then collect with wait and status. Codex is currently
+the only supported delivery adapter. The guide is the point-of-use contract;
+it does not turn a yielding wait into a polling recipe.
 
 ## Completion watch
 
-Arm a detached completion notification for an explicit Codex parent:
+Arm a detached completion notification for a native session:
 
-    agent-delegate watch HANDLE --notify-codex PARENT-THREAD
+    agent-delegate watch HANDLE --notify SESSION-ID
 
-The command validates that the installed Codex CLI exposes
-codex queue --thread THREAD --message TEXT, persists watch.json, and returns
-once the watcher has published its subscription to the run directory. The
-watcher subscribes before rechecking the supervisor's atomically published
-exit record, and a watcher that cannot subscribe makes the arm fail instead of
-reporting a watch nothing is behind. A failed arm revokes its attempt, so a
-watcher that acknowledges after the arm deadline exits instead of waiting for
-the run to end. It watches only that terminal record: it
-does not query backend process state, harness-status, cwd fallbacks, logs, or
-prompts. The arm and the wait guard do inspect the detached watcher itself
-through its versioned readiness identity. Both Codex calls run under a
-deadline, so a hung CLI is reported rather than waited on.
+At arm time, `SESSION-ID` may be a full native session ID or an unambiguous
+prefix. `tapes-discovery` resolves it from the native Claude, Codex, Pi, and
+OpenCode stores. The resolved harness and canonical ID are pinned together in
+watch.json; it stores no store path or transcript content, and completion
+never resolves the query again. Only Codex delivery is available, so a session
+discovered in Claude, Pi, or OpenCode returns an explicit unsupported-delivery
+error before an attempt is persisted or a watcher is started. Unknown,
+ambiguous, incomplete, or unreadable discovery also fails without arming.
+Supplied recordings do not establish native identity.
+
+For a supported Codex target, the command validates that the installed Codex
+CLI exposes `codex queue --thread THREAD --message TEXT`, persists watch.json,
+and returns once the watcher has published its subscription to the run
+directory. The watcher subscribes before rechecking the supervisor's
+atomically published exit record, and a watcher that cannot subscribe makes
+the arm fail instead of reporting a watch nothing is behind. A failed arm
+revokes its attempt, so a watcher that acknowledges after the arm deadline
+exits instead of waiting for the run to end. It watches only that terminal
+record: it does not query backend process state, harness-status, cwd
+fallbacks, logs, or prompts. The arm and the wait guard do inspect the
+detached watcher itself through its versioned readiness identity. Both Codex
+calls run under a deadline, so a hung CLI is reported rather than waited on.
 
 The notification contains only the handle and terminal status. A successful
 queue call is recorded as queued; that proves acceptance by the Codex CLI, not
 delivery to the parent. There is no receipt channel, so delivery is never
 recorded. A failed watch requires an explicit rearm:
 
-    agent-delegate watch HANDLE --notify-codex PARENT-THREAD --rearm
+    agent-delegate watch HANDLE --notify SESSION-ID --rearm
 
 A failure whose queue command had already started is retained as uncertain,
 and rearming it is an explicit acceptance of possible duplicate delivery.
@@ -43,9 +54,9 @@ Concurrent and duplicate watches are refused. A duplicate arm trusts a
 watcher only when its PID, Linux boot ID, process start-time ticks, readiness
 marker, run directory and attempt identify the same running internal watcher;
 proved dead or reused identities can be recovered with `--rearm`, while
-unknown identity does not authorize a second watcher. Automatic wakeup is
-Codex-only; other parent harnesses remain unsupported until an adapter has a
-delivery contract.
+unknown identity does not authorize a second watcher. The wait guard matches
+both the pinned `codex` harness and canonical session ID against
+`CODEX_THREAD_ID`.
 
 After an ordinary run has produced its first artifact, `wait` refuses to block
 when a positively verified live watch targets the current `CODEX_THREAD_ID`:
@@ -58,10 +69,20 @@ mismatched, or otherwise uncertain watch permits ordinary wait and reports the
 uncertain evidence; a missing watch needs no warning. Terminal collection,
 `--timeout`, and the ordinary first-artifact stall result keep precedence, and
 `--follow` does not override the guard. Exit 3 is this tool refusal only when
-the final stderr object has schema `agent-delegate-wait-refusal/1`; a child may
+the final stderr object has schema `agent-delegate-wait-refusal/2`; a child may
 also exit 3. A live identity proves only that the ready attempt's watcher is
 present during the bounded inspection, not that it will complete or deliver a
-future notification.
+future notification. Completion watch records use version 3 and stale records
+are refused without migration.
+
+## Native session discovery dependency
+
+`tapes-discovery` is consumed from the sibling checkout at
+`../tapes/crates/tapes-discovery` with package version `0.1.0`. The source
+revision for this dependency is `60e3a08bf10f9496a0825329d1952c5cae9b9a93`.
+Cargo.lock records the path package version but cannot pin its Git revision;
+the sibling checkout must be kept at the recorded revision for this source
+contract.
 
 ## Experimental computer-use workers
 
@@ -357,8 +378,8 @@ The exit status separates the outcomes a poller must act on differently: the
 child's own status once the run finishes, `124` when `--timeout` expires while
 the run continues, `125` when the run produced no first artifact by its
 deadline under `--on-stall report`, and `3` when a live completion watch for the
-current Codex thread causes a typed refusal. The refusal's final stderr JSON
-object has schema `agent-delegate-wait-refusal/1`, because a child may itself
+current Codex session causes a typed refusal. The refusal's final stderr JSON
+object has schema `agent-delegate-wait-refusal/2`, because a child may itself
 exit 3. A stalled run may be rerouted; a run that outlasted a `--timeout` may only be waited on again. The first
 `wait` observation of an Arc-enabled exit records the Arc end outcome.
 Arc maps a zero exit to `completed`, a detected usage-limit or authentication

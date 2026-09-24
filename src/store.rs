@@ -928,15 +928,26 @@ impl CompletionWatchState {
     }
 }
 
-/// The durable record for one explicit parent notification. The watcher
-/// identity is retained after terminal notification so later duplicate-arm
-/// and wait decisions can distinguish a live process from a stale or reused
-/// PID.
+/// The recipient is a canonical identity resolved from a native session
+/// store. Harness remains a string so an unknown persisted value cannot be
+/// mistaken for a supported delivery adapter.
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationTarget {
+    pub session_id: String,
+    pub harness: String,
+}
+
+/// The durable record for one explicit native-session notification. The
+/// watcher identity is retained after terminal notification so later
+/// duplicate-arm and wait decisions can distinguish a live process from a
+/// stale or reused PID.
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct CompletionWatch {
     pub version: u32,
     pub handle: String,
-    pub notify_codex: String,
+    pub notify_target: NotificationTarget,
     pub state: CompletionWatchState,
     pub armed_at: DateTime<Utc>,
     #[serde(default)]
@@ -961,7 +972,7 @@ pub struct CompletionWatch {
     pub delivery_uncertain: bool,
 }
 
-pub const COMPLETION_WATCH_VERSION: u32 = 2;
+pub const COMPLETION_WATCH_VERSION: u32 = 3;
 
 impl RunStore {
     /// Construct a store at an explicit root. This is useful for hermetic tests.
@@ -1274,19 +1285,24 @@ impl RunPaths {
     }
 
     pub fn read_completion_watch(&self) -> Result<Option<CompletionWatch>> {
-        match read_json::<CompletionWatch>(&self.completion_watch) {
-            Ok(mut watch) => {
-                if watch.version > COMPLETION_WATCH_VERSION {
+        match read_json::<serde_json::Value>(&self.completion_watch) {
+            Ok(value) => {
+                let version = value
+                    .get("version")
+                    .and_then(serde_json::Value::as_u64)
+                    .context("completion watch has no valid version")?;
+                if version != u64::from(COMPLETION_WATCH_VERSION) {
+                    let kind = if version < u64::from(COMPLETION_WATCH_VERSION) {
+                        "stale"
+                    } else {
+                        "unsupported"
+                    };
                     bail!(
-                        "unsupported completion watch version {}; expected {}",
-                        watch.version,
+                        "{kind} completion watch version {version}; expected {}; records are not migrated",
                         COMPLETION_WATCH_VERSION
                     );
                 }
-                // Older records can still be inspected and recovered, but
-                // their missing watcher identity is deliberately unknown to
-                // the wait guard. New writes always use the current format.
-                watch.version = COMPLETION_WATCH_VERSION;
+                let watch = serde_json::from_value(value).context("decode completion watch")?;
                 Ok(Some(watch))
             }
             Err(error) if is_not_found(&error) => Ok(None),
