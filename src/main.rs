@@ -21,10 +21,10 @@ use agent_delegate::{
     spawn_queue_keeper, validate_selection, with_computer_use_context, ArcMeta, ArcOptions,
     Backend, ClaudeMode, CodexMode, CodexSandbox, CodexSession, CompletionWatchEvidence,
     ComputerUseContext, ComputerUseFollowUp, ComputerUseLifecycle, ComputerUseQueueEntry,
-    DirectedRequest, ExitRecord, FirstArtifact, Invocation, OpenCodeMode, PiContext, PiMode,
-    PiOperation, PiOperationOptions, PlaygroundResource, PlaygroundRetention, PlaygroundState,
-    Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, SelectionKind, StdinSource,
-    WatchArmResult, WorkerCleanupState, WorkerLifecycleState, WorkerRoundState,
+    DirectedRequest, ExitRecord, FirstArtifact, Invocation, NotificationTarget, OpenCodeMode,
+    PiContext, PiMode, PiOperation, PiOperationOptions, PlaygroundResource, PlaygroundRetention,
+    PlaygroundState, Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, SelectionKind,
+    StdinSource, WatchArmResult, WorkerCleanupState, WorkerLifecycleState, WorkerRoundState,
     WorkerTerminationReason, COMPUTER_USE_QUEUE_VERSION, OPENCODE_PROGRAM,
 };
 
@@ -60,11 +60,11 @@ enum Command {
     /// The exit status is the child's own status once the run finishes, 124
     /// when `--timeout` expires, 125 when no first artifact appears by the
     /// first-output deadline under `--on-stall report`, and 3 when a verified
-    /// live completion watch for this Codex thread refuses redundant waiting.
+    /// live completion watch for this Codex session refuses redundant waiting.
     /// The refusal is typed by its final stderr JSON object; a child may also
     /// exit 3. Neither deadline kills the child.
     Wait(WaitArgs),
-    /// Arm a detached completion notification for a Codex parent.
+    /// Queue completion for a resolved native session (Codex delivery only).
     Watch(WatchArgs),
     /// List delegated tasks.
     List(ListArgs),
@@ -291,9 +291,9 @@ struct WaitArgs {
 struct WatchArgs {
     #[arg(value_name = "HANDLE")]
     handle: String,
-    /// Queue one metadata-only completion message for this Codex session.
-    #[arg(long = "notify-codex", value_name = "THREAD")]
-    notify_codex: String,
+    /// Native session ID or unambiguous prefix; delivery supports Codex only.
+    #[arg(long, value_name = "SESSION-ID")]
+    notify: String,
     /// Re-arm a failed or uncertain watch after checking its persisted state.
     #[arg(long)]
     rearm: bool,
@@ -1323,7 +1323,7 @@ fn command_watch(args: WatchArgs) -> Result<()> {
         bail!("unknown run handle {}", args.handle);
     }
     let _ = paths.read_meta()?;
-    match arm_completion_watch(&paths, &args.notify_codex, args.rearm)? {
+    match arm_completion_watch(&paths, &args.notify, args.rearm)? {
         WatchArmResult::Armed(watch) => {
             println!("watch armed: {}", paths.handle);
             println!("watch state: {}", render_completion_watch(&watch));
@@ -1369,7 +1369,7 @@ struct WaitRefusal {
     schema: &'static str,
     kind: &'static str,
     handle: String,
-    notify_codex: String,
+    notify_target: NotificationTarget,
     attempt: u32,
     child_status: Option<i32>,
     #[serde(rename = "override")]
@@ -1405,7 +1405,9 @@ fn wait_watch_candidate(
     match inspect_completion_watch(paths)? {
         CompletionWatchEvidence::Missing => Ok(None),
         CompletionWatchEvidence::Live(watch) => {
-            if watch.notify_codex == caller_thread {
+            if watch.notify_target.harness == "codex"
+                && watch.notify_target.session_id == caller_thread
+            {
                 Ok(Some(watch))
             } else {
                 Ok(None)
@@ -1424,7 +1426,7 @@ fn emit_wait_refusal(
     thread: &str,
 ) -> Result<()> {
     eprintln!(
-        "wait refused [completion-watch-active]: run {} is unfinished; watch attempt {} is live and targets this Codex thread {}.",
+        "wait refused [completion-watch-active]: run {} is unfinished; watch attempt {} is live and targets this Codex session {}.",
         paths.handle, watch.attempt, thread
     );
     eprintln!(
@@ -1436,10 +1438,10 @@ fn emit_wait_refusal(
     );
     eprintln!("This refusal does not stop the child or disarm the completion watch.");
     let refusal = WaitRefusal {
-        schema: "agent-delegate-wait-refusal/1",
+        schema: "agent-delegate-wait-refusal/2",
         kind: "completion-watch-active",
         handle: paths.handle.clone(),
-        notify_codex: watch.notify_codex.clone(),
+        notify_target: watch.notify_target.clone(),
         attempt: watch.attempt,
         child_status: None,
         override_flag: "--allow-watched-wait",

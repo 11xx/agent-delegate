@@ -2198,12 +2198,80 @@ exit 2
     bin
 }
 
-fn watch_command(
+fn write_codex_native_session(fixture: &StoreFixture, session_id: &str) -> PathBuf {
+    let safe_id = session_id
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    let path = fixture
+        .root
+        .join("codex-home/sessions/2026/09/24")
+        .join(format!("rollout-2026-09-24T12-00-00-000Z-{safe_id}.jsonl"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let record = serde_json::json!({
+        "type": "session_meta",
+        "payload": {"id": session_id}
+    });
+    fs::write(&path, format!("{record}\n")).unwrap();
+    path
+}
+
+fn write_claude_native_session(fixture: &StoreFixture, session_id: &str) {
+    let path = fixture
+        .root
+        .join("claude-config/projects/project")
+        .join(format!("{session_id}.jsonl"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        path,
+        format!("{}\n", serde_json::json!({"sessionId": session_id})),
+    )
+    .unwrap();
+}
+
+fn write_pi_native_session(fixture: &StoreFixture, session_id: &str) {
+    let path = fixture
+        .root
+        .join("pi-sessions")
+        .join(format!("2026-09-24T12-00-00-000Z_{session_id}.jsonl"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        path,
+        format!(
+            "{}\n",
+            serde_json::json!({"type": "session", "id": session_id})
+        ),
+    )
+    .unwrap();
+}
+
+fn write_opencode_native_session(fixture: &StoreFixture, bin: &Path, session_id: &str) {
+    let data = fixture.root.join("xdg-data/opencode");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("opencode-next.db"), b"SQLite format 3\0").unwrap();
+    let opencode = bin.join("opencode2");
+    fs::write(
+        &opencode,
+        format!(
+            "#!/bin/sh\nset -eu\ncase \"$4\" in\n  '/api/session?order=desc&limit=1000') printf '%s\\n' '{{\"data\":[{{\"id\":\"{session_id}\"}}]}}' ;;\n  '/api/session/{session_id}') printf '%s\\n' '{{\"data\":{{\"id\":\"{session_id}\"}}}}' ;;\n  *) printf '%s\\n' '{{\"data\":null}}' ;;\nesac\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&opencode, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn watch_command_unseeded(
     fixture: &StoreFixture,
     bin: &Path,
     calls: &Path,
     handle: &str,
-    thread: &str,
+    session_query: &str,
     queue_fail: bool,
     rearm: bool,
 ) -> Command {
@@ -2213,14 +2281,35 @@ fn watch_command(
     let mut command = fixture.command();
     command
         .env("PATH", path)
+        .env("HOME", fixture.root.join("isolated-home"))
+        .env("CLAUDE_CONFIG_DIR", fixture.root.join("claude-config"))
+        .env("CODEX_HOME", fixture.root.join("codex-home"))
+        .env(
+            "PI_CODING_AGENT_SESSION_DIR",
+            fixture.root.join("pi-sessions"),
+        )
+        .env("XDG_DATA_HOME", fixture.root.join("xdg-data"))
         .env("WATCH_CODEX_CALLS", calls)
         .env("WATCH_QUEUE_FAIL", if queue_fail { "1" } else { "0" })
         .env("WATCH_QUEUE_UNSUPPORTED", "0")
-        .args(["watch", handle, "--notify-codex", thread]);
+        .args(["watch", handle, "--notify", session_query]);
     if rearm {
         command.arg("--rearm");
     }
     command
+}
+
+fn watch_command(
+    fixture: &StoreFixture,
+    bin: &Path,
+    calls: &Path,
+    handle: &str,
+    session_id: &str,
+    queue_fail: bool,
+    rearm: bool,
+) -> Command {
+    write_codex_native_session(fixture, session_id);
+    watch_command_unseeded(fixture, bin, calls, handle, session_id, queue_fail, rearm)
 }
 
 fn wait_for_watch(paths: &RunPaths) -> agent_delegate::CompletionWatch {
@@ -2359,11 +2448,18 @@ fn write_watch(paths: &RunPaths, watch: &agent_delegate::CompletionWatch) {
     .unwrap();
 }
 
-fn armed_watch(paths: &RunPaths, thread: &str, attempt: u32) -> agent_delegate::CompletionWatch {
+fn armed_watch(
+    paths: &RunPaths,
+    session_id: &str,
+    attempt: u32,
+) -> agent_delegate::CompletionWatch {
     agent_delegate::CompletionWatch {
         version: agent_delegate::COMPLETION_WATCH_VERSION,
         handle: paths.handle.clone(),
-        notify_codex: thread.to_owned(),
+        notify_target: agent_delegate::NotificationTarget {
+            session_id: session_id.to_owned(),
+            harness: "codex".to_owned(),
+        },
         state: CompletionWatchState::Armed,
         armed_at: Utc::now(),
         watcher_pid: None,
@@ -2456,7 +2552,7 @@ fn no_argument_cli_teaches_the_completion_workflow() {
     assert!(output.status.success());
     let guide = String::from_utf8(output.stdout).unwrap();
     assert!(guide.contains("agent-delegate workflow guide"));
-    assert!(guide.contains("agent-delegate watch <HANDLE> --notify-codex"));
+    assert!(guide.contains("agent-delegate watch <HANDLE> --notify <SESSION-ID>"));
     assert!(guide.contains("Yield the supervising turn"));
     assert!(guide.contains("agent-delegate wait <HANDLE>"));
     assert!(guide.contains("queued means Codex accepted"));
@@ -2485,7 +2581,7 @@ fn wait_refuses_a_live_watch_for_this_thread_with_typed_stderr() {
     assert_eq!(
         lines[0],
         format!(
-            "wait refused [completion-watch-active]: run {} is unfinished; watch attempt 1 is live and targets this Codex thread {}.",
+            "wait refused [completion-watch-active]: run {} is unfinished; watch attempt 1 is live and targets this Codex session {}.",
             paths.handle, thread
         )
     );
@@ -2505,16 +2601,55 @@ fn wait_refuses_a_live_watch_for_this_thread_with_typed_stderr() {
         "This refusal does not stop the child or disarm the completion watch."
     );
     let refusal: serde_json::Value = serde_json::from_str(lines.last().unwrap()).unwrap();
-    assert_eq!(refusal["schema"], "agent-delegate-wait-refusal/1");
+    assert_eq!(refusal["schema"], "agent-delegate-wait-refusal/2");
     assert_eq!(refusal["kind"], "completion-watch-active");
     assert_eq!(refusal["handle"], paths.handle);
-    assert_eq!(refusal["notify_codex"], thread);
+    assert_eq!(refusal["notify_target"]["harness"], "codex");
+    assert_eq!(refusal["notify_target"]["session_id"], thread);
     assert_eq!(refusal["attempt"], 1);
     assert!(refusal["child_status"].is_null());
     assert_eq!(refusal["override"], "--allow-watched-wait");
     assert!(paths.read_exit().unwrap().is_none());
 
     finish_direct_live_watch(&paths, &mut watcher, 0);
+}
+
+#[test]
+fn wait_guard_matches_harness_and_canonical_session_id() {
+    let fixture = StoreFixture::new();
+    let session_id = "shared-current-session";
+    let (paths, mut watcher) = arm_direct_live_watch(&fixture, "noncodex-guard", session_id);
+    let mut watch = paths.read_completion_watch().unwrap().unwrap();
+    watch.notify_target.harness = "future-harness".to_owned();
+    write_watch(&paths, &watch);
+
+    let output = fixture
+        .command()
+        .env("CODEX_THREAD_ID", session_id)
+        .args(["wait", &paths.handle, "--timeout", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("completion-watch-active"));
+
+    paths
+        .write_exit(&ExitRecord {
+            status: 0,
+            end_timestamp: Utc::now(),
+            reason: None,
+        })
+        .unwrap();
+    let failed = wait_for_watch(&paths);
+    assert_eq!(failed.state, CompletionWatchState::Failed);
+    assert!(failed
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("unsupported for native harness")));
+    assert_eq!(
+        queue_call_count(&fixture.root.join("noncodex-guard-direct-codex-calls")),
+        0
+    );
+    watcher.wait().unwrap();
 }
 
 #[test]
@@ -2701,7 +2836,7 @@ fn wait_does_not_confuse_a_child_status_three_with_a_watch_refusal() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(3));
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("agent-delegate-wait-refusal/1"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("agent-delegate-wait-refusal/2"));
     assert!(String::from_utf8_lossy(&output.stdout).contains("log tail:"));
 }
 
@@ -2888,7 +3023,10 @@ fn wait_reports_a_zombie_watcher_without_refusing() {
     let initial_watch = agent_delegate::CompletionWatch {
         version: agent_delegate::COMPLETION_WATCH_VERSION,
         handle: paths.handle.clone(),
-        notify_codex: thread.to_owned(),
+        notify_target: agent_delegate::NotificationTarget {
+            session_id: thread.to_owned(),
+            harness: "codex".to_owned(),
+        },
         state: CompletionWatchState::Armed,
         armed_at: Utc::now(),
         watcher_pid: None,
@@ -3143,7 +3281,10 @@ fn watch_returns_only_after_its_watcher_subscribes() {
         "watch reported an armed contract, so its watcher had already published a subscription",
     );
     let marker_json: serde_json::Value = serde_json::from_str(&marker).unwrap();
-    assert_eq!(marker_json["version"], 2);
+    assert_eq!(
+        marker_json["version"],
+        agent_delegate::COMPLETION_WATCH_VERSION
+    );
     assert_eq!(marker_json["handle"], paths.handle);
     assert_eq!(marker_json["attempt"], 1);
     assert_eq!(marker_json["state"], "ready");
@@ -3417,29 +3558,277 @@ fn concurrent_watch_arms_at_most_one_notification() {
 }
 
 #[test]
-fn watch_rejects_unknown_and_invalid_parent_targets() {
+fn watch_rejects_unknown_run_handles_and_invalid_session_queries() {
     let fixture = StoreFixture::new();
     let paths = fixture.record("invalid-watch", Utc::now());
-    let unknown = fixture
-        .command()
-        .args([
-            "watch",
-            "unknown-20260921T000000Z-0001",
-            "--notify-codex",
-            "parent",
-        ])
-        .output()
-        .unwrap();
+    let bin = fake_codex_for_watch(&fixture);
+    let calls = fixture.root.join("invalid-watch-calls");
+    let unknown = watch_command_unseeded(
+        &fixture,
+        &bin,
+        &calls,
+        "unknown-20260921T000000Z-0001",
+        "parent",
+        false,
+        false,
+    )
+    .output()
+    .unwrap();
     assert!(!unknown.status.success());
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown run handle"));
 
-    let invalid = fixture
-        .command()
-        .args(["watch", &paths.handle, "--notify-codex", ""])
+    let invalid = watch_command_unseeded(&fixture, &bin, &calls, &paths.handle, "", false, false)
         .output()
         .unwrap();
     assert!(!invalid.status.success());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("non-empty"));
+    assert!(paths.read_completion_watch().unwrap().is_none());
+    assert!(!paths.dir.join(".watch.ready").exists());
+    assert!(!calls.exists());
+}
+
+#[test]
+fn watch_resolves_exact_and_unambiguous_prefix_to_one_canonical_target() {
+    let fixture = StoreFixture::new();
+    let session_id = "00000000-0000-4000-8000-000000000021";
+    write_codex_native_session(&fixture, session_id);
+    let bin = fake_codex_for_watch(&fixture);
+
+    let exact_paths = fixture.record("exact-target", Utc::now());
+    let exact_calls = fixture.root.join("exact-target-calls");
+    let exact = watch_command_unseeded(
+        &fixture,
+        &bin,
+        &exact_calls,
+        &exact_paths.handle,
+        session_id,
+        false,
+        false,
+    )
+    .output()
+    .unwrap();
+    assert!(
+        exact.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exact.stderr)
+    );
+    let exact_watch = exact_paths.read_completion_watch().unwrap().unwrap();
+    assert_eq!(exact_watch.notify_target.harness, "codex");
+    assert_eq!(exact_watch.notify_target.session_id, session_id);
+    let prefix_duplicate = watch_command_unseeded(
+        &fixture,
+        &bin,
+        &exact_calls,
+        &exact_paths.handle,
+        "00000000-0000-4000-8000-00000000002",
+        false,
+        false,
+    )
+    .output()
+    .unwrap();
+    assert!(!prefix_duplicate.status.success());
+    assert!(String::from_utf8_lossy(&prefix_duplicate.stderr).contains("still held by watcher"));
+    finish_live_watch(&exact_paths, 0);
+
+    let prefix_paths = fixture.record("prefix-target", Utc::now());
+    let prefix_calls = fixture.root.join("prefix-target-calls");
+    let prefix = watch_command_unseeded(
+        &fixture,
+        &bin,
+        &prefix_calls,
+        &prefix_paths.handle,
+        "00000000-0000-4000-8000-00000000002",
+        false,
+        false,
+    )
+    .output()
+    .unwrap();
+    assert!(
+        prefix.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prefix.stderr)
+    );
+    let prefix_watch = prefix_paths.read_completion_watch().unwrap().unwrap();
+    assert_eq!(prefix_watch.notify_target.harness, "codex");
+    assert_eq!(prefix_watch.notify_target.session_id, session_id);
+    finish_live_watch(&prefix_paths, 0);
+}
+
+#[test]
+fn watch_refuses_unknown_ambiguous_and_incomplete_discovery_without_arming() {
+    let fixture = StoreFixture::new();
+    let bin = fake_codex_for_watch(&fixture);
+
+    let unknown_paths = fixture.record("unknown-session", Utc::now());
+    let unknown_calls = fixture.root.join("unknown-session-calls");
+    let unknown = watch_command_unseeded(
+        &fixture,
+        &bin,
+        &unknown_calls,
+        &unknown_paths.handle,
+        "session-does-not-exist",
+        false,
+        false,
+    )
+    .output()
+    .unwrap();
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("not found"));
+    assert!(unknown_paths.read_completion_watch().unwrap().is_none());
+    assert!(!unknown_paths.dir.join(".watch.ready").exists());
+    assert!(!unknown_calls.exists());
+
+    write_codex_native_session(&fixture, "00000000-0000-4000-8000-000000000031");
+    write_codex_native_session(&fixture, "00000000-0000-4000-8000-000000000032");
+    let ambiguous_paths = fixture.record("ambiguous-session", Utc::now());
+    let ambiguous_calls = fixture.root.join("ambiguous-session-calls");
+    let ambiguous = watch_command_unseeded(
+        &fixture,
+        &bin,
+        &ambiguous_calls,
+        &ambiguous_paths.handle,
+        "00000000-0000-4000-8000-00000000003",
+        false,
+        false,
+    )
+    .output()
+    .unwrap();
+    assert!(!ambiguous.status.success());
+    assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("ambiguous"));
+    assert!(ambiguous_paths.read_completion_watch().unwrap().is_none());
+    assert!(!ambiguous_paths.dir.join(".watch.ready").exists());
+    assert!(!ambiguous_calls.exists());
+
+    let incomplete_fixture = StoreFixture::new();
+    let incomplete_bin = fake_codex_for_watch(&incomplete_fixture);
+    write_codex_native_session(&incomplete_fixture, "session-prefix-candidate");
+    let malformed = incomplete_fixture
+        .root
+        .join("codex-home/sessions/2026/09/24")
+        .join("rollout-2026-09-24T12-00-00-000Z-00000000-0000-4000-8000-000000000099.jsonl");
+    fs::write(
+        malformed,
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":null}}\n",
+    )
+    .unwrap();
+    let incomplete_paths = incomplete_fixture.record("incomplete-session", Utc::now());
+    let incomplete_calls = incomplete_fixture.root.join("incomplete-session-calls");
+    let incomplete = watch_command_unseeded(
+        &incomplete_fixture,
+        &incomplete_bin,
+        &incomplete_calls,
+        &incomplete_paths.handle,
+        "session-prefix",
+        false,
+        false,
+    )
+    .output()
+    .unwrap();
+    assert!(!incomplete.status.success());
+    let incomplete_stderr = String::from_utf8_lossy(&incomplete.stderr);
+    assert!(
+        incomplete_stderr.contains("cannot prove"),
+        "{incomplete_stderr}"
+    );
+    assert!(incomplete_paths.read_completion_watch().unwrap().is_none());
+    assert!(!incomplete_paths.dir.join(".watch.ready").exists());
+    assert!(!incomplete_calls.exists());
+}
+
+#[test]
+fn watch_rejects_unsupported_native_harnesses_before_codex_capability_probe() {
+    let fixture = StoreFixture::new();
+    let bin = fake_codex_for_watch(&fixture);
+    let claude_id = "claude-native-session";
+    let pi_id = "pi-native-session";
+    let opencode_id = "ses_open_code_native";
+    write_claude_native_session(&fixture, claude_id);
+    write_pi_native_session(&fixture, pi_id);
+    write_opencode_native_session(&fixture, &bin, opencode_id);
+
+    for (label, session_id, harness) in [
+        ("claude", claude_id, "claude"),
+        ("pi", pi_id, "pi"),
+        ("opencode", opencode_id, "opencode"),
+    ] {
+        let paths = fixture.record(&format!("unsupported-{label}"), Utc::now());
+        let calls = fixture.root.join(format!("unsupported-{label}-calls"));
+        let output = watch_command_unseeded(
+            &fixture,
+            &bin,
+            &calls,
+            &paths.handle,
+            session_id,
+            false,
+            false,
+        )
+        .output()
+        .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("delivery is unsupported"), "{stderr}");
+        assert!(stderr.contains(harness), "{stderr}");
+        assert!(paths.read_completion_watch().unwrap().is_none());
+        assert!(!paths.dir.join(".watch.ready").exists());
+        assert!(!calls.exists());
+    }
+}
+
+#[test]
+fn completion_queues_the_pinned_target_after_native_source_disappears() {
+    let fixture = StoreFixture::new();
+    let session_id = "00000000-0000-4000-8000-000000000041";
+    let source = write_codex_native_session(&fixture, session_id);
+    let paths = fixture.record("source-disappears", Utc::now());
+    let bin = fake_codex_for_watch(&fixture);
+    let calls = fixture.root.join("source-disappears-calls");
+    let output = watch_command_unseeded(
+        &fixture,
+        &bin,
+        &calls,
+        &paths.handle,
+        "00000000-0000-4000-8000-00000000004",
+        false,
+        false,
+    )
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        paths
+            .read_completion_watch()
+            .unwrap()
+            .unwrap()
+            .notify_target
+            .session_id,
+        session_id
+    );
+    fs::remove_file(source).unwrap();
+    finish_live_watch(&paths, 0);
+    let queued = fs::read_to_string(&calls).unwrap();
+    assert!(queued.contains(&format!("queue --thread {session_id} --message")));
+}
+
+#[test]
+fn watch_refuses_stale_completion_record_versions_without_migration() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.record("stale-watch", Utc::now());
+    let mut stale = serde_json::to_value(armed_watch(&paths, "old-session", 1)).unwrap();
+    stale["version"] = serde_json::json!(2);
+    fs::write(&paths.completion_watch, serde_json::to_vec(&stale).unwrap()).unwrap();
+
+    let error = paths.read_completion_watch().unwrap_err();
+    assert!(format!("{error:#}").contains("stale completion watch version 2"));
+    assert!(format!("{error:#}").contains("records are not migrated"));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&paths.completion_watch).unwrap())
+            .unwrap()["version"],
+        2
+    );
 }
 
 #[test]

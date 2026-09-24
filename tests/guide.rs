@@ -16,8 +16,10 @@ fn guide() -> String {
 fn guide_names_a_wait_path_for_every_supervisor_and_the_follow_up_shapes() {
     let guide = guide();
     for required in [
-        "Only Codex has a watch adapter here",
-        "Codex: watch <HANDLE> --notify-codex <PARENT-THREAD>",
+        "Only Codex has a delivery adapter here",
+        "Codex: watch <HANDLE> --notify <SESSION-ID>",
+        "tapes-discovery at arm time",
+        "unsupported harnesses and incomplete discovery fail before arming",
         "Claude Code: run `agent-delegate wait <HANDLE>` as a backgrounded Bash call",
         "pi: its bash tool cannot background a call, so wait through the subagent tool",
         "resume in place while the cache is warm",
@@ -27,4 +29,17 @@ fn guide_names_a_wait_path_for_every_supervisor_and_the_follow_up_shapes() {
     ] {
         assert!(guide.contains(required), "guide is missing {required:?}");
     }
+}
+
+#[test]
+fn watch_help_uses_native_session_selection_and_names_delivery_limits() {
+    let output = Command::new(env!("CARGO_BIN_EXE_agent-delegate"))
+        .args(["watch", "--help"])
+        .output()
+        .expect("run watch help");
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).expect("help is valid UTF-8");
+    assert!(help.contains("--notify <SESSION-ID>"));
+    assert!(help.contains("unambiguous prefix"));
+    assert!(help.contains("delivery supports Codex only"));
 }

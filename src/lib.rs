@@ -45,11 +45,12 @@ pub use store::{
     CompletionWatchState, ComputerUseContext, ComputerUseFollowUp, ComputerUseLifecycle,
     ComputerUseQueue, ComputerUseQueueEntry, ComputerUseResourceReference,
     ComputerUseRuntimeBindings, ComputerUseScope, ExitRecord, FirstArtifact, FirstArtifactKind,
-    PendingException, PlaygroundResource, PlaygroundRetention, PlaygroundState, RunMeta, RunMode,
-    RunPaths, RunStore, VerifiedCompletedEffect, WorkerCleanupState, WorkerLifecycleState,
-    WorkerOutcome, WorkerRoundState, WorkerTerminationReason, CODEX_FIRST_OUTPUT_TIMEOUT,
-    COMPLETION_WATCH_VERSION, COMPUTER_USE_CONTEXT_VERSION, COMPUTER_USE_QUEUE_VERSION,
-    DEFAULT_FIRST_OUTPUT_TIMEOUT, OPENCODE_FIRST_OUTPUT_TIMEOUT, PI_FIRST_OUTPUT_TIMEOUT,
+    NotificationTarget, PendingException, PlaygroundResource, PlaygroundRetention, PlaygroundState,
+    RunMeta, RunMode, RunPaths, RunStore, VerifiedCompletedEffect, WorkerCleanupState,
+    WorkerLifecycleState, WorkerOutcome, WorkerRoundState, WorkerTerminationReason,
+    CODEX_FIRST_OUTPUT_TIMEOUT, COMPLETION_WATCH_VERSION, COMPUTER_USE_CONTEXT_VERSION,
+    COMPUTER_USE_QUEUE_VERSION, DEFAULT_FIRST_OUTPUT_TIMEOUT, OPENCODE_FIRST_OUTPUT_TIMEOUT,
+    PI_FIRST_OUTPUT_TIMEOUT,
 };
 pub use terminal::{detect_backend_terminal_error, detect_terminal_error, TerminalError};
 pub use watch::{
