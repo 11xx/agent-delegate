@@ -88,9 +88,12 @@ contract.
 
 `agent-delegate computer-use` explains the desktop-worker contract. A separately
 named `computer-use` routing profile supports explicitly requested experiments
-through Codex or Pi; it requires `--allow-experimental`. Codex runs it with
+and requires `--allow-experimental`. Codex runs it with
 full access, its default for every profile, and refuses a narrower `--sandbox`;
 task directories outside Git are accepted. Pi write mode also has full user access.
+Claude accepts an operator-directed selection for this profile when routing
+validates it, and uses `bypassPermissions`, the write-mode access for its
+backend. No Claude model is selected implicitly for computer use.
 An explicit task directory is required; it is not an OS confinement boundary. The supervisor opens a fresh exclusive CU reservation for each authorized input round. Add `--playground` when the worker needs the packaged native suite; the host launches the installed foreground `cu playground`, validates its announcement, and performs a separate loopback HTTP readiness request. Browser and page grants remain caller-owned.
 
 ```sh
@@ -100,6 +103,15 @@ agent-delegate run --profile computer-use --backend codex --allow-experimental \
 agent-delegate cancel HANDLE
 agent-delegate close HANDLE
 agent-delegate resume HANDLE --context next-context.json --brief next-step.md
+```
+
+For a manual Claude trial, name the full tuple and the effort to measure:
+
+```sh
+agent-delegate run --profile computer-use --backend claude \
+  --model MODEL --effort EFFORT --provider PROVIDER \
+  --reason 'operator-directed desktop trial' --allow-experimental \
+  --repo /path/to/task --round-timeout 300 --brief task.md
 ```
 
 The optional versioned context envelope carries operator intent, lead-resolved
@@ -228,8 +240,8 @@ agent-delegate run --profile implement --backend codex \
 ```
 
 Claude routes use the same profile boundary. Read-only profiles run in plan
-mode, while `implement` and `execute` use unfenced write access and therefore
-require an explicit repository:
+mode, while `implement`, `execute`, and `computer-use` use unfenced write access
+and therefore require an explicit repository:
 
 ```sh
 agent-delegate run --profile implement --backend claude \
@@ -524,8 +536,8 @@ eligible `rerun` operations.
 | Backend | Fresh invocation | Repository and isolation | Follow-up and session facts |
 | --- | --- | --- | --- |
 | `codex` | `codex exec -s <sandbox> -C <repo> [--add-dir <git-common-dir>] -m <model> -c model_reasoning_effort="<effort>" [-o <report>] -` | The sandbox defaults to `danger-full-access` with `--skip-git-repo-check`, the same unfenced user access the other backends' write runs have, and a full-access run requires `--repo`; `--sandbox read-only` or `workspace-write` narrows it. The brief is on stdin through the final `-`. A workspace-write linked worktree automatically receives exactly one canonical Git common directory through `--add-dir`, while read-only runs and ordinary repositories whose Git directory is inside the workspace receive no additional root. | Global flags precede `resume` or `fork`; resume accepts an ID or `--last`, fork accepts an ID; the same root rule applies to fresh, raw-session, and stored-handle follow-ups; the session ID is printed in a `session id:` header. |
-| `claude` | `claude -p --model <model> --effort <effort> --output-format stream-json --verbose --disable-slash-commands --no-chrome --disallowedTools Agent --permission-mode <plan\|bypassPermissions> -- <prompt>` | The child cwd is the explicit repository. Read-only profiles use plan mode; `implement` and `execute` use unfenced write access and require `--repo`. Slash commands, Chrome, and the Agent tool are disabled; `bypassPermissions` still leaves Bash. The end-of-options marker keeps a brief opening with a Markdown list or frontmatter from being read as a flag. | Resume uses `--resume <id>`; fork adds `--fork-session`; stream-json supplies the session ID and final report, while the native session file and harness-status provide liveness evidence. |
-| `pi` | `pi -p --provider <provider> --model <model> --thinking <effort> --session-id <caller-minted-id> [isolation flags] -- <prompt>` | The child cwd is the repository because Pi has no `-C`. When `--sandbox` is omitted, `implement` and `execute` use write mode and every other profile uses `--tools read,grep,find,ls`; an explicit `--sandbox` override wins and a profile mismatch is warned before launch. Every invocation excludes the `subagent` tool with `--exclude-tools subagent` while retaining default extensions for registry reporting. Write mode has full user access and requires an explicit `--repo`; clean-room mode adds `--no-extensions`, `--no-skills`, and `--no-context-files`. | Resume uses `--session`; fork uses `--fork`; the provider is always explicit. |
+| `claude` | `claude -p --model <model> --effort <effort> --output-format stream-json --verbose --disable-slash-commands --no-chrome --disallowedTools Agent --permission-mode <plan\|bypassPermissions> -- <prompt>` | The child cwd is the explicit repository. Read-only profiles use plan mode; `implement`, `execute`, and `computer-use` use unfenced write access and require `--repo`. Slash commands, Chrome, and the Agent tool are disabled; `bypassPermissions` still leaves Bash. The end-of-options marker keeps a brief opening with a Markdown list or frontmatter from being read as a flag. | Resume uses `--resume <id>`; fork adds `--fork-session`; stream-json supplies the session ID and final report, while the native session file and harness-status provide liveness evidence. |
+| `pi` | `pi -p --provider <provider> --model <model> --thinking <effort> --session-id <caller-minted-id> [isolation flags] -- <prompt>` | The child cwd is the repository because Pi has no `-C`. When `--sandbox` is omitted, `implement`, `execute`, and `computer-use` use write mode and every other profile uses `--tools read,grep,find,ls`; an explicit `--sandbox` override wins and a profile mismatch is warned before launch. Every invocation excludes the `subagent` tool with `--exclude-tools subagent` while retaining default extensions for registry reporting. Write mode has full user access and requires an explicit `--repo`; clean-room mode adds `--no-extensions`, `--no-skills`, and `--no-context-files`. | Resume uses `--session`; fork uses `--fork`; the provider is always explicit. |
 | `opencode` | `opencode2 run -m <provider>/<model> <prompt>` | OpenCode v2 has no `--dir` flag, so the child working directory is the repository; it has no OS sandbox. The `OpenCode Go` auth entry from `opencode2 auth list` is required before launch. The provider declares no variants, so a `default` route omits `#variant`; every effort currently resolved by `agent-routing` is concrete (`low` or `max`) and is refused before launch, leaving this backend unreachable until the provider declares those variants. | Resume uses `--session <id>`; fork uses `--session <id> --fork`. |
 
 ## Deliberate omissions
