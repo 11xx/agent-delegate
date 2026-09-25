@@ -121,8 +121,9 @@ claude
          --no-chrome --disallowedTools Agent
          --permission-mode <plan|bypassPermissions> -- <prompt>
   Claude has no -C flag, so the child cwd is the repository. Read-only runs
-  use plan mode; implement and execute use bypassPermissions and therefore
-  have unfenced user access. A write-capable run requires an explicit --repo.
+  use plan mode; implement, execute and computer-use use bypassPermissions and
+  therefore have unfenced user access. A write-capable run requires an explicit
+  --repo.
   The prompt is the final argument, preceded by the end-of-options marker so
   a brief opening with a Markdown list or frontmatter is not read as a flag,
   and child stdin is null. Resume uses --resume <id>; fork adds
@@ -279,7 +280,9 @@ Resolve it through agent-routing. Codex runs it with full access, its default,
 because native desktop devices and runtime state lie outside a coding worktree;
 a narrower --sandbox is refused. An explicit --repo task directory is required;
 it does not confine desktop or filesystem access. Pi is an optional
-backend with full user access in write mode. Never substitute backends silently.
+backend with full user access in write mode. Claude accepts an operator-directed
+selection when routing validates it; no Claude computer-use default is selected.
+Never substitute backends silently.
 The supervisor acquires one exclusive CU session for each authorized input
 round. Add --playground when the worker needs the packaged native playground;
 the host launches the installed foreground cu playground, validates its native
@@ -291,6 +294,10 @@ closed after the round.
   agent-delegate run --profile computer-use --backend codex --allow-experimental \
     --sandbox danger-full-access --repo /path/to/task --round-timeout 300 \
     --context context.json --playground --retain-playground --brief task.md
+  agent-delegate run --profile computer-use --backend claude \
+    --model MODEL --effort EFFORT --provider PROVIDER \
+    --reason 'operator-directed desktop trial' --allow-experimental \
+    --repo /path/to/task --round-timeout 300 --brief task.md
   agent-delegate status HANDLE
   agent-delegate cancel HANDLE
   agent-delegate close HANDLE
