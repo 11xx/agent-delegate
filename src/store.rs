@@ -1619,6 +1619,8 @@ mod tests {
             canonical_model: None,
             backend_model: None,
             reason: None,
+            direction: None,
+            baseline: None,
         }
     }
 

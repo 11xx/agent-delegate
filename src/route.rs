@@ -18,6 +18,10 @@ pub enum SelectionKind {
     /// A caller named the model and `agent-routing` validated the explicit
     /// tuple against the profile's execution shape.
     OperatorDirected,
+    /// A caller named a stable tier that ranks above the profile's own route
+    /// and that the profile or its escalation sources seat: a directed
+    /// selection routing policy accepts without an experimental opt-in.
+    OperatorEscalation,
 }
 
 impl SelectionKind {
@@ -26,7 +30,14 @@ impl SelectionKind {
         match self {
             Self::Resolved => "resolved",
             Self::OperatorDirected => "operator-directed",
+            Self::OperatorEscalation => "operator-escalation",
         }
+    }
+
+    /// Whether a caller named the tuple, so it is revalidated rather than
+    /// resolved.
+    pub const fn is_directed(self) -> bool {
+        matches!(self, Self::OperatorDirected | Self::OperatorEscalation)
     }
 }
 
@@ -79,6 +90,14 @@ pub struct Route {
     /// It records provenance, not proof that a human issued it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Directed only: how the tuple ranks against the profile's own route in
+    /// its pool (`same`, `upgrade`, `lateral`, `downgrade`, `unranked`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    /// Directed only: the profile's own route as `<model>#<effort>`, absent
+    /// when no route answered the backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
 }
 
 /// The JSON shape emitted by `agent-routing resolve --json`, and the route
@@ -104,6 +123,10 @@ pub(crate) struct RouteJson {
     backend_model: Option<String>,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    direction: Option<String>,
+    #[serde(default)]
+    baseline: Option<String>,
 }
 
 impl From<RouteJson> for Route {
@@ -123,6 +146,8 @@ impl From<RouteJson> for Route {
             canonical_model: route.canonical_model,
             backend_model: route.backend_model,
             reason: route.reason,
+            direction: route.direction,
+            baseline: route.baseline,
         }
     }
 }
@@ -143,13 +168,29 @@ pub(crate) struct SelectionJson {
     stability: String,
     #[serde(default)]
     cross_pool: Option<String>,
+    #[serde(default = "operator_directed")]
+    selection_kind: SelectionKind,
+    #[serde(default)]
+    direction: Option<String>,
+    #[serde(default)]
+    baseline: Option<String>,
+}
+
+fn operator_directed() -> SelectionKind {
+    SelectionKind::OperatorDirected
 }
 
 impl From<SelectionJson> for Route {
     fn from(selection: SelectionJson) -> Self {
         Self {
             validated: Validated,
-            selection_kind: SelectionKind::OperatorDirected,
+            // Validation names a directed kind; a resolved kind here would let
+            // a caller's tuple pass for a profile's own route.
+            selection_kind: if selection.selection_kind.is_directed() {
+                selection.selection_kind
+            } else {
+                SelectionKind::OperatorDirected
+            },
             backend: selection.backend,
             effort: selection.effort,
             // `model` is what the backend CLI receives; the roster identity
@@ -164,6 +205,8 @@ impl From<SelectionJson> for Route {
             canonical_model: Some(selection.canonical_model),
             backend_model: Some(selection.backend_model),
             reason: Some(selection.reason),
+            direction: selection.direction,
+            baseline: selection.baseline,
         }
     }
 }
@@ -263,7 +306,7 @@ impl Route {
     /// them rechecks the fences against current policy without turning an old
     /// approval into a new one.
     pub fn directed_request(&self) -> Result<DirectedRequest> {
-        if self.selection_kind != SelectionKind::OperatorDirected {
+        if !self.selection_kind.is_directed() {
             bail!(
                 "route {:?} was resolved from profile {:?}, not selected directly",
                 self.model,
@@ -802,6 +845,42 @@ mod tests {
         assert_eq!(
             route.directed_tuple(),
             "fixture-model#medium on anthropic via claude"
+        );
+    }
+
+    const ESCALATION_JSON: &str = r#"{"allow_cross_pool":false,"allow_experimental":false,"backend":"codex","backend_model":"fixture-planner","base_profile":"explore","baseline":"fixture-workhorse#max","canonical_model":"fixture-planner","direction":"upgrade","effort":"xhigh","model":"fixture-planner","profile":"explore","provider":"openai-codex","reason":"operator directed","rostered":false,"route_version":"6157ec39341d","selection_kind":"operator-escalation","stability":"stable"}"#;
+
+    #[test]
+    fn a_stable_escalation_keeps_its_kind_direction_and_baseline() {
+        let route = parse_selection(ESCALATION_JSON).unwrap();
+        assert_eq!(route.selection_kind, SelectionKind::OperatorEscalation);
+        assert_eq!(route.direction.as_deref(), Some("upgrade"));
+        assert_eq!(route.baseline.as_deref(), Some("fixture-workhorse#max"));
+        assert_eq!(route.stability, "stable");
+        let request = route.directed_request().unwrap();
+        assert_eq!(request.model, "fixture-planner");
+        assert!(
+            !request.allow_experimental,
+            "a stable escalation revalidates without the experimental opt-in"
+        );
+        let stored: Route =
+            serde_json::from_value::<RouteJson>(serde_json::to_value(&route).unwrap())
+                .unwrap()
+                .into();
+        assert_eq!(stored, route, "a run record round-trips the escalation");
+    }
+
+    #[test]
+    fn a_selection_that_names_no_kind_is_operator_directed() {
+        let raw = DIRECTED_JSON.replace(r#""selection_kind":"operator-directed","#, "");
+        let route = parse_selection(&raw).unwrap();
+        assert_eq!(route.selection_kind, SelectionKind::OperatorDirected);
+        assert!(route.direction.is_none() && route.baseline.is_none());
+        let resolved = DIRECTED_JSON.replace("operator-directed", "resolved");
+        assert_eq!(
+            parse_selection(&resolved).unwrap().selection_kind,
+            SelectionKind::OperatorDirected,
+            "validation output never passes for a resolved route"
         );
     }
 

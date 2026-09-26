@@ -24,7 +24,7 @@ use agent_delegate::{
     ComputerUseLifecycle, ComputerUseQueueEntry, DirectedRequest, ExitRecord, FirstArtifact,
     Invocation, NotificationTarget, OpenCodeMode, PiContext, PiMode, PiOperation,
     PiOperationOptions, PlaygroundResource, PlaygroundRetention, PlaygroundState, Route,
-    RouteRequest, RunMeta, RunMode, RunPaths, RunStore, SelectionKind, StdinSource, WatchArmResult,
+    RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource, WatchArmResult,
     WorkerLifecycleState, WorkerRoundState, WorkerTerminationReason, COMPUTER_USE_QUEUE_VERSION,
     OPENCODE_PROGRAM,
 };
@@ -595,7 +595,7 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     // selection is not a profile to resolve, so a rerun that names no new
     // profile or backend keeps its tuple and revalidates it; either override
     // is the explicit reroute that returns to resolution.
-    let route = if original_meta.route.selection_kind == SelectionKind::OperatorDirected
+    let route = if original_meta.route.selection_kind.is_directed()
         && args.profile.is_none()
         && args.backend.is_none()
     {
@@ -1183,7 +1183,7 @@ fn print_started(
     println!("brief: {}", paths.brief.display());
     // A directed run's route line names the backend model; the roster identity
     // and the claimed instruction are the rest of what the caller selected.
-    if meta.route.selection_kind == SelectionKind::OperatorDirected {
+    if meta.route.selection_kind.is_directed() {
         println!(
             "selection: {} canonical_model={} base_profile={} reason={:?}",
             meta.route.selection_kind.as_str(),
@@ -1759,6 +1759,12 @@ fn list_json(run: &ListedRun) -> serde_json::Value {
             "selection_kind".to_owned(),
             meta.route.selection_kind.as_str().into(),
         );
+        if let Some(direction) = &meta.route.direction {
+            object.insert("direction".to_owned(), direction.clone().into());
+        }
+        if let Some(baseline) = &meta.route.baseline {
+            object.insert("baseline".to_owned(), baseline.clone().into());
+        }
         object.insert("mode".to_owned(), run_mode_name(meta.mode).into());
         object.insert(
             "start_timestamp".to_owned(),
@@ -2308,7 +2314,7 @@ fn validate_directed_route(request: &DirectedRequest, backend: Backend) -> Resul
 /// tuple the current policy spells differently refuses instead of switching
 /// models under the same handle.
 fn follow_up_route(recorded: &Route) -> Result<Route> {
-    if recorded.selection_kind != SelectionKind::OperatorDirected {
+    if !recorded.selection_kind.is_directed() {
         return Ok(recorded.clone());
     }
     let request = recorded.directed_request()?;
