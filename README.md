@@ -224,7 +224,8 @@ the resulting facts.
 Claude, Codex, and Pi report non-interactive runs to `harness-status`; other
 backends are unknown, so registry absence is evidence only for reporting
 backends. The watchdog measures first-artifact appearance—log bytes,
-a backend session file, or a registry entry—because process state and CPU time
+a backend session file, or a registry entry matched by exact session ID, never
+by cwd alone—because process state and CPU time
 do not indicate progress; the documented default deadline is 90 seconds and
 `--first-output-timeout` overrides it. A run with no artifact by its deadline
 may be rerouted, while a run that produced one is reported and never restarted.
@@ -318,7 +319,9 @@ agent-delegate resume implement-20260828T120000Z-01ab \
 It prints the same launch record as `run`, with `mode` retained as `resume` in
 `meta.json`. A stored handle supplies its original backend, route, repository,
 and isolation; a directed selection keeps its recorded tuple and is validated
-again before the new launch. A raw session ID additionally requires
+again before the new launch. `--allow-experimental` and `--allow-cross-pool`
+reach routing policy only beside a complete tuple that reselects the route, and
+a stored-handle follow-up refuses either one without it. A raw session ID additionally requires
 `--backend`, `--profile`, and the repository and isolation options required by
 that backend.
 
@@ -573,7 +576,7 @@ eligible `rerun` operations.
 | `codex` | `codex exec -s <sandbox> -C <repo> [--add-dir <git-common-dir>] -m <model> -c model_reasoning_effort="<effort>" [-o <report>] -` | The sandbox defaults to `danger-full-access` with `--skip-git-repo-check`, the same unfenced user access the other backends' write runs have, and a full-access run requires `--repo`; `--sandbox read-only` or `workspace-write` narrows it. The brief is on stdin through the final `-`. A workspace-write linked worktree automatically receives exactly one canonical Git common directory through `--add-dir`, while read-only runs and ordinary repositories whose Git directory is inside the workspace receive no additional root. | Global flags precede `resume` or `fork`; resume accepts an ID or `--last`, fork accepts an ID; the same root rule applies to fresh, raw-session, and stored-handle follow-ups; the session ID is printed in a `session id:` header. |
 | `claude` | `claude -p --model <model> --effort <effort> --output-format stream-json --verbose --disable-slash-commands --no-chrome --disallowedTools Agent --permission-mode <plan\|bypassPermissions> -- <prompt>` | The child cwd is the explicit repository. Read-only profiles use plan mode; `implement`, `execute`, and `computer-use` use unfenced write access and require `--repo`. Slash commands, Chrome, and the Agent tool are disabled; `bypassPermissions` still leaves Bash. The end-of-options marker keeps a brief opening with a Markdown list or frontmatter from being read as a flag. | Resume uses `--resume <id>`; fork adds `--fork-session`; stream-json supplies the session ID and final report, while the native session file and harness-status provide liveness evidence. |
 | `pi` | `pi -p --provider <provider> --model <model> --thinking <effort> --session-id <caller-minted-id> [isolation flags] -- <prompt>` | The child cwd is the repository because Pi has no `-C`. When `--sandbox` is omitted, `implement`, `execute`, and `computer-use` use write mode and every other profile uses `--tools read,grep,find,ls`; an explicit `--sandbox` override wins and a profile mismatch is warned before launch. Every invocation excludes the `subagent` tool with `--exclude-tools subagent` while retaining default extensions for registry reporting. Write mode has full user access and requires an explicit `--repo`; clean-room mode adds `--no-extensions`, `--no-skills`, and `--no-context-files`. | Resume uses `--session`; fork uses `--fork`; the provider is always explicit. |
-| `opencode` | `opencode2 run -m <provider>/<model> <prompt>` | OpenCode v2 has no `--dir` flag, so the child working directory is the repository; it has no OS sandbox. The `OpenCode Go` auth entry from `opencode2 auth list` is required before launch. The provider declares no variants, so a `default` route omits `#variant`; every effort currently resolved by `agent-routing` is concrete (`low` or `max`) and is refused before launch, leaving this backend unreachable until the provider declares those variants. | Resume uses `--session <id>`; fork uses `--session <id> --fork`. |
+| `opencode` | `opencode2 run -m <provider>/<model> <prompt>` | OpenCode v2 has no `--dir` flag, so the child working directory is the repository; it has no OS sandbox. The `OpenCode Go` auth entry from `opencode2 auth list` is required before launch. The provider declares no variants, so a `default` route omits `#variant`; every effort currently resolved by `agent-routing` is concrete (`low` or `max`) and is refused before launch. No routing profile names this backend; reinstating one needs the provider to declare those variants, `agent-routing` to add a variant with `backends = ["opencode"]`, and an unattended-approval answer, because a permission prompt ends a non-interactive run with exit 0 and no verdict. | Resume uses `--session <id>`; fork uses `--session <id> --fork`. |
 
 ## Deliberate omissions
 

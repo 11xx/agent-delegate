@@ -75,7 +75,9 @@ The run records selection_kind=operator-directed with the named tuple, and a
 resume or fork revalidates that tuple instead of resolving a different model.
 Raw-session follow-ups can name the complete tuple, while stored handles keep
 their recorded selection unless a complete tuple explicitly reselects it and
-passes validation again.
+passes validation again. A stored handle refuses --allow-experimental and
+--allow-cross-pool without such a tuple, since the recorded route never
+reaches the policy they opt into.
 
 A follow-up has three shapes: resume in place while the cache is warm, fork
 when two directions must run from one prefix, or write a fresh self-contained
@@ -153,8 +155,11 @@ opencode
   --model/-m syntax permits provider/model#variant, but the provider declares
   no variants here, so a `default` route omits #variant. Every effort currently
   resolved by agent-routing is concrete (`low` or `max`) and is refused before
-  launch; this backend is unreachable until the provider declares those
-  variants. Resume uses --session <id>; fork uses --session <id> --fork. The
+  launch. No routing profile names this backend, and reinstating one takes
+  three things: the provider declaring those variants, agent-routing adding a
+  variant with backends = ["opencode"], and an unattended-approval answer,
+  since a permission prompt ends a non-interactive run with exit 0 and no
+  verdict. Resume uses --session <id>; fork uses --session <id> --fork. The
   OpenCode Go precondition is that `opencode2 auth list` contains OpenCode Go.
   OpenCode has no OS sandbox; an unfenced write run has full user access.
 
@@ -167,9 +172,9 @@ cross-cutting
   because their non-interactive output has no separate retained error channel.
   CPU time and process state are not liveness signals because healthy
   network-bound runs can idle;
-  the first artifact is any log bytes, backend session file, or matching
-  harness-status registry entry. Logs and scratch belong under $HOME, never
-  /tmp, which is a shared 16 GiB tmpfs.
+  the first artifact is any log bytes, backend session file, or harness-status
+  registry entry matched by exact session ID; a cwd match is not one. Logs
+  and scratch belong under $HOME, never /tmp, which is a shared 16 GiB tmpfs.
 
 registry reporting
   Claude, Codex, and Pi report their non-interactive runs to harness-status.

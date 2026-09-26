@@ -1091,6 +1091,22 @@ mod tests {
     }
 
     #[test]
+    fn cwd_registry_match_is_not_a_first_artifact() {
+        let (store, paths) = test_store();
+        let detected = detect_first_artifact(
+            &paths,
+            &HarnessObservation::Working {
+                matched_by: RegistryMatch::Cwd,
+            },
+            &SessionFileObservation::Missing {
+                expected: paths.dir.join("missing-session.jsonl"),
+            },
+        );
+        assert_eq!(detected, FirstArtifactObservation::None);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
     fn harness_snapshot_prefers_session_id_over_cwd() {
         let raw = r#"{"threads":[
             {"id":"other","harness":"pi","state":"idle","cwd":"/repo","model":"other-model"},
