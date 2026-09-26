@@ -13,19 +13,20 @@ use agent_delegate::{
     arc_outcome, arm_completion_watch, backend_contracts, build_claude_invocation,
     build_codex_invocation, build_opencode_invocation, build_pi_invocation,
     close_computer_use_playground, computer_use_contract, deadline_from,
-    default_first_output_timeout, hand_off_playground, inspect_completion_watch, inspect_status,
-    is_process_alive, kill_child, observe_first_artifact, profile_is_write_shaped,
-    reconcile_orphaned_computer_use_run, record_dispatch, record_end, record_supervisor_failure,
-    render_completion_watch, render_status, resolve_route, run_completion_watcher,
-    run_queued_follow_up, run_supervisor, sandbox_for_profile, sanitize_label, spawn_detached,
-    spawn_queue_keeper, validate_selection, with_computer_use_context, ArcMeta, ArcOptions,
-    Backend, ClaudeMode, CodexMode, CodexSandbox, CodexSession, CompletionWatchEvidence,
-    ComputerUseContext, ComputerUseFollowUp, ComputerUseLifecycle, ComputerUseQueueEntry,
-    DirectedRequest, ExitRecord, FirstArtifact, Invocation, NotificationTarget, OpenCodeMode,
-    PiContext, PiMode, PiOperation, PiOperationOptions, PlaygroundResource, PlaygroundRetention,
-    PlaygroundState, Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, SelectionKind,
-    StdinSource, WatchArmResult, WorkerCleanupState, WorkerLifecycleState, WorkerRoundState,
-    WorkerTerminationReason, COMPUTER_USE_QUEUE_VERSION, OPENCODE_PROGRAM,
+    default_first_output_timeout, hand_off_playground, host_cleanup_pending,
+    inspect_completion_watch, inspect_status, is_process_alive, kill_child, observe_first_artifact,
+    profile_is_write_shaped, reconcile_orphaned_computer_use_run, record_dispatch, record_end,
+    record_supervisor_failure, render_completion_watch, render_status, resolve_route,
+    run_completion_watcher, run_queued_follow_up, run_supervisor, sandbox_for_profile,
+    sanitize_label, spawn_detached, spawn_queue_keeper, validate_selection,
+    with_computer_use_context, ArcMeta, ArcOptions, Backend, ClaudeMode, CodexMode, CodexSandbox,
+    CodexSession, CompletionWatchEvidence, ComputerUseContext, ComputerUseFollowUp,
+    ComputerUseLifecycle, ComputerUseQueueEntry, DirectedRequest, ExitRecord, FirstArtifact,
+    Invocation, NotificationTarget, OpenCodeMode, PiContext, PiMode, PiOperation,
+    PiOperationOptions, PlaygroundResource, PlaygroundRetention, PlaygroundState, Route,
+    RouteRequest, RunMeta, RunMode, RunPaths, RunStore, SelectionKind, StdinSource, WatchArmResult,
+    WorkerLifecycleState, WorkerRoundState, WorkerTerminationReason, COMPUTER_USE_QUEUE_VERSION,
+    OPENCODE_PROGRAM,
 };
 
 #[derive(Debug, Parser)]
@@ -1486,25 +1487,20 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
             let _ = reconcile_orphaned_computer_use_run(&paths);
         }
         if let Some(exit) = paths.read_exit()? {
-            let reservation_pending = computer_use
+            let cleanup_pending = computer_use
                 && paths
                     .read_meta()?
                     .lifecycle
                     .as_ref()
-                    .is_some_and(|lifecycle| {
-                        lifecycle.cu_reservation_cleanup == Some(WorkerCleanupState::Pending)
-                    });
-            let playground_pending = computer_use
-                && paths
-                    .read_meta()?
-                    .lifecycle
-                    .as_ref()
-                    .and_then(|lifecycle| lifecycle.playground.as_ref())
-                    .is_some_and(|resource| {
-                        resource.cleanup == WorkerCleanupState::Pending
-                            && resource.state != PlaygroundState::Retained
-                    });
-            if reservation_pending || playground_pending {
+                    .is_some_and(host_cleanup_pending);
+            if cleanup_pending {
+                if overall_timeout.is_some_and(|timeout| started_waiting.elapsed() >= timeout) {
+                    eprintln!(
+                        "wait timeout for {}; the run exited with status {} but its host cleanup is still pending",
+                        paths.handle, exit.status
+                    );
+                    return Ok(Some(WAIT_TIMEOUT_EXIT));
+                }
                 thread::sleep(Duration::from_millis(20));
                 continue;
             }

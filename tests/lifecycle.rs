@@ -130,6 +130,7 @@ if [ "$#" -ge 2 ] && [ "$1" = session ] && [ "$2" = end ]; then
   done
   case "$mode" in
     release-fails) printf '%s\n' 'release unavailable' >&2; exit 45 ;;
+    release-hangs) sleep 60 ;;
   esac
   temporary="$state.end.$$"
   : > "$temporary"
@@ -1515,6 +1516,43 @@ fn computer_use_warm_resume_takes_sole_ownership_of_the_playground() {
         thread::sleep(Duration::from_millis(20));
     }
     assert!(!process_is_alive(playground_pid), "the owner closes it");
+}
+
+#[test]
+fn computer_use_wait_timeout_fires_while_host_cleanup_hangs() {
+    let mut fixture = ComputerUseFixture::new();
+    let handle = fixture.launch_with_cu_mode("fast", "release-hangs", 5, 2);
+    let paths = fixture.paths(&handle);
+    let exited = Instant::now() + Duration::from_secs(5);
+    while paths.read_exit().unwrap().is_none() {
+        assert!(Instant::now() < exited, "the round never exited");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let started = Instant::now();
+    let mut wait = fixture
+        .command("ignored")
+        .env("FAKE_CU_MODE", "release-hangs")
+        .args(["wait", &handle, "--timeout", "1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = loop {
+        if let Some(status) = wait.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(5) {
+            let _ = wait.kill();
+            let _ = wait.wait();
+            panic!("wait --timeout 1 was still blocked after 5s of pending cleanup");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(124));
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut wait.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert!(stderr.contains("cleanup"), "{stderr}");
 }
 
 #[test]

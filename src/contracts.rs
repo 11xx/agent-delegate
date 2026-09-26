@@ -194,7 +194,7 @@ run lifecycle
   appears by the deadline. `wait --follow` streams the retained log while the
   dispatcher waits and stops when its exit record appears. `wait` exits with
   the child's own status once the run finishes, 124 when `--timeout` expires,
-  125 when the run produced no first artifact by its deadline under
+  including while a finished computer-use run's host cleanup is pending, 125 when the run produced no first artifact by its deadline under
   `--on-stall report`, and 3 when it refuses a live completion watch for the
   current Codex session. The exit-3 refusal is typed by its final stderr JSON
   object (`agent-delegate-wait-refusal/2`), because a child may itself exit 3;
@@ -331,7 +331,8 @@ recorded as partial or uncertain, and process and reservation cleanup are
 tracked separately so repeated exit, signal, crash and timeout handling is
 idempotent. An unavailable or unverified CU boundary fails visibly and retains
 uncertain reservation cleanup; no cleanup command is issued without a matching
-CU status owner. Ownership rests on the session ID, the session and exclusive
+CU status owner. Every cu call is bounded; one that does not answer is stopped
+and recorded as an unavailable boundary. Ownership rests on the session ID, the session and exclusive
 flags and the supervisor PID; a driver's detail line narrates the worker's
 latest action and is not evidence. The worker never clears CU abort state or deletes retained
 state files.

@@ -166,7 +166,9 @@ stale-session. Output observed before interruption
 is retained as partial or uncertain; process and CU reservation cleanup are
 separate idempotent records. The supervisor uses `cu session begin --exclusive
 --pid <supervisor-pid> --json`, validates the returned driver, and ends it with
-`cu session end --session <id>`. Ownership is proved by the fields fixed when
+`cu session end --session <id>`. Each `cu` call has a bounded deadline; one
+that does not answer is stopped with its process group and recorded as an
+unavailable boundary. Ownership is proved by the fields fixed when
 the session begins: its ID, session and exclusive flags, and the supervisor PID.
 The driver's detail line narrates the worker's latest action and proves
 nothing. A crash relies on the supported PID-bound
@@ -405,7 +407,8 @@ deadline and does not cancel either kind of run.
 
 The exit status separates the outcomes a poller must act on differently: the
 child's own status once the run finishes, `124` when `--timeout` expires while
-the run continues, `125` when the run produced no first artifact by its
+the run continues or a finished computer-use run's host cleanup is still
+pending, `125` when the run produced no first artifact by its
 deadline under `--on-stall report`, and `3` when a live completion watch for the
 current Codex session causes a typed refusal. The refusal's final stderr JSON
 object has schema `agent-delegate-wait-refusal/2`, because a child may itself

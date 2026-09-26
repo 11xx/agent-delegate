@@ -267,7 +267,7 @@ pub fn run_queued_follow_up(run_dir: &Path) -> Result<()> {
 
 /// Whether a finished computer-use run still owes host cleanup: its CU
 /// reservation, or a playground it neither retains nor handed off.
-fn host_cleanup_pending(lifecycle: &ComputerUseLifecycle) -> bool {
+pub fn host_cleanup_pending(lifecycle: &ComputerUseLifecycle) -> bool {
     let playground_pending = lifecycle.playground.as_ref().is_some_and(|resource| {
         resource.cleanup == WorkerCleanupState::Pending
             && resource.state != PlaygroundState::Retained
