@@ -169,9 +169,9 @@ cross-cutting
   because their non-interactive output has no separate retained error channel.
   CPU time and process state are not liveness signals because healthy
   network-bound runs can idle;
-  the first artifact is any log bytes, backend session file, or matching
-  harness-status registry entry. Logs and scratch belong under $HOME, never
-  /tmp, which is a shared 16 GiB tmpfs.
+  the first artifact is any log bytes, backend session file, or harness-status
+  registry entry matched by exact session ID; a cwd match is not one. Logs
+  and scratch belong under $HOME, never /tmp, which is a shared 16 GiB tmpfs.
 
 registry reporting
   Claude, Codex, and Pi report their non-interactive runs to harness-status.

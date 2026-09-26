@@ -224,7 +224,8 @@ the resulting facts.
 Claude, Codex, and Pi report non-interactive runs to `harness-status`; other
 backends are unknown, so registry absence is evidence only for reporting
 backends. The watchdog measures first-artifact appearance—log bytes,
-a backend session file, or a registry entry—because process state and CPU time
+a backend session file, or a registry entry matched by exact session ID, never
+by cwd alone—because process state and CPU time
 do not indicate progress; the documented default deadline is 90 seconds and
 `--first-output-timeout` overrides it. A run with no artifact by its deadline
 may be rerouted, while a run that produced one is reported and never restarted.
