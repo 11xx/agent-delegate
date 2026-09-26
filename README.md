@@ -361,7 +361,8 @@ agent-delegate cancel computer-use-20260913T120000Z-01ab
 
 Cancellation is explicit and handle-scoped. It validates the recorded child
 PID, process group, process-start identity, and owner token before signaling;
-an already terminal run is left unchanged, and a stale identity is refused.
+an already terminal run is left unchanged, including a playground it retains
+for a warm resume, which only `close` ends, and a stale identity is refused.
 
 ### Close a retained playground
 

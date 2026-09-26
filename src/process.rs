@@ -2235,7 +2235,17 @@ pub fn cancel_computer_use_run(paths: &RunPaths) -> Result<()> {
         bail!("refused: cancel is only supported for computer-use workers");
     }
     if paths.read_exit()?.is_some() {
-        close_playground_resource(paths, false)?;
+        // A terminal run keeps its outcome and a playground it retained for a
+        // warm resume, which only `close` ends; cleanup it still owes is
+        // finished.
+        let retained = meta
+            .lifecycle
+            .as_ref()
+            .and_then(|lifecycle| lifecycle.playground.as_ref())
+            .is_some_and(|resource| resource.state == PlaygroundState::Retained);
+        if !retained {
+            close_playground_resource(paths, false)?;
+        }
         wait_for_host_cleanup(paths)?;
         return Ok(());
     }

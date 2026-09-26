@@ -319,8 +319,9 @@ Every computer-use dispatch declares a positive --round-timeout. The supervisor
 starts a monotonic deadline when it dispatches the backend, and owns the child
 process group until normal exit, signal, cancellation or timeout. A separate
 first-output deadline distinguishes silence before startup from a task that
-started and later exceeded its round budget. `cancel` accepts only a retained
-computer-use handle and kills its recorded process group after checking the
+started and later exceeded its round budget. `cancel` leaves a terminal run
+and any playground it retains unchanged; `close` ends a retained playground.
+`cancel` accepts only a retained computer-use handle and kills its recorded process group after checking the
 PID, process-group, process-start and owner-token identities; a stale or
 unrelated process is never targeted. Once the recorded leader is gone, crash
 reconciliation signals its process group only while a member still carries the

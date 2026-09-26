@@ -1,13 +1,13 @@
 mod common;
 
 use agent_delegate::{
-    build_codex_invocation, cancel_computer_use_run, classify_watcher_identity, deadline_from,
-    spawn_detached_with_supervisor, CodexMode, CodexSandbox, CompletionWatchState,
-    ComputerUseContext, ComputerUseLifecycle, ComputerUseScope, ExitRecord, FirstArtifact,
-    FirstArtifactKind, PlaygroundResource, PlaygroundRetention, PlaygroundState, Route, RunMeta,
-    RunMode, RunPaths, RunStore, StdinSource, VerifiedCompletedEffect, WatcherLiveness,
-    WorkerCleanupState, WorkerLifecycleState, WorkerOutcome, WorkerTerminationReason,
-    DEFAULT_FIRST_OUTPUT_TIMEOUT,
+    build_codex_invocation, cancel_computer_use_run, classify_watcher_identity,
+    close_computer_use_playground, deadline_from, spawn_detached_with_supervisor, CodexMode,
+    CodexSandbox, CompletionWatchState, ComputerUseContext, ComputerUseLifecycle, ComputerUseScope,
+    ExitRecord, FirstArtifact, FirstArtifactKind, PlaygroundResource, PlaygroundRetention,
+    PlaygroundState, Route, RunMeta, RunMode, RunPaths, RunStore, StdinSource,
+    VerifiedCompletedEffect, WatcherLiveness, WorkerCleanupState, WorkerLifecycleState,
+    WorkerOutcome, WorkerTerminationReason, DEFAULT_FIRST_OUTPUT_TIMEOUT,
 };
 use chrono::Utc;
 use std::ffi::OsString;
@@ -190,7 +190,7 @@ class Page(http.server.BaseHTTPRequestHandler):
 server = http.server.HTTPServer(("127.0.0.1", 0), Page)
 print(json.dumps({"url": "http://127.0.0.1:%d/" % server.server_port, "suite": "native", "fixture": "cu-native-playground/1", "extension_required": False, "lifecycle": "foreground-until-interrupted"}), flush=True)
 server.serve_forever()
-' ;;
+' "$state" ;;
   esac
   printf '%s\n' '{"url":"http://127.0.0.1:43123/","suite":"native","fixture":"cu-native-playground/1","extension_required":false,"lifecycle":"foreground-until-interrupted"}'
   while :; do sleep 30; done
@@ -453,6 +453,7 @@ impl Drop for ComputerUseFixture {
         for handle in &self.handles {
             let paths = self.paths(handle);
             let _ = cancel_computer_use_run(&paths);
+            let _ = close_computer_use_playground(&paths);
         }
         reap_processes_under(&self.root);
         let _ = fs::remove_dir_all(&self.root);
@@ -1553,6 +1554,37 @@ fn computer_use_wait_timeout_fires_while_host_cleanup_hangs() {
     let mut stderr = String::new();
     std::io::Read::read_to_string(&mut wait.stderr.take().unwrap(), &mut stderr).unwrap();
     assert!(stderr.contains("cleanup"), "{stderr}");
+}
+
+#[test]
+fn computer_use_cancel_leaves_a_terminal_run_and_its_retained_playground_alone() {
+    let mut fixture = ComputerUseFixture::new();
+    let handle = fixture.launch_serving_playground("fast", true);
+    assert_eq!(fixture.wait(&handle, 10).status.code(), Some(0));
+    let retained = fixture.await_playground(&handle, PlaygroundState::Retained);
+    let exit_before = fixture.paths(&handle).read_exit().unwrap();
+
+    let cancel = fixture
+        .command("ignored")
+        .args(["cancel", &handle])
+        .output()
+        .unwrap();
+    assert!(
+        cancel.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cancel.stderr)
+    );
+    assert_eq!(fixture.paths(&handle).read_exit().unwrap(), exit_before);
+    assert_eq!(fixture.playground(&handle), retained);
+    assert!(process_is_alive(retained.pid.unwrap()));
+
+    let close = fixture
+        .command("ignored")
+        .args(["close", &handle])
+        .output()
+        .unwrap();
+    assert!(close.status.success());
+    assert_eq!(fixture.playground(&handle).state, PlaygroundState::Closed);
 }
 
 #[test]
