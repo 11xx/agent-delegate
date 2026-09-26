@@ -301,8 +301,9 @@ impl Route {
     /// cannot be revalidated.
     ///
     /// The two opt-ins are derived from the recorded selection rather than
-    /// stored again: an unrostered selection was accepted as experimental, and
-    /// a recorded pool crossing was accepted deliberately. Revalidating with
+    /// stored again: a selection recorded as anything but stable was accepted
+    /// as experimental, and a recorded pool crossing was accepted
+    /// deliberately. Revalidating with
     /// them rechecks the fences against current policy without turning an old
     /// approval into a new one.
     pub fn directed_request(&self) -> Result<DirectedRequest> {
@@ -919,7 +920,11 @@ mod tests {
 
     #[test]
     fn a_selection_kind_renders_as_its_recorded_name() {
-        for kind in [SelectionKind::Resolved, SelectionKind::OperatorDirected] {
+        for kind in [
+            SelectionKind::Resolved,
+            SelectionKind::OperatorDirected,
+            SelectionKind::OperatorEscalation,
+        ] {
             assert_eq!(
                 serde_json::to_value(kind).unwrap(),
                 serde_json::json!(kind.as_str())

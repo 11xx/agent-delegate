@@ -85,6 +85,14 @@ if [ "$verb" = resolve ]; then
   exit 0
 fi
 [ "$verb" = validate ] || refuse unknown-verb "unknown routing verb $verb"
+# A tier the profile's escalation sources seat above its baseline: stable
+# without the experimental opt-in until the policy change unseats it.
+if [ "$model" = escalation-model-1 ]; then
+  [ ! -f "$ROUTING_POLICY_CHANGE" ] || refuse stability "operator-directed selection of 'escalation-model-1' at '$effort' is not a seated escalation of '$profile' on '$backend'; pass --allow-experimental to opt in"
+  [ "$effort" = xhigh ] || refuse unknown-effort "unknown effort for escalation-model-1: $effort"
+  printf '%s\n' "{\"backend\":\"$backend\",\"backend_model\":\"escalation-model-1\",\"base_profile\":\"$profile\",\"baseline\":\"directed-model-1#high\",\"canonical_model\":\"escalation-model-1\",\"direction\":\"upgrade\",\"effort\":\"$effort\",\"model\":\"escalation-model-1\",\"profile\":\"$profile\",\"provider\":\"$provider\",\"reason\":\"$reason\",\"rostered\":false,\"route_version\":\"fixture-direct\",\"selection_kind\":\"operator-escalation\",\"stability\":\"stable\"}"
+  exit 0
+fi
 [ ! -f "$ROUTING_POLICY_CHANGE" ] || refuse prohibited "prohibited: directed-model-1 at $effort"
 case "$model" in
   directed-model-1) ;;
@@ -181,6 +189,30 @@ exit 0
             .args(["--provider", "fixture-provider"])
             .args(["--reason", "operator directed probe"])
             .arg("--allow-experimental")
+            .arg("--repo")
+            .arg(&self.task)
+            .arg("--brief")
+            .arg(&self.brief);
+        command
+    }
+
+    /// A directed `run` of the fixture's seated escalation tier, without the
+    /// experimental opt-in a stable escalation does not need.
+    fn escalation_command(&self) -> Command {
+        let mut command = self.command();
+        command
+            .arg("run")
+            .args([
+                "--profile",
+                "explore",
+                "--backend",
+                "codex",
+                "--sandbox",
+                "read-only",
+            ])
+            .args(["--model", "escalation-model-1", "--effort", "xhigh"])
+            .args(["--provider", "fixture-provider"])
+            .args(["--reason", "operator directed probe"])
             .arg("--repo")
             .arg(&self.task)
             .arg("--brief")
@@ -817,4 +849,130 @@ fn a_rerun_of_a_directed_run_keeps_its_tuple_and_revalidates_it() {
         2,
         "a rerun validates its own tuple"
     );
+}
+
+#[test]
+fn a_stable_escalation_launches_without_the_experimental_opt_in_and_records_its_placement() {
+    let fixture = DirectedFixture::new();
+    let output = fixture.escalation_command().output().unwrap();
+    assert!(
+        output.status.success(),
+        "escalation launch failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let handle = fixture.handle(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        stdout.contains("selection: operator-escalation canonical_model=escalation-model-1"),
+        "{stdout}"
+    );
+    let route = &fixture.meta(&handle)["route"];
+    assert_eq!(route["selection_kind"], "operator-escalation");
+    assert_eq!(route["direction"], "upgrade");
+    assert_eq!(route["baseline"], "directed-model-1#high");
+    assert_eq!(route["stability"], "stable");
+    assert_eq!(route["base_profile"], "explore");
+
+    let calls = DirectedFixture::wait_for(&fixture.routing_calls, "validate");
+    assert!(calls.contains("--model escalation-model-1"), "{calls}");
+    assert!(!calls.contains("--allow-experimental"), "{calls}");
+
+    let listed = fixture.command().args(["list", "--json"]).output().unwrap();
+    let listing: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let entry = listing
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["handle"] == handle.as_str())
+        .expect("the run is listed");
+    assert_eq!(entry["selection_kind"], "operator-escalation");
+    assert_eq!(entry["direction"], "upgrade");
+    assert_eq!(entry["baseline"], "directed-model-1#high");
+}
+
+#[test]
+fn a_follow_up_revalidates_an_escalation_and_refuses_once_it_is_unseated() {
+    let fixture = DirectedFixture::new();
+    let first = fixture.escalation_command().output().unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let handle = fixture.handle(&first);
+    fixture.wait_for_session(&handle);
+
+    let resumed = fixture
+        .command()
+        .args(["resume", &handle])
+        .arg("--brief")
+        .arg(&fixture.follow_up_brief)
+        .output()
+        .unwrap();
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let route = &fixture.meta(&fixture.handle(&resumed))["route"];
+    assert_eq!(route["selection_kind"], "operator-escalation");
+    assert_eq!(route["canonical_model"], "escalation-model-1");
+    let validations: Vec<String> = fixture
+        .routing_calls()
+        .lines()
+        .filter(|line| line.starts_with("validate "))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(validations.len(), 2, "each launch validates its own tuple");
+    assert!(
+        validations
+            .iter()
+            .all(|line| !line.contains("--allow-experimental")),
+        "a stable escalation revalidates without the opt-in: {validations:?}"
+    );
+
+    DirectedFixture::wait_for(&fixture.backend_calls, "resume");
+    fs::write(&fixture.policy_change, "unseated now\n").unwrap();
+    let calls_before = fixture.backend_calls();
+    let refused = fixture
+        .command()
+        .args(["fork", &handle])
+        .arg("--brief")
+        .arg(&fixture.follow_up_brief)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(stderr.contains("(stability)"), "{stderr}");
+    assert_eq!(fixture.backend_calls(), calls_before);
+}
+
+#[test]
+fn a_rerun_of_an_escalation_keeps_its_tuple() {
+    let fixture = DirectedFixture::new();
+    let first = fixture
+        .escalation_command()
+        .arg("--first-output-timeout")
+        .arg("0")
+        .env("CODEX_SILENT", "1")
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let handle = fixture.handle(&first);
+    DirectedFixture::wait_for(&fixture.backend_calls, "-m escalation-model-1");
+
+    let rerun = fixture.command().args(["rerun", &handle]).output().unwrap();
+    assert!(
+        rerun.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rerun.stderr)
+    );
+    let route = &fixture.meta(&fixture.handle(&rerun))["route"];
+    assert_eq!(route["selection_kind"], "operator-escalation");
+    assert_eq!(route["canonical_model"], "escalation-model-1");
+    assert_eq!(route["effort"], "xhigh");
 }
