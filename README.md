@@ -166,7 +166,10 @@ stale-session. Output observed before interruption
 is retained as partial or uncertain; process and CU reservation cleanup are
 separate idempotent records. The supervisor uses `cu session begin --exclusive
 --pid <supervisor-pid> --json`, validates the returned driver, and ends it with
-`cu session end --session <id>`. A crash relies on the supported PID-bound
+`cu session end --session <id>`. Ownership is proved by the fields fixed when
+the session begins: its ID, session and exclusive flags, and the supervisor PID.
+The driver's detail line narrates the worker's latest action and proves
+nothing. A crash relies on the supported PID-bound
 expiry or status reconciliation. Cancellation validates the recorded PID,
 process group, process start identity, and owner token before signaling, so
 stale handles and another worker's process are refused without a kill. CU

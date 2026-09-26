@@ -331,7 +331,9 @@ recorded as partial or uncertain, and process and reservation cleanup are
 tracked separately so repeated exit, signal, crash and timeout handling is
 idempotent. An unavailable or unverified CU boundary fails visibly and retains
 uncertain reservation cleanup; no cleanup command is issued without a matching
-CU status owner. The worker never clears CU abort state or deletes retained
+CU status owner. Ownership rests on the session ID, the session and exclusive
+flags and the supervisor PID; a driver's detail line narrates the worker's
+latest action and is not evidence. The worker never clears CU abort state or deletes retained
 state files.
 
 A desktop brief supplies: allowed app/window and task, current container

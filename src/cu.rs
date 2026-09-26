@@ -79,8 +79,6 @@ struct Driver {
     exclusive: bool,
     #[serde(default)]
     agent_pid: Option<u32>,
-    #[serde(default)]
-    detail: String,
 }
 
 /// The bounded JSON announcement emitted by the installed foreground
@@ -298,12 +296,10 @@ fn inspect(reservation: &Reservation) -> Result<Presence, BoundaryError> {
             reservation.session_id
         )));
     }
+    // cu rewrites a session's `detail` with each action's `--why`, so only the
+    // fields `session begin` fixes for the session's lifetime prove ownership.
     let driver = matches[0];
-    if !driver.session
-        || !driver.exclusive
-        || driver.agent_pid != Some(reservation.owner_pid)
-        || driver.detail != reservation.owner_tag
-    {
+    if !driver.session || !driver.exclusive || driver.agent_pid != Some(reservation.owner_pid) {
         return Err(BoundaryError::StaleSession(format!(
             "CU session {} is not owned by supervisor pid {}",
             reservation.session_id, reservation.owner_pid

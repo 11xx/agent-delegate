@@ -49,7 +49,7 @@ impl ComputerUseFixture {
         .unwrap();
         fs::write(
             bin.join("pi"),
-            "#!/bin/sh\nprintf 'CU_SESSION=%s ARGV=%s\\n' \"${CU_SESSION-<unset>}\" \"$*\" >> \"${P06_WORKER_LOG:?}\"\ncase \"${FAKE_WORKER_MODE:-loop}\" in\n  fast) printf 'completed fake round\\n'; exit 0 ;;\n  fail) printf 'partial fake round\\n'; exit 7 ;;\n  silent) sleep 30 ;;\n  *) counter=0; while :; do counter=$((counter + 1)); printf 'active fake output %s\\n' \"$counter\"; sleep 0.05; done ;;\nesac\n",
+            "#!/bin/sh\nprintf 'CU_SESSION=%s ARGV=%s\\n' \"${CU_SESSION-<unset>}\" \"$*\" >> \"${P06_WORKER_LOG:?}\"\ncase \"${FAKE_WORKER_MODE:-loop}\" in\n  fast) printf 'completed fake round\\n'; exit 0 ;;\n  why) cu click --why 'clicking Save' >/dev/null; printf 'clicked with a reason\\n'; exit 0 ;;\n  fail) printf 'partial fake round\\n'; exit 7 ;;\n  silent) sleep 30 ;;\n  *) counter=0; while :; do counter=$((counter + 1)); printf 'active fake output %s\\n' \"$counter\"; sleep 0.05; done ;;\nesac\n",
         )
         .unwrap();
         fs::write(
@@ -144,6 +144,29 @@ if [ "$#" -ge 2 ] && [ "$1" = session ] && [ "$2" = end ]; then
   done < "$state"
   mv "$temporary" "$state"
   printf '{"ended":"%s","was_open":%s,"remaining":0}\n' "$session" "$found"
+  exit 0
+fi
+
+if [ "$1" = click ]; then
+  why=
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --why) why=$2; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  session=${CU_SESSION:?}
+  temporary="$state.click.$$"
+  : > "$temporary"
+  while IFS='|' read -r id pid detail; do
+    [ -n "$id" ] || continue
+    if [ "$id" = "$session" ] && [ -n "$why" ]; then
+      detail=$why
+    fi
+    printf '%s|%s|%s\n' "$id" "$pid" "$detail" >> "$temporary"
+  done < "$state"
+  mv "$temporary" "$state"
+  printf '{"clicked":true}\n'
   exit 0
 fi
 
@@ -1288,6 +1311,36 @@ fn computer_use_rounds_get_fresh_cu_sessions_without_losing_backend_context() {
     let calls = fs::read_to_string(fixture.state.join("cu.log")).unwrap();
     assert_eq!(calls.matches("session begin").count(), 2);
     assert_eq!(calls.matches("session end").count(), 2);
+}
+
+#[test]
+fn computer_use_release_survives_a_worker_action_that_explains_itself() {
+    let mut fixture = ComputerUseFixture::new();
+    let handle = fixture.launch("why", 3, 2);
+    let waited = fixture.wait(&handle, 5);
+    assert_eq!(
+        waited.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&waited.stderr)
+    );
+
+    let paths = fixture.paths(&handle);
+    let exit = paths.read_exit().unwrap().unwrap();
+    assert_eq!(exit.reason, None, "the round ends cleanly: {exit:?}");
+    let lifecycle = paths.read_meta().unwrap().lifecycle.unwrap();
+    assert_eq!(
+        lifecycle.cu_reservation_cleanup,
+        Some(WorkerCleanupState::Complete)
+    );
+    let calls = fs::read_to_string(fixture.state.join("cu.log")).unwrap();
+    assert!(calls.contains("click --why clicking Save"), "{calls}");
+    assert_eq!(calls.matches("session end").count(), 1, "{calls}");
+    assert_eq!(
+        fs::read_to_string(fixture.state.join("reservations")).unwrap(),
+        "",
+        "the reservation is ended rather than left to expire"
+    );
 }
 
 #[test]
