@@ -77,12 +77,20 @@ are refused without migration.
 
 ## Native session discovery dependency
 
-`tapes-discovery` is consumed from the sibling checkout at
-`../tapes/crates/tapes-discovery` with package version `0.1.0`. The source
-revision for this dependency is `60e3a08bf10f9496a0825329d1952c5cae9b9a93`.
-Cargo.lock records the path package version but cannot pin its Git revision;
-the sibling checkout must be kept at the recorded revision for this source
-contract.
+`tapes-discovery` is required by version (`2026.9.25`, tagged `v2026.9.25`
+in the tapes repository), as a registry dependency. Until that version is
+published, point the requirement at a local tapes checkout from the machine's
+Cargo configuration rather than from this manifest:
+
+```toml
+# $CARGO_HOME/config.toml, or a .cargo/config.toml above the checkout
+[patch.crates-io]
+tapes-discovery = { path = "/path/to/tapes/crates/tapes-discovery" }
+```
+
+A build without that override cannot resolve the crate. Cargo.lock records
+the package version but not a path's Git revision, so keep the local
+checkout at the tagged release.
 
 ## Experimental computer-use workers
 
