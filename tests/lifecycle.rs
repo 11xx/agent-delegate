@@ -1,13 +1,13 @@
 mod common;
 
 use agent_delegate::{
-    build_codex_invocation, cancel_computer_use_run, classify_watcher_identity, deadline_from,
-    spawn_detached_with_supervisor, CodexMode, CodexSandbox, CompletionWatchState,
-    ComputerUseContext, ComputerUseLifecycle, ComputerUseScope, ExitRecord, FirstArtifact,
-    FirstArtifactKind, PlaygroundResource, PlaygroundRetention, PlaygroundState, Route, RunMeta,
-    RunMode, RunPaths, RunStore, StdinSource, VerifiedCompletedEffect, WatcherLiveness,
-    WorkerCleanupState, WorkerLifecycleState, WorkerOutcome, WorkerTerminationReason,
-    DEFAULT_FIRST_OUTPUT_TIMEOUT,
+    build_codex_invocation, cancel_computer_use_run, classify_watcher_identity,
+    close_computer_use_playground, deadline_from, spawn_detached_with_supervisor, CodexMode,
+    CodexSandbox, CompletionWatchState, ComputerUseContext, ComputerUseLifecycle, ComputerUseScope,
+    ExitRecord, FirstArtifact, FirstArtifactKind, PlaygroundResource, PlaygroundRetention,
+    PlaygroundState, Route, RunMeta, RunMode, RunPaths, RunStore, StdinSource,
+    VerifiedCompletedEffect, WatcherLiveness, WorkerCleanupState, WorkerLifecycleState,
+    WorkerOutcome, WorkerTerminationReason, DEFAULT_FIRST_OUTPUT_TIMEOUT,
 };
 use chrono::Utc;
 use std::ffi::OsString;
@@ -49,7 +49,7 @@ impl ComputerUseFixture {
         .unwrap();
         fs::write(
             bin.join("pi"),
-            "#!/bin/sh\nprintf 'CU_SESSION=%s ARGV=%s\\n' \"${CU_SESSION-<unset>}\" \"$*\" >> \"${P06_WORKER_LOG:?}\"\ncase \"${FAKE_WORKER_MODE:-loop}\" in\n  fast) printf 'completed fake round\\n'; exit 0 ;;\n  fail) printf 'partial fake round\\n'; exit 7 ;;\n  silent) sleep 30 ;;\n  *) counter=0; while :; do counter=$((counter + 1)); printf 'active fake output %s\\n' \"$counter\"; sleep 0.05; done ;;\nesac\n",
+            "#!/bin/sh\nprintf 'CU_SESSION=%s ARGV=%s\\n' \"${CU_SESSION-<unset>}\" \"$*\" >> \"${P06_WORKER_LOG:?}\"\ncase \"${FAKE_WORKER_MODE:-loop}\" in\n  fast) printf 'completed fake round\\n'; exit 0 ;;\n  why) cu click --why 'clicking Save' >/dev/null; printf 'clicked with a reason\\n'; exit 0 ;;\n  gate) while [ ! -e \"${FAKE_WORKER_GATE:?}\" ]; do printf 'waiting at the gate\\n'; sleep 0.05; done; printf 'completed after the gate\\n'; exit 0 ;;\n  fail) printf 'partial fake round\\n'; exit 7 ;;\n  silent) sleep 30 ;;\n  *) counter=0; while :; do counter=$((counter + 1)); printf 'active fake output %s\\n' \"$counter\"; sleep 0.05; done ;;\nesac\n",
         )
         .unwrap();
         fs::write(
@@ -130,6 +130,7 @@ if [ "$#" -ge 2 ] && [ "$1" = session ] && [ "$2" = end ]; then
   done
   case "$mode" in
     release-fails) printf '%s\n' 'release unavailable' >&2; exit 45 ;;
+    release-hangs) sleep 60 ;;
   esac
   temporary="$state.end.$$"
   : > "$temporary"
@@ -147,10 +148,49 @@ if [ "$#" -ge 2 ] && [ "$1" = session ] && [ "$2" = end ]; then
   exit 0
 fi
 
+if [ "$1" = click ]; then
+  why=
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --why) why=$2; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  session=${CU_SESSION:?}
+  temporary="$state.click.$$"
+  : > "$temporary"
+  while IFS='|' read -r id pid detail; do
+    [ -n "$id" ] || continue
+    if [ "$id" = "$session" ] && [ -n "$why" ]; then
+      detail=$why
+    fi
+    printf '%s|%s|%s\n' "$id" "$pid" "$detail" >> "$temporary"
+  done < "$state"
+  mv "$temporary" "$state"
+  printf '{"clicked":true}\n'
+  exit 0
+fi
+
 if [ "$1" = playground ]; then
   case "${FAKE_PLAYGROUND_MODE:-announce}" in
     startup-fails) printf '%s\n' 'playground unavailable' >&2; exit 46 ;;
     invalid) printf '%s\n' '{"not":"a playground"}'; exit 0 ;;
+    serve)
+      rmdir "$lock"
+      trap - EXIT
+      exec python3 -c '
+import http.server, json
+class Page(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"fake playground")
+    def log_message(self, *args):
+        pass
+server = http.server.HTTPServer(("127.0.0.1", 0), Page)
+print(json.dumps({"url": "http://127.0.0.1:%d/" % server.server_port, "suite": "native", "fixture": "cu-native-playground/1", "extension_required": False, "lifecycle": "foreground-until-interrupted"}), flush=True)
+server.serve_forever()
+' "$state" ;;
   esac
   printf '%s\n' '{"url":"http://127.0.0.1:43123/","suite":"native","fixture":"cu-native-playground/1","extension_required":false,"lifecycle":"foreground-until-interrupted"}'
   while :; do sleep 30; done
@@ -315,6 +355,79 @@ exit 2
         command.output().unwrap()
     }
 
+    fn launch_serving_playground(&mut self, mode: &str, retain: bool) -> String {
+        let mut command = self.command(mode);
+        command
+            .env("FAKE_PLAYGROUND_MODE", "serve")
+            .arg("run")
+            .args(["--profile", "computer-use", "--backend", "pi"])
+            .arg("--allow-experimental")
+            .arg("--repo")
+            .arg(&self.task)
+            .arg("--brief")
+            .arg(&self.brief)
+            .args(["--round-timeout", "30", "--first-output-timeout", "5"])
+            .arg("--playground");
+        if retain {
+            command.arg("--retain-playground");
+        }
+        let output = command.output().unwrap();
+        self.adopt_handle(output)
+    }
+
+    fn resume_with_playground(&mut self, parent: &str, mode: &str) -> String {
+        let output = self
+            .command(mode)
+            .env("FAKE_PLAYGROUND_MODE", "serve")
+            .args(["resume", parent, "--playground", "--brief"])
+            .arg(&self.brief)
+            .args(["--round-timeout", "30"])
+            .output()
+            .unwrap();
+        self.adopt_handle(output)
+    }
+
+    fn adopt_handle(&mut self, output: std::process::Output) -> String {
+        assert!(
+            output.status.success(),
+            "computer-use dispatch failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let handle = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("handle: "))
+            .unwrap()
+            .to_owned();
+        self.handles.push(handle.clone());
+        handle
+    }
+
+    fn playground(&self, handle: &str) -> PlaygroundResource {
+        self.paths(handle)
+            .read_meta()
+            .unwrap()
+            .lifecycle
+            .unwrap()
+            .playground
+            .unwrap()
+    }
+
+    fn await_playground(&self, handle: &str, state: PlaygroundState) -> PlaygroundResource {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let resource = self.playground(handle);
+            if resource.state == state {
+                return resource;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{handle} playground stayed {resource:?}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn wait(&self, handle: &str, timeout: u64) -> std::process::Output {
         self.wait_with_cu_mode(handle, "normal", timeout)
     }
@@ -340,6 +453,7 @@ impl Drop for ComputerUseFixture {
         for handle in &self.handles {
             let paths = self.paths(handle);
             let _ = cancel_computer_use_run(&paths);
+            let _ = close_computer_use_playground(&paths);
         }
         reap_processes_under(&self.root);
         let _ = fs::remove_dir_all(&self.root);
@@ -1291,6 +1405,189 @@ fn computer_use_rounds_get_fresh_cu_sessions_without_losing_backend_context() {
 }
 
 #[test]
+fn computer_use_release_survives_a_worker_action_that_explains_itself() {
+    let mut fixture = ComputerUseFixture::new();
+    let handle = fixture.launch("why", 3, 2);
+    let waited = fixture.wait(&handle, 5);
+    assert_eq!(
+        waited.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&waited.stderr)
+    );
+
+    let paths = fixture.paths(&handle);
+    let exit = paths.read_exit().unwrap().unwrap();
+    assert_eq!(exit.reason, None, "the round ends cleanly: {exit:?}");
+    let lifecycle = paths.read_meta().unwrap().lifecycle.unwrap();
+    assert_eq!(
+        lifecycle.cu_reservation_cleanup,
+        Some(WorkerCleanupState::Complete)
+    );
+    let calls = fs::read_to_string(fixture.state.join("cu.log")).unwrap();
+    assert!(calls.contains("click --why clicking Save"), "{calls}");
+    assert_eq!(calls.matches("session end").count(), 1, "{calls}");
+    assert_eq!(
+        fs::read_to_string(fixture.state.join("reservations")).unwrap(),
+        "",
+        "the reservation is ended rather than left to expire"
+    );
+}
+
+fn process_is_alive(pid: u32) -> bool {
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+#[test]
+fn computer_use_warm_resume_takes_sole_ownership_of_the_playground() {
+    let mut fixture = ComputerUseFixture::new();
+    let parent = fixture.launch_serving_playground("fast", true);
+    assert_eq!(fixture.wait(&parent, 10).status.code(), Some(0));
+    let retained = fixture.await_playground(&parent, PlaygroundState::Retained);
+    let playground_pid = retained.pid.unwrap();
+
+    let child = fixture.resume_with_playground(&parent, "loop");
+    let warm = fixture.await_playground(&child, PlaygroundState::Ready);
+    assert_eq!(
+        warm.pid,
+        Some(playground_pid),
+        "the follow-up reuses the process"
+    );
+    let handed_off = fixture.playground(&parent);
+    assert_eq!(handed_off.state, PlaygroundState::HandedOff);
+    assert_eq!(handed_off.handed_off_to.as_deref(), Some(child.as_str()));
+
+    let close = fixture
+        .command("ignored")
+        .args(["close", &parent])
+        .output()
+        .unwrap();
+    assert!(!close.status.success(), "the parent no longer owns it");
+    assert!(
+        String::from_utf8_lossy(&close.stderr).contains(&child),
+        "the refusal names the owner: {}",
+        String::from_utf8_lossy(&close.stderr)
+    );
+    let cancel = fixture
+        .command("ignored")
+        .args(["cancel", &parent])
+        .output()
+        .unwrap();
+    assert!(cancel.status.success());
+
+    fixture
+        .paths(&parent)
+        .modify_meta(|meta| {
+            let resource = meta
+                .lifecycle
+                .as_mut()
+                .unwrap()
+                .playground
+                .as_mut()
+                .unwrap();
+            resource.lifetime_deadline = Utc::now() - chrono::Duration::seconds(1);
+        })
+        .unwrap();
+    let list = fixture.command("ignored").arg("list").output().unwrap();
+    assert!(list.status.success());
+    for handle in [&parent, &child] {
+        let status = fixture
+            .command("ignored")
+            .args(["status", handle.as_str()])
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+    }
+
+    assert!(
+        process_is_alive(playground_pid),
+        "no parent-scoped operation stops the follow-up's playground"
+    );
+    assert_eq!(fixture.playground(&child).state, PlaygroundState::Ready);
+    assert!(fixture.paths(&child).read_exit().unwrap().is_none());
+
+    let cancel_child = fixture
+        .command("ignored")
+        .args(["cancel", &child])
+        .output()
+        .unwrap();
+    assert!(cancel_child.status.success());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while process_is_alive(playground_pid) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!process_is_alive(playground_pid), "the owner closes it");
+}
+
+#[test]
+fn computer_use_wait_timeout_fires_while_host_cleanup_hangs() {
+    let mut fixture = ComputerUseFixture::new();
+    let handle = fixture.launch_with_cu_mode("fast", "release-hangs", 5, 2);
+    let paths = fixture.paths(&handle);
+    let exited = Instant::now() + Duration::from_secs(5);
+    while paths.read_exit().unwrap().is_none() {
+        assert!(Instant::now() < exited, "the round never exited");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let started = Instant::now();
+    let mut wait = fixture
+        .command("ignored")
+        .env("FAKE_CU_MODE", "release-hangs")
+        .args(["wait", &handle, "--timeout", "1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = loop {
+        if let Some(status) = wait.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(5) {
+            let _ = wait.kill();
+            let _ = wait.wait();
+            panic!("wait --timeout 1 was still blocked after 5s of pending cleanup");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(124));
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut wait.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert!(stderr.contains("cleanup"), "{stderr}");
+}
+
+#[test]
+fn computer_use_cancel_leaves_a_terminal_run_and_its_retained_playground_alone() {
+    let mut fixture = ComputerUseFixture::new();
+    let handle = fixture.launch_serving_playground("fast", true);
+    assert_eq!(fixture.wait(&handle, 10).status.code(), Some(0));
+    let retained = fixture.await_playground(&handle, PlaygroundState::Retained);
+    let exit_before = fixture.paths(&handle).read_exit().unwrap();
+
+    let cancel = fixture
+        .command("ignored")
+        .args(["cancel", &handle])
+        .output()
+        .unwrap();
+    assert!(
+        cancel.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cancel.stderr)
+    );
+    assert_eq!(fixture.paths(&handle).read_exit().unwrap(), exit_before);
+    assert_eq!(fixture.playground(&handle), retained);
+    assert!(process_is_alive(retained.pid.unwrap()));
+
+    let close = fixture
+        .command("ignored")
+        .args(["close", &handle])
+        .output()
+        .unwrap();
+    assert!(close.status.success());
+    assert_eq!(fixture.playground(&handle).state, PlaygroundState::Closed);
+}
+
+#[test]
 fn computer_use_changed_follow_up_queues_until_cancellation_cleanup() {
     let mut fixture = ComputerUseFixture::new();
     let parent = fixture.launch("loop", 30, 5);
@@ -1636,6 +1933,255 @@ fn computer_use_changed_intent_after_cancellation_requires_fresh_observation() {
         .iter()
         .any(|exception| exception.code == "uncertain-in-flight-effects"
             && exception.requires_fresh_observation));
+}
+
+fn verified_queue_form_context() -> ComputerUseContext {
+    ComputerUseContext {
+        version: 1,
+        operator_intent: "complete the current queue form".to_owned(),
+        lead_resolved_assumptions: Vec::new(),
+        current_scope: ComputerUseScope {
+            container: "current queue".to_owned(),
+            application: Some("music".to_owned()),
+            window: Some("player".to_owned()),
+            pane: Some("queue".to_owned()),
+            document: None,
+        },
+        permitted_targets: vec!["queue form".to_owned()],
+        permitted_effects: vec!["fill form".to_owned()],
+        task_id: "queue-form".to_owned(),
+        task_version: 1,
+        attempt: 1,
+        verified_completed_prefix: vec![VerifiedCompletedEffect {
+            description: "opened the current queue form".to_owned(),
+            evidence: "receipt:form-opened".to_owned(),
+            resource_identity: Some("queue-form".to_owned()),
+        }],
+        pending_exceptions: Vec::new(),
+        requested_postconditions: vec!["form is complete".to_owned()],
+        resource_references: Vec::new(),
+        omitted_assumptions: Vec::new(),
+    }
+}
+
+#[test]
+fn computer_use_queued_round_inherits_uncertainty_from_a_cancelled_earlier_sibling() {
+    let mut fixture = ComputerUseFixture::new();
+    let context_path = fixture.root.join("context.json");
+    fs::write(
+        &context_path,
+        serde_json::to_vec(&verified_queue_form_context()).unwrap(),
+    )
+    .unwrap();
+    let gate = fixture.root.join("parent-may-finish");
+
+    let parent_output = fixture
+        .command("gate")
+        .env("FAKE_WORKER_GATE", &gate)
+        .args(["run", "--profile", "computer-use", "--backend", "pi"])
+        .args(["--allow-experimental", "--repo"])
+        .arg(&fixture.task)
+        .arg("--brief")
+        .arg(&fixture.brief)
+        .arg("--context")
+        .arg(&context_path)
+        .args(["--round-timeout", "30", "--first-output-timeout", "5"])
+        .output()
+        .unwrap();
+    let parent = fixture.adopt_handle(parent_output);
+    let queue = |fixture: &mut ComputerUseFixture, mode: &str| {
+        let output = fixture
+            .command(mode)
+            .args(["resume", &parent, "--brief"])
+            .arg(&fixture.brief)
+            .arg("--context")
+            .arg(&context_path)
+            .output()
+            .unwrap();
+        fixture.adopt_handle(output)
+    };
+    let interrupted = queue(&mut fixture, "loop");
+    let next = queue(&mut fixture, "fast");
+
+    fs::write(&gate, "").unwrap();
+    assert_eq!(fixture.wait(&parent, 5).status.code(), Some(0));
+    let running = Instant::now() + Duration::from_secs(10);
+    loop {
+        let meta = fixture.paths(&interrupted).read_meta().unwrap();
+        if meta.lifecycle.unwrap().state == WorkerLifecycleState::RunningRound
+            && meta.first_artifact.is_some()
+        {
+            break;
+        }
+        assert!(Instant::now() < running, "the first queued round never ran");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let interrupted_context = fixture.paths(&interrupted).read_context().unwrap().unwrap();
+    assert_eq!(
+        interrupted_context.verified_completed_prefix,
+        verified_queue_form_context().verified_completed_prefix,
+        "a normally completed parent's prefix carries into the first round"
+    );
+    let cancel = fixture
+        .command("ignored")
+        .args(["cancel", &interrupted])
+        .output()
+        .unwrap();
+    assert!(cancel.status.success());
+
+    assert_eq!(fixture.wait(&next, 10).status.code(), Some(0));
+    let context = fixture.paths(&next).read_context().unwrap().unwrap();
+    assert!(
+        context.verified_completed_prefix.is_empty(),
+        "the cancelled sibling's effects are uncertain: {context:?}"
+    );
+    assert!(context
+        .pending_exceptions
+        .iter()
+        .any(|exception| exception.code == "uncertain-in-flight-effects"
+            && exception.requires_fresh_observation));
+    assert_eq!(context.attempt, interrupted_context.attempt + 1);
+}
+
+fn queue_behind(fixture: &mut ComputerUseFixture, parent: &str, brief: &str) -> String {
+    let brief_path = fixture.root.join(format!("{brief}.md"));
+    fs::write(&brief_path, format!("{brief}\n")).unwrap();
+    let output = fixture
+        .command("fast")
+        .args(["resume", parent, "--brief"])
+        .arg(&brief_path)
+        .output()
+        .unwrap();
+    fixture.adopt_handle(output)
+}
+
+fn set_lifecycle_state(paths: &RunPaths, state: WorkerLifecycleState) {
+    paths
+        .modify_meta(|meta| meta.lifecycle.as_mut().unwrap().state = state)
+        .unwrap();
+}
+
+#[test]
+fn computer_use_queued_cancel_and_supersede_decide_under_the_queue_lock() {
+    let mut fixture = ComputerUseFixture::new();
+    let parent = fixture.launch("loop", 30, 5);
+    let cancelled = queue_behind(&mut fixture, &parent, "cancelled");
+    let dispatched = queue_behind(&mut fixture, &parent, "dispatched");
+    let parent_paths = fixture.paths(&parent);
+
+    let (mut cancel, blocked) = parent_paths
+        .with_queue_lock(|| {
+            let mut cancel = fixture
+                .command("ignored")
+                .args(["cancel", &cancelled])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            thread::sleep(Duration::from_millis(500));
+            let blocked = cancel.try_wait().unwrap().is_none();
+            Ok((cancel, blocked))
+        })
+        .unwrap();
+    assert!(cancel.wait().unwrap().success());
+    assert!(
+        blocked,
+        "cancelling a queued round waits for the lock dispatch holds"
+    );
+    assert_eq!(
+        fixture
+            .paths(&cancelled)
+            .read_exit()
+            .unwrap()
+            .unwrap()
+            .status,
+        130
+    );
+
+    let replacement_brief = fixture.root.join("replacement.md");
+    fs::write(&replacement_brief, "replacement\n").unwrap();
+    let dispatched_paths = fixture.paths(&dispatched);
+    let supersede = parent_paths
+        .with_queue_lock(|| {
+            let supersede = fixture
+                .command("fast")
+                .args(["resume", &parent, "--supersedes", &dispatched, "--brief"])
+                .arg(&replacement_brief)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            thread::sleep(Duration::from_millis(500));
+            // The keeper flips a round out of awaiting-context while it holds
+            // this lock to dispatch it.
+            set_lifecycle_state(&dispatched_paths, WorkerLifecycleState::Created);
+            Ok(supersede)
+        })
+        .unwrap();
+    let output = supersede.wait_with_output().unwrap();
+    set_lifecycle_state(&dispatched_paths, WorkerLifecycleState::AwaitingContext);
+    assert!(
+        !output.status.success(),
+        "a dispatched round cannot be superseded: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("only a queued follow-up"));
+    assert_eq!(
+        dispatched_paths
+            .read_follow_up()
+            .unwrap()
+            .unwrap()
+            .superseded_by,
+        None
+    );
+}
+
+#[test]
+fn computer_use_follow_up_to_a_terminal_parent_queues_behind_a_running_sibling() {
+    let mut fixture = ComputerUseFixture::new();
+    let parent = fixture.launch("fast", 30, 5);
+    assert_eq!(fixture.wait(&parent, 5).status.code(), Some(0));
+
+    let running_brief = fixture.root.join("running.md");
+    fs::write(&running_brief, "running sibling\n").unwrap();
+    let running_output = fixture
+        .command("loop")
+        .args(["resume", &parent, "--brief"])
+        .arg(&running_brief)
+        .output()
+        .unwrap();
+    let running = fixture.adopt_handle(running_output);
+    let started = Instant::now() + Duration::from_secs(10);
+    while fixture
+        .paths(&running)
+        .read_meta()
+        .unwrap()
+        .first_artifact
+        .is_none()
+    {
+        assert!(Instant::now() < started, "the first follow-up never ran");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let next = queue_behind(&mut fixture, &parent, "next");
+    let next_paths = fixture.paths(&next);
+    assert_eq!(
+        next_paths.read_meta().unwrap().lifecycle.unwrap().state,
+        WorkerLifecycleState::AwaitingContext,
+        "the second follow-up waits for the running one"
+    );
+    thread::sleep(Duration::from_millis(200));
+    assert!(next_paths.read_exit().unwrap().is_none());
+
+    let cancel = fixture
+        .command("ignored")
+        .args(["cancel", &running])
+        .output()
+        .unwrap();
+    assert!(cancel.status.success());
+    assert_eq!(fixture.wait(&next, 10).status.code(), Some(0));
+    let calls = fs::read_to_string(fixture.state.join("cu.log")).unwrap();
+    assert_eq!(calls.matches("session begin").count(), 3, "{calls}");
 }
 
 #[test]

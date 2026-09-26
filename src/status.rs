@@ -276,7 +276,7 @@ fn build_status_signals(
                     .as_ref()
                     .map(|playground| {
                         format!(
-                            " playground={} playground-id={} playground-retention={} playground-deadline={} playground-cleanup={}{}{}",
+                            " playground={} playground-id={} playground-retention={} playground-deadline={} playground-cleanup={}{}{}{}",
                             playground.state.as_str(),
                             playground.id,
                             playground.retention.as_str(),
@@ -291,6 +291,11 @@ fn build_status_signals(
                                 .error
                                 .as_deref()
                                 .map(|error| format!(" playground-error={error}"))
+                                .unwrap_or_default(),
+                            playground
+                                .handed_off_to
+                                .as_deref()
+                                .map(|owner| format!(" playground-handed-off-to={owner}"))
                                 .unwrap_or_default()
                         )
                     })

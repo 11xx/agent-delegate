@@ -24,10 +24,10 @@ pub use invocation::{
     PiOperation, PiOperationOptions, StdinSource, OPENCODE_PROGRAM,
 };
 pub use process::{
-    cancel_computer_use_run, close_computer_use_playground, kill_child,
-    reconcile_orphaned_computer_use_run, record_supervisor_failure, run_queued_follow_up,
-    run_supervisor, spawn_completion_watcher, spawn_detached, spawn_detached_with_supervisor,
-    spawn_queue_keeper,
+    cancel_computer_use_run, close_computer_use_playground, hand_off_playground,
+    host_cleanup_pending, kill_child, reconcile_orphaned_computer_use_run,
+    record_supervisor_failure, run_queued_follow_up, run_supervisor, spawn_completion_watcher,
+    spawn_detached, spawn_detached_with_supervisor, spawn_queue_keeper,
 };
 pub use route::{
     resolve_route, route_command_args, validate_command_args, validate_selection, DirectedRequest,

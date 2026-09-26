@@ -13,19 +13,20 @@ use agent_delegate::{
     arc_outcome, arm_completion_watch, backend_contracts, build_claude_invocation,
     build_codex_invocation, build_opencode_invocation, build_pi_invocation,
     close_computer_use_playground, computer_use_contract, deadline_from,
-    default_first_output_timeout, inspect_completion_watch, inspect_status, is_process_alive,
-    kill_child, observe_first_artifact, profile_is_write_shaped,
-    reconcile_orphaned_computer_use_run, record_dispatch, record_end, record_supervisor_failure,
-    render_completion_watch, render_status, resolve_route, run_completion_watcher,
-    run_queued_follow_up, run_supervisor, sandbox_for_profile, sanitize_label, spawn_detached,
-    spawn_queue_keeper, validate_selection, with_computer_use_context, ArcMeta, ArcOptions,
-    Backend, ClaudeMode, CodexMode, CodexSandbox, CodexSession, CompletionWatchEvidence,
-    ComputerUseContext, ComputerUseFollowUp, ComputerUseLifecycle, ComputerUseQueueEntry,
-    DirectedRequest, ExitRecord, FirstArtifact, Invocation, NotificationTarget, OpenCodeMode,
-    PiContext, PiMode, PiOperation, PiOperationOptions, PlaygroundResource, PlaygroundRetention,
-    PlaygroundState, Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, SelectionKind,
-    StdinSource, WatchArmResult, WorkerCleanupState, WorkerLifecycleState, WorkerRoundState,
-    WorkerTerminationReason, COMPUTER_USE_QUEUE_VERSION, OPENCODE_PROGRAM,
+    default_first_output_timeout, hand_off_playground, host_cleanup_pending,
+    inspect_completion_watch, inspect_status, is_process_alive, kill_child, observe_first_artifact,
+    profile_is_write_shaped, reconcile_orphaned_computer_use_run, record_dispatch, record_end,
+    record_supervisor_failure, render_completion_watch, render_status, resolve_route,
+    run_completion_watcher, run_queued_follow_up, run_supervisor, sandbox_for_profile,
+    sanitize_label, spawn_detached, spawn_queue_keeper, validate_selection,
+    with_computer_use_context, ArcMeta, ArcOptions, Backend, ClaudeMode, CodexMode, CodexSandbox,
+    CodexSession, CompletionWatchEvidence, ComputerUseContext, ComputerUseFollowUp,
+    ComputerUseLifecycle, ComputerUseQueueEntry, DirectedRequest, ExitRecord, FirstArtifact,
+    Invocation, NotificationTarget, OpenCodeMode, PiContext, PiMode, PiOperation,
+    PiOperationOptions, PlaygroundResource, PlaygroundRetention, PlaygroundState, Route,
+    RouteRequest, RunMeta, RunMode, RunPaths, RunStore, SelectionKind, StdinSource, WatchArmResult,
+    WorkerLifecycleState, WorkerRoundState, WorkerTerminationReason, COMPUTER_USE_QUEUE_VERSION,
+    OPENCODE_PROGRAM,
 };
 
 #[derive(Debug, Parser)]
@@ -182,7 +183,7 @@ struct LaunchOptions {
     #[arg(long, value_name = "SECS")]
     round_timeout: Option<u64>,
     /// Read a versioned computer-use context envelope from this JSON file.
-    #[arg(long, value_name = "FILE|-")]
+    #[arg(long, value_name = "FILE")]
     context: Option<PathBuf>,
     /// Ask the supervisor to launch or reuse its foreground cu playground.
     #[arg(long)]
@@ -228,7 +229,7 @@ struct FollowOptions {
     #[arg(long, value_name = "SECS")]
     round_timeout: Option<u64>,
     /// Read a versioned computer-use context envelope from this JSON file.
-    #[arg(long, value_name = "FILE|-")]
+    #[arg(long, value_name = "FILE")]
     context: Option<PathBuf>,
     /// Explicitly supersede an earlier queued follow-up under the same parent.
     #[arg(long, value_name = "HANDLE")]
@@ -394,7 +395,7 @@ enum PlaygroundPlan {
         retain: bool,
     },
     Reuse {
-        resource: PlaygroundResource,
+        resource: Box<PlaygroundResource>,
         retain: bool,
     },
 }
@@ -584,20 +585,7 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     } else {
         original_meta.repo.clone()
     };
-    let sandbox = match args.sandbox {
-        Some(sandbox) => sandbox_for_backend(backend, profile, Some(sandbox))?,
-        None if same_backend => recorded_sandbox(backend, &original_meta)?,
-        // A reroute to another backend derives access the way a fresh run
-        // would, because carrying nothing across leaves a backend that
-        // requires an access mode without one — discovered after the original
-        // has already been killed. It may not widen on the way, though: an
-        // operator who pinned a run read-only did not ask for unfenced access
-        // by changing backend.
-        None => narrower(
-            sandbox_for_backend(backend, profile, None)?,
-            recorded_sandbox(original_backend, &original_meta)?,
-        ),
-    };
+    let sandbox = rerun_sandbox(args.sandbox, backend, profile, &original_meta)?;
     warn_sandbox_profile_mismatch(backend, profile, args.sandbox, sandbox);
     let clean_room = same_backend && recorded_clean_room(&original_meta);
     check_preconditions(backend, sandbox, true, clean_room)?;
@@ -775,10 +763,24 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
             .as_ref()
             .map(|lifecycle| lifecycle.round_timeout_secs),
     )?;
+    // A computer-use follow-up waits behind an active parent and behind any
+    // earlier follow-up of the same parent that has not finished.
+    let parent_active = parent_paths.read_exit()?.is_none()
+        && parent
+            .lifecycle
+            .as_ref()
+            .is_some_and(|lifecycle| !lifecycle.state.is_terminal());
+    let queue_parent = (parent.lifecycle.is_some()
+        && (parent_active || follow_up_in_flight(store, &parent_paths)?))
+    .then(|| args.target.clone());
+    if queue_parent.is_none() && args.options.supersedes.is_some() {
+        bail!("--supersedes requires a follow-up that queues behind an unfinished round");
+    }
     let playground = follow_playground_plan(
         &parent_paths,
         &parent,
         mode,
+        queue_parent.is_some(),
         args.options.playground,
         args.options.retain_playground,
         round_timeout_secs,
@@ -788,20 +790,6 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
     let context = requested_context
         .map(|requested| follow_up_context(&parent_paths, &parent, requested))
         .transpose()?;
-    let queue_parent = if parent.lifecycle.is_some()
-        && parent_paths.read_exit()?.is_none()
-        && parent
-            .lifecycle
-            .as_ref()
-            .is_some_and(|lifecycle| !lifecycle.state.is_terminal())
-    {
-        Some(args.target.clone())
-    } else {
-        None
-    };
-    if queue_parent.is_none() && args.options.supersedes.is_some() {
-        bail!("--supersedes requires an active computer-use parent round");
-    }
     let label = effective_label(
         args.options
             .label
@@ -992,7 +980,12 @@ fn start_plan(
                 },
             ),
             PlaygroundPlan::Reuse { resource, retain } => {
-                let mut resource = resource.clone();
+                let parent = plan
+                    .parent_handle
+                    .as_deref()
+                    .context("a reused playground requires a parent run")?;
+                hand_off_playground(&store.paths(parent)?, resource, &paths.handle)?;
+                let mut resource = (**resource).clone();
                 resource.retention = if *retain {
                     PlaygroundRetention::Job
                 } else {
@@ -1021,7 +1014,7 @@ fn start_plan(
         first_output_deadline: deadline_from(start_timestamp, plan.first_output_timeout_secs),
         first_output_timeout_secs: plan.first_output_timeout_secs,
         first_artifact: None,
-        parent_handle: plan.parent_handle,
+        parent_handle: plan.parent_handle.clone(),
         rerouted_from: plan.rerouted_from,
         rerouted_to: None,
         stall_reason: None,
@@ -1051,6 +1044,14 @@ fn start_plan(
         }
         None
     } else {
+        if let Some(parent_handle) = plan.parent_handle.as_deref() {
+            if plan.round_timeout_secs.is_some() {
+                if let Err(error) = record_dispatched_follow_up(store, parent_handle, &paths) {
+                    let _ = record_supervisor_failure(&paths.dir, &error);
+                    return Err(error);
+                }
+            }
+        }
         let child_pid = match spawn_detached(&paths) {
             Ok(child_pid) => child_pid,
             Err(error) => {
@@ -1481,25 +1482,20 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
             let _ = reconcile_orphaned_computer_use_run(&paths);
         }
         if let Some(exit) = paths.read_exit()? {
-            let reservation_pending = computer_use
+            let cleanup_pending = computer_use
                 && paths
                     .read_meta()?
                     .lifecycle
                     .as_ref()
-                    .is_some_and(|lifecycle| {
-                        lifecycle.cu_reservation_cleanup == Some(WorkerCleanupState::Pending)
-                    });
-            let playground_pending = computer_use
-                && paths
-                    .read_meta()?
-                    .lifecycle
-                    .as_ref()
-                    .and_then(|lifecycle| lifecycle.playground.as_ref())
-                    .is_some_and(|resource| {
-                        resource.cleanup == WorkerCleanupState::Pending
-                            && resource.state != PlaygroundState::Retained
-                    });
-            if reservation_pending || playground_pending {
+                    .is_some_and(host_cleanup_pending);
+            if cleanup_pending {
+                if overall_timeout.is_some_and(|timeout| started_waiting.elapsed() >= timeout) {
+                    eprintln!(
+                        "wait timeout for {}; the run exited with status {} but its host cleanup is still pending",
+                        paths.handle, exit.status
+                    );
+                    return Ok(Some(WAIT_TIMEOUT_EXIT));
+                }
                 thread::sleep(Duration::from_millis(20));
                 continue;
             }
@@ -1860,6 +1856,9 @@ fn list_json(run: &ListedRun) -> serde_json::Value {
                 if let Some(error) = &playground.error {
                     object.insert("playground_error".to_owned(), error.clone().into());
                 }
+                if let Some(owner) = &playground.handed_off_to {
+                    object.insert("playground_handed_off_to".to_owned(), owner.clone().into());
+                }
             }
             if let Some(reason) = lifecycle.termination_reason {
                 object.insert("termination_reason".to_owned(), reason.as_str().into());
@@ -1977,9 +1976,6 @@ fn read_brief(path: &Path) -> Result<String> {
 }
 
 fn read_context_file(path: &Path) -> Result<ComputerUseContext> {
-    if path == Path::new("-") {
-        bail!("computer-use context must be a JSON file; stdin is reserved for the brief");
-    }
     let bytes =
         fs::read(path).with_context(|| format!("read computer-use context {}", path.display()))?;
     let context: ComputerUseContext =
@@ -2028,6 +2024,51 @@ fn follow_up_context(
     Ok(next)
 }
 
+/// Whether an earlier follow-up of this computer-use parent, queued or
+/// dispatched directly, has not finished.
+fn follow_up_in_flight(store: &RunStore, parent_paths: &RunPaths) -> Result<bool> {
+    let Some(queue) = parent_paths.read_queue()? else {
+        return Ok(false);
+    };
+    for entry in queue
+        .entries
+        .iter()
+        .filter(|entry| entry.superseded_by.is_none())
+    {
+        if store.paths(&entry.handle)?.read_exit()?.is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Record a follow-up that dispatches without waiting in its parent's queue,
+/// so a later follow-up queues behind it.
+fn record_dispatched_follow_up(
+    store: &RunStore,
+    parent_handle: &str,
+    child_paths: &RunPaths,
+) -> Result<()> {
+    store.paths(parent_handle)?.modify_queue(|queue| {
+        if queue.version != COMPUTER_USE_QUEUE_VERSION {
+            bail!(
+                "unsupported computer-use queue version {}; expected {}",
+                queue.version,
+                COMPUTER_USE_QUEUE_VERSION
+            );
+        }
+        let order = queue.next_order.max(1);
+        queue.next_order = order.saturating_add(1);
+        queue.entries.push(ComputerUseQueueEntry {
+            handle: child_paths.handle.clone(),
+            order,
+            superseded_by: None,
+        });
+        Ok(())
+    })?;
+    Ok(())
+}
+
 fn enqueue_follow_up(
     store: &RunStore,
     parent_handle: &str,
@@ -2035,29 +2076,12 @@ fn enqueue_follow_up(
     supersedes: Option<&str>,
 ) -> Result<ComputerUseFollowUp> {
     let parent_paths = store.paths(parent_handle)?;
-    let superseded_paths = if let Some(handle) = supersedes {
-        let paths = store.paths(handle)?;
-        let follow_up = paths
-            .read_follow_up()?
-            .context("superseded handle is not a queued computer-use follow-up")?;
-        if follow_up.parent_handle != parent_handle {
-            bail!("--supersedes must name a follow-up under the same parent");
-        }
-        if follow_up.superseded_by.is_some() || paths.read_exit()?.is_some() {
-            bail!("--supersedes names a follow-up that is already terminal or superseded");
-        }
-        let meta = paths.read_meta()?;
-        if meta.lifecycle.as_ref().map(|lifecycle| lifecycle.state)
-            != Some(WorkerLifecycleState::AwaitingContext)
-        {
-            bail!("--supersedes may name only a queued follow-up");
-        }
-        Some(paths)
-    } else {
-        None
-    };
+    let superseded_paths = supersedes.map(|handle| store.paths(handle)).transpose()?;
 
-    let mut order = None;
+    let mut follow_up = None;
+    // The keeper dispatches a queued round under this lock, so the superseded
+    // round's state is checked and replaced without a window in which it can
+    // start.
     parent_paths.modify_queue(|queue| {
         if queue.version != COMPUTER_USE_QUEUE_VERSION {
             bail!(
@@ -2066,41 +2090,65 @@ fn enqueue_follow_up(
                 COMPUTER_USE_QUEUE_VERSION
             );
         }
+        if let Some(paths) = &superseded_paths {
+            let old_follow_up = paths
+                .read_follow_up()?
+                .context("superseded handle is not a queued computer-use follow-up")?;
+            if old_follow_up.parent_handle != parent_handle {
+                bail!("--supersedes must name a follow-up under the same parent");
+            }
+            if old_follow_up.superseded_by.is_some() || paths.read_exit()?.is_some() {
+                bail!("--supersedes names a follow-up that is already terminal or superseded");
+            }
+            let meta = paths.read_meta()?;
+            if meta.lifecycle.as_ref().map(|lifecycle| lifecycle.state)
+                != Some(WorkerLifecycleState::AwaitingContext)
+            {
+                bail!("--supersedes may name only a queued follow-up");
+            }
+            if !queue
+                .entries
+                .iter()
+                .any(|entry| entry.handle == paths.handle)
+            {
+                bail!("superseded follow-up is missing from its parent queue");
+            }
+        }
+
         let next_order = queue.next_order.max(1);
-        order = Some(next_order);
         queue.next_order = next_order.saturating_add(1);
         queue.entries.push(ComputerUseQueueEntry {
             handle: child_paths.handle.clone(),
             order: next_order,
             superseded_by: None,
         });
-        Ok(())
-    })?;
-    let follow_up = ComputerUseFollowUp {
-        version: COMPUTER_USE_QUEUE_VERSION,
-        parent_handle: parent_handle.to_owned(),
-        order: order.context("queue did not allocate an order")?,
-        supersedes: supersedes.map(str::to_owned),
-        superseded_by: None,
-    };
-    child_paths.write_follow_up(&follow_up)?;
-    if let Some(paths) = superseded_paths {
-        let mut old_follow_up = paths
-            .read_follow_up()?
-            .context("superseded follow-up disappeared")?;
-        old_follow_up.superseded_by = Some(child_paths.handle.clone());
-        paths.write_follow_up(&old_follow_up)?;
-        parent_paths.modify_queue(|queue| {
-            let entry = queue
+        let queued = ComputerUseFollowUp {
+            version: COMPUTER_USE_QUEUE_VERSION,
+            parent_handle: parent_handle.to_owned(),
+            order: next_order,
+            supersedes: supersedes.map(str::to_owned),
+            superseded_by: None,
+        };
+        child_paths.write_follow_up(&queued)?;
+        follow_up = Some(queued);
+
+        if let Some(paths) = &superseded_paths {
+            let mut old_follow_up = paths
+                .read_follow_up()?
+                .context("superseded follow-up disappeared")?;
+            old_follow_up.superseded_by = Some(child_paths.handle.clone());
+            paths.write_follow_up(&old_follow_up)?;
+            if let Some(entry) = queue
                 .entries
                 .iter_mut()
                 .find(|entry| entry.handle == paths.handle)
-                .context("superseded follow-up is missing from its parent queue")?;
-            entry.superseded_by = Some(child_paths.handle.clone());
-            Ok(())
-        })?;
-    }
-    Ok(follow_up)
+            {
+                entry.superseded_by = Some(child_paths.handle.clone());
+            }
+        }
+        Ok(())
+    })?;
+    follow_up.context("queue did not allocate an order")
 }
 
 fn resolve_repo(repo: Option<&Path>) -> Result<PathBuf> {
@@ -2321,6 +2369,7 @@ fn follow_playground_plan(
     parent_paths: &RunPaths,
     parent: &RunMeta,
     mode: RunMode,
+    queued: bool,
     playground: bool,
     retain: bool,
     round_timeout_secs: Option<u64>,
@@ -2334,10 +2383,11 @@ fn follow_playground_plan(
         return selected_playground_plan(&parent.route, playground, retain);
     };
 
-    if parent_paths.read_exit()?.is_none() {
-        // An active parent cannot lend its playground identity. An explicitly
-        // requested queued round starts its own resource after the parent is
-        // terminal; only a retained warm resource needs a terminal parent.
+    if queued || parent_paths.read_exit()?.is_none() {
+        // An active parent cannot lend its playground identity, and a queued
+        // round is not the next to use it. An explicitly requested queued
+        // round starts its own resource when it dispatches; only a warm
+        // resume that dispatches now reuses a retained resource.
         return selected_playground_plan(&parent.route, playground, retain);
     }
 
@@ -2360,7 +2410,10 @@ fn follow_playground_plan(
         } else {
             PlaygroundRetention::Round
         };
-        return Ok(Some(PlaygroundPlan::Reuse { resource, retain }));
+        return Ok(Some(PlaygroundPlan::Reuse {
+            resource: Box::new(resource),
+            retain,
+        }));
     }
 
     if !requested && parent_resource.state == PlaygroundState::Retained {
@@ -2374,6 +2427,31 @@ fn split_profile(profile: &str) -> (&str, Option<&str>) {
     match profile.split_once(':') {
         Some((id, variant)) => (id, Some(variant)),
         None => (profile, None),
+    }
+}
+
+/// Select a rerun's access mode. An explicit flag wins; a same-backend retry
+/// keeps what the original recorded.
+fn rerun_sandbox(
+    explicit: Option<SandboxArg>,
+    backend: Backend,
+    profile: &str,
+    original: &RunMeta,
+) -> Result<Option<CodexSandbox>> {
+    let original_backend = parse_backend(&original.backend)?;
+    match explicit {
+        Some(sandbox) => sandbox_for_backend(backend, profile, Some(sandbox)),
+        None if backend == original_backend => recorded_sandbox(backend, original),
+        // A reroute to another backend derives access the way a fresh run
+        // would, because carrying nothing across leaves a backend that
+        // requires an access mode without one — discovered after the original
+        // has already been killed. It may not widen on the way, though: an
+        // operator who pinned a run read-only did not ask for unfenced access
+        // by changing backend.
+        None => Ok(narrower(
+            sandbox_for_backend(backend, profile, None)?,
+            recorded_sandbox(original_backend, original)?,
+        )),
     }
 }
 
@@ -2630,11 +2708,20 @@ fn pi_options(
     }
 }
 
+/// Read the access a recorded run was launched with. Pi's write mode is
+/// unfenced user access, which maps to the same workspace-write fence as
+/// Claude's bypassPermissions; OpenCode records none.
 fn recorded_sandbox(backend: Backend, meta: &RunMeta) -> Result<Option<CodexSandbox>> {
     let (flag, read_only, write, label) = match backend {
         Backend::Claude => ("--permission-mode", "plan", "bypassPermissions", "claude"),
         Backend::Codex => ("-s", "read-only", "workspace-write", "codex"),
-        Backend::Pi | Backend::OpenCode => return Ok(None),
+        Backend::Pi => {
+            return Ok(Some(match recorded_pi_options(meta).mode {
+                PiMode::ReadOnly => CodexSandbox::ReadOnly,
+                PiMode::Write => CodexSandbox::WorkspaceWrite,
+            }))
+        }
+        Backend::OpenCode => return Ok(None),
     };
     let sandbox = meta
         .argv
@@ -2950,6 +3037,86 @@ mod tests {
         }
         let _ = fs::remove_dir_all(root);
         result.unwrap()
+    }
+
+    fn pi_meta(profile: &str, argv: &[&str]) -> RunMeta {
+        let start_timestamp = Utc::now();
+        RunMeta {
+            route: resolved_test_route(
+                profile,
+                "pi",
+                &format!(
+                    r#"{{"backend":"pi","effort":"low","model":"model","profile":"{profile}",
+                        "provider":"provider","route_version":"v","stability":"stable"}}"#
+                ),
+            ),
+            backend: "pi".to_owned(),
+            mode: RunMode::Run,
+            program: "pi".to_owned(),
+            argv: argv.iter().map(|argument| (*argument).to_owned()).collect(),
+            cwd: PathBuf::from("/repo"),
+            repo: PathBuf::from("/repo"),
+            brief_path: PathBuf::from("/run/brief"),
+            brief_source: "brief.md".to_owned(),
+            label: "run".to_owned(),
+            session_id: None,
+            child_pid: None,
+            start_timestamp,
+            first_output_deadline: deadline_from(start_timestamp, 90),
+            first_output_timeout_secs: 90,
+            first_artifact: None,
+            parent_handle: None,
+            rerouted_from: None,
+            rerouted_to: None,
+            stall_reason: None,
+            prompt_on_stdin: false,
+            report_path: None,
+            arc: None,
+            lifecycle: None,
+        }
+    }
+
+    #[test]
+    fn a_reroute_from_pi_never_widens_its_recorded_access() {
+        let read_only_tools = ["--tools", "read,grep,find,ls"];
+        let pinned = pi_meta(
+            "implement",
+            &["-p", read_only_tools[0], read_only_tools[1], "brief"],
+        );
+        let review = pi_meta(
+            "review",
+            &["-p", read_only_tools[0], read_only_tools[1], "brief"],
+        );
+        let write = pi_meta("implement", &["-p", "brief"]);
+
+        // An implement run pinned read-only keeps read-only on Claude.
+        assert_eq!(
+            rerun_sandbox(None, Backend::Claude, "implement", &pinned).unwrap(),
+            Some(CodexSandbox::ReadOnly)
+        );
+        // A review run is read-only by profile; Codex's full-access default
+        // may not widen it.
+        assert_eq!(
+            rerun_sandbox(None, Backend::Codex, "review", &review).unwrap(),
+            Some(CodexSandbox::ReadOnly)
+        );
+        // Pi's write mode is unfenced user access, the same fence Claude's
+        // bypassPermissions records.
+        assert_eq!(
+            rerun_sandbox(None, Backend::Codex, "implement", &write).unwrap(),
+            Some(CodexSandbox::WorkspaceWrite)
+        );
+        // An explicit flag remains the operator's decision.
+        assert_eq!(
+            rerun_sandbox(
+                Some(SandboxArg::WorkspaceWrite),
+                Backend::Claude,
+                "implement",
+                &pinned
+            )
+            .unwrap(),
+            Some(CodexSandbox::WorkspaceWrite)
+        );
     }
 
     #[test]

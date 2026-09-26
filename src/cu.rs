@@ -3,9 +3,11 @@ use std::error::Error;
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Output};
-use std::time::Duration;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub(crate) const SESSION_ENV: &str = "CU_SESSION";
 pub(crate) const PLAYGROUND_ID_ENV: &str = "CU_PLAYGROUND_ID";
@@ -18,6 +20,10 @@ const PLAYGROUND_RUNTIME_END: &str = "<!-- agent-delegate:playground-runtime:end
 const PLAYGROUND_FIXTURE: &str = "cu-native-playground/1";
 const PLAYGROUND_LIFECYCLE: &str = "foreground-until-interrupted";
 const READINESS_TIMEOUT: Duration = Duration::from_millis(250);
+/// The longest one `cu` call may take before the host abandons it and records
+/// the boundary as unavailable.
+const CU_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const CU_COMMAND_POLL: Duration = Duration::from_millis(10);
 const MAX_READINESS_RESPONSE: usize = 8 * 1024;
 
 /// The verified CU reservation bound to one supervisor.
@@ -79,8 +85,6 @@ struct Driver {
     exclusive: bool,
     #[serde(default)]
     agent_pid: Option<u32>,
-    #[serde(default)]
-    detail: String,
 }
 
 /// The bounded JSON announcement emitted by the installed foreground
@@ -298,12 +302,10 @@ fn inspect(reservation: &Reservation) -> Result<Presence, BoundaryError> {
             reservation.session_id
         )));
     }
+    // cu rewrites a session's `detail` with each action's `--why`, so only the
+    // fields `session begin` fixes for the session's lifetime prove ownership.
     let driver = matches[0];
-    if !driver.session
-        || !driver.exclusive
-        || driver.agent_pid != Some(reservation.owner_pid)
-        || driver.detail != reservation.owner_tag
-    {
+    if !driver.session || !driver.exclusive || driver.agent_pid != Some(reservation.owner_pid) {
         return Err(BoundaryError::StaleSession(format!(
             "CU session {} is not owned by supervisor pid {}",
             reservation.session_id, reservation.owner_pid
@@ -313,11 +315,9 @@ fn inspect(reservation: &Reservation) -> Result<Presence, BoundaryError> {
 }
 
 fn run_cu<const N: usize>(args: [&str; N]) -> Result<Output, BoundaryError> {
-    let output = Command::new(CU_PROGRAM)
-        .args(args)
-        .env_remove(SESSION_ENV)
-        .output()
-        .map_err(|error| BoundaryError::Unavailable(format!("could not run cu: {error}")))?;
+    let mut command = Command::new(CU_PROGRAM);
+    command.args(args).env_remove(SESSION_ENV);
+    let output = run_bounded(command, CU_COMMAND_TIMEOUT)?;
     if output.status.success() {
         return Ok(output);
     }
@@ -345,6 +345,61 @@ fn run_cu<const N: usize>(args: [&str; N]) -> Result<Output, BoundaryError> {
         )
     };
     Err(BoundaryError::Unavailable(detail))
+}
+
+/// Run `command` in its own process group, killing the whole group when it
+/// outlives `timeout`.
+fn run_bounded(mut command: Command, timeout: Duration) -> Result<Output, BoundaryError> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|error| BoundaryError::Unavailable(format!("could not run cu: {error}")))?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let stdout_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        bytes
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() >= deadline => {
+                // The child leads its own group, so this reaches anything it
+                // started and releases the pipes the readers hold.
+                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+                let _ = child.wait();
+                break Err(BoundaryError::Unavailable(format!(
+                    "cu did not answer within {}s",
+                    timeout.as_secs_f64()
+                )));
+            }
+            Ok(None) => thread::sleep(CU_COMMAND_POLL),
+            Err(error) => {
+                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+                let _ = child.wait();
+                break Err(BoundaryError::Unavailable(format!(
+                    "could not observe cu: {error}"
+                )));
+            }
+        }
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Ok(Output {
+        status: status?,
+        stdout,
+        stderr,
+    })
 }
 
 fn validate_id(id: &str) -> Result<(), BoundaryError> {
@@ -438,6 +493,49 @@ mod tests {
             r#"{"url":"http://127.0.0.1:43123/","suite":"extension","fixture":"cu-native-playground/1","extension_required":false,"lifecycle":"foreground-until-interrupted"}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_cu_call_that_outlives_its_bound_is_killed_and_unavailable() {
+        let marker = std::env::temp_dir().join(format!(
+            "agent-delegate-cu-bound-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("sleep 30 & echo $! > \"$1\"; wait")
+            .arg("sh")
+            .arg(&marker);
+        let started = Instant::now();
+        let error = run_bounded(command, Duration::from_millis(200)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            matches!(&error, BoundaryError::Unavailable(detail) if detail.contains("did not answer")),
+            "{error}"
+        );
+        let grandchild: libc::pid_t = std::fs::read_to_string(&marker)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = std::fs::remove_file(&marker);
+        let gone = Instant::now() + Duration::from_secs(2);
+        while unsafe { libc::kill(grandchild, 0) } == 0 && Instant::now() < gone {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(
+            unsafe { libc::kill(grandchild, 0) },
+            0,
+            "the whole cu process group is stopped"
+        );
+
+        let mut quick = Command::new("sh");
+        quick.arg("-c").arg("printf ok");
+        let output = run_bounded(quick, Duration::from_secs(5)).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"ok");
     }
 
     #[test]

@@ -607,6 +607,9 @@ pub enum PlaygroundState {
     Starting,
     Ready,
     Retained,
+    /// A warm follow-up took the retained process over; its own record owns
+    /// every later close.
+    HandedOff,
     Closing,
     Closed,
     Failed,
@@ -620,6 +623,7 @@ impl PlaygroundState {
             Self::Starting => "starting",
             Self::Ready => "ready",
             Self::Retained => "retained",
+            Self::HandedOff => "handed-off",
             Self::Closing => "closing",
             Self::Closed => "closed",
             Self::Failed => "failed",
@@ -671,6 +675,10 @@ pub struct PlaygroundResource {
     pub cleanup: WorkerCleanupState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The follow-up handle that owns the process once this record is
+    /// handed off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed_off_to: Option<String>,
 }
 
 impl PlaygroundResource {
@@ -695,6 +703,7 @@ impl PlaygroundResource {
             closed_at: None,
             cleanup: WorkerCleanupState::Pending,
             error: None,
+            handed_off_to: None,
         }
     }
 }
@@ -1248,6 +1257,19 @@ impl RunPaths {
         self.with_meta_lock(|| {
             let mut meta = self.read_meta()?;
             update(&mut meta);
+            write_json_atomic(&self.meta, &meta)?;
+            Ok(meta)
+        })
+    }
+
+    /// Apply one fallible metadata update; nothing is written when it fails.
+    pub fn try_modify_meta<F>(&self, update: F) -> Result<RunMeta>
+    where
+        F: FnOnce(&mut RunMeta) -> Result<()>,
+    {
+        self.with_meta_lock(|| {
+            let mut meta = self.read_meta()?;
+            update(&mut meta)?;
             write_json_atomic(&self.meta, &meta)?;
             Ok(meta)
         })

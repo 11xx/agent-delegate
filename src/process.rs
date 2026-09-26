@@ -187,16 +187,14 @@ pub fn run_queued_follow_up(run_dir: &Path) -> Result<()> {
         if paths.read_exit()?.is_some() {
             return Ok(());
         }
-        if parent_paths.read_exit()?.is_none() {
+        if !released_desktop(&parent_paths)? {
             let _ = reconcile_orphaned_computer_use_run(&parent_paths);
-        }
-        if parent_paths.read_exit()?.is_none() {
             thread::sleep(SUPERVISOR_POLL);
             continue;
         }
 
         enum QueueDecision {
-            Wait,
+            Wait(String),
             Start,
             Superseded(String),
         }
@@ -221,15 +219,17 @@ pub fn run_queued_follow_up(run_dir: &Path) -> Result<()> {
                     continue;
                 }
                 let earlier_paths = store.paths(&earlier.handle)?;
-                if earlier_paths.read_exit()?.is_none() {
-                    return Ok(QueueDecision::Wait);
+                if !released_desktop(&earlier_paths)? {
+                    return Ok(QueueDecision::Wait(earlier.handle.clone()));
                 }
             }
             Ok(QueueDecision::Start)
         })?;
 
         match decision {
-            QueueDecision::Wait => {
+            QueueDecision::Wait(earlier) => {
+                // Reconciliation may call cu, so it runs outside the queue lock.
+                let _ = reconcile_orphaned_computer_use_run(&store.paths(&earlier)?);
                 thread::sleep(SUPERVISOR_POLL);
             }
             QueueDecision::Superseded(replacement) => {
@@ -238,6 +238,9 @@ pub fn run_queued_follow_up(run_dir: &Path) -> Result<()> {
             }
             QueueDecision::Start => {
                 let final_decision = parent_paths.with_queue_lock(|| {
+                    if paths.read_exit()?.is_some() {
+                        return Ok(None);
+                    }
                     let queue = parent_paths
                         .read_queue()?
                         .context("queued computer-use parent has no queue")?;
@@ -251,7 +254,8 @@ pub fn run_queued_follow_up(run_dir: &Path) -> Result<()> {
                     if let Some(replacement) = &current.superseded_by {
                         return Ok(Some(replacement.clone()));
                     }
-                    prepare_queued_context(&parent_paths, &paths)?;
+                    let predecessor = queued_predecessor(&store, &parent_paths, follow_up.order)?;
+                    prepare_queued_context(&predecessor, &paths)?;
                     spawn_detached(&paths)?;
                     Ok(None)
                 })?;
@@ -263,6 +267,29 @@ pub fn run_queued_follow_up(run_dir: &Path) -> Result<()> {
             }
         }
     }
+}
+
+/// Whether a finished computer-use run still owes host cleanup: its CU
+/// reservation, or a playground it neither retains nor handed off.
+pub fn host_cleanup_pending(lifecycle: &ComputerUseLifecycle) -> bool {
+    let playground_pending = lifecycle.playground.as_ref().is_some_and(|resource| {
+        resource.cleanup == WorkerCleanupState::Pending
+            && resource.state != PlaygroundState::Retained
+    });
+    lifecycle.cu_reservation_cleanup == Some(WorkerCleanupState::Pending) || playground_pending
+}
+
+/// Whether the run is terminal and has released the desktop it held, so the
+/// next queued round may reserve it.
+fn released_desktop(paths: &RunPaths) -> Result<bool> {
+    if paths.read_exit()?.is_none() {
+        return Ok(false);
+    }
+    Ok(!paths
+        .read_meta()?
+        .lifecycle
+        .as_ref()
+        .is_some_and(host_cleanup_pending))
 }
 
 fn finish_queued_superseded(paths: &RunPaths, replacement: &str) -> Result<()> {
@@ -285,26 +312,53 @@ fn finish_queued_superseded(paths: &RunPaths, replacement: &str) -> Result<()> {
     Ok(())
 }
 
-fn prepare_queued_context(parent_paths: &RunPaths, child_paths: &RunPaths) -> Result<()> {
-    let parent_meta = parent_paths.read_meta()?;
+/// The round a queued follow-up continues from: the latest earlier queue entry
+/// that reached the desktop and was not superseded, else the parent. An entry
+/// that never dispatched had no effects to carry forward or to doubt.
+fn queued_predecessor(store: &RunStore, parent_paths: &RunPaths, order: u64) -> Result<RunPaths> {
+    let queue = parent_paths.read_queue()?.unwrap_or_default();
+    let mut earlier: Vec<_> = queue
+        .entries
+        .iter()
+        .filter(|entry| entry.order < order && entry.superseded_by.is_none())
+        .collect();
+    earlier.sort_by_key(|entry| std::cmp::Reverse(entry.order));
+    for entry in earlier {
+        let paths = store.paths(&entry.handle)?;
+        let dispatched = paths
+            .read_meta()?
+            .lifecycle
+            .is_some_and(|lifecycle| lifecycle.dispatched_at.is_some());
+        if dispatched {
+            return Ok(paths);
+        }
+    }
+    Ok(parent_paths.clone())
+}
+
+fn prepare_queued_context(predecessor: &RunPaths, child_paths: &RunPaths) -> Result<()> {
+    let predecessor_meta = predecessor.read_meta()?;
     let requested = child_paths
         .read_context()?
         .context("queued computer-use run has no context envelope")?;
-    let parent_context = parent_paths
+    let predecessor_context = predecessor
         .read_context()?
         .unwrap_or_else(|| ComputerUseContext::from_brief(&requested.operator_intent));
-    let uncertain_in_flight = parent_meta.lifecycle.as_ref().is_some_and(|lifecycle| {
-        matches!(
-            lifecycle.termination_reason,
-            Some(
-                WorkerTerminationReason::UserCancellation
-                    | WorkerTerminationReason::TaskTimeout
-                    | WorkerTerminationReason::SupervisorCrash
-                    | WorkerTerminationReason::OwnershipMismatch
-            )
-        ) || lifecycle.outcome == Some(WorkerOutcome::Uncertain)
-    });
-    let context = parent_context.for_follow_up(&requested, uncertain_in_flight);
+    let uncertain_in_flight = predecessor_meta
+        .lifecycle
+        .as_ref()
+        .is_some_and(|lifecycle| {
+            matches!(
+                lifecycle.termination_reason,
+                Some(
+                    WorkerTerminationReason::UserCancellation
+                        | WorkerTerminationReason::TaskTimeout
+                        | WorkerTerminationReason::SupervisorCrash
+                        | WorkerTerminationReason::OwnershipMismatch
+                )
+            ) || lifecycle.outcome == Some(WorkerOutcome::Uncertain)
+        });
+    let context = predecessor_context.for_follow_up(&requested, uncertain_in_flight);
     context.validate()?;
 
     let brief = child_paths.read_brief()?;
@@ -805,6 +859,9 @@ fn prepare_playground_with(
         PlaygroundState::Closing | PlaygroundState::Closed => {
             Err(PlaygroundFailure::startup("playground resource is closed"))
         }
+        PlaygroundState::HandedOff => Err(PlaygroundFailure::ownership(
+            "playground resource was handed off to another run",
+        )),
         PlaygroundState::Failed => Err(PlaygroundFailure::startup(
             resource
                 .error
@@ -1197,6 +1254,9 @@ fn close_playground_resource(paths: &RunPaths, require_terminal: bool) -> Result
     if require_terminal && paths.read_exit()?.is_none() {
         bail!("refused: cannot close the playground while the worker is active");
     }
+    if resource.state == PlaygroundState::HandedOff {
+        return Ok(());
+    }
     if resource.state == PlaygroundState::Closed && resource.cleanup == WorkerCleanupState::Complete
     {
         return Ok(());
@@ -1236,16 +1296,26 @@ fn close_playground_resource(paths: &RunPaths, require_terminal: bool) -> Result
         mark_playground_uncertain(paths, detail)?;
         bail!("{detail}");
     };
+    let mut handed_off = false;
     paths.modify_meta(|meta| {
         if let Some(resource) = meta
             .lifecycle
             .as_mut()
             .and_then(|lifecycle| lifecycle.playground.as_mut())
         {
+            // A warm follow-up may have taken the process over since the read
+            // above; the hand-off and this transition share the metadata lock.
+            if resource.state == PlaygroundState::HandedOff {
+                handed_off = true;
+                return;
+            }
             resource.state = PlaygroundState::Closing;
             resource.cleanup = WorkerCleanupState::Pending;
         }
     })?;
+    if handed_off {
+        return Ok(());
+    }
     let attempt = stop_owned_identity(
         pid,
         process_group_id,
@@ -1280,10 +1350,51 @@ fn close_playground_resource(paths: &RunPaths, require_terminal: bool) -> Result
 /// Close a retained playground without deleting the run's durable record.
 pub fn close_computer_use_playground(paths: &RunPaths) -> Result<()> {
     let meta = paths.read_meta()?;
-    if meta.lifecycle.is_none() {
+    let Some(lifecycle) = meta.lifecycle.as_ref() else {
         bail!("refused: close is only supported for computer-use workers");
+    };
+    if let Some(owner) = lifecycle
+        .playground
+        .as_ref()
+        .filter(|resource| resource.state == PlaygroundState::HandedOff)
+        .and_then(|resource| resource.handed_off_to.as_deref())
+    {
+        bail!("refused: the playground was handed off to {owner}; close that handle instead");
     }
     close_playground_resource(paths, true)
+}
+
+/// Move a retained playground from its terminal parent to the warm follow-up
+/// `owner`, refusing when the parent no longer retains exactly `resource`.
+pub fn hand_off_playground(
+    parent: &RunPaths,
+    resource: &PlaygroundResource,
+    owner: &str,
+) -> Result<()> {
+    parent.try_modify_meta(|meta| {
+        let retained = meta
+            .lifecycle
+            .as_mut()
+            .and_then(|lifecycle| lifecycle.playground.as_mut())
+            .context("parent run records no playground")?;
+        let same_process = retained.id == resource.id
+            && retained.pid == resource.pid
+            && retained.process_group_id == resource.process_group_id
+            && retained.start_time_ticks == resource.start_time_ticks
+            && retained.ownership_token == resource.ownership_token;
+        if retained.state != PlaygroundState::Retained || !same_process {
+            bail!(
+                "refused: parent playground {} is {} and cannot be handed off",
+                retained.id,
+                retained.state.as_str()
+            );
+        }
+        retained.state = PlaygroundState::HandedOff;
+        retained.cleanup = WorkerCleanupState::Complete;
+        retained.handed_off_to = Some(owner.to_owned());
+        Ok(())
+    })?;
+    Ok(())
 }
 
 fn announce_supervisor_error(detail: &str) -> Result<()> {
@@ -1966,6 +2077,41 @@ fn kill_owned_process(meta: &RunMeta) -> Result<StopAttempt> {
     )
 }
 
+/// List the live processes whose process group is `group`.
+fn process_group_members(group: i32) -> Result<Vec<u32>> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut members = Vec::new();
+        for entry in fs::read_dir("/proc").context("list /proc")? {
+            let Ok(entry) = entry else { continue };
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            // Fields after the command name: state, ppid, pgrp.
+            let pgrp = stat
+                .rsplit_once(')')
+                .and_then(|(_, fields)| fields.split_whitespace().nth(2))
+                .and_then(|value| value.parse::<i32>().ok());
+            if pgrp == Some(group) {
+                members.push(pid);
+            }
+        }
+        Ok(members)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = group;
+        bail!("owned computer-use cleanup cannot list process groups on this host")
+    }
+}
+
 fn kill_recorded_process_group(meta: &RunMeta) -> Result<StopAttempt> {
     let lifecycle = meta
         .lifecycle
@@ -1988,6 +2134,19 @@ fn kill_recorded_process_group(meta: &RunMeta) -> Result<StopAttempt> {
             } else {
                 Err(error).context("check orphaned computer-use process group")
             };
+        }
+        // With the leader gone its PGID can be reused by an unrelated group,
+        // so a surviving member must still carry this run's owner token.
+        let owned = process_group_members(group)?.into_iter().any(|member| {
+            process_owner_token(member, OWNER_TOKEN_ENV)
+                .ok()
+                .flatten()
+                .is_some_and(|token| token == lifecycle.ownership_token)
+        });
+        if lifecycle.ownership_token.is_empty() || !owned {
+            return Ok(StopAttempt::Uncertain(format!(
+                "no member of recorded process group {group} carries the run's ownership token"
+            )));
         }
         let result = unsafe { libc::kill(-group, libc::SIGKILL) };
         if result == 0 {
@@ -2079,7 +2238,17 @@ pub fn cancel_computer_use_run(paths: &RunPaths) -> Result<()> {
         bail!("refused: cancel is only supported for computer-use workers");
     }
     if paths.read_exit()?.is_some() {
-        close_playground_resource(paths, false)?;
+        // A terminal run keeps its outcome and a playground it retained for a
+        // warm resume, which only `close` ends; cleanup it still owes is
+        // finished.
+        let retained = meta
+            .lifecycle
+            .as_ref()
+            .and_then(|lifecycle| lifecycle.playground.as_ref())
+            .is_some_and(|resource| resource.state == PlaygroundState::Retained);
+        if !retained {
+            close_playground_resource(paths, false)?;
+        }
         wait_for_host_cleanup(paths)?;
         return Ok(());
     }
@@ -2087,23 +2256,8 @@ pub fn cancel_computer_use_run(paths: &RunPaths) -> Result<()> {
         .lifecycle
         .as_ref()
         .is_some_and(|lifecycle| lifecycle.state == WorkerLifecycleState::AwaitingContext)
+        && cancel_queued_follow_up(paths)?
     {
-        paths.modify_meta(|stored| {
-            if let Some(lifecycle) = stored.lifecycle.as_mut() {
-                lifecycle.state = WorkerLifecycleState::Aborted;
-                lifecycle.round = WorkerRoundState::Aborted;
-                lifecycle.termination_reason = Some(WorkerTerminationReason::UserCancellation);
-                lifecycle.outcome = Some(WorkerOutcome::None);
-                lifecycle.cleanup = WorkerCleanupState::Complete;
-            }
-        })?;
-        paths.write_exit_once(&ExitRecord {
-            status: 130,
-            end_timestamp: Utc::now(),
-            reason: Some(
-                "user-cancellation: queued follow-up cancelled before dispatch".to_owned(),
-            ),
-        })?;
         return Ok(());
     }
     let attempt = request_owned_stop(paths, WorkerTerminationReason::UserCancellation)?;
@@ -2132,6 +2286,45 @@ pub fn cancel_computer_use_run(paths: &RunPaths) -> Result<()> {
     Ok(())
 }
 
+/// Cancel a round still waiting in its parent's queue. The keeper dispatches
+/// under the parent's queue lock, so the state is re-read under that lock;
+/// `false` means the round was dispatched first and is cancelled as live.
+fn cancel_queued_follow_up(paths: &RunPaths) -> Result<bool> {
+    let follow_up = paths
+        .read_follow_up()?
+        .context("queued computer-use run has no follow-up link")?;
+    let parent_paths = paths_for_directory(&paths.dir.with_file_name(&follow_up.parent_handle))?;
+    parent_paths.with_queue_lock(|| {
+        if paths.read_exit()?.is_some() {
+            return Ok(true);
+        }
+        let awaiting = paths
+            .read_meta()?
+            .lifecycle
+            .is_some_and(|lifecycle| lifecycle.state == WorkerLifecycleState::AwaitingContext);
+        if !awaiting {
+            return Ok(false);
+        }
+        paths.modify_meta(|stored| {
+            if let Some(lifecycle) = stored.lifecycle.as_mut() {
+                lifecycle.state = WorkerLifecycleState::Aborted;
+                lifecycle.round = WorkerRoundState::Aborted;
+                lifecycle.termination_reason = Some(WorkerTerminationReason::UserCancellation);
+                lifecycle.outcome = Some(WorkerOutcome::None);
+                lifecycle.cleanup = WorkerCleanupState::Complete;
+            }
+        })?;
+        paths.write_exit_once(&ExitRecord {
+            status: 130,
+            end_timestamp: Utc::now(),
+            reason: Some(
+                "user-cancellation: queued follow-up cancelled before dispatch".to_owned(),
+            ),
+        })?;
+        Ok(true)
+    })
+}
+
 fn wait_for_host_cleanup(paths: &RunPaths) -> Result<()> {
     let deadline = Instant::now() + CLEANUP_WAIT;
     loop {
@@ -2139,13 +2332,7 @@ fn wait_for_host_cleanup(paths: &RunPaths) -> Result<()> {
         let Some(lifecycle) = meta.lifecycle.as_ref() else {
             return Ok(());
         };
-        let playground_pending = lifecycle.playground.as_ref().is_some_and(|resource| {
-            resource.cleanup == WorkerCleanupState::Pending
-                && resource.state != PlaygroundState::Retained
-        });
-        if lifecycle.cu_reservation_cleanup != Some(WorkerCleanupState::Pending)
-            && !playground_pending
-        {
+        if !host_cleanup_pending(lifecycle) {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -2577,6 +2764,91 @@ mod tests {
             extract_backend_session_id("claude", &output),
             Some(id.to_owned())
         );
+    }
+
+    fn orphan_meta(process_group_id: i32, ownership_token: &str) -> RunMeta {
+        let started = Utc::now();
+        let deadline = started + ChronoDuration::seconds(30);
+        let mut lifecycle = ComputerUseLifecycle::new(30, deadline, ownership_token.to_owned());
+        lifecycle.process_group_id = Some(process_group_id);
+        RunMeta {
+            route: crate::Route {
+                validated: Validated,
+                selection_kind: crate::SelectionKind::Resolved,
+                backend: "pi".to_owned(),
+                effort: "low".to_owned(),
+                model: "fake".to_owned(),
+                profile: "computer-use".to_owned(),
+                provider: "fixture".to_owned(),
+                route_version: "test".to_owned(),
+                stability: "stable".to_owned(),
+                cross_pool: None,
+                base_profile: None,
+                canonical_model: None,
+                backend_model: None,
+                reason: None,
+            },
+            backend: "pi".to_owned(),
+            mode: RunMode::Run,
+            program: "pi".to_owned(),
+            argv: Vec::new(),
+            cwd: std::path::PathBuf::from("/"),
+            repo: std::path::PathBuf::from("/"),
+            brief_path: std::path::PathBuf::from("/brief"),
+            brief_source: "test".to_owned(),
+            label: "orphan".to_owned(),
+            session_id: None,
+            child_pid: None,
+            start_timestamp: started,
+            first_output_deadline: deadline,
+            first_output_timeout_secs: 5,
+            first_artifact: None,
+            parent_handle: None,
+            rerouted_from: None,
+            rerouted_to: None,
+            stall_reason: None,
+            prompt_on_stdin: false,
+            report_path: None,
+            arc: None,
+            lifecycle: Some(lifecycle),
+        }
+    }
+
+    fn spawn_group_leader(token: Option<&str>) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let mut command = Command::new("sleep");
+        command
+            .arg("30")
+            .process_group(0)
+            .env_remove(OWNER_TOKEN_ENV);
+        if let Some(token) = token {
+            command.env(OWNER_TOKEN_ENV, token);
+        }
+        command.spawn().unwrap()
+    }
+
+    #[test]
+    fn an_orphaned_group_is_killed_only_when_a_member_carries_the_owner_token() {
+        let mut foreign = spawn_group_leader(None);
+        let reused = orphan_meta(foreign.id() as i32, "orphan-owner");
+        let attempt = kill_recorded_process_group(&reused).unwrap();
+        let foreign_survived = foreign.try_wait().unwrap().is_none();
+        let _ = foreign.kill();
+        let _ = foreign.wait();
+        assert!(
+            matches!(attempt, StopAttempt::Uncertain(_)),
+            "a reused group is not proven ours: {attempt:?}"
+        );
+        assert!(foreign_survived, "a reused process group is never killed");
+
+        let mut owned = spawn_group_leader(Some("orphan-owner"));
+        let recorded = orphan_meta(owned.id() as i32, "orphan-owner");
+        assert!(matches!(
+            kill_recorded_process_group(&recorded).unwrap(),
+            StopAttempt::Terminated
+        ));
+        let status = owned.wait().unwrap();
+        assert!(!status.success(), "the owned group is stopped");
     }
 
     #[test]

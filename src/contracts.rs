@@ -194,7 +194,7 @@ run lifecycle
   appears by the deadline. `wait --follow` streams the retained log while the
   dispatcher waits and stops when its exit record appears. `wait` exits with
   the child's own status once the run finishes, 124 when `--timeout` expires,
-  125 when the run produced no first artifact by its deadline under
+  including while a finished computer-use run's host cleanup is pending, 125 when the run produced no first artifact by its deadline under
   `--on-stall report`, and 3 when it refuses a live completion watch for the
   current Codex session. The exit-3 refusal is typed by its final stderr JSON
   object (`agent-delegate-wait-refusal/2`), because a child may itself exit 3;
@@ -241,7 +241,8 @@ rerouting
   and rerun. Once any first artifact appears, the run started and is never
   restarted by this tool. `rerun <handle>` resolves its route afresh, keeps the
   stored brief, and records links to the original and new handles; it never
-  selects a fallback route on its own.
+  selects a fallback route on its own. Without `--sandbox`, a reroute to
+  another backend never widens the access the original recorded.
 
 preconditions
   Codex runs with full access unless `--sandbox read-only` or
@@ -256,9 +257,12 @@ follow-ups
   `resume` and `fork` accept a stored handle or a raw session id. A handle
   reuses its recorded backend, route, cwd, and isolation; a raw id requires
   both `--backend` and `--profile`. Each follow-up receives a new run
-  directory and records `parent_handle` when it came from the store. An
-  active computer-use parent queues the follow-up with an explicit order;
+  directory and records `parent_handle` when it came from the store. A
+  computer-use follow-up queues with an explicit order behind an active parent
+  round and behind any unfinished earlier follow-up of the same parent;
   `--supersedes <handle>` replaces an older queued follow-up before dispatch.
+  Dispatch, cancel and supersede decide under the parent's queue lock, so a
+  dispatched round is cancelled as a live round and cannot be superseded.
   The queue is a bounded serialization record, not a general scheduler.
 
 terminal output
@@ -309,21 +313,26 @@ opens a fresh CU session for the follow-up; the backend's native conversational
 session remains a separate recorded fact. A completed prefix is reusable only
 with relevant evidence and unchanged task, intent and stable-resource identity.
 Cancellation or interruption records uncertain in-flight effects that require
-fresh observation; it never replays them. A backend tool call is indivisible,
+fresh observation; it never replays them. A queued round continues from the
+latest earlier queued round that reached the desktop and was not superseded,
+else from the parent. A backend tool call is indivisible,
 so a correction is applied by a later round rather than interactive steering.
 
 Every computer-use dispatch declares a positive --round-timeout. The supervisor
 starts a monotonic deadline when it dispatches the backend, and owns the child
 process group until normal exit, signal, cancellation or timeout. A separate
 first-output deadline distinguishes silence before startup from a task that
-started and later exceeded its round budget. `cancel` accepts only a retained
-computer-use handle and kills its recorded process group after checking the
+started and later exceeded its round budget. `cancel` leaves a terminal run
+and any playground it retains unchanged; `close` ends a retained playground.
+`cancel` accepts only a retained computer-use handle and kills its recorded process group after checking the
 PID, process-group, process-start and owner-token identities; a stale or
-unrelated process is never targeted.
+unrelated process is never targeted. Once the recorded leader is gone, crash
+reconciliation signals its process group only while a member still carries the
+owner token.
 
 The retained lifecycle has explicit created, running-round, stopping,
-completed, failed and aborted states, with awaiting-context reserved for a
-future context handoff. Terminal records distinguish first-output-timeout,
+completed, failed and aborted states. A queued follow-up waits as
+awaiting-context until it dispatches. Terminal records distinguish first-output-timeout,
 user-cancellation, task-timeout, model-failure, failed-startup, playground-startup-failed,
 playground-readiness-failed, playground-ownership-mismatch, supervisor
 crash, reservation-unavailable, stale-session and superseded. Interrupted output is
@@ -331,7 +340,10 @@ recorded as partial or uncertain, and process and reservation cleanup are
 tracked separately so repeated exit, signal, crash and timeout handling is
 idempotent. An unavailable or unverified CU boundary fails visibly and retains
 uncertain reservation cleanup; no cleanup command is issued without a matching
-CU status owner. The worker never clears CU abort state or deletes retained
+CU status owner. Every cu call is bounded; one that does not answer is stopped
+and recorded as an unavailable boundary. Ownership rests on the session ID, the session and exclusive
+flags and the supervisor PID; a driver's detail line narrates the worker's
+latest action and is not evidence. The worker never clears CU abort state or deletes retained
 state files.
 
 A desktop brief supplies: allowed app/window and task, current container
@@ -358,7 +370,10 @@ browser or grant a page. When requested, it records the playground's own
 resource ID, URL, process identity, readiness timestamp, lifetime deadline,
 retention and cleanup separately from both the backend conversational session
 and the CU reservation. A warm resume reuses that record only when the parent
-retained it and the follow-up explicitly requests the playground. Close,
+retained it and the follow-up explicitly requests the playground and does not
+queue; reuse hands
+the process to the follow-up, and the parent's handed-off record never closes
+it. Close,
 deadline, cancellation and supervisor crash stop it only after matching its
 recorded PID, process group, start identity and owner token; stale or foreign
 processes are never killed. Uncertain cleanup remains visible, and the worker

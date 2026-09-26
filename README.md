@@ -140,7 +140,12 @@ indivisible, so corrections apply to the next round.
 
 An active computer-use round queues a follow-up instead of racing a second
 native resume. Queue order is durable; `--supersedes HANDLE` marks an older
-queued follow-up as obsolete. A cancelled or interrupted round marks uncertain
+queued follow-up as obsolete. Dispatch, cancellation and supersession of a
+queued round take the parent's queue lock, so a round is either stopped before
+it starts or already dispatched: cancellation then stops it as a live round,
+and supersession is refused. A queued round continues from the latest earlier
+queued round that reached the desktop and was not superseded, or from the
+parent when none did. A cancelled or interrupted round marks uncertain
 in-flight effects for fresh observation. A completed prefix is reused only
 when relevant evidence and task, intent and stable-resource identity are
 unchanged. Usage and cost accounting remain a separate consumer concern.
@@ -157,19 +162,26 @@ recorded as `first-output-timeout`, while a started round that exceeds its
 declared budget is `task-timeout`. `cancel HANDLE` is the explicit user
 cancellation path.
 
-Computer-use metadata records `created`, `running-round`, `stopping`,
-`completed`, `failed`, or `aborted` lifecycle states and the current round
-state. Terminal records distinguish first-output timeout, user cancellation,
+Computer-use metadata records `awaiting-context` (a queued follow-up),
+`created`, `running-round`, `stopping`, `completed`, `failed`, or `aborted`
+lifecycle states and the current round state. Terminal records distinguish first-output timeout, user cancellation,
 task timeout, model failure, failed startup, supervisor crash,
 playground startup/readiness or ownership failure, reservation-unavailable, and
 stale-session. Output observed before interruption
 is retained as partial or uncertain; process and CU reservation cleanup are
 separate idempotent records. The supervisor uses `cu session begin --exclusive
 --pid <supervisor-pid> --json`, validates the returned driver, and ends it with
-`cu session end --session <id>`. A crash relies on the supported PID-bound
+`cu session end --session <id>`. Each `cu` call has a bounded deadline; one
+that does not answer is stopped with its process group and recorded as an
+unavailable boundary. Ownership is proved by the fields fixed when
+the session begins: its ID, session and exclusive flags, and the supervisor PID.
+The driver's detail line narrates the worker's latest action and proves
+nothing. A crash relies on the supported PID-bound
 expiry or status reconciliation. Cancellation validates the recorded PID,
 process group, process start identity, and owner token before signaling, so
-stale handles and another worker's process are refused without a kill. CU
+stale handles and another worker's process are refused without a kill. When
+crash reconciliation finds the recorded leader gone, it signals the recorded
+process group only while a member still carries the run's owner token. CU
 boundary failures remain visible as typed uncertainty. A requested playground
 records its own identity, URL, readiness, lifetime, retention and cleanup
 separately from the backend session and CU reservation. Close, deadline,
@@ -177,7 +189,9 @@ cancellation and supervisor-crash cleanup use the recorded process identity;
 stale or foreign processes are never killed. The lifecycle never clears abort
 or deletes retained run state. A retained resource has a bounded lifetime
 deadline derived from the round timeout; a warm resume extends that deadline
-only after it reuses and re-verifies the owned process.
+only after it reuses and re-verifies the owned process. Exactly one run record
+owns a playground: a warm resume takes it over, and the parent's record stays
+`handed-off`.
 
 ## Boundaries
 
@@ -227,9 +241,11 @@ There are three native follow-up shapes:
 - Fork a session when two directions must run from one prefix.
 - Write a fresh, self-contained brief when the session has gone cold.
 
-An active computer-use handle adds a fourth caller-visible state: the follow-up
-is retained as `awaiting-context` until its parent and earlier queued siblings
-are terminal. It receives a fresh CU reservation when dispatched.
+An unfinished computer-use round adds a fourth caller-visible state: a
+follow-up to a parent whose round, or an earlier follow-up of the same parent,
+has not finished is retained as `awaiting-context` until its parent and every
+earlier follow-up are terminal and have released their CU reservation and any playground they do
+not retain. It receives a fresh CU reservation when dispatched.
 
 A cold resume resends the whole history at full input price. One hour of
 inactivity is the only horizon worth planning against. Providers describe
@@ -349,7 +365,8 @@ agent-delegate cancel computer-use-20260913T120000Z-01ab
 
 Cancellation is explicit and handle-scoped. It validates the recorded child
 PID, process group, process-start identity, and owner token before signaling;
-an already terminal run is left unchanged, and a stale identity is refused.
+an already terminal run is left unchanged, including a playground it retains
+for a warm resume, which only `close` ends, and a stale identity is refused.
 
 ### Close a retained playground
 
@@ -359,7 +376,11 @@ Close a playground retained by a terminal computer-use run:
 
 The close operation is handle-scoped and refuses an active worker. A warm
 resume reuses a retained playground only when the follow-up requests
---playground or --retain-playground. The supervisor verifies the playground
+--playground or --retain-playground and dispatches without queueing; a queued
+round that requests one starts its own. Reuse hands the process to the follow-up:
+the parent's record becomes `handed-off` and names the new owner, closing the
+parent is refused, and cancellation, deadlines and reconciliation of the parent
+leave the process alone. The supervisor verifies the playground
 PID, process group, process-start identity and owner token before stopping it.
 An ownership mismatch leaves the process untouched and records uncertain
 cleanup in the run state.
@@ -396,7 +417,8 @@ deadline and does not cancel either kind of run.
 
 The exit status separates the outcomes a poller must act on differently: the
 child's own status once the run finishes, `124` when `--timeout` expires while
-the run continues, `125` when the run produced no first artifact by its
+the run continues or a finished computer-use run's host cleanup is still
+pending, `125` when the run produced no first artifact by its
 deadline under `--on-stall report`, and `3` when a live completion watch for the
 current Codex session causes a typed refusal. The refusal's final stderr JSON
 object has schema `agent-delegate-wait-refusal/2`, because a child may itself
@@ -418,8 +440,12 @@ The command kills the stalled child, records the stall, resolves the selected
 route afresh, and starts a new run from the retained brief. `--backend` and
 `--profile` select the next route; no fallback is chosen automatically. A run
 whose route was operator-directed keeps that tuple and validates it again
-unless `--backend` or `--profile` asks for an explicit reroute. A run with any
-artifact is refused and is never restarted.
+unless `--backend` or `--profile` asks for an explicit reroute. Without
+`--sandbox`, a retry on the same backend keeps the recorded access, and a
+reroute derives access for the new backend but never wider than the original
+recorded: a read-only Pi, Claude or Codex run stays read-only, and a write run
+reaches at most workspace-write. A run with any artifact is refused and is
+never restarted.
 
 ### `list`
 
@@ -451,7 +477,8 @@ Computer-use JSON listings additionally expose `lifecycle_state`, `round_state`,
 When a playground was requested they also expose `playground_state`,
 `playground_id`, `playground_url`, `playground_retention`,
 `playground_lifetime_deadline`, `playground_cleanup`, `playground_pid`,
-and any `playground_error`.
+any `playground_error`, and, once a warm resume took the process over,
+`playground_handed_off_to`.
 
 ### `log`
 
