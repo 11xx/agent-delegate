@@ -318,7 +318,9 @@ agent-delegate resume implement-20260828T120000Z-01ab \
 It prints the same launch record as `run`, with `mode` retained as `resume` in
 `meta.json`. A stored handle supplies its original backend, route, repository,
 and isolation; a directed selection keeps its recorded tuple and is validated
-again before the new launch. A raw session ID additionally requires
+again before the new launch. `--allow-experimental` and `--allow-cross-pool`
+reach routing policy only beside a complete tuple that reselects the route, and
+a stored-handle follow-up refuses either one without it. A raw session ID additionally requires
 `--backend`, `--profile`, and the repository and isolation options required by
 that backend.
 

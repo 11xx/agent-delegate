@@ -2773,7 +2773,7 @@ fn reject_recorded_route_overrides(options: &FollowOptions, direct_selection: bo
         || options.repo.is_some()
         || options.sandbox.is_some()
         || options.variant.is_some()
-        || (options.allow_experimental && !direct_selection)
+        || ((options.allow_experimental || options.allow_cross_pool) && !direct_selection)
         || options.clean_room
     {
         bail!("refused: a stored handle supplies its original route, cwd, and isolation")
@@ -2834,6 +2834,23 @@ mod tests {
     use agent_delegate::{
         detect_first_artifact, FirstArtifactObservation, HarnessObservation, SessionFileObservation,
     };
+
+    fn parse_follow_options(extra: &[&str]) -> FollowOptions {
+        let argv = ["agent-delegate", "resume", "handle", "--brief", "brief.md"]
+            .into_iter()
+            .chain(extra.iter().copied());
+        match Cli::try_parse_from(argv).unwrap().command {
+            Some(Command::Resume(args)) => args.options,
+            other => panic!("expected resume, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stored_handle_refuses_cross_pool_opt_in_it_cannot_honor() {
+        let options = parse_follow_options(&["--allow-cross-pool"]);
+        assert!(reject_recorded_route_overrides(&options, false).is_err());
+        assert!(reject_recorded_route_overrides(&options, true).is_ok());
+    }
 
     #[test]
     fn codex_defaults_to_full_access_and_narrows_on_request() {

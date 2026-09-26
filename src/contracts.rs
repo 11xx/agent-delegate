@@ -75,7 +75,9 @@ The run records selection_kind=operator-directed with the named tuple, and a
 resume or fork revalidates that tuple instead of resolving a different model.
 Raw-session follow-ups can name the complete tuple, while stored handles keep
 their recorded selection unless a complete tuple explicitly reselects it and
-passes validation again.
+passes validation again. A stored handle refuses --allow-experimental and
+--allow-cross-pool without such a tuple, since the recorded route never
+reaches the policy they opt into.
 
 A follow-up has three shapes: resume in place while the cache is warm, fork
 when two directions must run from one prefix, or write a fresh self-contained
