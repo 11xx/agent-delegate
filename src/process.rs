@@ -805,6 +805,9 @@ fn prepare_playground_with(
         PlaygroundState::Closing | PlaygroundState::Closed => {
             Err(PlaygroundFailure::startup("playground resource is closed"))
         }
+        PlaygroundState::HandedOff => Err(PlaygroundFailure::ownership(
+            "playground resource was handed off to another run",
+        )),
         PlaygroundState::Failed => Err(PlaygroundFailure::startup(
             resource
                 .error
@@ -1197,6 +1200,9 @@ fn close_playground_resource(paths: &RunPaths, require_terminal: bool) -> Result
     if require_terminal && paths.read_exit()?.is_none() {
         bail!("refused: cannot close the playground while the worker is active");
     }
+    if resource.state == PlaygroundState::HandedOff {
+        return Ok(());
+    }
     if resource.state == PlaygroundState::Closed && resource.cleanup == WorkerCleanupState::Complete
     {
         return Ok(());
@@ -1236,16 +1242,26 @@ fn close_playground_resource(paths: &RunPaths, require_terminal: bool) -> Result
         mark_playground_uncertain(paths, detail)?;
         bail!("{detail}");
     };
+    let mut handed_off = false;
     paths.modify_meta(|meta| {
         if let Some(resource) = meta
             .lifecycle
             .as_mut()
             .and_then(|lifecycle| lifecycle.playground.as_mut())
         {
+            // A warm follow-up may have taken the process over since the read
+            // above; the hand-off and this transition share the metadata lock.
+            if resource.state == PlaygroundState::HandedOff {
+                handed_off = true;
+                return;
+            }
             resource.state = PlaygroundState::Closing;
             resource.cleanup = WorkerCleanupState::Pending;
         }
     })?;
+    if handed_off {
+        return Ok(());
+    }
     let attempt = stop_owned_identity(
         pid,
         process_group_id,
@@ -1280,10 +1296,51 @@ fn close_playground_resource(paths: &RunPaths, require_terminal: bool) -> Result
 /// Close a retained playground without deleting the run's durable record.
 pub fn close_computer_use_playground(paths: &RunPaths) -> Result<()> {
     let meta = paths.read_meta()?;
-    if meta.lifecycle.is_none() {
+    let Some(lifecycle) = meta.lifecycle.as_ref() else {
         bail!("refused: close is only supported for computer-use workers");
+    };
+    if let Some(owner) = lifecycle
+        .playground
+        .as_ref()
+        .filter(|resource| resource.state == PlaygroundState::HandedOff)
+        .and_then(|resource| resource.handed_off_to.as_deref())
+    {
+        bail!("refused: the playground was handed off to {owner}; close that handle instead");
     }
     close_playground_resource(paths, true)
+}
+
+/// Move a retained playground from its terminal parent to the warm follow-up
+/// `owner`, refusing when the parent no longer retains exactly `resource`.
+pub fn hand_off_playground(
+    parent: &RunPaths,
+    resource: &PlaygroundResource,
+    owner: &str,
+) -> Result<()> {
+    parent.try_modify_meta(|meta| {
+        let retained = meta
+            .lifecycle
+            .as_mut()
+            .and_then(|lifecycle| lifecycle.playground.as_mut())
+            .context("parent run records no playground")?;
+        let same_process = retained.id == resource.id
+            && retained.pid == resource.pid
+            && retained.process_group_id == resource.process_group_id
+            && retained.start_time_ticks == resource.start_time_ticks
+            && retained.ownership_token == resource.ownership_token;
+        if retained.state != PlaygroundState::Retained || !same_process {
+            bail!(
+                "refused: parent playground {} is {} and cannot be handed off",
+                retained.id,
+                retained.state.as_str()
+            );
+        }
+        retained.state = PlaygroundState::HandedOff;
+        retained.cleanup = WorkerCleanupState::Complete;
+        retained.handed_off_to = Some(owner.to_owned());
+        Ok(())
+    })?;
+    Ok(())
 }
 
 fn announce_supervisor_error(detail: &str) -> Result<()> {

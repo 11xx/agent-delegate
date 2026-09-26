@@ -13,8 +13,8 @@ use agent_delegate::{
     arc_outcome, arm_completion_watch, backend_contracts, build_claude_invocation,
     build_codex_invocation, build_opencode_invocation, build_pi_invocation,
     close_computer_use_playground, computer_use_contract, deadline_from,
-    default_first_output_timeout, inspect_completion_watch, inspect_status, is_process_alive,
-    kill_child, observe_first_artifact, profile_is_write_shaped,
+    default_first_output_timeout, hand_off_playground, inspect_completion_watch, inspect_status,
+    is_process_alive, kill_child, observe_first_artifact, profile_is_write_shaped,
     reconcile_orphaned_computer_use_run, record_dispatch, record_end, record_supervisor_failure,
     render_completion_watch, render_status, resolve_route, run_completion_watcher,
     run_queued_follow_up, run_supervisor, sandbox_for_profile, sanitize_label, spawn_detached,
@@ -394,7 +394,7 @@ enum PlaygroundPlan {
         retain: bool,
     },
     Reuse {
-        resource: PlaygroundResource,
+        resource: Box<PlaygroundResource>,
         retain: bool,
     },
 }
@@ -992,7 +992,12 @@ fn start_plan(
                 },
             ),
             PlaygroundPlan::Reuse { resource, retain } => {
-                let mut resource = resource.clone();
+                let parent = plan
+                    .parent_handle
+                    .as_deref()
+                    .context("a reused playground requires a parent run")?;
+                hand_off_playground(&store.paths(parent)?, resource, &paths.handle)?;
+                let mut resource = (**resource).clone();
                 resource.retention = if *retain {
                     PlaygroundRetention::Job
                 } else {
@@ -1860,6 +1865,9 @@ fn list_json(run: &ListedRun) -> serde_json::Value {
                 if let Some(error) = &playground.error {
                     object.insert("playground_error".to_owned(), error.clone().into());
                 }
+                if let Some(owner) = &playground.handed_off_to {
+                    object.insert("playground_handed_off_to".to_owned(), owner.clone().into());
+                }
             }
             if let Some(reason) = lifecycle.termination_reason {
                 object.insert("termination_reason".to_owned(), reason.as_str().into());
@@ -2360,7 +2368,10 @@ fn follow_playground_plan(
         } else {
             PlaygroundRetention::Round
         };
-        return Ok(Some(PlaygroundPlan::Reuse { resource, retain }));
+        return Ok(Some(PlaygroundPlan::Reuse {
+            resource: Box::new(resource),
+            retain,
+        }));
     }
 
     if !requested && parent_resource.state == PlaygroundState::Retained {

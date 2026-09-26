@@ -174,6 +174,22 @@ if [ "$1" = playground ]; then
   case "${FAKE_PLAYGROUND_MODE:-announce}" in
     startup-fails) printf '%s\n' 'playground unavailable' >&2; exit 46 ;;
     invalid) printf '%s\n' '{"not":"a playground"}'; exit 0 ;;
+    serve)
+      rmdir "$lock"
+      trap - EXIT
+      exec python3 -c '
+import http.server, json
+class Page(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"fake playground")
+    def log_message(self, *args):
+        pass
+server = http.server.HTTPServer(("127.0.0.1", 0), Page)
+print(json.dumps({"url": "http://127.0.0.1:%d/" % server.server_port, "suite": "native", "fixture": "cu-native-playground/1", "extension_required": False, "lifecycle": "foreground-until-interrupted"}), flush=True)
+server.serve_forever()
+' ;;
   esac
   printf '%s\n' '{"url":"http://127.0.0.1:43123/","suite":"native","fixture":"cu-native-playground/1","extension_required":false,"lifecycle":"foreground-until-interrupted"}'
   while :; do sleep 30; done
@@ -336,6 +352,79 @@ exit 2
             command.arg("--retain-playground");
         }
         command.output().unwrap()
+    }
+
+    fn launch_serving_playground(&mut self, mode: &str, retain: bool) -> String {
+        let mut command = self.command(mode);
+        command
+            .env("FAKE_PLAYGROUND_MODE", "serve")
+            .arg("run")
+            .args(["--profile", "computer-use", "--backend", "pi"])
+            .arg("--allow-experimental")
+            .arg("--repo")
+            .arg(&self.task)
+            .arg("--brief")
+            .arg(&self.brief)
+            .args(["--round-timeout", "30", "--first-output-timeout", "5"])
+            .arg("--playground");
+        if retain {
+            command.arg("--retain-playground");
+        }
+        let output = command.output().unwrap();
+        self.adopt_handle(output)
+    }
+
+    fn resume_with_playground(&mut self, parent: &str, mode: &str) -> String {
+        let output = self
+            .command(mode)
+            .env("FAKE_PLAYGROUND_MODE", "serve")
+            .args(["resume", parent, "--playground", "--brief"])
+            .arg(&self.brief)
+            .args(["--round-timeout", "30"])
+            .output()
+            .unwrap();
+        self.adopt_handle(output)
+    }
+
+    fn adopt_handle(&mut self, output: std::process::Output) -> String {
+        assert!(
+            output.status.success(),
+            "computer-use dispatch failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let handle = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("handle: "))
+            .unwrap()
+            .to_owned();
+        self.handles.push(handle.clone());
+        handle
+    }
+
+    fn playground(&self, handle: &str) -> PlaygroundResource {
+        self.paths(handle)
+            .read_meta()
+            .unwrap()
+            .lifecycle
+            .unwrap()
+            .playground
+            .unwrap()
+    }
+
+    fn await_playground(&self, handle: &str, state: PlaygroundState) -> PlaygroundResource {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let resource = self.playground(handle);
+            if resource.state == state {
+                return resource;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{handle} playground stayed {resource:?}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn wait(&self, handle: &str, timeout: u64) -> std::process::Output {
@@ -1341,6 +1430,91 @@ fn computer_use_release_survives_a_worker_action_that_explains_itself() {
         "",
         "the reservation is ended rather than left to expire"
     );
+}
+
+fn process_is_alive(pid: u32) -> bool {
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+#[test]
+fn computer_use_warm_resume_takes_sole_ownership_of_the_playground() {
+    let mut fixture = ComputerUseFixture::new();
+    let parent = fixture.launch_serving_playground("fast", true);
+    assert_eq!(fixture.wait(&parent, 10).status.code(), Some(0));
+    let retained = fixture.await_playground(&parent, PlaygroundState::Retained);
+    let playground_pid = retained.pid.unwrap();
+
+    let child = fixture.resume_with_playground(&parent, "loop");
+    let warm = fixture.await_playground(&child, PlaygroundState::Ready);
+    assert_eq!(
+        warm.pid,
+        Some(playground_pid),
+        "the follow-up reuses the process"
+    );
+    let handed_off = fixture.playground(&parent);
+    assert_eq!(handed_off.state, PlaygroundState::HandedOff);
+    assert_eq!(handed_off.handed_off_to.as_deref(), Some(child.as_str()));
+
+    let close = fixture
+        .command("ignored")
+        .args(["close", &parent])
+        .output()
+        .unwrap();
+    assert!(!close.status.success(), "the parent no longer owns it");
+    assert!(
+        String::from_utf8_lossy(&close.stderr).contains(&child),
+        "the refusal names the owner: {}",
+        String::from_utf8_lossy(&close.stderr)
+    );
+    let cancel = fixture
+        .command("ignored")
+        .args(["cancel", &parent])
+        .output()
+        .unwrap();
+    assert!(cancel.status.success());
+
+    fixture
+        .paths(&parent)
+        .modify_meta(|meta| {
+            let resource = meta
+                .lifecycle
+                .as_mut()
+                .unwrap()
+                .playground
+                .as_mut()
+                .unwrap();
+            resource.lifetime_deadline = Utc::now() - chrono::Duration::seconds(1);
+        })
+        .unwrap();
+    let list = fixture.command("ignored").arg("list").output().unwrap();
+    assert!(list.status.success());
+    for handle in [&parent, &child] {
+        let status = fixture
+            .command("ignored")
+            .args(["status", handle.as_str()])
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+    }
+
+    assert!(
+        process_is_alive(playground_pid),
+        "no parent-scoped operation stops the follow-up's playground"
+    );
+    assert_eq!(fixture.playground(&child).state, PlaygroundState::Ready);
+    assert!(fixture.paths(&child).read_exit().unwrap().is_none());
+
+    let cancel_child = fixture
+        .command("ignored")
+        .args(["cancel", &child])
+        .output()
+        .unwrap();
+    assert!(cancel_child.status.success());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while process_is_alive(playground_pid) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!process_is_alive(playground_pid), "the owner closes it");
 }
 
 #[test]

@@ -360,7 +360,9 @@ browser or grant a page. When requested, it records the playground's own
 resource ID, URL, process identity, readiness timestamp, lifetime deadline,
 retention and cleanup separately from both the backend conversational session
 and the CU reservation. A warm resume reuses that record only when the parent
-retained it and the follow-up explicitly requests the playground. Close,
+retained it and the follow-up explicitly requests the playground; reuse hands
+the process to the follow-up, and the parent's handed-off record never closes
+it. Close,
 deadline, cancellation and supervisor crash stop it only after matching its
 recorded PID, process group, start identity and owner token; stale or foreign
 processes are never killed. Uncertain cleanup remains visible, and the worker

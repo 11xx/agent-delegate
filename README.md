@@ -180,7 +180,9 @@ cancellation and supervisor-crash cleanup use the recorded process identity;
 stale or foreign processes are never killed. The lifecycle never clears abort
 or deletes retained run state. A retained resource has a bounded lifetime
 deadline derived from the round timeout; a warm resume extends that deadline
-only after it reuses and re-verifies the owned process.
+only after it reuses and re-verifies the owned process. Exactly one run record
+owns a playground: a warm resume takes it over, and the parent's record stays
+`handed-off`.
 
 ## Boundaries
 
@@ -362,7 +364,10 @@ Close a playground retained by a terminal computer-use run:
 
 The close operation is handle-scoped and refuses an active worker. A warm
 resume reuses a retained playground only when the follow-up requests
---playground or --retain-playground. The supervisor verifies the playground
+--playground or --retain-playground. Reuse hands the process to the follow-up:
+the parent's record becomes `handed-off` and names the new owner, closing the
+parent is refused, and cancellation, deadlines and reconciliation of the parent
+leave the process alone. The supervisor verifies the playground
 PID, process group, process-start identity and owner token before stopping it.
 An ownership mismatch leaves the process untouched and records uncertain
 cleanup in the run state.
@@ -454,7 +459,8 @@ Computer-use JSON listings additionally expose `lifecycle_state`, `round_state`,
 When a playground was requested they also expose `playground_state`,
 `playground_id`, `playground_url`, `playground_retention`,
 `playground_lifetime_deadline`, `playground_cleanup`, `playground_pid`,
-and any `playground_error`.
+any `playground_error`, and, once a warm resume took the process over,
+`playground_handed_off_to`.
 
 ### `log`
 
