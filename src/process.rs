@@ -187,16 +187,14 @@ pub fn run_queued_follow_up(run_dir: &Path) -> Result<()> {
         if paths.read_exit()?.is_some() {
             return Ok(());
         }
-        if parent_paths.read_exit()?.is_none() {
+        if !released_desktop(&parent_paths)? {
             let _ = reconcile_orphaned_computer_use_run(&parent_paths);
-        }
-        if parent_paths.read_exit()?.is_none() {
             thread::sleep(SUPERVISOR_POLL);
             continue;
         }
 
         enum QueueDecision {
-            Wait,
+            Wait(String),
             Start,
             Superseded(String),
         }
@@ -221,15 +219,17 @@ pub fn run_queued_follow_up(run_dir: &Path) -> Result<()> {
                     continue;
                 }
                 let earlier_paths = store.paths(&earlier.handle)?;
-                if earlier_paths.read_exit()?.is_none() {
-                    return Ok(QueueDecision::Wait);
+                if !released_desktop(&earlier_paths)? {
+                    return Ok(QueueDecision::Wait(earlier.handle.clone()));
                 }
             }
             Ok(QueueDecision::Start)
         })?;
 
         match decision {
-            QueueDecision::Wait => {
+            QueueDecision::Wait(earlier) => {
+                // Reconciliation may call cu, so it runs outside the queue lock.
+                let _ = reconcile_orphaned_computer_use_run(&store.paths(&earlier)?);
                 thread::sleep(SUPERVISOR_POLL);
             }
             QueueDecision::Superseded(replacement) => {
@@ -263,6 +263,29 @@ pub fn run_queued_follow_up(run_dir: &Path) -> Result<()> {
             }
         }
     }
+}
+
+/// Whether a finished computer-use run still owes host cleanup: its CU
+/// reservation, or a playground it neither retains nor handed off.
+fn host_cleanup_pending(lifecycle: &ComputerUseLifecycle) -> bool {
+    let playground_pending = lifecycle.playground.as_ref().is_some_and(|resource| {
+        resource.cleanup == WorkerCleanupState::Pending
+            && resource.state != PlaygroundState::Retained
+    });
+    lifecycle.cu_reservation_cleanup == Some(WorkerCleanupState::Pending) || playground_pending
+}
+
+/// Whether the run is terminal and has released the desktop it held, so the
+/// next queued round may reserve it.
+fn released_desktop(paths: &RunPaths) -> Result<bool> {
+    if paths.read_exit()?.is_none() {
+        return Ok(false);
+    }
+    Ok(!paths
+        .read_meta()?
+        .lifecycle
+        .as_ref()
+        .is_some_and(host_cleanup_pending))
 }
 
 fn finish_queued_superseded(paths: &RunPaths, replacement: &str) -> Result<()> {
@@ -2196,13 +2219,7 @@ fn wait_for_host_cleanup(paths: &RunPaths) -> Result<()> {
         let Some(lifecycle) = meta.lifecycle.as_ref() else {
             return Ok(());
         };
-        let playground_pending = lifecycle.playground.as_ref().is_some_and(|resource| {
-            resource.cleanup == WorkerCleanupState::Pending
-                && resource.state != PlaygroundState::Retained
-        });
-        if lifecycle.cu_reservation_cleanup != Some(WorkerCleanupState::Pending)
-            && !playground_pending
-        {
+        if !host_cleanup_pending(lifecycle) {
             return Ok(());
         }
         if Instant::now() >= deadline {

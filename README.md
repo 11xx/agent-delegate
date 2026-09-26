@@ -234,7 +234,8 @@ There are three native follow-up shapes:
 
 An active computer-use handle adds a fourth caller-visible state: the follow-up
 is retained as `awaiting-context` until its parent and earlier queued siblings
-are terminal. It receives a fresh CU reservation when dispatched.
+are terminal and have released their CU reservation and any playground they do
+not retain. It receives a fresh CU reservation when dispatched.
 
 A cold resume resends the whole history at full input price. One hour of
 inactivity is the only horizon worth planning against. Providers describe
