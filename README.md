@@ -140,7 +140,9 @@ indivisible, so corrections apply to the next round.
 
 An active computer-use round queues a follow-up instead of racing a second
 native resume. Queue order is durable; `--supersedes HANDLE` marks an older
-queued follow-up as obsolete. A cancelled or interrupted round marks uncertain
+queued follow-up as obsolete. A queued round continues from the latest earlier
+queued round that reached the desktop and was not superseded, or from the
+parent when none did. A cancelled or interrupted round marks uncertain
 in-flight effects for fresh observation. A completed prefix is reused only
 when relevant evidence and task, intent and stable-resource identity are
 unchanged. Usage and cost accounting remain a separate consumer concern.

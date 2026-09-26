@@ -49,7 +49,7 @@ impl ComputerUseFixture {
         .unwrap();
         fs::write(
             bin.join("pi"),
-            "#!/bin/sh\nprintf 'CU_SESSION=%s ARGV=%s\\n' \"${CU_SESSION-<unset>}\" \"$*\" >> \"${P06_WORKER_LOG:?}\"\ncase \"${FAKE_WORKER_MODE:-loop}\" in\n  fast) printf 'completed fake round\\n'; exit 0 ;;\n  why) cu click --why 'clicking Save' >/dev/null; printf 'clicked with a reason\\n'; exit 0 ;;\n  fail) printf 'partial fake round\\n'; exit 7 ;;\n  silent) sleep 30 ;;\n  *) counter=0; while :; do counter=$((counter + 1)); printf 'active fake output %s\\n' \"$counter\"; sleep 0.05; done ;;\nesac\n",
+            "#!/bin/sh\nprintf 'CU_SESSION=%s ARGV=%s\\n' \"${CU_SESSION-<unset>}\" \"$*\" >> \"${P06_WORKER_LOG:?}\"\ncase \"${FAKE_WORKER_MODE:-loop}\" in\n  fast) printf 'completed fake round\\n'; exit 0 ;;\n  why) cu click --why 'clicking Save' >/dev/null; printf 'clicked with a reason\\n'; exit 0 ;;\n  gate) while [ ! -e \"${FAKE_WORKER_GATE:?}\" ]; do printf 'waiting at the gate\\n'; sleep 0.05; done; printf 'completed after the gate\\n'; exit 0 ;;\n  fail) printf 'partial fake round\\n'; exit 7 ;;\n  silent) sleep 30 ;;\n  *) counter=0; while :; do counter=$((counter + 1)); printf 'active fake output %s\\n' \"$counter\"; sleep 0.05; done ;;\nesac\n",
         )
         .unwrap();
         fs::write(
@@ -1901,6 +1901,114 @@ fn computer_use_changed_intent_after_cancellation_requires_fresh_observation() {
         .iter()
         .any(|exception| exception.code == "uncertain-in-flight-effects"
             && exception.requires_fresh_observation));
+}
+
+fn verified_queue_form_context() -> ComputerUseContext {
+    ComputerUseContext {
+        version: 1,
+        operator_intent: "complete the current queue form".to_owned(),
+        lead_resolved_assumptions: Vec::new(),
+        current_scope: ComputerUseScope {
+            container: "current queue".to_owned(),
+            application: Some("music".to_owned()),
+            window: Some("player".to_owned()),
+            pane: Some("queue".to_owned()),
+            document: None,
+        },
+        permitted_targets: vec!["queue form".to_owned()],
+        permitted_effects: vec!["fill form".to_owned()],
+        task_id: "queue-form".to_owned(),
+        task_version: 1,
+        attempt: 1,
+        verified_completed_prefix: vec![VerifiedCompletedEffect {
+            description: "opened the current queue form".to_owned(),
+            evidence: "receipt:form-opened".to_owned(),
+            resource_identity: Some("queue-form".to_owned()),
+        }],
+        pending_exceptions: Vec::new(),
+        requested_postconditions: vec!["form is complete".to_owned()],
+        resource_references: Vec::new(),
+        omitted_assumptions: Vec::new(),
+    }
+}
+
+#[test]
+fn computer_use_queued_round_inherits_uncertainty_from_a_cancelled_earlier_sibling() {
+    let mut fixture = ComputerUseFixture::new();
+    let context_path = fixture.root.join("context.json");
+    fs::write(
+        &context_path,
+        serde_json::to_vec(&verified_queue_form_context()).unwrap(),
+    )
+    .unwrap();
+    let gate = fixture.root.join("parent-may-finish");
+
+    let parent_output = fixture
+        .command("gate")
+        .env("FAKE_WORKER_GATE", &gate)
+        .args(["run", "--profile", "computer-use", "--backend", "pi"])
+        .args(["--allow-experimental", "--repo"])
+        .arg(&fixture.task)
+        .arg("--brief")
+        .arg(&fixture.brief)
+        .arg("--context")
+        .arg(&context_path)
+        .args(["--round-timeout", "30", "--first-output-timeout", "5"])
+        .output()
+        .unwrap();
+    let parent = fixture.adopt_handle(parent_output);
+    let queue = |fixture: &mut ComputerUseFixture, mode: &str| {
+        let output = fixture
+            .command(mode)
+            .args(["resume", &parent, "--brief"])
+            .arg(&fixture.brief)
+            .arg("--context")
+            .arg(&context_path)
+            .output()
+            .unwrap();
+        fixture.adopt_handle(output)
+    };
+    let interrupted = queue(&mut fixture, "loop");
+    let next = queue(&mut fixture, "fast");
+
+    fs::write(&gate, "").unwrap();
+    assert_eq!(fixture.wait(&parent, 5).status.code(), Some(0));
+    let running = Instant::now() + Duration::from_secs(10);
+    loop {
+        let meta = fixture.paths(&interrupted).read_meta().unwrap();
+        if meta.lifecycle.unwrap().state == WorkerLifecycleState::RunningRound
+            && meta.first_artifact.is_some()
+        {
+            break;
+        }
+        assert!(Instant::now() < running, "the first queued round never ran");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let interrupted_context = fixture.paths(&interrupted).read_context().unwrap().unwrap();
+    assert_eq!(
+        interrupted_context.verified_completed_prefix,
+        verified_queue_form_context().verified_completed_prefix,
+        "a normally completed parent's prefix carries into the first round"
+    );
+    let cancel = fixture
+        .command("ignored")
+        .args(["cancel", &interrupted])
+        .output()
+        .unwrap();
+    assert!(cancel.status.success());
+
+    assert_eq!(fixture.wait(&next, 10).status.code(), Some(0));
+    let context = fixture.paths(&next).read_context().unwrap().unwrap();
+    assert!(
+        context.verified_completed_prefix.is_empty(),
+        "the cancelled sibling's effects are uncertain: {context:?}"
+    );
+    assert!(context
+        .pending_exceptions
+        .iter()
+        .any(|exception| exception.code == "uncertain-in-flight-effects"
+            && exception.requires_fresh_observation));
+    assert_eq!(context.attempt, interrupted_context.attempt + 1);
 }
 
 #[test]

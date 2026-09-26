@@ -251,7 +251,8 @@ pub fn run_queued_follow_up(run_dir: &Path) -> Result<()> {
                     if let Some(replacement) = &current.superseded_by {
                         return Ok(Some(replacement.clone()));
                     }
-                    prepare_queued_context(&parent_paths, &paths)?;
+                    let predecessor = queued_predecessor(&store, &parent_paths, follow_up.order)?;
+                    prepare_queued_context(&predecessor, &paths)?;
                     spawn_detached(&paths)?;
                     Ok(None)
                 })?;
@@ -308,26 +309,53 @@ fn finish_queued_superseded(paths: &RunPaths, replacement: &str) -> Result<()> {
     Ok(())
 }
 
-fn prepare_queued_context(parent_paths: &RunPaths, child_paths: &RunPaths) -> Result<()> {
-    let parent_meta = parent_paths.read_meta()?;
+/// The round a queued follow-up continues from: the latest earlier queue entry
+/// that reached the desktop and was not superseded, else the parent. An entry
+/// that never dispatched had no effects to carry forward or to doubt.
+fn queued_predecessor(store: &RunStore, parent_paths: &RunPaths, order: u64) -> Result<RunPaths> {
+    let queue = parent_paths.read_queue()?.unwrap_or_default();
+    let mut earlier: Vec<_> = queue
+        .entries
+        .iter()
+        .filter(|entry| entry.order < order && entry.superseded_by.is_none())
+        .collect();
+    earlier.sort_by_key(|entry| std::cmp::Reverse(entry.order));
+    for entry in earlier {
+        let paths = store.paths(&entry.handle)?;
+        let dispatched = paths
+            .read_meta()?
+            .lifecycle
+            .is_some_and(|lifecycle| lifecycle.dispatched_at.is_some());
+        if dispatched {
+            return Ok(paths);
+        }
+    }
+    Ok(parent_paths.clone())
+}
+
+fn prepare_queued_context(predecessor: &RunPaths, child_paths: &RunPaths) -> Result<()> {
+    let predecessor_meta = predecessor.read_meta()?;
     let requested = child_paths
         .read_context()?
         .context("queued computer-use run has no context envelope")?;
-    let parent_context = parent_paths
+    let predecessor_context = predecessor
         .read_context()?
         .unwrap_or_else(|| ComputerUseContext::from_brief(&requested.operator_intent));
-    let uncertain_in_flight = parent_meta.lifecycle.as_ref().is_some_and(|lifecycle| {
-        matches!(
-            lifecycle.termination_reason,
-            Some(
-                WorkerTerminationReason::UserCancellation
-                    | WorkerTerminationReason::TaskTimeout
-                    | WorkerTerminationReason::SupervisorCrash
-                    | WorkerTerminationReason::OwnershipMismatch
-            )
-        ) || lifecycle.outcome == Some(WorkerOutcome::Uncertain)
-    });
-    let context = parent_context.for_follow_up(&requested, uncertain_in_flight);
+    let uncertain_in_flight = predecessor_meta
+        .lifecycle
+        .as_ref()
+        .is_some_and(|lifecycle| {
+            matches!(
+                lifecycle.termination_reason,
+                Some(
+                    WorkerTerminationReason::UserCancellation
+                        | WorkerTerminationReason::TaskTimeout
+                        | WorkerTerminationReason::SupervisorCrash
+                        | WorkerTerminationReason::OwnershipMismatch
+                )
+            ) || lifecycle.outcome == Some(WorkerOutcome::Uncertain)
+        });
+    let context = predecessor_context.for_follow_up(&requested, uncertain_in_flight);
     context.validate()?;
 
     let brief = child_paths.read_brief()?;

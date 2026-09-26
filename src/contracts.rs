@@ -309,7 +309,9 @@ opens a fresh CU session for the follow-up; the backend's native conversational
 session remains a separate recorded fact. A completed prefix is reusable only
 with relevant evidence and unchanged task, intent and stable-resource identity.
 Cancellation or interruption records uncertain in-flight effects that require
-fresh observation; it never replays them. A backend tool call is indivisible,
+fresh observation; it never replays them. A queued round continues from the
+latest earlier queued round that reached the desktop and was not superseded,
+else from the parent. A backend tool call is indivisible,
 so a correction is applied by a later round rather than interactive steering.
 
 Every computer-use dispatch declares a positive --round-timeout. The supervisor
