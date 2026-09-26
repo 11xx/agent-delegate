@@ -585,20 +585,7 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     } else {
         original_meta.repo.clone()
     };
-    let sandbox = match args.sandbox {
-        Some(sandbox) => sandbox_for_backend(backend, profile, Some(sandbox))?,
-        None if same_backend => recorded_sandbox(backend, &original_meta)?,
-        // A reroute to another backend derives access the way a fresh run
-        // would, because carrying nothing across leaves a backend that
-        // requires an access mode without one — discovered after the original
-        // has already been killed. It may not widen on the way, though: an
-        // operator who pinned a run read-only did not ask for unfenced access
-        // by changing backend.
-        None => narrower(
-            sandbox_for_backend(backend, profile, None)?,
-            recorded_sandbox(original_backend, &original_meta)?,
-        ),
-    };
+    let sandbox = rerun_sandbox(args.sandbox, backend, profile, &original_meta)?;
     warn_sandbox_profile_mismatch(backend, profile, args.sandbox, sandbox);
     let clean_room = same_backend && recorded_clean_room(&original_meta);
     check_preconditions(backend, sandbox, true, clean_room)?;
@@ -2384,6 +2371,31 @@ fn split_profile(profile: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// Select a rerun's access mode. An explicit flag wins; a same-backend retry
+/// keeps what the original recorded.
+fn rerun_sandbox(
+    explicit: Option<SandboxArg>,
+    backend: Backend,
+    profile: &str,
+    original: &RunMeta,
+) -> Result<Option<CodexSandbox>> {
+    let original_backend = parse_backend(&original.backend)?;
+    match explicit {
+        Some(sandbox) => sandbox_for_backend(backend, profile, Some(sandbox)),
+        None if backend == original_backend => recorded_sandbox(backend, original),
+        // A reroute to another backend derives access the way a fresh run
+        // would, because carrying nothing across leaves a backend that
+        // requires an access mode without one — discovered after the original
+        // has already been killed. It may not widen on the way, though: an
+        // operator who pinned a run read-only did not ask for unfenced access
+        // by changing backend.
+        None => Ok(narrower(
+            sandbox_for_backend(backend, profile, None)?,
+            recorded_sandbox(original_backend, original)?,
+        )),
+    }
+}
+
 /// Return the more restrictive of two access modes, treating absence as no
 /// opinion. Read-only wins over workspace-write, because a reroute may narrow
 /// what the operator asked for but must never widen it.
@@ -2637,11 +2649,20 @@ fn pi_options(
     }
 }
 
+/// Read the access a recorded run was launched with. Pi's write mode is
+/// unfenced user access, which maps to the same workspace-write fence as
+/// Claude's bypassPermissions; OpenCode records none.
 fn recorded_sandbox(backend: Backend, meta: &RunMeta) -> Result<Option<CodexSandbox>> {
     let (flag, read_only, write, label) = match backend {
         Backend::Claude => ("--permission-mode", "plan", "bypassPermissions", "claude"),
         Backend::Codex => ("-s", "read-only", "workspace-write", "codex"),
-        Backend::Pi | Backend::OpenCode => return Ok(None),
+        Backend::Pi => {
+            return Ok(Some(match recorded_pi_options(meta).mode {
+                PiMode::ReadOnly => CodexSandbox::ReadOnly,
+                PiMode::Write => CodexSandbox::WorkspaceWrite,
+            }))
+        }
+        Backend::OpenCode => return Ok(None),
     };
     let sandbox = meta
         .argv
@@ -2957,6 +2978,86 @@ mod tests {
         }
         let _ = fs::remove_dir_all(root);
         result.unwrap()
+    }
+
+    fn pi_meta(profile: &str, argv: &[&str]) -> RunMeta {
+        let start_timestamp = Utc::now();
+        RunMeta {
+            route: resolved_test_route(
+                profile,
+                "pi",
+                &format!(
+                    r#"{{"backend":"pi","effort":"low","model":"model","profile":"{profile}",
+                        "provider":"provider","route_version":"v","stability":"stable"}}"#
+                ),
+            ),
+            backend: "pi".to_owned(),
+            mode: RunMode::Run,
+            program: "pi".to_owned(),
+            argv: argv.iter().map(|argument| (*argument).to_owned()).collect(),
+            cwd: PathBuf::from("/repo"),
+            repo: PathBuf::from("/repo"),
+            brief_path: PathBuf::from("/run/brief"),
+            brief_source: "brief.md".to_owned(),
+            label: "run".to_owned(),
+            session_id: None,
+            child_pid: None,
+            start_timestamp,
+            first_output_deadline: deadline_from(start_timestamp, 90),
+            first_output_timeout_secs: 90,
+            first_artifact: None,
+            parent_handle: None,
+            rerouted_from: None,
+            rerouted_to: None,
+            stall_reason: None,
+            prompt_on_stdin: false,
+            report_path: None,
+            arc: None,
+            lifecycle: None,
+        }
+    }
+
+    #[test]
+    fn a_reroute_from_pi_never_widens_its_recorded_access() {
+        let read_only_tools = ["--tools", "read,grep,find,ls"];
+        let pinned = pi_meta(
+            "implement",
+            &["-p", read_only_tools[0], read_only_tools[1], "brief"],
+        );
+        let review = pi_meta(
+            "review",
+            &["-p", read_only_tools[0], read_only_tools[1], "brief"],
+        );
+        let write = pi_meta("implement", &["-p", "brief"]);
+
+        // An implement run pinned read-only keeps read-only on Claude.
+        assert_eq!(
+            rerun_sandbox(None, Backend::Claude, "implement", &pinned).unwrap(),
+            Some(CodexSandbox::ReadOnly)
+        );
+        // A review run is read-only by profile; Codex's full-access default
+        // may not widen it.
+        assert_eq!(
+            rerun_sandbox(None, Backend::Codex, "review", &review).unwrap(),
+            Some(CodexSandbox::ReadOnly)
+        );
+        // Pi's write mode is unfenced user access, the same fence Claude's
+        // bypassPermissions records.
+        assert_eq!(
+            rerun_sandbox(None, Backend::Codex, "implement", &write).unwrap(),
+            Some(CodexSandbox::WorkspaceWrite)
+        );
+        // An explicit flag remains the operator's decision.
+        assert_eq!(
+            rerun_sandbox(
+                Some(SandboxArg::WorkspaceWrite),
+                Backend::Claude,
+                "implement",
+                &pinned
+            )
+            .unwrap(),
+            Some(CodexSandbox::WorkspaceWrite)
+        );
     }
 
     #[test]

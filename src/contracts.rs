@@ -241,7 +241,8 @@ rerouting
   and rerun. Once any first artifact appears, the run started and is never
   restarted by this tool. `rerun <handle>` resolves its route afresh, keeps the
   stored brief, and records links to the original and new handles; it never
-  selects a fallback route on its own.
+  selects a fallback route on its own. Without `--sandbox`, a reroute to
+  another backend never widens the access the original recorded.
 
 preconditions
   Codex runs with full access unless `--sandbox read-only` or

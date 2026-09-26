@@ -432,8 +432,12 @@ The command kills the stalled child, records the stall, resolves the selected
 route afresh, and starts a new run from the retained brief. `--backend` and
 `--profile` select the next route; no fallback is chosen automatically. A run
 whose route was operator-directed keeps that tuple and validates it again
-unless `--backend` or `--profile` asks for an explicit reroute. A run with any
-artifact is refused and is never restarted.
+unless `--backend` or `--profile` asks for an explicit reroute. Without
+`--sandbox`, a retry on the same backend keeps the recorded access, and a
+reroute derives access for the new backend but never wider than the original
+recorded: a read-only Pi, Claude or Codex run stays read-only, and a write run
+reaches at most workspace-write. A run with any artifact is refused and is
+never restarted.
 
 ### `list`
 
