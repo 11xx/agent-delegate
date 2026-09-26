@@ -2137,6 +2137,54 @@ fn computer_use_queued_cancel_and_supersede_decide_under_the_queue_lock() {
 }
 
 #[test]
+fn computer_use_follow_up_to_a_terminal_parent_queues_behind_a_running_sibling() {
+    let mut fixture = ComputerUseFixture::new();
+    let parent = fixture.launch("fast", 30, 5);
+    assert_eq!(fixture.wait(&parent, 5).status.code(), Some(0));
+
+    let running_brief = fixture.root.join("running.md");
+    fs::write(&running_brief, "running sibling\n").unwrap();
+    let running_output = fixture
+        .command("loop")
+        .args(["resume", &parent, "--brief"])
+        .arg(&running_brief)
+        .output()
+        .unwrap();
+    let running = fixture.adopt_handle(running_output);
+    let started = Instant::now() + Duration::from_secs(10);
+    while fixture
+        .paths(&running)
+        .read_meta()
+        .unwrap()
+        .first_artifact
+        .is_none()
+    {
+        assert!(Instant::now() < started, "the first follow-up never ran");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let next = queue_behind(&mut fixture, &parent, "next");
+    let next_paths = fixture.paths(&next);
+    assert_eq!(
+        next_paths.read_meta().unwrap().lifecycle.unwrap().state,
+        WorkerLifecycleState::AwaitingContext,
+        "the second follow-up waits for the running one"
+    );
+    thread::sleep(Duration::from_millis(200));
+    assert!(next_paths.read_exit().unwrap().is_none());
+
+    let cancel = fixture
+        .command("ignored")
+        .args(["cancel", &running])
+        .output()
+        .unwrap();
+    assert!(cancel.status.success());
+    assert_eq!(fixture.wait(&next, 10).status.code(), Some(0));
+    let calls = fs::read_to_string(fixture.state.join("cu.log")).unwrap();
+    assert_eq!(calls.matches("session begin").count(), 3, "{calls}");
+}
+
+#[test]
 fn computer_use_queue_supersession_skips_old_intent_in_order() {
     let mut fixture = ComputerUseFixture::new();
     let parent = fixture.launch("loop", 30, 5);

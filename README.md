@@ -241,9 +241,10 @@ There are three native follow-up shapes:
 - Fork a session when two directions must run from one prefix.
 - Write a fresh, self-contained brief when the session has gone cold.
 
-An active computer-use handle adds a fourth caller-visible state: the follow-up
-is retained as `awaiting-context` until its parent and earlier queued siblings
-are terminal and have released their CU reservation and any playground they do
+An unfinished computer-use round adds a fourth caller-visible state: a
+follow-up to a parent whose round, or an earlier follow-up of the same parent,
+has not finished is retained as `awaiting-context` until its parent and every
+earlier follow-up are terminal and have released their CU reservation and any playground they do
 not retain. It receives a fresh CU reservation when dispatched.
 
 A cold resume resends the whole history at full input price. One hour of
@@ -375,7 +376,8 @@ Close a playground retained by a terminal computer-use run:
 
 The close operation is handle-scoped and refuses an active worker. A warm
 resume reuses a retained playground only when the follow-up requests
---playground or --retain-playground. Reuse hands the process to the follow-up:
+--playground or --retain-playground and dispatches without queueing; a queued
+round that requests one starts its own. Reuse hands the process to the follow-up:
 the parent's record becomes `handed-off` and names the new owner, closing the
 parent is refused, and cancellation, deadlines and reconciliation of the parent
 leave the process alone. The supervisor verifies the playground

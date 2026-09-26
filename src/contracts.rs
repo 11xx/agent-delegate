@@ -257,8 +257,9 @@ follow-ups
   `resume` and `fork` accept a stored handle or a raw session id. A handle
   reuses its recorded backend, route, cwd, and isolation; a raw id requires
   both `--backend` and `--profile`. Each follow-up receives a new run
-  directory and records `parent_handle` when it came from the store. An
-  active computer-use parent queues the follow-up with an explicit order;
+  directory and records `parent_handle` when it came from the store. A
+  computer-use follow-up queues with an explicit order behind an active parent
+  round and behind any unfinished earlier follow-up of the same parent;
   `--supersedes <handle>` replaces an older queued follow-up before dispatch.
   Dispatch, cancel and supersede decide under the parent's queue lock, so a
   dispatched round is cancelled as a live round and cannot be superseded.
@@ -369,7 +370,8 @@ browser or grant a page. When requested, it records the playground's own
 resource ID, URL, process identity, readiness timestamp, lifetime deadline,
 retention and cleanup separately from both the backend conversational session
 and the CU reservation. A warm resume reuses that record only when the parent
-retained it and the follow-up explicitly requests the playground; reuse hands
+retained it and the follow-up explicitly requests the playground and does not
+queue; reuse hands
 the process to the follow-up, and the parent's handed-off record never closes
 it. Close,
 deadline, cancellation and supervisor crash stop it only after matching its

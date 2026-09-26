@@ -763,10 +763,24 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
             .as_ref()
             .map(|lifecycle| lifecycle.round_timeout_secs),
     )?;
+    // A computer-use follow-up waits behind an active parent and behind any
+    // earlier follow-up of the same parent that has not finished.
+    let parent_active = parent_paths.read_exit()?.is_none()
+        && parent
+            .lifecycle
+            .as_ref()
+            .is_some_and(|lifecycle| !lifecycle.state.is_terminal());
+    let queue_parent = (parent.lifecycle.is_some()
+        && (parent_active || follow_up_in_flight(store, &parent_paths)?))
+    .then(|| args.target.clone());
+    if queue_parent.is_none() && args.options.supersedes.is_some() {
+        bail!("--supersedes requires a follow-up that queues behind an unfinished round");
+    }
     let playground = follow_playground_plan(
         &parent_paths,
         &parent,
         mode,
+        queue_parent.is_some(),
         args.options.playground,
         args.options.retain_playground,
         round_timeout_secs,
@@ -776,20 +790,6 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
     let context = requested_context
         .map(|requested| follow_up_context(&parent_paths, &parent, requested))
         .transpose()?;
-    let queue_parent = if parent.lifecycle.is_some()
-        && parent_paths.read_exit()?.is_none()
-        && parent
-            .lifecycle
-            .as_ref()
-            .is_some_and(|lifecycle| !lifecycle.state.is_terminal())
-    {
-        Some(args.target.clone())
-    } else {
-        None
-    };
-    if queue_parent.is_none() && args.options.supersedes.is_some() {
-        bail!("--supersedes requires an active computer-use parent round");
-    }
     let label = effective_label(
         args.options
             .label
@@ -1014,7 +1014,7 @@ fn start_plan(
         first_output_deadline: deadline_from(start_timestamp, plan.first_output_timeout_secs),
         first_output_timeout_secs: plan.first_output_timeout_secs,
         first_artifact: None,
-        parent_handle: plan.parent_handle,
+        parent_handle: plan.parent_handle.clone(),
         rerouted_from: plan.rerouted_from,
         rerouted_to: None,
         stall_reason: None,
@@ -1044,6 +1044,14 @@ fn start_plan(
         }
         None
     } else {
+        if let Some(parent_handle) = plan.parent_handle.as_deref() {
+            if plan.round_timeout_secs.is_some() {
+                if let Err(error) = record_dispatched_follow_up(store, parent_handle, &paths) {
+                    let _ = record_supervisor_failure(&paths.dir, &error);
+                    return Err(error);
+                }
+            }
+        }
         let child_pid = match spawn_detached(&paths) {
             Ok(child_pid) => child_pid,
             Err(error) => {
@@ -2019,6 +2027,51 @@ fn follow_up_context(
     Ok(next)
 }
 
+/// Whether an earlier follow-up of this computer-use parent, queued or
+/// dispatched directly, has not finished.
+fn follow_up_in_flight(store: &RunStore, parent_paths: &RunPaths) -> Result<bool> {
+    let Some(queue) = parent_paths.read_queue()? else {
+        return Ok(false);
+    };
+    for entry in queue
+        .entries
+        .iter()
+        .filter(|entry| entry.superseded_by.is_none())
+    {
+        if store.paths(&entry.handle)?.read_exit()?.is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Record a follow-up that dispatches without waiting in its parent's queue,
+/// so a later follow-up queues behind it.
+fn record_dispatched_follow_up(
+    store: &RunStore,
+    parent_handle: &str,
+    child_paths: &RunPaths,
+) -> Result<()> {
+    store.paths(parent_handle)?.modify_queue(|queue| {
+        if queue.version != COMPUTER_USE_QUEUE_VERSION {
+            bail!(
+                "unsupported computer-use queue version {}; expected {}",
+                queue.version,
+                COMPUTER_USE_QUEUE_VERSION
+            );
+        }
+        let order = queue.next_order.max(1);
+        queue.next_order = order.saturating_add(1);
+        queue.entries.push(ComputerUseQueueEntry {
+            handle: child_paths.handle.clone(),
+            order,
+            superseded_by: None,
+        });
+        Ok(())
+    })?;
+    Ok(())
+}
+
 fn enqueue_follow_up(
     store: &RunStore,
     parent_handle: &str,
@@ -2319,6 +2372,7 @@ fn follow_playground_plan(
     parent_paths: &RunPaths,
     parent: &RunMeta,
     mode: RunMode,
+    queued: bool,
     playground: bool,
     retain: bool,
     round_timeout_secs: Option<u64>,
@@ -2332,10 +2386,11 @@ fn follow_playground_plan(
         return selected_playground_plan(&parent.route, playground, retain);
     };
 
-    if parent_paths.read_exit()?.is_none() {
-        // An active parent cannot lend its playground identity. An explicitly
-        // requested queued round starts its own resource after the parent is
-        // terminal; only a retained warm resource needs a terminal parent.
+    if queued || parent_paths.read_exit()?.is_none() {
+        // An active parent cannot lend its playground identity, and a queued
+        // round is not the next to use it. An explicitly requested queued
+        // round starts its own resource when it dispatches; only a warm
+        // resume that dispatches now reuses a retained resource.
         return selected_playground_plan(&parent.route, playground, retain);
     }
 
