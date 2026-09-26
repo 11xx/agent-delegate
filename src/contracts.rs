@@ -331,8 +331,8 @@ reconciliation signals its process group only while a member still carries the
 owner token.
 
 The retained lifecycle has explicit created, running-round, stopping,
-completed, failed and aborted states, with awaiting-context reserved for a
-future context handoff. Terminal records distinguish first-output-timeout,
+completed, failed and aborted states. A queued follow-up waits as
+awaiting-context until it dispatches. Terminal records distinguish first-output-timeout,
 user-cancellation, task-timeout, model-failure, failed-startup, playground-startup-failed,
 playground-readiness-failed, playground-ownership-mismatch, supervisor
 crash, reservation-unavailable, stale-session and superseded. Interrupted output is

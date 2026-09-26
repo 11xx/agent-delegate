@@ -162,9 +162,9 @@ recorded as `first-output-timeout`, while a started round that exceeds its
 declared budget is `task-timeout`. `cancel HANDLE` is the explicit user
 cancellation path.
 
-Computer-use metadata records `created`, `running-round`, `stopping`,
-`completed`, `failed`, or `aborted` lifecycle states and the current round
-state. Terminal records distinguish first-output timeout, user cancellation,
+Computer-use metadata records `awaiting-context` (a queued follow-up),
+`created`, `running-round`, `stopping`, `completed`, `failed`, or `aborted`
+lifecycle states and the current round state. Terminal records distinguish first-output timeout, user cancellation,
 task timeout, model failure, failed startup, supervisor crash,
 playground startup/readiness or ownership failure, reservation-unavailable, and
 stale-session. Output observed before interruption

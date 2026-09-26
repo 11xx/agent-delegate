@@ -183,7 +183,7 @@ struct LaunchOptions {
     #[arg(long, value_name = "SECS")]
     round_timeout: Option<u64>,
     /// Read a versioned computer-use context envelope from this JSON file.
-    #[arg(long, value_name = "FILE|-")]
+    #[arg(long, value_name = "FILE")]
     context: Option<PathBuf>,
     /// Ask the supervisor to launch or reuse its foreground cu playground.
     #[arg(long)]
@@ -229,7 +229,7 @@ struct FollowOptions {
     #[arg(long, value_name = "SECS")]
     round_timeout: Option<u64>,
     /// Read a versioned computer-use context envelope from this JSON file.
-    #[arg(long, value_name = "FILE|-")]
+    #[arg(long, value_name = "FILE")]
     context: Option<PathBuf>,
     /// Explicitly supersede an earlier queued follow-up under the same parent.
     #[arg(long, value_name = "HANDLE")]
@@ -1976,9 +1976,6 @@ fn read_brief(path: &Path) -> Result<String> {
 }
 
 fn read_context_file(path: &Path) -> Result<ComputerUseContext> {
-    if path == Path::new("-") {
-        bail!("computer-use context must be a JSON file; stdin is reserved for the brief");
-    }
     let bytes =
         fs::read(path).with_context(|| format!("read computer-use context {}", path.display()))?;
     let context: ComputerUseContext =
