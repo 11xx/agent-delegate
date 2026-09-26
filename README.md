@@ -140,7 +140,10 @@ indivisible, so corrections apply to the next round.
 
 An active computer-use round queues a follow-up instead of racing a second
 native resume. Queue order is durable; `--supersedes HANDLE` marks an older
-queued follow-up as obsolete. A queued round continues from the latest earlier
+queued follow-up as obsolete. Dispatch, cancellation and supersession of a
+queued round take the parent's queue lock, so a round is either stopped before
+it starts or already dispatched: cancellation then stops it as a live round,
+and supersession is refused. A queued round continues from the latest earlier
 queued round that reached the desktop and was not superseded, or from the
 parent when none did. A cancelled or interrupted round marks uncertain
 in-flight effects for fresh observation. A completed prefix is reused only

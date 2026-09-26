@@ -260,6 +260,8 @@ follow-ups
   directory and records `parent_handle` when it came from the store. An
   active computer-use parent queues the follow-up with an explicit order;
   `--supersedes <handle>` replaces an older queued follow-up before dispatch.
+  Dispatch, cancel and supersede decide under the parent's queue lock, so a
+  dispatched round is cancelled as a live round and cannot be superseded.
   The queue is a bounded serialization record, not a general scheduler.
 
 terminal output

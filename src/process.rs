@@ -238,6 +238,9 @@ pub fn run_queued_follow_up(run_dir: &Path) -> Result<()> {
             }
             QueueDecision::Start => {
                 let final_decision = parent_paths.with_queue_lock(|| {
+                    if paths.read_exit()?.is_some() {
+                        return Ok(None);
+                    }
                     let queue = parent_paths
                         .read_queue()?
                         .context("queued computer-use parent has no queue")?;
@@ -2253,23 +2256,8 @@ pub fn cancel_computer_use_run(paths: &RunPaths) -> Result<()> {
         .lifecycle
         .as_ref()
         .is_some_and(|lifecycle| lifecycle.state == WorkerLifecycleState::AwaitingContext)
+        && cancel_queued_follow_up(paths)?
     {
-        paths.modify_meta(|stored| {
-            if let Some(lifecycle) = stored.lifecycle.as_mut() {
-                lifecycle.state = WorkerLifecycleState::Aborted;
-                lifecycle.round = WorkerRoundState::Aborted;
-                lifecycle.termination_reason = Some(WorkerTerminationReason::UserCancellation);
-                lifecycle.outcome = Some(WorkerOutcome::None);
-                lifecycle.cleanup = WorkerCleanupState::Complete;
-            }
-        })?;
-        paths.write_exit_once(&ExitRecord {
-            status: 130,
-            end_timestamp: Utc::now(),
-            reason: Some(
-                "user-cancellation: queued follow-up cancelled before dispatch".to_owned(),
-            ),
-        })?;
         return Ok(());
     }
     let attempt = request_owned_stop(paths, WorkerTerminationReason::UserCancellation)?;
@@ -2296,6 +2284,45 @@ pub fn cancel_computer_use_run(paths: &RunPaths) -> Result<()> {
     close_playground_resource(paths, false)?;
     wait_for_host_cleanup(paths)?;
     Ok(())
+}
+
+/// Cancel a round still waiting in its parent's queue. The keeper dispatches
+/// under the parent's queue lock, so the state is re-read under that lock;
+/// `false` means the round was dispatched first and is cancelled as live.
+fn cancel_queued_follow_up(paths: &RunPaths) -> Result<bool> {
+    let follow_up = paths
+        .read_follow_up()?
+        .context("queued computer-use run has no follow-up link")?;
+    let parent_paths = paths_for_directory(&paths.dir.with_file_name(&follow_up.parent_handle))?;
+    parent_paths.with_queue_lock(|| {
+        if paths.read_exit()?.is_some() {
+            return Ok(true);
+        }
+        let awaiting = paths
+            .read_meta()?
+            .lifecycle
+            .is_some_and(|lifecycle| lifecycle.state == WorkerLifecycleState::AwaitingContext);
+        if !awaiting {
+            return Ok(false);
+        }
+        paths.modify_meta(|stored| {
+            if let Some(lifecycle) = stored.lifecycle.as_mut() {
+                lifecycle.state = WorkerLifecycleState::Aborted;
+                lifecycle.round = WorkerRoundState::Aborted;
+                lifecycle.termination_reason = Some(WorkerTerminationReason::UserCancellation);
+                lifecycle.outcome = Some(WorkerOutcome::None);
+                lifecycle.cleanup = WorkerCleanupState::Complete;
+            }
+        })?;
+        paths.write_exit_once(&ExitRecord {
+            status: 130,
+            end_timestamp: Utc::now(),
+            reason: Some(
+                "user-cancellation: queued follow-up cancelled before dispatch".to_owned(),
+            ),
+        })?;
+        Ok(true)
+    })
 }
 
 fn wait_for_host_cleanup(paths: &RunPaths) -> Result<()> {

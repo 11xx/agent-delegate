@@ -2026,29 +2026,12 @@ fn enqueue_follow_up(
     supersedes: Option<&str>,
 ) -> Result<ComputerUseFollowUp> {
     let parent_paths = store.paths(parent_handle)?;
-    let superseded_paths = if let Some(handle) = supersedes {
-        let paths = store.paths(handle)?;
-        let follow_up = paths
-            .read_follow_up()?
-            .context("superseded handle is not a queued computer-use follow-up")?;
-        if follow_up.parent_handle != parent_handle {
-            bail!("--supersedes must name a follow-up under the same parent");
-        }
-        if follow_up.superseded_by.is_some() || paths.read_exit()?.is_some() {
-            bail!("--supersedes names a follow-up that is already terminal or superseded");
-        }
-        let meta = paths.read_meta()?;
-        if meta.lifecycle.as_ref().map(|lifecycle| lifecycle.state)
-            != Some(WorkerLifecycleState::AwaitingContext)
-        {
-            bail!("--supersedes may name only a queued follow-up");
-        }
-        Some(paths)
-    } else {
-        None
-    };
+    let superseded_paths = supersedes.map(|handle| store.paths(handle)).transpose()?;
 
-    let mut order = None;
+    let mut follow_up = None;
+    // The keeper dispatches a queued round under this lock, so the superseded
+    // round's state is checked and replaced without a window in which it can
+    // start.
     parent_paths.modify_queue(|queue| {
         if queue.version != COMPUTER_USE_QUEUE_VERSION {
             bail!(
@@ -2057,41 +2040,65 @@ fn enqueue_follow_up(
                 COMPUTER_USE_QUEUE_VERSION
             );
         }
+        if let Some(paths) = &superseded_paths {
+            let old_follow_up = paths
+                .read_follow_up()?
+                .context("superseded handle is not a queued computer-use follow-up")?;
+            if old_follow_up.parent_handle != parent_handle {
+                bail!("--supersedes must name a follow-up under the same parent");
+            }
+            if old_follow_up.superseded_by.is_some() || paths.read_exit()?.is_some() {
+                bail!("--supersedes names a follow-up that is already terminal or superseded");
+            }
+            let meta = paths.read_meta()?;
+            if meta.lifecycle.as_ref().map(|lifecycle| lifecycle.state)
+                != Some(WorkerLifecycleState::AwaitingContext)
+            {
+                bail!("--supersedes may name only a queued follow-up");
+            }
+            if !queue
+                .entries
+                .iter()
+                .any(|entry| entry.handle == paths.handle)
+            {
+                bail!("superseded follow-up is missing from its parent queue");
+            }
+        }
+
         let next_order = queue.next_order.max(1);
-        order = Some(next_order);
         queue.next_order = next_order.saturating_add(1);
         queue.entries.push(ComputerUseQueueEntry {
             handle: child_paths.handle.clone(),
             order: next_order,
             superseded_by: None,
         });
-        Ok(())
-    })?;
-    let follow_up = ComputerUseFollowUp {
-        version: COMPUTER_USE_QUEUE_VERSION,
-        parent_handle: parent_handle.to_owned(),
-        order: order.context("queue did not allocate an order")?,
-        supersedes: supersedes.map(str::to_owned),
-        superseded_by: None,
-    };
-    child_paths.write_follow_up(&follow_up)?;
-    if let Some(paths) = superseded_paths {
-        let mut old_follow_up = paths
-            .read_follow_up()?
-            .context("superseded follow-up disappeared")?;
-        old_follow_up.superseded_by = Some(child_paths.handle.clone());
-        paths.write_follow_up(&old_follow_up)?;
-        parent_paths.modify_queue(|queue| {
-            let entry = queue
+        let queued = ComputerUseFollowUp {
+            version: COMPUTER_USE_QUEUE_VERSION,
+            parent_handle: parent_handle.to_owned(),
+            order: next_order,
+            supersedes: supersedes.map(str::to_owned),
+            superseded_by: None,
+        };
+        child_paths.write_follow_up(&queued)?;
+        follow_up = Some(queued);
+
+        if let Some(paths) = &superseded_paths {
+            let mut old_follow_up = paths
+                .read_follow_up()?
+                .context("superseded follow-up disappeared")?;
+            old_follow_up.superseded_by = Some(child_paths.handle.clone());
+            paths.write_follow_up(&old_follow_up)?;
+            if let Some(entry) = queue
                 .entries
                 .iter_mut()
                 .find(|entry| entry.handle == paths.handle)
-                .context("superseded follow-up is missing from its parent queue")?;
-            entry.superseded_by = Some(child_paths.handle.clone());
-            Ok(())
-        })?;
-    }
-    Ok(follow_up)
+            {
+                entry.superseded_by = Some(child_paths.handle.clone());
+            }
+        }
+        Ok(())
+    })?;
+    follow_up.context("queue did not allocate an order")
 }
 
 fn resolve_repo(repo: Option<&Path>) -> Result<PathBuf> {

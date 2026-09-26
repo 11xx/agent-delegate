@@ -2043,6 +2043,99 @@ fn computer_use_queued_round_inherits_uncertainty_from_a_cancelled_earlier_sibli
     assert_eq!(context.attempt, interrupted_context.attempt + 1);
 }
 
+fn queue_behind(fixture: &mut ComputerUseFixture, parent: &str, brief: &str) -> String {
+    let brief_path = fixture.root.join(format!("{brief}.md"));
+    fs::write(&brief_path, format!("{brief}\n")).unwrap();
+    let output = fixture
+        .command("fast")
+        .args(["resume", parent, "--brief"])
+        .arg(&brief_path)
+        .output()
+        .unwrap();
+    fixture.adopt_handle(output)
+}
+
+fn set_lifecycle_state(paths: &RunPaths, state: WorkerLifecycleState) {
+    paths
+        .modify_meta(|meta| meta.lifecycle.as_mut().unwrap().state = state)
+        .unwrap();
+}
+
+#[test]
+fn computer_use_queued_cancel_and_supersede_decide_under_the_queue_lock() {
+    let mut fixture = ComputerUseFixture::new();
+    let parent = fixture.launch("loop", 30, 5);
+    let cancelled = queue_behind(&mut fixture, &parent, "cancelled");
+    let dispatched = queue_behind(&mut fixture, &parent, "dispatched");
+    let parent_paths = fixture.paths(&parent);
+
+    let (mut cancel, blocked) = parent_paths
+        .with_queue_lock(|| {
+            let mut cancel = fixture
+                .command("ignored")
+                .args(["cancel", &cancelled])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            thread::sleep(Duration::from_millis(500));
+            let blocked = cancel.try_wait().unwrap().is_none();
+            Ok((cancel, blocked))
+        })
+        .unwrap();
+    assert!(cancel.wait().unwrap().success());
+    assert!(
+        blocked,
+        "cancelling a queued round waits for the lock dispatch holds"
+    );
+    assert_eq!(
+        fixture
+            .paths(&cancelled)
+            .read_exit()
+            .unwrap()
+            .unwrap()
+            .status,
+        130
+    );
+
+    let replacement_brief = fixture.root.join("replacement.md");
+    fs::write(&replacement_brief, "replacement\n").unwrap();
+    let dispatched_paths = fixture.paths(&dispatched);
+    let supersede = parent_paths
+        .with_queue_lock(|| {
+            let supersede = fixture
+                .command("fast")
+                .args(["resume", &parent, "--supersedes", &dispatched, "--brief"])
+                .arg(&replacement_brief)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            thread::sleep(Duration::from_millis(500));
+            // The keeper flips a round out of awaiting-context while it holds
+            // this lock to dispatch it.
+            set_lifecycle_state(&dispatched_paths, WorkerLifecycleState::Created);
+            Ok(supersede)
+        })
+        .unwrap();
+    let output = supersede.wait_with_output().unwrap();
+    set_lifecycle_state(&dispatched_paths, WorkerLifecycleState::AwaitingContext);
+    assert!(
+        !output.status.success(),
+        "a dispatched round cannot be superseded: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("only a queued follow-up"));
+    assert_eq!(
+        dispatched_paths
+            .read_follow_up()
+            .unwrap()
+            .unwrap()
+            .superseded_by,
+        None
+    );
+}
+
 #[test]
 fn computer_use_queue_supersession_skips_old_intent_in_order() {
     let mut fixture = ComputerUseFixture::new();
