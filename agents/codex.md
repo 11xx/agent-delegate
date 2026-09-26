@@ -49,8 +49,9 @@ and name the cause; never work around it by leaving the harness.
 - **A linked worktree's git directory sits outside the writable root.** In a
   worktree `.git` is a file pointing into the main repository's
   `.git/worktrees/<name>`, which `-s workspace-write` does not cover, so the
-  executor reports a read-only index and cannot commit. That path belongs in
-  `sandbox_workspace_write.writable_roots` for any delegation into a worktree.
+  executor reports a read-only index and cannot commit. A command resolved
+  by `agent-delegate` carries that path as `--add-dir <git-common-dir>`; a
+  workspace-write command into a worktree that lacks it is the cause to name.
 - **GPG signing does not work.** Signing needs an agent socket and a writable
   GnuPG home; the sandbox has neither. Where the repository requires signed
   commits the executor leaves the work staged and says so — it never disables
