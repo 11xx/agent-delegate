@@ -290,8 +290,8 @@ agent-delegate run --profile implement --backend codex \
 
 Resolution is skipped, validation is not: `agent-routing` still refuses a
 prohibited tier, an unknown model or effort, an unsupported provider/backend
-pair, a model role the profile excludes, unknown pool membership, and an
-unrostered selection without `--allow-experimental`. `--variant` and a
+pair, a model role the profile excludes, unknown pool membership, and a
+selection it classifies as experimental without `--allow-experimental`. `--variant` and a
 variant-qualified `--profile` are refused alongside a named model, because
 both name the model a second way. The run record carries the
 `selection_kind` validation reported (`operator-escalation` for a stable
