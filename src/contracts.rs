@@ -322,7 +322,9 @@ first-output deadline distinguishes silence before startup from a task that
 started and later exceeded its round budget. `cancel` accepts only a retained
 computer-use handle and kills its recorded process group after checking the
 PID, process-group, process-start and owner-token identities; a stale or
-unrelated process is never targeted.
+unrelated process is never targeted. Once the recorded leader is gone, crash
+reconciliation signals its process group only while a member still carries the
+owner token.
 
 The retained lifecycle has explicit created, running-round, stopping,
 completed, failed and aborted states, with awaiting-context reserved for a

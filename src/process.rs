@@ -2074,6 +2074,41 @@ fn kill_owned_process(meta: &RunMeta) -> Result<StopAttempt> {
     )
 }
 
+/// List the live processes whose process group is `group`.
+fn process_group_members(group: i32) -> Result<Vec<u32>> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut members = Vec::new();
+        for entry in fs::read_dir("/proc").context("list /proc")? {
+            let Ok(entry) = entry else { continue };
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            // Fields after the command name: state, ppid, pgrp.
+            let pgrp = stat
+                .rsplit_once(')')
+                .and_then(|(_, fields)| fields.split_whitespace().nth(2))
+                .and_then(|value| value.parse::<i32>().ok());
+            if pgrp == Some(group) {
+                members.push(pid);
+            }
+        }
+        Ok(members)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = group;
+        bail!("owned computer-use cleanup cannot list process groups on this host")
+    }
+}
+
 fn kill_recorded_process_group(meta: &RunMeta) -> Result<StopAttempt> {
     let lifecycle = meta
         .lifecycle
@@ -2096,6 +2131,19 @@ fn kill_recorded_process_group(meta: &RunMeta) -> Result<StopAttempt> {
             } else {
                 Err(error).context("check orphaned computer-use process group")
             };
+        }
+        // With the leader gone its PGID can be reused by an unrelated group,
+        // so a surviving member must still carry this run's owner token.
+        let owned = process_group_members(group)?.into_iter().any(|member| {
+            process_owner_token(member, OWNER_TOKEN_ENV)
+                .ok()
+                .flatten()
+                .is_some_and(|token| token == lifecycle.ownership_token)
+        });
+        if lifecycle.ownership_token.is_empty() || !owned {
+            return Ok(StopAttempt::Uncertain(format!(
+                "no member of recorded process group {group} carries the run's ownership token"
+            )));
         }
         let result = unsafe { libc::kill(-group, libc::SIGKILL) };
         if result == 0 {
@@ -2679,6 +2727,91 @@ mod tests {
             extract_backend_session_id("claude", &output),
             Some(id.to_owned())
         );
+    }
+
+    fn orphan_meta(process_group_id: i32, ownership_token: &str) -> RunMeta {
+        let started = Utc::now();
+        let deadline = started + ChronoDuration::seconds(30);
+        let mut lifecycle = ComputerUseLifecycle::new(30, deadline, ownership_token.to_owned());
+        lifecycle.process_group_id = Some(process_group_id);
+        RunMeta {
+            route: crate::Route {
+                validated: Validated,
+                selection_kind: crate::SelectionKind::Resolved,
+                backend: "pi".to_owned(),
+                effort: "low".to_owned(),
+                model: "fake".to_owned(),
+                profile: "computer-use".to_owned(),
+                provider: "fixture".to_owned(),
+                route_version: "test".to_owned(),
+                stability: "stable".to_owned(),
+                cross_pool: None,
+                base_profile: None,
+                canonical_model: None,
+                backend_model: None,
+                reason: None,
+            },
+            backend: "pi".to_owned(),
+            mode: RunMode::Run,
+            program: "pi".to_owned(),
+            argv: Vec::new(),
+            cwd: std::path::PathBuf::from("/"),
+            repo: std::path::PathBuf::from("/"),
+            brief_path: std::path::PathBuf::from("/brief"),
+            brief_source: "test".to_owned(),
+            label: "orphan".to_owned(),
+            session_id: None,
+            child_pid: None,
+            start_timestamp: started,
+            first_output_deadline: deadline,
+            first_output_timeout_secs: 5,
+            first_artifact: None,
+            parent_handle: None,
+            rerouted_from: None,
+            rerouted_to: None,
+            stall_reason: None,
+            prompt_on_stdin: false,
+            report_path: None,
+            arc: None,
+            lifecycle: Some(lifecycle),
+        }
+    }
+
+    fn spawn_group_leader(token: Option<&str>) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let mut command = Command::new("sleep");
+        command
+            .arg("30")
+            .process_group(0)
+            .env_remove(OWNER_TOKEN_ENV);
+        if let Some(token) = token {
+            command.env(OWNER_TOKEN_ENV, token);
+        }
+        command.spawn().unwrap()
+    }
+
+    #[test]
+    fn an_orphaned_group_is_killed_only_when_a_member_carries_the_owner_token() {
+        let mut foreign = spawn_group_leader(None);
+        let reused = orphan_meta(foreign.id() as i32, "orphan-owner");
+        let attempt = kill_recorded_process_group(&reused).unwrap();
+        let foreign_survived = foreign.try_wait().unwrap().is_none();
+        let _ = foreign.kill();
+        let _ = foreign.wait();
+        assert!(
+            matches!(attempt, StopAttempt::Uncertain(_)),
+            "a reused group is not proven ours: {attempt:?}"
+        );
+        assert!(foreign_survived, "a reused process group is never killed");
+
+        let mut owned = spawn_group_leader(Some("orphan-owner"));
+        let recorded = orphan_meta(owned.id() as i32, "orphan-owner");
+        assert!(matches!(
+            kill_recorded_process_group(&recorded).unwrap(),
+            StopAttempt::Terminated
+        ));
+        let status = owned.wait().unwrap();
+        assert!(!status.success(), "the owned group is stopped");
     }
 
     #[test]
