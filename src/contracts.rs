@@ -155,8 +155,11 @@ opencode
   --model/-m syntax permits provider/model#variant, but the provider declares
   no variants here, so a `default` route omits #variant. Every effort currently
   resolved by agent-routing is concrete (`low` or `max`) and is refused before
-  launch; this backend is unreachable until the provider declares those
-  variants. Resume uses --session <id>; fork uses --session <id> --fork. The
+  launch. No routing profile names this backend, and reinstating one takes
+  three things: the provider declaring those variants, agent-routing adding a
+  variant with backends = ["opencode"], and an unattended-approval answer,
+  since a permission prompt ends a non-interactive run with exit 0 and no
+  verdict. Resume uses --session <id>; fork uses --session <id> --fork. The
   OpenCode Go precondition is that `opencode2 auth list` contains OpenCode Go.
   OpenCode has no OS sandbox; an unfenced write run has full user access.
 
