@@ -2787,6 +2787,8 @@ mod tests {
                 canonical_model: None,
                 backend_model: None,
                 reason: None,
+                direction: None,
+                baseline: None,
             },
             backend: "pi".to_owned(),
             mode: RunMode::Run,
@@ -2893,6 +2895,8 @@ mod tests {
             canonical_model: None,
             backend_model: None,
             reason: None,
+            direction: None,
+            baseline: None,
         };
         paths.write_brief("playground test\n").unwrap();
         paths

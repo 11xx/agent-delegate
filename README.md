@@ -293,10 +293,12 @@ prohibited tier, an unknown model or effort, an unsupported provider/backend
 pair, a model role the profile excludes, unknown pool membership, and an
 unrostered selection without `--allow-experimental`. `--variant` and a
 variant-qualified `--profile` are refused alongside a named model, because
-both name the model a second way. The run record carries
-`selection_kind: operator-directed` with the base profile, canonical and
-backend model, effort, provider, backend, reason, and the routing version it
-was validated against, so a route no profile produces reads as a deliberate
+both name the model a second way. The run record carries the
+`selection_kind` validation reported (`operator-escalation` for a stable
+upgrade the profile or its escalation sources seat, which launches without
+`--allow-experimental`; `operator-directed` otherwise) with its `direction`
+and `baseline`, the base profile, canonical and backend model, effort,
+provider, backend, reason, and the routing version it was validated against, so a route no profile produces reads as a deliberate
 choice rather than drift. Resume and fork keep that tuple and validate it
 again before each launch, so a fence that moved refuses the follow-up instead
 of inheriting an old approval or resolving a different model.
@@ -442,7 +444,7 @@ agent-delegate rerun implement-20260828T120000Z-01ab --backend pi
 The command kills the stalled child, records the stall, resolves the selected
 route afresh, and starts a new run from the retained brief. `--backend` and
 `--profile` select the next route; no fallback is chosen automatically. A run
-whose route was operator-directed keeps that tuple and validates it again
+whose route a caller named keeps that tuple and validates it again
 unless `--backend` or `--profile` asks for an explicit reroute. Without
 `--sandbox`, a retry on the same backend keeps the recorded access, and a
 reroute derives access for the new backend but never wider than the original

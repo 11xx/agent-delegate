@@ -71,8 +71,12 @@ execution shape and adds --model, --effort, --provider and a --reason
 together; --variant is refused with them. Resolution is skipped and
 validation is not, so a prohibited tier, an unknown model, an unsupported
 provider/backend pair and unknown pool membership still refuse before launch.
-The run records selection_kind=operator-directed with the named tuple, and a
-resume or fork revalidates that tuple instead of resolving a different model.
+The run records the named tuple with the selection_kind validation reports:
+operator-escalation for a stable tier that ranks above the profile's own
+route and that the profile or its escalation sources seat, which needs no
+--allow-experimental, and operator-directed otherwise, beside the direction
+and baseline routing compared it with. A resume or fork revalidates that
+tuple instead of resolving a different model.
 Raw-session follow-ups can name the complete tuple, while stored handles keep
 their recorded selection unless a complete tuple explicitly reselects it and
 passes validation again. A stored handle refuses --allow-experimental and
