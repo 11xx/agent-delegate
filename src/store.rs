@@ -5,7 +5,7 @@ use std::fs::{self, create_dir_all, read_dir, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration as StdDuration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::route::RouteJson;
 use crate::Route;
@@ -783,6 +783,21 @@ impl ComputerUseLifecycle {
     }
 }
 
+/// One completed cancellation command and its stable response.
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct CancelCommand {
+    pub command_id: String,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct CancelSignal {
+    pub command_id: String,
+    pub sent_at: DateTime<Utc>,
+}
+
 /// The durable record of the exact child invocation.
 #[derive(Debug, Clone, Serialize, Eq, PartialEq)]
 pub struct RunMeta {
@@ -809,6 +824,18 @@ pub struct RunMeta {
     pub session_id: Option<String>,
     #[serde(default)]
     pub child_pid: Option<u32>,
+    #[serde(default)]
+    pub child_start_time_ticks: Option<u64>,
+    #[serde(default)]
+    pub supervisor_pid: Option<u32>,
+    #[serde(default)]
+    pub supervisor_start_time_ticks: Option<u64>,
+    #[serde(default)]
+    pub cancel_commands: Vec<CancelCommand>,
+    #[serde(default)]
+    pub cancel_signal_command_id: Option<String>,
+    #[serde(default)]
+    pub cancel_signal_sent: Option<CancelSignal>,
     pub start_timestamp: DateTime<Utc>,
     pub first_output_deadline: DateTime<Utc>,
     #[serde(default)]
@@ -861,6 +888,18 @@ struct RunMetaJson {
     session_id: Option<String>,
     #[serde(default)]
     child_pid: Option<u32>,
+    #[serde(default)]
+    child_start_time_ticks: Option<u64>,
+    #[serde(default)]
+    supervisor_pid: Option<u32>,
+    #[serde(default)]
+    supervisor_start_time_ticks: Option<u64>,
+    #[serde(default)]
+    cancel_commands: Vec<CancelCommand>,
+    #[serde(default)]
+    cancel_signal_command_id: Option<String>,
+    #[serde(default)]
+    cancel_signal_sent: Option<CancelSignal>,
     start_timestamp: DateTime<Utc>,
     first_output_deadline: DateTime<Utc>,
     #[serde(default)]
@@ -904,6 +943,12 @@ impl From<RunMetaJson> for RunMeta {
             caller_candidates: meta.caller_candidates,
             session_id: meta.session_id,
             child_pid: meta.child_pid,
+            child_start_time_ticks: meta.child_start_time_ticks,
+            supervisor_pid: meta.supervisor_pid,
+            supervisor_start_time_ticks: meta.supervisor_start_time_ticks,
+            cancel_commands: meta.cancel_commands,
+            cancel_signal_command_id: meta.cancel_signal_command_id,
+            cancel_signal_sent: meta.cancel_signal_sent,
             start_timestamp: meta.start_timestamp,
             first_output_deadline: meta.first_output_deadline,
             first_output_timeout_secs: meta.first_output_timeout_secs,
@@ -924,6 +969,10 @@ impl From<RunMetaJson> for RunMeta {
 /// The terminal outcome written after the backend child exits.
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
 pub struct ExitRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
     pub status: i32,
     pub end_timestamp: DateTime<Utc>,
     #[serde(default)]
@@ -1264,6 +1313,51 @@ impl RunPaths {
         operation()
     }
 
+    pub fn with_cancel_lock<T, F>(&self, operation: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        let path = self.dir.join(".cancel.lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        lock_metadata(&lock)?;
+        operation()
+    }
+
+    pub fn with_cancel_lock_bounded<T, F>(&self, wait: StdDuration, operation: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        use std::os::fd::AsRawFd;
+        let path = self.dir.join(".cancel.lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        let deadline = Instant::now() + wait;
+        loop {
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if error.kind() != std::io::ErrorKind::WouldBlock || Instant::now() >= deadline {
+                return Err(error)
+                    .with_context(|| format!("lock cancellation for {}", self.handle));
+            }
+            std::thread::sleep(StdDuration::from_millis(10));
+        }
+        operation()
+    }
+
     pub fn write_meta(&self, meta: &RunMeta) -> Result<()> {
         self.with_meta_lock(|| write_json_atomic(&self.meta, meta))
     }
@@ -1344,17 +1438,31 @@ impl RunPaths {
             let previous = self.read_exit_unchecked()?;
             if let Some(previous) = &previous {
                 if self.events.exists() {
-                    crate::events::terminal_best_effort(self, "exited", previous);
+                    crate::events::terminal_best_effort(
+                        self,
+                        previous.kind.as_deref().unwrap_or("exited"),
+                        previous,
+                    );
                 }
             }
-            write_json_atomic(&self.exit, exit)?;
+            let mut recorded = exit.clone();
+            recorded.kind = previous
+                .as_ref()
+                .and_then(|exit| exit.kind.clone())
+                .or(recorded.kind)
+                .or(Some("exited".into()));
+            write_json_atomic(&self.exit, &recorded)?;
             if self.events.exists() {
                 match previous {
-                    Some(previous) if previous != *exit => {
-                        crate::events::annotated_best_effort(self, exit)
+                    Some(previous) if previous != recorded => {
+                        crate::events::annotated_best_effort(self, &recorded)
                     }
                     Some(_) => {}
-                    None => crate::events::terminal_best_effort(self, "exited", exit),
+                    None => crate::events::terminal_best_effort(
+                        self,
+                        recorded.kind.as_deref().unwrap_or("exited"),
+                        &recorded,
+                    ),
                 }
             }
             Ok(())
@@ -1370,15 +1478,21 @@ impl RunPaths {
         self.with_lifecycle_lock(|| {
             if let Some(existing) = self.read_exit_unchecked()? {
                 if self.events.exists() {
-                    crate::events::terminal_best_effort(self, "exited", &existing);
+                    crate::events::terminal_best_effort(
+                        self,
+                        existing.kind.as_deref().unwrap_or("exited"),
+                        &existing,
+                    );
                 }
                 return Ok(existing);
             }
-            write_json_atomic(&self.exit, exit)?;
+            let mut recorded = exit.clone();
+            recorded.kind = Some(kind.into());
+            write_json_atomic(&self.exit, &recorded)?;
             if self.events.exists() {
-                crate::events::terminal_best_effort(self, kind, exit);
+                crate::events::terminal_best_effort(self, kind, &recorded);
             }
-            Ok(exit.clone())
+            Ok(recorded)
         })
     }
 
@@ -1786,6 +1900,12 @@ mod tests {
             caller_candidates: Vec::new(),
             session_id: Some("session".to_owned()),
             child_pid: Some(42),
+            child_start_time_ticks: None,
+            supervisor_pid: None,
+            supervisor_start_time_ticks: None,
+            cancel_commands: Vec::new(),
+            cancel_signal_command_id: None,
+            cancel_signal_sent: None,
             start_timestamp,
             first_output_deadline: deadline_from(start_timestamp, 60),
             first_output_timeout_secs: 60,
@@ -1828,6 +1948,12 @@ mod tests {
             caller_candidates: Vec::new(),
             session_id: None,
             child_pid: None,
+            child_start_time_ticks: None,
+            supervisor_pid: None,
+            supervisor_start_time_ticks: None,
+            cancel_commands: Vec::new(),
+            cancel_signal_command_id: None,
+            cancel_signal_sent: None,
             start_timestamp,
             first_output_deadline: deadline_from(start_timestamp, 90),
             first_output_timeout_secs: 90,
@@ -1884,11 +2010,15 @@ mod tests {
         let store = RunStore::new(&root);
         let paths = store.create_run(Some("once"), "pi").unwrap();
         let first = ExitRecord {
+            kind: Some("exited".into()),
+            signal: None,
             status: 137,
             end_timestamp: Utc::now(),
             reason: Some("task-timeout: round deadline elapsed".to_owned()),
         };
         let second = ExitRecord {
+            kind: None,
+            signal: None,
             status: 1,
             end_timestamp: Utc::now(),
             reason: Some("model-failure: status 1".to_owned()),

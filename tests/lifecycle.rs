@@ -11,7 +11,8 @@ use agent_delegate::{
 };
 use chrono::Utc;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -495,6 +496,20 @@ fn reap_processes_under(root: &Path) {
     }
 }
 
+fn guardian_pids_for(run_dir: &Path) -> Vec<i32> {
+    let needle = run_dir.to_string_lossy();
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_string_lossy().parse::<i32>().ok()?;
+            let cmdline = fs::read(entry.path().join("cmdline")).ok()?;
+            let line = String::from_utf8_lossy(&cmdline);
+            (line.contains("__wait_guardian") && line.contains(needle.as_ref())).then_some(pid)
+        })
+        .collect()
+}
+
 struct GitFixture {
     root: PathBuf,
     primary: PathBuf,
@@ -831,6 +846,12 @@ fn stored_codex_metadata_preserves_the_linked_worktree_root_for_followups() {
             caller_candidates: Vec::new(),
             session_id: Some("stored-session".to_owned()),
             child_pid: None,
+            child_start_time_ticks: None,
+            supervisor_pid: None,
+            supervisor_start_time_ticks: None,
+            cancel_commands: Vec::new(),
+            cancel_signal_command_id: None,
+            cancel_signal_sent: None,
             start_timestamp: start,
             first_output_deadline: deadline_from(start, DEFAULT_FIRST_OUTPUT_TIMEOUT),
             first_output_timeout_secs: DEFAULT_FIRST_OUTPUT_TIMEOUT,
@@ -929,6 +950,12 @@ fn detached_supervisor_runs_a_local_command_and_records_exit() {
             caller_candidates: Vec::new(),
             session_id: Some("local-test-session".to_owned()),
             child_pid: None,
+            child_start_time_ticks: None,
+            supervisor_pid: None,
+            supervisor_start_time_ticks: None,
+            cancel_commands: Vec::new(),
+            cancel_signal_command_id: None,
+            cancel_signal_sent: None,
             start_timestamp: start,
             first_output_deadline: deadline_from(start, DEFAULT_FIRST_OUTPUT_TIMEOUT),
             first_output_timeout_secs: DEFAULT_FIRST_OUTPUT_TIMEOUT,
@@ -1009,6 +1036,12 @@ impl StoreFixture {
                 caller_candidates: Vec::new(),
                 session_id: Some(format!("{label}-session")),
                 child_pid: None,
+                child_start_time_ticks: None,
+                supervisor_pid: None,
+                supervisor_start_time_ticks: None,
+                cancel_commands: Vec::new(),
+                cancel_signal_command_id: None,
+                cancel_signal_sent: None,
                 start_timestamp: started,
                 first_output_deadline: deadline_from(started, DEFAULT_FIRST_OUTPUT_TIMEOUT),
                 first_output_timeout_secs: DEFAULT_FIRST_OUTPUT_TIMEOUT,
@@ -1034,6 +1067,24 @@ impl StoreFixture {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-delegate"));
         command.env("XDG_STATE_HOME", &self.root);
         command
+    }
+
+    fn launch_sleep(&self) -> RunPaths {
+        self.launch_command("/bin/sleep", vec!["30".into()])
+    }
+
+    fn launch_command(&self, program: &str, argv: Vec<String>) -> RunPaths {
+        let paths = self.record("sleep", Utc::now());
+        let meta = paths
+            .modify_meta(|meta| {
+                meta.program = program.into();
+                meta.argv = argv;
+            })
+            .unwrap();
+        agent_delegate::events::dispatch(&paths, &meta).unwrap();
+        spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
+            .unwrap();
+        paths
     }
 }
 
@@ -1063,6 +1114,8 @@ fn listing_retains_finished_runs_for_the_window_and_counts_what_it_hides() {
     let recent_end = now - chrono::Duration::minutes(5);
     recent
         .write_exit(&ExitRecord {
+            kind: None,
+            signal: None,
             status: 0,
             end_timestamp: recent_end,
             reason: None,
@@ -1071,6 +1124,8 @@ fn listing_retains_finished_runs_for_the_window_and_counts_what_it_hides() {
 
     let old = fixture.record("old", now - chrono::Duration::days(4));
     old.write_exit(&ExitRecord {
+        kind: None,
+        signal: None,
         status: 3,
         end_timestamp: now - chrono::Duration::days(3),
         reason: None,
@@ -1121,6 +1176,8 @@ fn json_listing_carries_the_state_and_exit_of_each_run() {
     let end = now - chrono::Duration::minutes(2);
     finished
         .write_exit(&ExitRecord {
+            kind: None,
+            signal: None,
             status: 2,
             end_timestamp: end,
             reason: Some("usage limit".to_owned()),
@@ -1176,6 +1233,8 @@ fn json_listing_exposes_playground_identity_and_lifetime_separately() {
         .unwrap();
     paths
         .write_exit(&ExitRecord {
+            kind: None,
+            signal: None,
             status: 0,
             end_timestamp: Utc::now(),
             reason: None,
@@ -1223,7 +1282,7 @@ fn wait_reports_an_expired_timeout_with_its_own_status() {
 }
 
 #[test]
-fn cancel_refuses_an_ordinary_coding_run_without_changing_it() {
+fn cancel_rejects_an_unstarted_ordinary_run_without_changing_it() {
     let fixture = StoreFixture::new();
     let paths = fixture.record("coding", Utc::now());
     let output = fixture
@@ -1231,10 +1290,592 @@ fn cancel_refuses_an_ordinary_coding_run_without_changing_it() {
         .args(["cancel", &paths.handle])
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("cancel is only supported for computer-use workers"));
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("outcome: rejected"));
     assert!(paths.read_exit().unwrap().is_none());
+}
+
+#[test]
+fn ordinary_cancel_is_terminal_and_command_ids_are_idempotent() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.launch_sleep();
+    let first = fixture
+        .command()
+        .args([
+            "cancel",
+            &paths.handle,
+            "--command-id",
+            "test-cancel",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_json: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(first_json["outcome"], "applied");
+    let second = fixture
+        .command()
+        .args([
+            "cancel",
+            &paths.handle,
+            "--command-id",
+            "test-cancel",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(first.stdout, second.stdout);
+    let exit = paths.read_exit().unwrap().unwrap();
+    assert_eq!(exit.status, 143);
+    let group = paths.read_meta().unwrap().child_pid.unwrap() as i32;
+    assert_eq!(unsafe { libc::kill(-group, 0) }, -1);
+    let events = agent_delegate::events::read(&paths).unwrap();
+    let requested = events
+        .iter()
+        .find(|event| event.kind == "cancel-requested")
+        .unwrap();
+    assert_eq!(requested.data["command_id"], "test-cancel");
+    assert!(requested.data.get("requester").is_some());
+    let cancelled = events
+        .iter()
+        .find(|event| event.kind == "cancelled")
+        .unwrap();
+    assert_eq!(cancelled.data["command_id"], "test-cancel");
+    assert_eq!(cancelled.data["confirmed_by"], "supervisor");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "cancel-requested")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "cancelled")
+            .count(),
+        1
+    );
+    assert!(
+        events
+            .iter()
+            .position(|event| event.kind == "cancel-requested")
+            .unwrap()
+            < events
+                .iter()
+                .position(|event| event.kind == "cancelled")
+                .unwrap()
+    );
+    let finished = fixture
+        .command()
+        .args(["cancel", &paths.handle, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&finished.stdout).unwrap()["outcome"],
+        "rejected"
+    );
+    let waited = fixture
+        .command()
+        .args(["wait", &paths.handle])
+        .output()
+        .unwrap();
+    assert_eq!(waited.status.code(), Some(143));
+}
+
+#[test]
+fn ordinary_cancel_refuses_a_reused_pid_identity() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.launch_sleep();
+    let original = paths.read_meta().unwrap().child_start_time_ticks.unwrap();
+    paths
+        .modify_meta(|meta| meta.child_start_time_ticks = Some(original + 1))
+        .unwrap();
+    let refused = fixture
+        .command()
+        .args(["cancel", &paths.handle, "--json"])
+        .output()
+        .unwrap();
+    let outcome: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(outcome["outcome"], "rejected");
+    assert!(paths.read_exit().unwrap().is_none());
+    paths
+        .modify_meta(|meta| meta.child_start_time_ticks = Some(original))
+        .unwrap();
+    let cleanup = fixture
+        .command()
+        .args(["cancel", &paths.handle])
+        .output()
+        .unwrap();
+    assert!(cleanup.status.success());
+}
+
+#[test]
+fn graceful_term_exit_is_cancelled_with_its_real_status() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.launch_command(
+        "/bin/sh",
+        vec![
+            "-c".into(),
+            "trap 'exit 0' TERM; while :; do sleep 0.05; done".into(),
+        ],
+    );
+    let output = fixture
+        .command()
+        .args(["cancel", &paths.handle, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["outcome"],
+        "applied"
+    );
+    let exit = paths.read_exit().unwrap().unwrap();
+    assert_eq!(exit.kind.as_deref(), Some("cancelled"));
+    assert_eq!(exit.status, 0);
+    assert_eq!(exit.signal, None);
+}
+
+#[test]
+fn an_unsent_cancel_request_does_not_classify_a_self_signal_as_cancelled() {
+    let fixture = StoreFixture::new();
+    let gate = fixture.root.join("self-term-gate");
+    let script = format!(
+        "while [ ! -e '{}' ]; do sleep 0.01; done; kill -TERM $$",
+        gate.display()
+    );
+    let paths = fixture.launch_command("/bin/sh", vec!["-c".into(), script]);
+    paths
+        .modify_meta(|meta| meta.cancel_signal_command_id = Some("unsent".into()))
+        .unwrap();
+    fs::write(&gate, "go").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while paths.read_exit().unwrap().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let exit = paths.read_exit().unwrap().unwrap();
+    assert_eq!(exit.kind.as_deref(), Some("exited"));
+    assert_eq!(exit.signal, Some(libc::SIGTERM));
+    let cancelled = fixture
+        .command()
+        .args(["cancel", &paths.handle, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&cancelled.stdout).unwrap()["outcome"],
+        "rejected"
+    );
+}
+
+#[test]
+fn a_child_that_exits_before_the_signal_is_not_cancelled() {
+    struct ResumeOnDrop(Option<i32>);
+    impl Drop for ResumeOnDrop {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                unsafe {
+                    libc::kill(pid, libc::SIGCONT);
+                }
+            }
+        }
+    }
+
+    let fixture = StoreFixture::new();
+    let gate = fixture.root.join("exit-gate");
+    let script = format!(
+        "while [ ! -e '{}' ]; do sleep 0.01; done; exit 17",
+        gate.display()
+    );
+    let paths = fixture.launch_command("/bin/sh", vec!["-c".into(), script]);
+    let meta = paths.read_meta().unwrap();
+    let supervisor = meta.supervisor_pid.unwrap() as i32;
+    let child = meta.child_pid.unwrap();
+    let mut resume = ResumeOnDrop(Some(supervisor));
+    let locks: Vec<_> = [".lifecycle.lock", ".meta.lock", ".events.lock"]
+        .into_iter()
+        .map(|name| {
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(paths.dir.join(name))
+                .unwrap()
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let held = loop {
+        assert_eq!(unsafe { libc::kill(supervisor, libc::SIGSTOP) }, 0);
+        let acquired: Vec<_> = locks
+            .iter()
+            .map(
+                |lock| unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+            )
+            .collect();
+        if acquired.iter().all(|value| *value) {
+            for lock in &locks[1..] {
+                assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+            }
+            break true;
+        }
+        for (lock, acquired) in locks.iter().zip(acquired) {
+            if acquired {
+                assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+            }
+        }
+        unsafe {
+            libc::kill(supervisor, libc::SIGCONT);
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    if !held {
+        fs::write(&gate, "go").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while paths.read_exit().unwrap().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("could not hold the lifecycle lock with the supervisor paused");
+    }
+    let canceller = fixture
+        .command()
+        .args([
+            "cancel",
+            &paths.handle,
+            "--command-id",
+            "zombie-race",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !paths
+        .read_meta()
+        .unwrap()
+        .cancel_commands
+        .iter()
+        .any(|entry| entry.command_id == "zombie-race")
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let in_flight = paths
+        .read_meta()
+        .unwrap()
+        .cancel_commands
+        .iter()
+        .any(|entry| entry.command_id == "zombie-race" && entry.outcome == "in-flight");
+    fs::write(&gate, "go").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let zombie = loop {
+        let is_zombie = fs::read_to_string(format!("/proc/{child}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(')')
+                    .map(|(_, fields)| fields.split_whitespace().next() == Some("Z"))
+            })
+            .unwrap_or(false);
+        if is_zombie || Instant::now() >= deadline {
+            break is_zombie;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(
+        unsafe { libc::flock(locks[0].as_raw_fd(), libc::LOCK_UN) },
+        0
+    );
+    drop(locks);
+    unsafe {
+        libc::kill(supervisor, libc::SIGCONT);
+    }
+    resume.0 = None;
+    let output = canceller.wait_with_output().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while paths.read_exit().unwrap().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(in_flight);
+    assert!(zombie);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["outcome"], "rejected");
+    assert_eq!(result["reason"], "run exited before the signal was sent");
+    let exit = paths.read_exit().unwrap().unwrap();
+    assert_eq!(exit.kind.as_deref(), Some("exited"));
+    assert_eq!(exit.status, 17);
+    let terminal: Vec<_> = agent_delegate::events::read(&paths)
+        .unwrap()
+        .into_iter()
+        .filter(|event| agent_delegate::events::is_terminal(&event.kind))
+        .map(|event| event.kind)
+        .collect();
+    assert_eq!(terminal, ["exited"]);
+}
+
+#[test]
+fn repeated_command_after_canceller_death_sends_one_term() {
+    let fixture = StoreFixture::new();
+    let count = fixture.root.join("term-count");
+    let script = format!(
+        "trap 'printf x >> {}; sleep 2; exit 0' TERM; while :; do sleep 0.05; done",
+        count.display()
+    );
+    let paths = fixture.launch_command("/bin/sh", vec!["-c".into(), script]);
+    let mut canceller = fixture
+        .command()
+        .args([
+            "cancel",
+            &paths.handle,
+            "--command-id",
+            "one-term",
+            "--json",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (!count.exists() || paths.read_meta().unwrap().cancel_signal_sent.is_none())
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(count.exists());
+    assert!(paths.read_meta().unwrap().cancel_signal_sent.is_some());
+    unsafe {
+        libc::kill(canceller.id() as i32, libc::SIGKILL);
+    }
+    canceller.wait().unwrap();
+    let repeated = fixture
+        .command()
+        .args([
+            "cancel",
+            &paths.handle,
+            "--command-id",
+            "one-term",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&repeated.stdout).unwrap()["outcome"],
+        "accepted"
+    );
+    assert_eq!(fs::read(&count).unwrap(), b"x");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while paths.read_exit().unwrap().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        paths.read_exit().unwrap().unwrap().kind.as_deref(),
+        Some("cancelled")
+    );
+}
+
+#[test]
+fn term_ignoring_child_is_escalated_after_the_bound() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.launch_command(
+        "/bin/sh",
+        vec![
+            "-c".into(),
+            "trap '' TERM; while :; do sleep 0.05; done".into(),
+        ],
+    );
+    let output = fixture
+        .command()
+        .args(["cancel", &paths.handle, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["outcome"],
+        "applied"
+    );
+    let exit = paths.read_exit().unwrap().unwrap();
+    assert_eq!(exit.kind.as_deref(), Some("cancelled"));
+    assert_eq!(exit.signal, Some(libc::SIGKILL));
+}
+
+#[test]
+fn ordinary_lost_executor_is_recorded_once() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.launch_sleep();
+    let meta = paths.read_meta().unwrap();
+    let live = fixture
+        .command()
+        .args(["status", &paths.handle])
+        .output()
+        .unwrap();
+    assert!(live.status.success());
+    assert!(paths.read_exit().unwrap().is_none());
+    unsafe {
+        libc::kill(meta.supervisor_pid.unwrap() as i32, libc::SIGKILL);
+        libc::kill(meta.child_pid.unwrap() as i32, libc::SIGKILL);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while paths.read_exit().unwrap().is_none() && Instant::now() < deadline {
+        fixture
+            .command()
+            .args(["status", &paths.handle])
+            .output()
+            .unwrap();
+        thread::sleep(Duration::from_millis(20));
+    }
+    let exit = paths.read_exit().unwrap().unwrap();
+    assert_eq!(exit.status, 1);
+    assert!(exit.reason.unwrap().starts_with("executor-lost:"));
+    let json = fixture
+        .command()
+        .args(["status", &paths.handle, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&json.stdout).unwrap()["state"]["terminal"],
+        "executor-lost"
+    );
+    fixture
+        .command()
+        .args(["status", &paths.handle])
+        .output()
+        .unwrap();
+    assert_eq!(
+        agent_delegate::events::read(&paths)
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == "executor-lost")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn wait_hangup_cancels_on_term_and_kill_but_normal_return_preserves_run() {
+    let fixture = StoreFixture::new();
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        let paths = fixture.launch_sleep();
+        let mut waiter = fixture
+            .command()
+            .args([
+                "wait",
+                &paths.handle,
+                "--cancel-on-hangup",
+                "--timeout",
+                "20",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(200));
+        unsafe {
+            libc::kill(waiter.id() as i32, signal);
+        }
+        waiter.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(7);
+        while paths.read_exit().unwrap().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let exit = paths.read_exit().unwrap();
+        assert!(
+            exit.as_ref()
+                .and_then(|exit| exit.reason.as_deref())
+                .is_some_and(|reason| reason.starts_with("user-cancellation:")),
+            "signal={signal}, exit={exit:?}, meta={:?}, guardians={:?}, log={}",
+            paths.read_meta().unwrap().cancel_commands,
+            guardian_pids_for(&paths.dir),
+            fs::read_to_string(&paths.log).unwrap_or_default()
+        );
+    }
+    let paths = fixture.launch_sleep();
+    let normal = fixture
+        .command()
+        .args([
+            "wait",
+            &paths.handle,
+            "--cancel-on-hangup",
+            "--json",
+            "--timeout",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(normal.status.code(), Some(124));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&normal.stdout).unwrap()["outcome"],
+        "timeout"
+    );
+    assert!(paths.read_exit().unwrap().is_none());
+    fixture
+        .command()
+        .args(["cancel", &paths.handle])
+        .output()
+        .unwrap();
+    let terminal = fixture
+        .command()
+        .args(["wait", &paths.handle, "--cancel-on-hangup"])
+        .output()
+        .unwrap();
+    assert_eq!(terminal.status.code(), Some(143));
+    assert!(guardian_pids_for(&paths.dir).is_empty());
+}
+
+#[test]
+fn guardian_exits_on_terminal_run_while_waiter_is_stopped() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.launch_sleep();
+    let mut waiter = fixture
+        .command()
+        .args([
+            "wait",
+            &paths.handle,
+            "--cancel-on-hangup",
+            "--timeout",
+            "20",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while guardian_pids_for(&paths.dir).is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let armed = !guardian_pids_for(&paths.dir).is_empty();
+    unsafe {
+        libc::kill(waiter.id() as i32, libc::SIGSTOP);
+    }
+    let cancelled = fixture
+        .command()
+        .args(["cancel", &paths.handle, "--json"])
+        .output()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !guardian_pids_for(&paths.dir).is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let gone = guardian_pids_for(&paths.dir).is_empty();
+    unsafe {
+        libc::kill(waiter.id() as i32, libc::SIGCONT);
+    }
+    let waited = waiter.wait().unwrap();
+    assert!(armed);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&cancelled.stdout).unwrap()["outcome"],
+        "applied"
+    );
+    assert_eq!(waited.code(), Some(143));
+    assert!(gone);
 }
 
 #[test]
@@ -1278,13 +1919,17 @@ fn computer_use_cancel_releases_before_the_next_worker() {
 
     let cancel = fixture
         .command("ignored")
-        .args(["cancel", &cancelled])
+        .args(["cancel", &cancelled, "--json"])
         .output()
         .unwrap();
     assert!(
         cancel.status.success(),
         "{}",
         String::from_utf8_lossy(&cancel.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&cancel.stdout).unwrap()["outcome"],
+        "applied"
     );
     let cancelled_meta = fixture.paths(&cancelled).read_meta().unwrap();
     assert_eq!(
@@ -2606,14 +3251,14 @@ fn computer_use_stale_process_identity_refuses_to_kill() {
     let mut fixture = ComputerUseFixture::new();
     let handle = fixture.launch("loop", 30, 5);
     let paths = fixture.paths(&handle);
-    let stale_start = paths
+    let recorded_start = paths
         .read_meta()
         .unwrap()
         .lifecycle
         .unwrap()
         .child_start_time_ticks
-        .unwrap()
-        .saturating_add(1);
+        .unwrap();
+    let stale_start = recorded_start.saturating_add(1);
     paths
         .modify_meta(|meta| {
             meta.lifecycle.as_mut().unwrap().child_start_time_ticks = Some(stale_start);
@@ -2621,16 +3266,24 @@ fn computer_use_stale_process_identity_refuses_to_kill() {
         .unwrap();
     let output = fixture
         .command("ignored")
-        .args(["cancel", &handle])
+        .args(["cancel", &handle, "--json"])
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("no process was killed"));
-    assert!(paths.read_exit().unwrap().is_some());
-    assert_eq!(
-        paths.read_meta().unwrap().lifecycle.unwrap().cleanup,
-        WorkerCleanupState::Uncertain
-    );
+    assert!(output.status.success());
+    let outcome: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(outcome["outcome"], "rejected");
+    assert!(paths.read_exit().unwrap().is_none());
+    paths
+        .modify_meta(|meta| {
+            meta.lifecycle.as_mut().unwrap().child_start_time_ticks = Some(recorded_start)
+        })
+        .unwrap();
+    assert!(fixture
+        .command("ignored")
+        .args(["cancel", &handle])
+        .status()
+        .unwrap()
+        .success());
 }
 
 #[test]
@@ -2991,6 +3644,8 @@ fn arm_direct_live_watch(
 fn finish_direct_live_watch(paths: &RunPaths, child: &mut std::process::Child, status: i32) {
     paths
         .write_exit(&ExitRecord {
+            kind: None,
+            signal: None,
             status,
             end_timestamp: Utc::now(),
             reason: None,
@@ -3004,6 +3659,8 @@ fn finish_direct_live_watch(paths: &RunPaths, child: &mut std::process::Child, s
 fn finish_live_watch(paths: &RunPaths, status: i32) {
     paths
         .write_exit(&ExitRecord {
+            kind: None,
+            signal: None,
             status,
             end_timestamp: Utc::now(),
             reason: None,
@@ -3210,6 +3867,8 @@ fn wait_guard_matches_harness_and_canonical_session_id() {
 
     paths
         .write_exit(&ExitRecord {
+            kind: None,
+            signal: None,
             status: 0,
             end_timestamp: Utc::now(),
             reason: None,
@@ -3261,6 +3920,8 @@ fn wait_collects_a_terminal_run_even_when_a_watch_targets_this_thread() {
     let (paths, _bin, _calls) = arm_live_watch(&fixture, "terminal-watch", thread);
     paths
         .write_exit(&ExitRecord {
+            kind: None,
+            signal: None,
             status: 3,
             end_timestamp: Utc::now(),
             reason: None,
@@ -3401,6 +4062,8 @@ fn wait_does_not_confuse_a_child_status_three_with_a_watch_refusal() {
     let paths = fixture.record("child-status-three", Utc::now());
     paths
         .write_exit(&ExitRecord {
+            kind: None,
+            signal: None,
             status: 3,
             end_timestamp: Utc::now(),
             reason: None,
@@ -3768,6 +4431,8 @@ fn watch_handles_a_completion_racing_the_arm_and_notifies_once() {
 
     paths
         .write_exit(&ExitRecord {
+            kind: None,
+            signal: None,
             status: 0,
             end_timestamp: Utc::now(),
             reason: Some("private failure detail".to_owned()),
@@ -3789,6 +4454,8 @@ fn watch_notifies_a_finished_nonzero_run_with_the_fixed_wake_line() {
     let paths = fixture.record("failed", Utc::now());
     paths
         .write_exit(&ExitRecord {
+            kind: None,
+            signal: None,
             status: 7,
             end_timestamp: Utc::now(),
             reason: Some("backend prompt and log content".to_owned()),
@@ -4015,6 +4682,8 @@ fn watch_queue_failure_is_visible_and_requires_explicit_rearm() {
     let paths = fixture.record("queue-fails", Utc::now());
     paths
         .write_exit(&ExitRecord {
+            kind: None,
+            signal: None,
             status: 3,
             end_timestamp: Utc::now(),
             reason: None,
@@ -4093,6 +4762,8 @@ fn concurrent_watch_arms_at_most_one_notification() {
     let paths = fixture.record("concurrent", Utc::now());
     paths
         .write_exit(&ExitRecord {
+            kind: None,
+            signal: None,
             status: 0,
             end_timestamp: Utc::now(),
             reason: None,

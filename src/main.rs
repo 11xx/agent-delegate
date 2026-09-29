@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{self, Stdio};
+use std::process::{self, Child, ChildStdin, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_delegate::{
     arc_outcome, arm_completion_watch, backend_contracts, build_claude_invocation,
@@ -53,7 +53,7 @@ enum Command {
     Rerun(RerunArgs),
     /// Show delegated-task liveness.
     Status(StatusArgs),
-    /// Cancel one computer-use worker by its retained handle.
+    /// Cancel a delegated run by its retained handle.
     Cancel(CancelArgs),
     /// Close one retained computer-use playground by its owned identity.
     Close(CloseArgs),
@@ -98,6 +98,9 @@ enum Command {
     /// Internal detached completion watcher.
     #[command(name = "__watch", hide = true)]
     WatchInternal(WatchInternalArgs),
+    /// Internal guardian for a waiter's lifetime.
+    #[command(name = "__wait_guardian", hide = true)]
+    WaitGuardian(WaitGuardianArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -285,6 +288,12 @@ struct StatusArgs {
 struct CancelArgs {
     #[arg(value_name = "HANDLE")]
     handle: String,
+    #[arg(long)]
+    command_id: Option<String>,
+    #[arg(long)]
+    reason: Option<String>,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -296,6 +305,9 @@ struct CloseArgs {
 #[derive(Debug, Args)]
 struct WaitArgs {
     handle: String,
+    /// Cancel the run if this waiting process dies before the run finishes.
+    #[arg(long)]
+    cancel_on_hangup: bool,
     #[arg(long)]
     follow: bool,
     /// Stop waiting after this many seconds and exit 124 without killing the
@@ -469,6 +481,12 @@ struct WatchInternalArgs {
     attempt: u32,
 }
 
+#[derive(Debug, Args)]
+struct WaitGuardianArgs {
+    #[arg(long)]
+    run_dir: PathBuf,
+}
+
 #[derive(Debug, Clone)]
 struct LaunchPlan {
     caller: Option<agent_delegate::events::Caller>,
@@ -558,6 +576,10 @@ fn run_cli() -> Result<Option<i32>> {
         }
         Command::Cancel(args) => {
             command_cancel(args)?;
+            Ok(None)
+        }
+        Command::WaitGuardian(args) => {
+            run_wait_guardian(&args.run_dir)?;
             Ok(None)
         }
         Command::Close(args) => {
@@ -851,6 +873,8 @@ fn kill_stalled_run(paths: &RunPaths, meta: &RunMeta) -> Result<ExitRecord> {
     }
 
     let mut exit = paths.read_exit()?.unwrap_or(ExitRecord {
+        kind: None,
+        signal: None,
         status: 137,
         end_timestamp: Utc::now(),
         reason: None,
@@ -1169,6 +1193,12 @@ fn start_plan(
         caller_candidates: plan.caller_candidates.clone(),
         session_id,
         child_pid: None,
+        child_start_time_ticks: None,
+        supervisor_pid: None,
+        supervisor_start_time_ticks: None,
+        cancel_commands: Vec::new(),
+        cancel_signal_command_id: None,
+        cancel_signal_sent: None,
         start_timestamp,
         first_output_deadline: deadline_from(start_timestamp, plan.first_output_timeout_secs),
         first_output_timeout_secs: plan.first_output_timeout_secs,
@@ -1401,9 +1431,9 @@ fn print_started(
     println!("follow:  agent-delegate log {} --follow", paths.handle);
     println!("wait:    agent-delegate wait {}", paths.handle);
     println!("check:   agent-delegate status {}", paths.handle);
+    println!("cancel:  agent-delegate cancel {}", paths.handle);
     if let Some(lifecycle) = &meta.lifecycle {
         println!("round:   {}s from dispatch", lifecycle.round_timeout_secs);
-        println!("cancel:  agent-delegate cancel {}", paths.handle);
         if let Some(playground) = &lifecycle.playground {
             println!(
                 "playground: {} id={} retention={}{}",
@@ -1430,6 +1460,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
         let handle = args.handle.context("status --json requires a handle")?;
         let paths = store.paths(&handle)?;
         let _ = reconcile_orphaned_computer_use_run(&paths);
+        let _ = agent_delegate::reconcile_lost_executor(&paths);
         let signals = inspect_status(&store, &paths.handle)?;
         let state = agent_delegate::events::RunState::fold(
             &paths.handle,
@@ -1458,6 +1489,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
     }
     for paths in paths {
         let _ = reconcile_orphaned_computer_use_run(&paths);
+        let _ = agent_delegate::reconcile_lost_executor(&paths);
         let inspection = inspect_status(&store, &paths.handle);
         if let Ok(Some(exit)) = paths.read_exit() {
             maybe_record_arc_end(&paths, &exit);
@@ -1473,13 +1505,30 @@ fn command_status(args: StatusArgs) -> Result<()> {
 fn command_cancel(args: CancelArgs) -> Result<()> {
     let store = RunStore::from_env()?;
     let paths = store.paths(&args.handle)?;
-    agent_delegate::cancel_computer_use_run(&paths)?;
+    if !paths.meta.is_file() {
+        bail!("unknown run handle {}", args.handle);
+    }
+    let command_id = args.command_id.unwrap_or_else(|| {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        format!("cancel-{}-{nonce}", process::id())
+    });
+    let outcome = agent_delegate::cancel_run(&paths, &command_id, args.reason.as_deref())?;
     if let Some(exit) = paths.read_exit()? {
         maybe_record_arc_end(&paths, &exit);
-        println!("cancelled: {}", paths.handle);
-        println!("outcome: {}", lifecycle_outcome(&paths));
+    }
+    if args.json {
+        println!("{}", serde_json::to_string(&outcome)?);
     } else {
-        println!("cancellation requested: {}", paths.handle);
+        println!(
+            "handle: {}\ncommand id: {}\noutcome: {}",
+            outcome.handle, outcome.command_id, outcome.outcome
+        );
+        if let Some(reason) = outcome.reason {
+            println!("reason: {reason}");
+        }
     }
     Ok(())
 }
@@ -1542,14 +1591,108 @@ fn command_watch(args: WatchArgs) -> Result<()> {
     Ok(())
 }
 
-fn lifecycle_outcome(paths: &RunPaths) -> &'static str {
-    paths
-        .read_meta()
-        .ok()
-        .and_then(|meta| meta.lifecycle)
-        .and_then(|lifecycle| lifecycle.outcome)
-        .map(|outcome| outcome.as_str())
-        .unwrap_or("unknown")
+struct WaitGuardian {
+    child: Child,
+    stdin: Option<ChildStdin>,
+}
+
+impl WaitGuardian {
+    fn spawn(paths: &RunPaths) -> Result<Self> {
+        use std::os::unix::process::CommandExt;
+        let mut command = process::Command::new(std::env::current_exe()?);
+        command
+            .args(["__wait_guardian", "--run-dir"])
+            .arg(&paths.dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(
+                fs::OpenOptions::new().append(true).open(&paths.log)?,
+            ));
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        let mut child = command.spawn().context("spawn wait guardian")?;
+        let stdin = child.stdin.take().context("open wait guardian pipe")?;
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+        })
+    }
+}
+
+impl Drop for WaitGuardian {
+    fn drop(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"done");
+        }
+        let _ = self.child.wait();
+    }
+}
+
+fn run_wait_guardian(run_dir: &Path) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let handle = run_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("invalid guardian run directory")?;
+    let paths = RunStore::from_env()?.paths(handle)?;
+    if paths.dir != run_dir {
+        bail!("guardian run directory does not match the run store");
+    }
+    let monitor = agent_delegate::events::EventMonitor::new(
+        run_dir.parent().context("run directory has no parent")?,
+    )?;
+    monitor.watch(run_dir)?;
+    let stdin = io::stdin();
+    loop {
+        if paths.read_exit()?.is_some() {
+            return Ok(());
+        }
+        let mut fds = [
+            libc::pollfd {
+                fd: stdin.as_raw_fd(),
+                events: libc::POLLIN | libc::POLLHUP,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: monitor.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error).context("watch wait guardian inputs");
+        }
+        if paths.read_exit()?.is_some() {
+            return Ok(());
+        }
+        if fds[0].revents != 0 {
+            let mut byte = [0u8; 1];
+            if stdin.lock().read(&mut byte)? == 0 && paths.read_exit()?.is_none() {
+                let id = format!("hangup-{}-{}", process::id(), Utc::now().timestamp_micros());
+                let _ = agent_delegate::cancel_run(
+                    &paths,
+                    &id,
+                    Some("waiter ended before terminal result"),
+                );
+            }
+            return Ok(());
+        }
+        if fds[1].revents != 0 {
+            let _ = monitor.wait_until(Some(Instant::now()))?;
+        }
+    }
 }
 
 /// An expired `--timeout`, distinct from any status a child can report and
@@ -1660,6 +1803,11 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
     let store = RunStore::from_env()?;
     let paths = store.paths(&args.handle)?;
     let meta = paths.read_meta()?;
+    let _guardian = if args.cancel_on_hangup && paths.read_exit()?.is_none() {
+        Some(WaitGuardian::spawn(&paths)?)
+    } else {
+        None
+    };
     if args.allow_watched_wait {
         let reason = args
             .reason
@@ -1682,6 +1830,8 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
     loop {
         if computer_use {
             let _ = reconcile_orphaned_computer_use_run(&paths);
+        } else {
+            let _ = agent_delegate::reconcile_lost_executor(&paths);
         }
         if let Some(exit) = paths.read_exit()? {
             let cleanup_pending = computer_use
@@ -2067,6 +2217,7 @@ fn command_wait_any(args: WaitAnyArgs) -> Result<Option<i32>> {
         }
         let mut earliest: Option<(RunPaths, agent_delegate::events::RunEvent)> = None;
         for paths in selected {
+            let _ = agent_delegate::reconcile_lost_executor(&paths);
             if let Some(terminal) = agent_delegate::events::pending(&paths, &args.consumer)? {
                 if earliest
                     .as_ref()
@@ -2140,6 +2291,7 @@ fn command_events(args: EventsArgs) -> Result<()> {
     if args.pending {
         let consumer = args.consumer.as_deref().expect("pending requires consumer");
         for paths in select_runs(&store, &args.runs, args.caller_session.as_deref())? {
+            let _ = agent_delegate::reconcile_lost_executor(&paths);
             if let Some(terminal) = agent_delegate::events::pending(&paths, consumer)? {
                 println!("{}", serde_json::to_string(&terminal)?);
                 io::stdout().flush()?;
@@ -2205,6 +2357,7 @@ fn command_events(args: EventsArgs) -> Result<()> {
     let mut terminal_runs = std::collections::BTreeSet::new();
     loop {
         for path in &pending {
+            let _ = agent_delegate::reconcile_lost_executor(path);
             let events = agent_delegate::events::read(path)?;
             let terminal = events
                 .iter()
@@ -2315,6 +2468,7 @@ fn command_list(args: ListArgs) -> Result<()> {
     let mut hidden = 0usize;
     for paths in store.list_paths()? {
         let _ = reconcile_orphaned_computer_use_run(&paths);
+        let _ = agent_delegate::reconcile_lost_executor(&paths);
         let exit = paths.read_exit()?;
         if let Some(exit) = &exit {
             if !args.all && exit.end_timestamp < cutoff {
@@ -3778,6 +3932,12 @@ mod tests {
             caller_candidates: Vec::new(),
             session_id: None,
             child_pid: None,
+            child_start_time_ticks: None,
+            supervisor_pid: None,
+            supervisor_start_time_ticks: None,
+            cancel_commands: Vec::new(),
+            cancel_signal_command_id: None,
+            cancel_signal_sent: None,
             start_timestamp,
             first_output_deadline: deadline_from(start_timestamp, 90),
             first_output_timeout_secs: 90,
@@ -3898,6 +4058,12 @@ mod tests {
             caller_candidates: Vec::new(),
             session_id: None,
             child_pid: None,
+            child_start_time_ticks: None,
+            supervisor_pid: None,
+            supervisor_start_time_ticks: None,
+            cancel_commands: Vec::new(),
+            cancel_signal_command_id: None,
+            cancel_signal_sent: None,
             start_timestamp,
             first_output_deadline: deadline_from(start_timestamp, 90),
             first_output_timeout_secs: 90,

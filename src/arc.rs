@@ -337,6 +337,8 @@ mod tests {
     #[test]
     fn outcome_mapping_preserves_terminal_errors_and_nonzero_status() {
         let terminal = ExitRecord {
+            kind: None,
+            signal: None,
             status: 1,
             end_timestamp: Utc::now(),
             reason: Some("terminal backend error: usage-limit: hit quota".to_owned()),
@@ -347,6 +349,8 @@ mod tests {
         );
 
         let failed = ExitRecord {
+            kind: None,
+            signal: None,
             status: 7,
             end_timestamp: Utc::now(),
             reason: None,
@@ -357,6 +361,8 @@ mod tests {
         );
 
         let computer_use_terminal = ExitRecord {
+            kind: None,
+            signal: None,
             status: 137,
             end_timestamp: Utc::now(),
             reason: Some(

@@ -26,10 +26,10 @@ pub use invocation::{
     PiOperation, PiOperationOptions, StdinSource, OPENCODE_PROGRAM,
 };
 pub use process::{
-    cancel_computer_use_run, close_computer_use_playground, hand_off_playground,
-    host_cleanup_pending, kill_child, reconcile_orphaned_computer_use_run,
+    cancel_computer_use_run, cancel_run, close_computer_use_playground, hand_off_playground,
+    host_cleanup_pending, kill_child, reconcile_lost_executor, reconcile_orphaned_computer_use_run,
     record_supervisor_failure, run_queued_follow_up, run_supervisor, spawn_completion_watcher,
-    spawn_detached, spawn_detached_with_supervisor, spawn_queue_keeper,
+    spawn_detached, spawn_detached_with_supervisor, spawn_queue_keeper, CancelOutcome,
 };
 pub use route::{
     resolve_route, route_command_args, validate_command_args, validate_selection, DirectedRequest,
@@ -43,9 +43,9 @@ pub use status::{
 };
 pub use store::{
     deadline_from, default_first_output_timeout, format_handle, sanitize_label,
-    with_computer_use_context, without_computer_use_context, ArcMeta, CompletionWatch,
-    CompletionWatchState, ComputerUseContext, ComputerUseFollowUp, ComputerUseLifecycle,
-    ComputerUseQueue, ComputerUseQueueEntry, ComputerUseResourceReference,
+    with_computer_use_context, without_computer_use_context, ArcMeta, CancelCommand, CancelSignal,
+    CompletionWatch, CompletionWatchState, ComputerUseContext, ComputerUseFollowUp,
+    ComputerUseLifecycle, ComputerUseQueue, ComputerUseQueueEntry, ComputerUseResourceReference,
     ComputerUseRuntimeBindings, ComputerUseScope, ExitRecord, FirstArtifact, FirstArtifactKind,
     NotificationTarget, PendingException, PlaygroundResource, PlaygroundRetention, PlaygroundState,
     RunMeta, RunMode, RunPaths, RunStore, VerifiedCompletedEffect, WorkerCleanupState,
