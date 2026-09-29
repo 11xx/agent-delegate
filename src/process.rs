@@ -2224,6 +2224,18 @@ pub struct CancelOutcome {
     pub reason: Option<String>,
 }
 
+fn cancellation_recorded(paths: &RunPaths, command_id: &str) -> bool {
+    fs::read_to_string(&paths.events).ok().is_some_and(|log| {
+        log.lines().any(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .is_some_and(|event| {
+                    event["kind"] == "cancelled" && event["data"]["command_id"] == command_id
+                })
+        })
+    })
+}
+
 pub fn cancel_run(
     paths: &RunPaths,
     command_id: &str,
@@ -2297,14 +2309,24 @@ pub fn cancel_run(
                         while paths.read_exit()?.is_none() && Instant::now() < deadline {
                             thread::sleep(SUPERVISOR_POLL);
                         }
-                        outcome.outcome = if paths.read_exit()?.as_ref().is_some_and(|exit| {
-                            exit.reason
-                                .as_deref()
-                                .is_some_and(|reason| reason.starts_with("user-cancellation:"))
-                        }) {
-                            "applied"
-                        } else {
-                            "accepted"
+                        outcome.outcome = match paths.read_exit()? {
+                            Some(exit)
+                                if exit.reason.as_deref().is_some_and(|reason| {
+                                    reason.starts_with("user-cancellation:")
+                                }) && cancellation_recorded(paths, command_id) =>
+                            {
+                                "applied"
+                            }
+                            Some(exit)
+                                if !exit.reason.as_deref().is_some_and(|reason| {
+                                    reason.starts_with("user-cancellation:")
+                                }) =>
+                            {
+                                outcome.reason =
+                                    Some("run exited before cancellation took effect".into());
+                                "rejected"
+                            }
+                            _ => "accepted",
                         }
                         .into();
                     }

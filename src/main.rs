@@ -1428,9 +1428,9 @@ fn print_started(
     println!("follow:  agent-delegate log {} --follow", paths.handle);
     println!("wait:    agent-delegate wait {}", paths.handle);
     println!("check:   agent-delegate status {}", paths.handle);
+    println!("cancel:  agent-delegate cancel {}", paths.handle);
     if let Some(lifecycle) = &meta.lifecycle {
         println!("round:   {}s from dispatch", lifecycle.round_timeout_secs);
-        println!("cancel:  agent-delegate cancel {}", paths.handle);
         if let Some(playground) = &lifecycle.playground {
             println!(
                 "playground: {} id={} retention={}{}",
@@ -1457,6 +1457,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
         let handle = args.handle.context("status --json requires a handle")?;
         let paths = store.paths(&handle)?;
         let _ = reconcile_orphaned_computer_use_run(&paths);
+        let _ = agent_delegate::reconcile_lost_executor(&paths);
         let signals = inspect_status(&store, &paths.handle)?;
         let state = agent_delegate::events::RunState::fold(
             &paths.handle,
@@ -2169,6 +2170,7 @@ fn command_wait_any(args: WaitAnyArgs) -> Result<Option<i32>> {
         }
         let mut earliest: Option<(RunPaths, agent_delegate::events::RunEvent)> = None;
         for paths in selected {
+            let _ = agent_delegate::reconcile_lost_executor(&paths);
             if let Some(terminal) = agent_delegate::events::pending(&paths, &args.consumer)? {
                 if earliest
                     .as_ref()
@@ -2242,6 +2244,7 @@ fn command_events(args: EventsArgs) -> Result<()> {
     if args.pending {
         let consumer = args.consumer.as_deref().expect("pending requires consumer");
         for paths in select_runs(&store, &args.runs, args.caller_session.as_deref())? {
+            let _ = agent_delegate::reconcile_lost_executor(&paths);
             if let Some(terminal) = agent_delegate::events::pending(&paths, consumer)? {
                 println!("{}", serde_json::to_string(&terminal)?);
                 io::stdout().flush()?;

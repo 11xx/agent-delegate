@@ -1301,7 +1301,21 @@ fn ordinary_cancel_is_terminal_and_command_ids_are_idempotent() {
     assert_eq!(first.stdout, second.stdout);
     let exit = paths.read_exit().unwrap().unwrap();
     assert_eq!(exit.status, 143);
+    let group = paths.read_meta().unwrap().child_pid.unwrap() as i32;
+    assert_eq!(unsafe { libc::kill(-group, 0) }, -1);
     let events = agent_delegate::events::read(&paths).unwrap();
+    let requested = events
+        .iter()
+        .find(|event| event.kind == "cancel-requested")
+        .unwrap();
+    assert_eq!(requested.data["command_id"], "test-cancel");
+    assert!(requested.data.get("requester").is_some());
+    let cancelled = events
+        .iter()
+        .find(|event| event.kind == "cancelled")
+        .unwrap();
+    assert_eq!(cancelled.data["command_id"], "test-cancel");
+    assert_eq!(cancelled.data["confirmed_by"], "supervisor");
     assert_eq!(
         events
             .iter()
@@ -1398,6 +1412,15 @@ fn ordinary_lost_executor_is_recorded_once() {
     let exit = paths.read_exit().unwrap().unwrap();
     assert_eq!(exit.status, 1);
     assert!(exit.reason.unwrap().starts_with("executor-lost:"));
+    let json = fixture
+        .command()
+        .args(["status", &paths.handle, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&json.stdout).unwrap()["state"]["terminal"],
+        "executor-lost"
+    );
     fixture
         .command()
         .args(["status", &paths.handle])
@@ -1455,18 +1478,43 @@ fn wait_hangup_cancels_on_term_and_kill_but_normal_return_preserves_run() {
             "wait",
             &paths.handle,
             "--cancel-on-hangup",
+            "--json",
             "--timeout",
             "0",
         ])
         .output()
         .unwrap();
     assert_eq!(normal.status.code(), Some(124));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&normal.stdout).unwrap()["outcome"],
+        "timeout"
+    );
     assert!(paths.read_exit().unwrap().is_none());
     fixture
         .command()
         .args(["cancel", &paths.handle])
         .output()
         .unwrap();
+    let terminal = fixture
+        .command()
+        .args(["wait", &paths.handle, "--cancel-on-hangup"])
+        .output()
+        .unwrap();
+    assert_eq!(terminal.status.code(), Some(143));
+    let run_dir = paths.dir.to_string_lossy();
+    let guardians = fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            fs::read(entry.path().join("cmdline"))
+                .ok()
+                .is_some_and(|cmdline| {
+                    let line = String::from_utf8_lossy(&cmdline);
+                    line.contains("__wait_guardian") && line.contains(run_dir.as_ref())
+                })
+        })
+        .count();
+    assert_eq!(guardians, 0);
 }
 
 #[test]
@@ -2842,14 +2890,14 @@ fn computer_use_stale_process_identity_refuses_to_kill() {
     let mut fixture = ComputerUseFixture::new();
     let handle = fixture.launch("loop", 30, 5);
     let paths = fixture.paths(&handle);
-    let stale_start = paths
+    let recorded_start = paths
         .read_meta()
         .unwrap()
         .lifecycle
         .unwrap()
         .child_start_time_ticks
-        .unwrap()
-        .saturating_add(1);
+        .unwrap();
+    let stale_start = recorded_start.saturating_add(1);
     paths
         .modify_meta(|meta| {
             meta.lifecycle.as_mut().unwrap().child_start_time_ticks = Some(stale_start);
@@ -2857,16 +2905,24 @@ fn computer_use_stale_process_identity_refuses_to_kill() {
         .unwrap();
     let output = fixture
         .command("ignored")
-        .args(["cancel", &handle])
+        .args(["cancel", &handle, "--json"])
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("no process was killed"));
-    assert!(paths.read_exit().unwrap().is_some());
-    assert_eq!(
-        paths.read_meta().unwrap().lifecycle.unwrap().cleanup,
-        WorkerCleanupState::Uncertain
-    );
+    assert!(output.status.success());
+    let outcome: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(outcome["outcome"], "rejected");
+    assert!(paths.read_exit().unwrap().is_none());
+    paths
+        .modify_meta(|meta| {
+            meta.lifecycle.as_mut().unwrap().child_start_time_ticks = Some(recorded_start)
+        })
+        .unwrap();
+    assert!(fixture
+        .command("ignored")
+        .args(["cancel", &handle])
+        .status()
+        .unwrap()
+        .success());
 }
 
 #[test]
