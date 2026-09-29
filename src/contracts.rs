@@ -34,7 +34,9 @@ are never pending.
 
 Harness adapters read JSON: status HANDLE --json, wait --json, watch --json,
 list --caller-session SESSION, and list --summary [--consumer NAME] --json for
-running, ready and stalled counts. ack --consumer NAME and events --pending
+running, ready and stalled counts. status --json (agent-delegate-status/2)
+carries backend_session_file {state, path, age_secs} beside the rendered
+signals; read the session path there, never from signal prose. ack --consumer NAME and events --pending
 --consumer NAME [--ack] consume each finished run once. To collect whichever
 run finishes next:
   agent-delegate wait-any (--run HANDLE... | --caller-session SESSION)
@@ -44,8 +46,9 @@ one, prints it, and exits with its status (124 on timeout).
 dash [--caller-session SESSION | --all] [--once] shows runs live for an operator.
 activity records turn starts and ends, tool calls and results, messages and
 coalesced usage with bounded metadata; raw content stays in backend files.
-An unanswered tool call emits stalled with its tool, since and age, and the
-next activity emits stall-cleared. Computer-use rounds are not tailed.
+The oldest unanswered tool call, paired with results by call_id, emits stalled
+with its tool, since and age; its result or the end of its turn emits
+stall-cleared. Computer-use rounds are not tailed.
 exit-annotated carries a later exit record and updates the snapshot;
 rerouted names the replacement on the original run, while dispatched carries
 rerouted_from on the replacement. Both relationships fold into state.json.
@@ -406,9 +409,9 @@ follow-ups
   The queue is a bounded serialization record, not a general scheduler.
 
 terminal output
-  Authentication and usage-limit markers, including Pi's
-  `refresh_token_invalidated` and Codex's `You've hit your usage limit`, are
-  recorded as terminal reasons in `exit` only after the child exits non-zero.
+  Authentication, usage-limit, and model-capacity markers, including Pi's
+  `refresh_token_invalidated` and Codex's `You've hit your usage limit` and
+  `Selected model is at capacity`, are recorded as terminal reasons in `exit` only after the child exits non-zero.
   Codex is checked in its final report and trailing error log; Claude, Pi, and
   OpenCode are checked in their trailing merged log. Reset information is retained when
   the backend prints it. No terminal error causes a retry or route switch.

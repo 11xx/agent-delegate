@@ -1,14 +1,18 @@
 //! Terminal dashboard over delegated runs.
 //!
 //! Rows, rendering and key handling are pure; only [`run_interactive`]
-//! touches the terminal. The dashboard reads the run event log and the store
-//! and keeps no state of its own.
+//! touches the terminal. The dashboard reads the run event log and the store;
+//! between redraws it keeps only the rows it read, re-reading a run when its
+//! files change.
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::OnceLock;
+use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use crate::events::{self, RunEvent, COLLECT_CONSUMER};
@@ -162,13 +166,19 @@ fn in_scope(paths: &RunPaths, scope: &Scope) -> bool {
 /// One row per run in `scope`, newest dispatch first. Finished runs older
 /// than the default listing window are left out.
 pub fn rows(store: &RunStore, scope: &Scope) -> Vec<Row> {
-    let now = Utc::now();
-    let mut rows: Vec<Row> = store
-        .list_paths()
-        .unwrap_or_default()
-        .iter()
-        .filter(|paths| in_scope(paths, scope))
-        .map(row)
+    visible(
+        store
+            .list_paths()
+            .unwrap_or_default()
+            .iter()
+            .filter(|paths| in_scope(paths, scope))
+            .map(row),
+        Utc::now(),
+    )
+}
+
+fn visible(rows: impl Iterator<Item = Row>, now: DateTime<Utc>) -> Vec<Row> {
+    let mut rows: Vec<Row> = rows
         .filter(|row| {
             matches!(
                 row.indicator,
@@ -182,6 +192,41 @@ pub fn rows(store: &RunStore, scope: &Scope) -> Vec<Row> {
             .then(b.handle.cmp(&a.handle))
     });
     rows
+}
+
+/// The rows of every in-scope run, keyed by handle, so a redraw re-reads
+/// only the runs whose files changed.
+#[derive(Default)]
+struct RowCache {
+    rows: BTreeMap<String, Row>,
+}
+
+impl RowCache {
+    fn load(store: &RunStore, scope: &Scope) -> Self {
+        let rows = store
+            .list_paths()
+            .unwrap_or_default()
+            .iter()
+            .filter(|paths| in_scope(paths, scope))
+            .map(|paths| (paths.handle.clone(), row(paths)))
+            .collect();
+        Self { rows }
+    }
+
+    fn update(&mut self, store: &RunStore, scope: &Scope, handle: &str) {
+        match store.paths(handle) {
+            Ok(paths) if paths.dir.is_dir() && in_scope(&paths, scope) => {
+                self.rows.insert(handle.to_owned(), row(&paths));
+            }
+            _ => {
+                self.rows.remove(handle);
+            }
+        }
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        visible(self.rows.values().cloned(), Utc::now())
+    }
 }
 
 fn age(row: &Row, now: DateTime<Utc>) -> String {
@@ -246,24 +291,33 @@ pub fn snapshot(rows: &[Row]) -> String {
     text
 }
 
+/// One detail-pane event line. Activity reads as `seq type tool`; other
+/// kinds keep their data as compact JSON.
+fn event_line(event: &RunEvent) -> String {
+    let text = if event.kind == "activity" {
+        let kind = event.data["type"].as_str().unwrap_or("activity");
+        match event.data["tool"].as_str() {
+            Some(tool) => format!("{} {kind} {tool}", event.seq),
+            None => format!("{} {kind}", event.seq),
+        }
+    } else {
+        let data = match &event.data {
+            Value::Object(map) if map.is_empty() => String::new(),
+            Value::Null => String::new(),
+            data => data.to_string(),
+        };
+        format!("{} {} {data}", event.seq, event.kind)
+    };
+    text.trim_end().to_owned()
+}
+
 /// The detail pane for one run: its last events, then its report excerpt.
 pub fn detail_lines(paths: &RunPaths) -> Vec<String> {
     let mut lines = vec!["events:".to_owned()];
     match events::read(paths) {
         Ok(events) => {
             let skip = events.len().saturating_sub(DETAIL_EVENTS);
-            for event in &events[skip..] {
-                let data = match &event.data {
-                    Value::Object(map) if map.is_empty() => String::new(),
-                    Value::Null => String::new(),
-                    data => data.to_string(),
-                };
-                lines.push(
-                    format!("{} {} {data}", event.seq, event.kind)
-                        .trim_end()
-                        .to_owned(),
-                );
-            }
+            lines.extend(events[skip..].iter().map(event_line));
         }
         Err(error) => lines.push(format!("unreadable event log: {error:#}")),
     }
@@ -520,6 +574,87 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// Signals that end the dashboard. Each one restores the terminal before the
+/// process takes the signal's default action.
+const EXIT_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
+static SIGNAL_WRITE: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_exit_signal(signal: libc::c_int) {
+    let byte = signal as u8;
+    unsafe {
+        libc::write(
+            SIGNAL_WRITE.load(Ordering::Relaxed),
+            (&byte as *const u8).cast(),
+            1,
+        );
+    }
+}
+
+/// A self-pipe that turns exit signals into a descriptor the poll loop reads.
+/// Signals already ignored, as under `nohup`, stay ignored. Dropping it
+/// restores the previous dispositions.
+struct SignalPipe {
+    read: libc::c_int,
+    write: libc::c_int,
+    previous: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+impl SignalPipe {
+    fn install() -> Result<Self> {
+        let mut fds = [0; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("create signal pipe");
+        }
+        SIGNAL_WRITE.store(fds[1], Ordering::Relaxed);
+        let mut pipe = Self {
+            read: fds[0],
+            write: fds[1],
+            previous: Vec::new(),
+        };
+        for signal in EXIT_SIGNALS {
+            let mut previous = unsafe { std::mem::zeroed::<libc::sigaction>() };
+            if unsafe { libc::sigaction(signal, std::ptr::null(), &mut previous) } != 0
+                || previous.sa_sigaction == libc::SIG_IGN
+            {
+                continue;
+            }
+            let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+            action.sa_sigaction = on_exit_signal as extern "C" fn(libc::c_int) as usize;
+            action.sa_flags = libc::SA_RESTART;
+            unsafe { libc::sigemptyset(&mut action.sa_mask) };
+            if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } != 0 {
+                return Err(std::io::Error::last_os_error()).context("install signal handler");
+            }
+            pipe.previous.push((signal, previous));
+        }
+        Ok(pipe)
+    }
+
+    fn fd(&self) -> libc::c_int {
+        self.read
+    }
+
+    /// The first exit signal received since the last call, if any.
+    fn received(&self) -> Option<libc::c_int> {
+        let mut byte = 0u8;
+        let size = unsafe { libc::read(self.read, (&mut byte as *mut u8).cast(), 1) };
+        (size == 1).then_some(byte as libc::c_int)
+    }
+}
+
+impl Drop for SignalPipe {
+    fn drop(&mut self) {
+        for (signal, previous) in &self.previous {
+            unsafe { libc::sigaction(*signal, previous, std::ptr::null_mut()) };
+        }
+        SIGNAL_WRITE.store(-1, Ordering::Relaxed);
+        unsafe {
+            libc::close(self.read);
+            libc::close(self.write);
+        }
+    }
+}
+
 fn terminal_size() -> (usize, usize) {
     let mut size = unsafe { std::mem::zeroed::<libc::winsize>() };
     if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } == 0
@@ -548,6 +683,61 @@ fn cancel(store: &RunStore, handle: &str) -> String {
         },
         Err(error) => format!("cancel {handle} failed: {error:#}"),
     }
+}
+
+/// Cancellations in flight, each on its own thread so the grace wait and
+/// escalation never block redraws.
+#[derive(Default)]
+struct Cancels {
+    running: BTreeMap<String, JoinHandle<String>>,
+}
+
+impl Cancels {
+    fn start(&mut self, store: &RunStore, handle: String) -> String {
+        let footer = format!("cancelling {handle}…");
+        if let Entry::Vacant(entry) = self.running.entry(handle) {
+            let store = store.clone();
+            let run = entry.key().clone();
+            entry.insert(thread::spawn(move || cancel(&store, &run)));
+        }
+        footer
+    }
+
+    /// Take the outcome of every cancellation that has finished.
+    fn finished(&mut self) -> Vec<(String, String)> {
+        let done: Vec<String> = self
+            .running
+            .iter()
+            .filter(|(_, thread)| thread.is_finished())
+            .map(|(handle, _)| handle.clone())
+            .collect();
+        done.into_iter()
+            .filter_map(|handle| {
+                let thread = self.running.remove(&handle)?;
+                Some((handle.clone(), join_cancel(&handle, thread)))
+            })
+            .collect()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.running.is_empty()
+    }
+
+    /// Wait for the cancellations still running once the screen is restored.
+    /// Writes to a hung-up terminal are dropped rather than fatal.
+    fn wait(self) {
+        let mut err = std::io::stderr();
+        for (handle, thread) in self.running {
+            let _ = writeln!(err, "waiting for cancel of {handle}…");
+            let _ = writeln!(err, "{}", join_cancel(&handle, thread));
+        }
+    }
+}
+
+fn join_cancel(handle: &str, thread: JoinHandle<String>) -> String {
+    thread
+        .join()
+        .unwrap_or_else(|_| format!("cancel {handle} failed: the cancel thread panicked"))
 }
 
 fn acknowledge(store: &RunStore, handle: &str) -> String {
@@ -648,14 +838,44 @@ pub fn run_interactive(store: &RunStore, scope: &Scope) -> Result<()> {
     std::fs::create_dir_all(store.runs_dir())?;
     let monitor = events::EventMonitor::new(&store.runs_dir())?;
     watch_all(&monitor, store);
-    let _guard = TerminalGuard::new()?;
+    let signals = SignalPipe::install()?;
+    let mut cancels = Cancels::default();
+    let result = TerminalGuard::new()
+        .and_then(|_guard| dash_loop(store, scope, &monitor, &signals, &mut cancels));
+    let signal = match &result {
+        Ok(signal) => *signal,
+        Err(_) => signals.received(),
+    };
+    drop(signals);
+    cancels.wait();
+    if let Some(signal) = signal {
+        unsafe { libc::raise(signal) };
+    }
+    result.map(|_| ())
+}
+
+/// Run the dashboard until the operator quits, returning the exit signal
+/// that ended it, if any.
+fn dash_loop(
+    store: &RunStore,
+    scope: &Scope,
+    monitor: &events::EventMonitor,
+    signals: &SignalPipe,
+    cancels: &mut Cancels,
+) -> Result<Option<libc::c_int>> {
     let mut state = DashState {
         footer: "j/k move  enter detail  c cancel  a collect  f follow-up  r refresh  q quit"
             .into(),
         ..DashState::default()
     };
-    let mut rows = rows(store, scope);
+    let mut cache = RowCache::load(store, scope);
+    let mut rows = cache.rows();
     loop {
+        for (handle, outcome) in cancels.finished() {
+            state.footer = outcome;
+            cache.update(store, scope, &handle);
+            rows = cache.rows();
+        }
         state.selected = state.selected.min(rows.len().saturating_sub(1));
         let detail = detail_for(store, &rows, &state);
         let (width, height) = terminal_size();
@@ -678,8 +898,14 @@ pub fn run_interactive(store: &RunStore, scope: &Scope) -> Result<()> {
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: signals.fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
-        let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, 1000) };
+        let timeout = if cancels.is_empty() { 1000 } else { 100 };
+        let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 3, timeout) };
         if ready == -1 {
             let error = std::io::Error::last_os_error();
             if error.kind() == std::io::ErrorKind::Interrupted {
@@ -687,35 +913,55 @@ pub fn run_interactive(store: &RunStore, scope: &Scope) -> Result<()> {
             }
             return Err(error).context("poll terminal and run events");
         }
+        if let Some(signal) = signals.received() {
+            return Ok(Some(signal));
+        }
         if descriptors[1].revents != 0 {
             if let Some(changes) = monitor.wait_until(Some(Instant::now()))? {
                 if changes.rescan {
                     monitor.watch(&store.runs_dir())?;
+                    watch_all(monitor, store);
+                    cache = RowCache::load(store, scope);
+                } else {
+                    for handle in &changes.new_runs {
+                        if let Ok(paths) = store.paths(handle) {
+                            let _ = monitor.watch(&paths.dir);
+                        }
+                        cache.update(store, scope, handle);
+                    }
+                    for directory in &changes.directories {
+                        if let Some(handle) = directory.file_name().and_then(|name| name.to_str()) {
+                            cache.update(store, scope, handle);
+                        }
+                    }
                 }
-                watch_all(&monitor, store);
             }
         }
         if descriptors[0].revents != 0 {
             let mut buffer = [0u8; 64];
             let size = std::io::stdin().read(&mut buffer)?;
             if size == 0 {
-                return Ok(());
+                return Ok(None);
             }
             for key in parse_keys(&buffer[..size]) {
                 match state.handle(key, &rows) {
-                    Some(Action::Quit) => return Ok(()),
-                    Some(Action::Cancel(handle)) => state.footer = cancel(store, &handle),
-                    Some(Action::Ack(handle)) => state.footer = acknowledge(store, &handle),
+                    Some(Action::Quit) => return Ok(None),
+                    Some(Action::Cancel(handle)) => state.footer = cancels.start(store, handle),
+                    Some(Action::Ack(handle)) => {
+                        state.footer = acknowledge(store, &handle);
+                        cache.update(store, scope, &handle);
+                    }
                     Some(Action::FollowUp(handle)) => {
                         state.footer = follow_up(store, &handle)
                             .unwrap_or_else(|error| format!("follow-up failed: {error:#}"));
                         print!("\x1b[2J");
                     }
-                    Some(Action::Refresh) | None => {}
+                    Some(Action::Refresh) => cache = RowCache::load(store, scope),
+                    None => {}
                 }
             }
         }
-        rows = self::rows(store, scope);
+        rows = cache.rows();
     }
 }
 
@@ -799,6 +1045,122 @@ mod tests {
         assert!(position("1 dispatched") < position("2 exited {\"status\":0}"));
         assert!(position("2 exited {\"status\":0}") < position("report:"));
         assert!(position("report:") < position("report line one"));
+    }
+
+    #[test]
+    fn detail_reads_activity_as_type_and_tool() {
+        let event = |seq, kind: &str, data| RunEvent {
+            schema: events::EVENT_SCHEMA.into(),
+            handle: "a".into(),
+            seq,
+            id: format!("a#{seq}"),
+            ts: Utc::now(),
+            attempt: 1,
+            kind: kind.into(),
+            caller: None,
+            data,
+            synthesized: false,
+        };
+        assert_eq!(
+            event_line(&event(
+                4,
+                "activity",
+                serde_json::json!({"call_id": "c1", "summary": "grep call", "tool": "grep", "type": "tool-call"})
+            )),
+            "4 tool-call grep"
+        );
+        assert_eq!(
+            event_line(&event(
+                5,
+                "activity",
+                serde_json::json!({"type": "turn-end"})
+            )),
+            "5 turn-end"
+        );
+        assert_eq!(
+            event_line(&event(6, "exited", serde_json::json!({"status": 0}))),
+            "6 exited {\"status\":0}"
+        );
+        assert_eq!(
+            event_line(&event(7, "acknowledged", serde_json::json!({}))),
+            "7 acknowledged"
+        );
+    }
+
+    #[test]
+    fn row_cache_rereads_only_updated_runs() {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/dash-cache-tests-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let store = RunStore::new(&root);
+        let first = store.create_run(Some("first"), "claude").unwrap();
+        let mut cache = RowCache::load(&store, &Scope::All);
+        assert_eq!(cache.rows().len(), 1);
+
+        let second = store.create_run(Some("second"), "claude").unwrap();
+        assert_eq!(cache.rows().len(), 1, "an unannounced run is not re-read");
+        cache.update(&store, &Scope::All, &second.handle);
+        assert_eq!(cache.rows().len(), 2);
+
+        std::fs::remove_dir_all(&first.dir).unwrap();
+        cache.update(&store, &Scope::All, &first.handle);
+        let handles: Vec<_> = cache.rows().into_iter().map(|row| row.handle).collect();
+        assert_eq!(handles, vec![second.handle.clone()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_runs_off_the_ui_loop_and_reports_its_outcome() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/dash-cancel-tests-{}", std::process::id()));
+        let store = RunStore::new(&root);
+        let mut cancels = Cancels::default();
+        assert_eq!(
+            cancels.start(&store, "missing-run".into()),
+            "cancelling missing-run…"
+        );
+        assert_eq!(
+            cancels.start(&store, "missing-run".into()),
+            "cancelling missing-run…"
+        );
+        assert_eq!(cancels.running.len(), 1, "one cancellation per run");
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let finished = loop {
+            let finished = cancels.finished();
+            if !finished.is_empty() {
+                break finished;
+            }
+            assert!(Instant::now() < deadline, "cancel thread did not finish");
+            thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].0, "missing-run");
+        assert!(
+            finished[0].1.starts_with("cancel missing-run failed"),
+            "{}",
+            finished[0].1
+        );
+        assert!(cancels.is_empty());
+    }
+
+    #[test]
+    fn exit_signal_arrives_through_the_pipe() {
+        let signals = SignalPipe::install().unwrap();
+        assert_eq!(signals.received(), None);
+        unsafe { libc::raise(libc::SIGHUP) };
+        assert_eq!(signals.received(), Some(libc::SIGHUP));
+        assert_eq!(signals.received(), None);
+        drop(signals);
+        let mut restored = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut restored) };
+        assert_ne!(
+            restored.sa_sigaction,
+            on_exit_signal as extern "C" fn(libc::c_int) as usize
+        );
     }
 
     #[test]

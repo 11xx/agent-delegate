@@ -334,15 +334,20 @@ records consumer `collect` when it returns a terminal result, never on a
 timeout, stall or refusal; a failure to record it does not change what `wait`
 prints or returns.
 The supervisor records bounded `activity` from Claude stream-json stdout,
-Codex rollout records, and Pi session records. OpenCode has no structured
-activity source. Activity data has `type` (`turn-start`, `turn-end`, `tool-call`,
+Codex rollout records, and Pi session records. Until a Codex or Pi session
+file appears, the tailer looks for it with a backoff that grows to five
+seconds, taking the Codex session id from the head of the run log. OpenCode
+has no structured activity source. Activity data has `type` (`turn-start`, `turn-end`, `tool-call`,
 `tool-result`, `message`, or `usage`), optional bounded `tool`, `summary` (at
 most 200 characters), `call_id`, `tokens` (`input`, `cached_input`, `output`),
 and backend `source_ts` when present. Tool arguments, output, and message text
 stay in backend transcripts. Usage is coalesced to at most one event per turn.
-An unanswered tool call older than the run's stall threshold emits one
-`stalled` event with `signal: unanswered-tool-call`, `tool`, `summary`, `since`,
-and `age_secs`. The next activity emits `stall-cleared`. Ordinary runs are
+Tool results pair with their calls by `call_id`, and a turn boundary closes
+every open call. When the oldest unanswered tool call is older than the run's
+stall threshold, it emits one `stalled` event with `signal:
+unanswered-tool-call`, `tool`, `summary`, `since`, and `age_secs`. That call's
+result, or the end of its turn, emits `stall-cleared`; results of other
+parallel calls leave the stall in place. Ordinary runs are
 tailed through child exit; computer-use rounds are outside this tailer.
 `exit-annotated` carries a later exit record and updates the snapshot's exit
 fields. `rerouted` names the replacement on the original run, while the
@@ -560,8 +565,12 @@ authority answered without this session. The status line identifies whether
 the backend reports, does not report, or has an unknown reporting expectation.
 
 `status HANDLE --json` prints one object with schema
-`agent-delegate-status/1`, the same observations under `signals`, and the
-run's folded event state under `state`. A run without an event log folds its
+`agent-delegate-status/2`, the same observations under `signals`, the
+backend session file under `backend_session_file`, and the run's folded event
+state under `state`. `backend_session_file.state` is `found` with `path` and
+`age_secs` (seconds since its last write, or null when unreadable), `missing`
+with the `expected` path, `unavailable` with a `detail`, or `not-applicable`.
+Read the path from this object; the `signals` strings are rendered prose. A run without an event log folds its
 synthesized events. `--json` requires a handle; `list` is the plural form.
 
 When an Arc-enabled run has exited, the first `status` observation records its
@@ -631,7 +640,7 @@ agent-delegate wait implement-20260828T120000Z-01ab --follow
 ```
 
 It prints the Codex or Claude report when one exists, otherwise a log tail. Terminal
-usage-limit and authentication errors are printed on stderr. The detector
+usage-limit, authentication, and model-capacity errors are printed on stderr. The detector
 requires a non-zero child exit and reads only backend error channels: Codex's
 final report and error-bearing log, or the trailing merged log for Claude, Pi,
 and OpenCode. Successful-run prose is never a terminal verdict. A wait timeout
@@ -666,8 +675,8 @@ current Codex session causes a typed refusal. The refusal's final stderr JSON
 object has schema `agent-delegate-wait-refusal/2`, because a child may itself
 exit 3. A stalled run may be rerouted; a run that outlasted a `--timeout` may only be waited on again. The first
 `wait` observation of an Arc-enabled exit records the Arc end outcome.
-Arc maps a zero exit to `completed`, a detected usage-limit or authentication
-failure to `stopped` with the error as its note, and another non-zero exit to
+Arc maps a zero exit to `completed`, a detected usage-limit, authentication,
+or model-capacity failure to `stopped` with the error as its note, and another non-zero exit to
 `unknown` with its status as the note.
 
 `--json` changes only the output, never the exit status. A terminal result
@@ -769,11 +778,18 @@ once finished) and the latest activity:
 | `?` | `?` | the event log is unreadable |
 
 Keys: `j`/`k` or arrows move; `Enter` toggles a detail pane with the last 15
-events and the first 40 report lines; `c` cancels after a `y/N` confirmation;
-`a` acknowledges for `collect`; `f` opens `$EDITOR` (default `vi`) on a
-follow-up brief and runs `resume` with it when saved non-empty; `r` refreshes;
-`q` or Ctrl-C quits. The screen redraws on run-event changes and every second.
-It needs a terminal on stdin and stdout; `--once` instead prints one plain-text
+events and the first 40 report lines, where activity reads as `seq type tool`
+and other events show their data as JSON; `c` cancels after a `y/N`
+confirmation, showing `cancelling…` while the cancel's grace wait and
+escalation run without blocking the screen; `a` acknowledges for `collect`;
+`f` opens `$EDITOR` (default `vi`) on a follow-up brief and runs `resume` with
+it when saved non-empty; `r` re-reads every run; `q` or Ctrl-C quits, waiting
+for a cancel still in flight. The screen redraws on run-event changes and
+every second, re-reading only the runs whose files changed and new run
+directories. SIGTERM, SIGHUP or SIGINT from outside restores the terminal
+before the process ends by that signal; a signal already ignored, as under
+`nohup`, stays ignored. It needs a terminal on stdin and stdout; `--once`
+instead prints one plain-text
 snapshot with the text labels and no escapes, then exits 0.
 
 ### `log`
@@ -891,7 +907,7 @@ eligible `rerun` operations.
 
 ## Deliberate omissions
 
-This tool does not retry a usage-limit or authentication failure, kill another
+This tool does not retry a usage-limit, authentication, or capacity failure, kill another
 agent's run on an ordinary wait timeout, provide a general task scheduler or
 recipe engine, or express an opinion about which model should do the work.
 The ordered queue exists only to serialize explicitly requested computer-use

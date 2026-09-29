@@ -56,6 +56,8 @@ pub fn detect_terminal_error(output: &str) -> Option<TerminalError> {
             || lower.contains("429")
         {
             Some("usage-limit")
+        } else if lower.contains("at capacity") {
+            Some("capacity")
         } else {
             None
         };
@@ -230,6 +232,32 @@ mod tests {
         assert_eq!(
             error.reset.as_deref(),
             Some("Resets at 2026-08-29 01:00 UTC")
+        );
+    }
+
+    #[test]
+    fn detects_codex_model_capacity_from_a_failed_run() {
+        let error = detect_backend_terminal_error(
+            "codex",
+            1,
+            "OpenAI Codex\nsession id: 0199\nERROR: Selected model is at capacity. Please try a different model.\n",
+            "",
+        )
+        .unwrap();
+
+        assert_eq!(error.kind, "capacity");
+        assert_eq!(
+            error.reason(),
+            "capacity: ERROR: Selected model is at capacity. Please try a different model."
+        );
+        assert_eq!(
+            detect_backend_terminal_error(
+                "codex",
+                0,
+                "ERROR: Selected model is at capacity.\n",
+                ""
+            ),
+            None
         );
     }
 

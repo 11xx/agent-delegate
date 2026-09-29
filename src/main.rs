@@ -296,7 +296,8 @@ struct FollowOptions {
 struct StatusArgs {
     #[arg(value_name = "HANDLE")]
     handle: Option<String>,
-    /// Print the run's signals and folded event state as one JSON object.
+    /// Print the run's signals, its structured backend session file, and its
+    /// folded event state as one agent-delegate-status/2 JSON object.
     #[arg(long, requires = "handle")]
     json: bool,
 }
@@ -1602,8 +1603,9 @@ fn command_status(args: StatusArgs) -> Result<()> {
             &agent_delegate::events::read(&paths)?,
         )?;
         let object = serde_json::json!({
-            "schema": "agent-delegate-status/1",
+            "schema": "agent-delegate-status/2",
             "signals": signals,
+            "backend_session_file": signals.backend_session,
             "state": state,
         });
         println!("{}", serde_json::to_string(&object)?);
