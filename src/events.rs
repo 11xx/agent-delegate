@@ -10,6 +10,7 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::{ExitRecord, RunMeta, RunPaths};
 
@@ -17,6 +18,8 @@ pub const EVENT_SCHEMA: &str = "agent-delegate-run-event/1";
 pub const STATE_SCHEMA: &str = "agent-delegate-run-state/1";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static REPORTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+const LOCK_BACKOFF: Duration = Duration::from_millis(10);
 
 fn best_effort(paths: &RunPaths, operation: impl FnOnce() -> Result<()>) {
     let Err(error) = operation() else {
@@ -57,8 +60,9 @@ pub fn emit_best_effort(paths: &RunPaths, kind: &str, data: Value) {
         return;
     }
     best_effort(paths, || {
-        let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), true)?;
-        transition(paths, Some((kind, data)), false, true).map(|_| ())
+        let deadline = Instant::now() + LOCK_WAIT;
+        let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), Some(deadline))?;
+        transition(paths, Some((kind, data)), false, Some(deadline)).map(|_| ())
     })
 }
 
@@ -67,7 +71,13 @@ pub(crate) fn terminal_best_effort(paths: &RunPaths, kind: &str, exit: &ExitReco
         return;
     }
     best_effort(paths, || {
-        transition(paths, Some((kind, exit_data(paths, exit))), false, true).map(|_| ())
+        transition(
+            paths,
+            Some((kind, exit_data(paths, exit))),
+            false,
+            Some(Instant::now() + LOCK_WAIT),
+        )
+        .map(|_| ())
     })
 }
 
@@ -76,8 +86,9 @@ pub(crate) fn backfill_best_effort(paths: &RunPaths) {
         return;
     }
     best_effort(paths, || {
-        let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), true)?;
-        transition(paths, None, false, true).map(|_| ())
+        let deadline = Instant::now() + LOCK_WAIT;
+        let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), Some(deadline))?;
+        transition(paths, None, false, Some(deadline)).map(|_| ())
     })
 }
 
@@ -289,16 +300,33 @@ fn is_lifecycle(kind: &str) -> bool {
     )
 }
 
-fn lock(path: &Path, nonblocking: bool) -> Result<File> {
+fn lock(path: &Path, deadline: Option<Instant>) -> Result<File> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(path)?;
-    let operation = libc::LOCK_EX | if nonblocking { libc::LOCK_NB } else { 0 };
-    if unsafe { libc::flock(file.as_raw_fd(), operation) } == -1 {
-        return Err(std::io::Error::last_os_error()).context("lock run events");
+    let operation = libc::LOCK_EX | if deadline.is_some() { libc::LOCK_NB } else { 0 };
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if let Some(deadline) = deadline {
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    bail!("timed out locking {}", path.display());
+                }
+                std::thread::sleep(LOCK_BACKOFF.min(remaining));
+                continue;
+            }
+        }
+        return Err(error).with_context(|| format!("lock {}", path.display()));
     }
     Ok(file)
 }
@@ -344,7 +372,7 @@ fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 
 fn repair_snapshot(paths: &RunPaths, events: &[RunEvent]) -> Result<RunState> {
-    let folded = RunState::fold(&paths.handle, events)?;
+    let folded = projected_state(paths, events)?;
     let current = fs::read(&paths.state)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<RunState>(&bytes).ok());
@@ -354,9 +382,102 @@ fn repair_snapshot(paths: &RunPaths, events: &[RunEvent]) -> Result<RunState> {
     Ok(folded)
 }
 
+fn projected_state(paths: &RunPaths, events: &[RunEvent]) -> Result<RunState> {
+    let mut state = RunState::fold(&paths.handle, events)?;
+    if state.terminal.is_some() {
+        if let Ok(meta) = paths.read_meta() {
+            state.child_pid = state.child_pid.or(meta.child_pid);
+            state.executor_id = state.executor_id.or(meta.session_id);
+            if state.first_output.is_none() {
+                state.first_output = meta.first_artifact.as_ref().and_then(|artifact| {
+                    serde_json::to_value(&artifact.kind)
+                        .ok()?
+                        .as_str()
+                        .map(str::to_owned)
+                });
+            }
+            state.rerouted_to = state.rerouted_to.or(meta.rerouted_to);
+        }
+    }
+    Ok(state)
+}
+
+fn exit_matches(data: Option<&Value>, exit: &ExitRecord) -> bool {
+    data.is_some_and(|data| {
+        data.get("status") == Some(&json!(exit.status))
+            && data.get("reason") == Some(&json!(exit.reason))
+            && data.get("end_timestamp") == Some(&json!(exit.end_timestamp))
+    })
+}
+
+fn request_matches(state: &RunState, kind: &str, data: &Value) -> bool {
+    match kind {
+        "started" => {
+            state.child_pid.is_some() && data.get("child_pid") == Some(&json!(state.child_pid))
+        }
+        "executor-identified" => {
+            state.executor_id.is_some() && data.get("session_id") == Some(&json!(state.executor_id))
+        }
+        "first-output" => {
+            state.first_output.is_some()
+                && data.get("artifact_kind") == Some(&json!(state.first_output))
+        }
+        "rerouted" => {
+            state.rerouted_to.is_some() && data.get("to") == Some(&json!(state.rerouted_to))
+        }
+        "exit-annotated" => state.exit.as_ref().is_some_and(|exit| {
+            ["status", "reason", "end_timestamp"]
+                .iter()
+                .all(|field| exit.get(*field) == data.get(*field))
+        }),
+        _ => false,
+    }
+}
+
+fn missing_meta_events(
+    state: &RunState,
+    meta: &RunMeta,
+    requested_kind: Option<&str>,
+) -> Vec<(String, Value, bool)> {
+    let mut events = Vec::new();
+    if state.child_pid.is_none() && requested_kind != Some("started") {
+        if let Some(pid) = meta.child_pid {
+            events.push(("started".into(), json!({"child_pid": pid, "process_group": meta.lifecycle.as_ref().and_then(|lifecycle| lifecycle.process_group_id), "supervisor_pid": meta.lifecycle.as_ref().and_then(|lifecycle| lifecycle.supervisor_pid), "recovered": true}), false));
+        }
+    }
+    if state.executor_id.is_none() && requested_kind != Some("executor-identified") {
+        if let Some(session_id) = &meta.session_id {
+            events.push((
+                "executor-identified".into(),
+                json!({"session_id": session_id, "recovered": true}),
+                false,
+            ));
+        }
+    }
+    if state.first_output.is_none() && requested_kind != Some("first-output") {
+        if let Some(artifact) = &meta.first_artifact {
+            events.push((
+                "first-output".into(),
+                json!({"artifact_kind": artifact.kind, "recovered": true}),
+                false,
+            ));
+        }
+    }
+    if state.rerouted_to.is_none() && requested_kind != Some("rerouted") {
+        if let Some(handle) = &meta.rerouted_to {
+            events.push((
+                "rerouted".into(),
+                json!({"to": handle, "recovered": true}),
+                false,
+            ));
+        }
+    }
+    events
+}
+
 pub fn append(paths: &RunPaths, kind: &str, data: Value) -> Result<Option<RunEvent>> {
-    let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), false)?;
-    Ok(transition(paths, Some((kind, data)), false, false)?.1)
+    let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), None)?;
+    Ok(transition(paths, Some((kind, data)), false, None)?.1)
 }
 
 fn exit_data(paths: &RunPaths, exit: &ExitRecord) -> Value {
@@ -367,7 +488,7 @@ fn transition(
     paths: &RunPaths,
     request: Option<(&str, Value)>,
     initialize: bool,
-    nonblocking: bool,
+    deadline: Option<Instant>,
 ) -> Result<(Vec<RunEvent>, Option<RunEvent>)> {
     if let Some((_, data)) = &request {
         if !data.is_object() {
@@ -377,7 +498,7 @@ fn transition(
     if !initialize && !paths.events.exists() {
         return Ok((Vec::new(), None));
     }
-    let _guard = lock(&paths.dir.join(".events.lock"), nonblocking)?;
+    let _guard = lock(&paths.dir.join(".events.lock"), deadline)?;
     if initialize {
         OpenOptions::new()
             .write(true)
@@ -387,10 +508,31 @@ fn transition(
     let (mut events, complete) = read_complete(paths)?;
     let state = repair_snapshot(paths, &events)?;
     let mut planned: Vec<(String, Value, bool)> = Vec::new();
+    let requested_kind = request.as_ref().map(|(kind, _)| *kind);
     let request_is_terminal = request.as_ref().is_some_and(|(kind, _)| is_terminal(kind));
-    if !initialize && state.terminal.is_none() && !request_is_terminal {
-        if let Some(exit) = paths.read_exit_unchecked()? {
-            planned.push(("exited".into(), exit_data(paths, &exit), false));
+    let exit = if initialize {
+        None
+    } else {
+        paths.read_exit_unchecked()?
+    };
+    let backfill_exit = state.terminal.is_none() && exit.is_some() && !request_is_terminal;
+    let meta = paths.read_meta().ok();
+    if !initialize && state.terminal.is_none() && !backfill_exit {
+        if let Some(meta) = &meta {
+            planned.extend(missing_meta_events(&state, meta, requested_kind));
+        }
+    }
+    if backfill_exit {
+        planned.push((
+            "exited".into(),
+            exit_data(paths, exit.as_ref().expect("backfill has exit")),
+            false,
+        ));
+    } else if state.terminal.is_some() && requested_kind != Some("exit-annotated") {
+        if let Some(exit) = &exit {
+            if !exit_matches(state.exit.as_ref(), exit) {
+                planned.push(("exit-annotated".into(), exit_data(paths, exit), false));
+            }
         }
     }
     if let Some((kind, data)) = request {
@@ -403,14 +545,16 @@ fn transition(
             file.set_len(complete)?;
             file.seek(SeekFrom::End(0))?;
         }
-        let meta = paths.read_meta().ok();
         let attempt = paths
             .read_context()
             .ok()
             .flatten()
             .map_or(1, |context| context.attempt);
         for (kind, data, requested) in planned {
-            if RunState::fold(&paths.handle, &events)?.terminal.is_some() && is_lifecycle(&kind) {
+            let current = RunState::fold(&paths.handle, &events)?;
+            if (current.terminal.is_some() && is_lifecycle(&kind))
+                || request_matches(&current, &kind, &data)
+            {
                 continue;
             }
             let seq = events.len() as u64 + 1;
@@ -430,7 +574,7 @@ fn transition(
             file.write_all(b"\n")?;
             file.sync_all()?;
             events.push(event.clone());
-            atomic_json(&paths.state, &RunState::fold(&paths.handle, &events)?)?;
+            atomic_json(&paths.state, &projected_state(paths, &events)?)?;
             if requested {
                 requested_event = Some(event);
             }
@@ -441,7 +585,7 @@ fn transition(
 
 pub fn dispatch(paths: &RunPaths, meta: &RunMeta) -> Result<()> {
     let data = json!({"route": meta.route, "backend": meta.backend, "mode": meta.mode, "parent_handle": meta.parent_handle, "rerouted_from": meta.rerouted_from, "label": meta.label, "repo": meta.repo, "caller": meta.caller, "caller_candidates": meta.caller_candidates, "arc_change": meta.arc.as_ref().and_then(|arc| arc.change.clone())});
-    transition(paths, Some(("dispatched", data)), true, false)?;
+    transition(paths, Some(("dispatched", data)), true, None)?;
     Ok(())
 }
 
@@ -451,7 +595,7 @@ pub(crate) fn annotated_best_effort(paths: &RunPaths, exit: &ExitRecord) {
             paths,
             Some(("exit-annotated", exit_data(paths, exit))),
             false,
-            true,
+            Some(Instant::now() + LOCK_WAIT),
         )
         .map(|_| ())
     })
@@ -596,8 +740,8 @@ pub fn read(paths: &RunPaths) -> Result<Vec<RunEvent>> {
     if !paths.events.exists() {
         return legacy(paths);
     }
-    let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), false)?;
-    Ok(transition(paths, None, false, false)?.0)
+    let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), None)?;
+    Ok(transition(paths, None, false, None)?.0)
 }
 
 fn legacy(paths: &RunPaths) -> Result<Vec<RunEvent>> {
