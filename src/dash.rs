@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -573,6 +574,87 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// Signals that end the dashboard. Each one restores the terminal before the
+/// process takes the signal's default action.
+const EXIT_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
+static SIGNAL_WRITE: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_exit_signal(signal: libc::c_int) {
+    let byte = signal as u8;
+    unsafe {
+        libc::write(
+            SIGNAL_WRITE.load(Ordering::Relaxed),
+            (&byte as *const u8).cast(),
+            1,
+        );
+    }
+}
+
+/// A self-pipe that turns exit signals into a descriptor the poll loop reads.
+/// Signals already ignored, as under `nohup`, stay ignored. Dropping it
+/// restores the previous dispositions.
+struct SignalPipe {
+    read: libc::c_int,
+    write: libc::c_int,
+    previous: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+impl SignalPipe {
+    fn install() -> Result<Self> {
+        let mut fds = [0; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("create signal pipe");
+        }
+        SIGNAL_WRITE.store(fds[1], Ordering::Relaxed);
+        let mut pipe = Self {
+            read: fds[0],
+            write: fds[1],
+            previous: Vec::new(),
+        };
+        for signal in EXIT_SIGNALS {
+            let mut previous = unsafe { std::mem::zeroed::<libc::sigaction>() };
+            if unsafe { libc::sigaction(signal, std::ptr::null(), &mut previous) } != 0
+                || previous.sa_sigaction == libc::SIG_IGN
+            {
+                continue;
+            }
+            let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+            action.sa_sigaction = on_exit_signal as extern "C" fn(libc::c_int) as usize;
+            action.sa_flags = libc::SA_RESTART;
+            unsafe { libc::sigemptyset(&mut action.sa_mask) };
+            if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } != 0 {
+                return Err(std::io::Error::last_os_error()).context("install signal handler");
+            }
+            pipe.previous.push((signal, previous));
+        }
+        Ok(pipe)
+    }
+
+    fn fd(&self) -> libc::c_int {
+        self.read
+    }
+
+    /// The first exit signal received since the last call, if any.
+    fn received(&self) -> Option<libc::c_int> {
+        let mut byte = 0u8;
+        let size = unsafe { libc::read(self.read, (&mut byte as *mut u8).cast(), 1) };
+        (size == 1).then_some(byte as libc::c_int)
+    }
+}
+
+impl Drop for SignalPipe {
+    fn drop(&mut self) {
+        for (signal, previous) in &self.previous {
+            unsafe { libc::sigaction(*signal, previous, std::ptr::null_mut()) };
+        }
+        SIGNAL_WRITE.store(-1, Ordering::Relaxed);
+        unsafe {
+            libc::close(self.read);
+            libc::close(self.write);
+        }
+    }
+}
+
 fn terminal_size() -> (usize, usize) {
     let mut size = unsafe { std::mem::zeroed::<libc::winsize>() };
     if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } == 0
@@ -642,10 +724,12 @@ impl Cancels {
     }
 
     /// Wait for the cancellations still running once the screen is restored.
+    /// Writes to a hung-up terminal are dropped rather than fatal.
     fn wait(self) {
+        let mut err = std::io::stderr();
         for (handle, thread) in self.running {
-            eprintln!("waiting for cancel of {handle}…");
-            eprintln!("{}", join_cancel(&handle, thread));
+            let _ = writeln!(err, "waiting for cancel of {handle}…");
+            let _ = writeln!(err, "{}", join_cancel(&handle, thread));
         }
     }
 }
@@ -754,19 +838,31 @@ pub fn run_interactive(store: &RunStore, scope: &Scope) -> Result<()> {
     std::fs::create_dir_all(store.runs_dir())?;
     let monitor = events::EventMonitor::new(&store.runs_dir())?;
     watch_all(&monitor, store);
+    let signals = SignalPipe::install()?;
     let mut cancels = Cancels::default();
-    let result =
-        TerminalGuard::new().and_then(|_guard| dash_loop(store, scope, &monitor, &mut cancels));
+    let result = TerminalGuard::new()
+        .and_then(|_guard| dash_loop(store, scope, &monitor, &signals, &mut cancels));
+    let signal = match &result {
+        Ok(signal) => *signal,
+        Err(_) => signals.received(),
+    };
+    drop(signals);
     cancels.wait();
-    result
+    if let Some(signal) = signal {
+        unsafe { libc::raise(signal) };
+    }
+    result.map(|_| ())
 }
 
+/// Run the dashboard until the operator quits, returning the exit signal
+/// that ended it, if any.
 fn dash_loop(
     store: &RunStore,
     scope: &Scope,
     monitor: &events::EventMonitor,
+    signals: &SignalPipe,
     cancels: &mut Cancels,
-) -> Result<()> {
+) -> Result<Option<libc::c_int>> {
     let mut state = DashState {
         footer: "j/k move  enter detail  c cancel  a collect  f follow-up  r refresh  q quit"
             .into(),
@@ -802,15 +898,23 @@ fn dash_loop(
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: signals.fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
         let timeout = if cancels.is_empty() { 1000 } else { 100 };
-        let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, timeout) };
+        let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 3, timeout) };
         if ready == -1 {
             let error = std::io::Error::last_os_error();
             if error.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
             return Err(error).context("poll terminal and run events");
+        }
+        if let Some(signal) = signals.received() {
+            return Ok(Some(signal));
         }
         if descriptors[1].revents != 0 {
             if let Some(changes) = monitor.wait_until(Some(Instant::now()))? {
@@ -837,11 +941,11 @@ fn dash_loop(
             let mut buffer = [0u8; 64];
             let size = std::io::stdin().read(&mut buffer)?;
             if size == 0 {
-                return Ok(());
+                return Ok(None);
             }
             for key in parse_keys(&buffer[..size]) {
                 match state.handle(key, &rows) {
-                    Some(Action::Quit) => return Ok(()),
+                    Some(Action::Quit) => return Ok(None),
                     Some(Action::Cancel(handle)) => state.footer = cancels.start(store, handle),
                     Some(Action::Ack(handle)) => {
                         state.footer = acknowledge(store, &handle);
@@ -1041,6 +1145,22 @@ mod tests {
             finished[0].1
         );
         assert!(cancels.is_empty());
+    }
+
+    #[test]
+    fn exit_signal_arrives_through_the_pipe() {
+        let signals = SignalPipe::install().unwrap();
+        assert_eq!(signals.received(), None);
+        unsafe { libc::raise(libc::SIGHUP) };
+        assert_eq!(signals.received(), Some(libc::SIGHUP));
+        assert_eq!(signals.received(), None);
+        drop(signals);
+        let mut restored = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut restored) };
+        assert_ne!(
+            restored.sa_sigaction,
+            on_exit_signal as extern "C" fn(libc::c_int) as usize
+        );
     }
 
     #[test]
