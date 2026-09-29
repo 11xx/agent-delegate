@@ -1,12 +1,13 @@
 use agent_delegate::events::{self, RunEvent, RunState};
 use agent_delegate::{
-    record_supervisor_failure, spawn_detached_with_supervisor, ExitRecord, RunPaths, RunStore,
+    record_supervisor_failure, spawn_detached_with_supervisor, ExitRecord, FirstArtifact,
+    FirstArtifactKind, RunPaths, RunStore,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -180,6 +181,22 @@ impl Drop for Fixture {
 
 fn kinds(events: &[RunEvent]) -> Vec<&str> {
     events.iter().map(|event| event.kind.as_str()).collect()
+}
+
+fn hold_lock(path: &Path) -> Child {
+    let mut child = Command::new("flock")
+        .arg("-x")
+        .arg(path)
+        .args(["sh", "-c", "printf 'ready\\n'; sleep 0.3"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(child.stdout.as_mut().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready, "ready\n");
+    child
 }
 
 #[test]
@@ -829,4 +846,168 @@ fn idle_follow_does_not_wake_on_its_own_lock_files() {
     let _ = child.wait();
     fs::write(gate, "go").unwrap();
     fixture.finish(&handle);
+}
+
+#[test]
+fn meta_event_waits_for_a_lifecycle_lock_held_by_another_process() {
+    let fixture = Fixture::new();
+    let paths = fixture.manual_run("exit 0", None);
+    let mut holder = hold_lock(&paths.dir.join(".lifecycle.lock"));
+    let started = Instant::now();
+    paths
+        .modify_meta(|meta| meta.session_id = Some("recovered-session".into()))
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    assert!(holder.wait().unwrap().success());
+    let raw = fs::read_to_string(&paths.events).unwrap();
+    let events: Vec<RunEvent> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let identified: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "executor-identified")
+        .collect();
+    assert_eq!(identified.len(), 1);
+    assert_eq!(identified[0].data["session_id"], "recovered-session");
+    assert!(identified[0].data.get("recovered").is_none());
+}
+
+#[test]
+fn cancelled_terminal_waits_for_an_event_lock_held_by_another_process() {
+    let fixture = Fixture::new();
+    let paths = fixture.manual_run("exit 0", None);
+    let mut holder = hold_lock(&paths.dir.join(".events.lock"));
+    let exit = ExitRecord {
+        status: 130,
+        end_timestamp: Utc::now(),
+        reason: Some("user-cancellation".into()),
+    };
+    let started = Instant::now();
+    assert_eq!(paths.write_terminal_once(&exit, "cancelled").unwrap(), exit);
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    assert!(holder.wait().unwrap().success());
+    let raw = fs::read_to_string(&paths.events).unwrap();
+    let events: Vec<RunEvent> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "cancelled")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events.iter().filter(|event| event.kind == "exited").count(),
+        0
+    );
+}
+
+#[test]
+fn reader_recovers_a_lost_exit_annotation_once() {
+    let fixture = Fixture::new();
+    let paths = fixture.manual_run("exit 0", None);
+    let first = ExitRecord {
+        status: 0,
+        end_timestamp: Utc::now(),
+        reason: None,
+    };
+    paths.write_exit_once(&first).unwrap();
+    fs::set_permissions(&paths.events, fs::Permissions::from_mode(0o444)).unwrap();
+    let changed = ExitRecord {
+        status: 42,
+        end_timestamp: first.end_timestamp + ChronoDuration::seconds(1),
+        reason: Some("cleanup uncertain".into()),
+    };
+    paths.write_exit(&changed).unwrap();
+    fs::set_permissions(&paths.events, fs::Permissions::from_mode(0o644)).unwrap();
+    let events = events::read(&paths).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "exit-annotated")
+            .count(),
+        1
+    );
+    let state: RunState = serde_json::from_slice(&fs::read(&paths.state).unwrap()).unwrap();
+    assert_eq!(state.exit.as_ref().unwrap()["status"], changed.status);
+    assert_eq!(state.exit.as_ref().unwrap()["reason"], "cleanup uncertain");
+    assert_eq!(
+        state.exit.as_ref().unwrap()["end_timestamp"],
+        json!(changed.end_timestamp)
+    );
+    assert_eq!(events::read(&paths).unwrap().len(), events.len());
+}
+
+#[test]
+fn reader_recovers_a_lost_executor_id_once() {
+    let fixture = Fixture::new();
+    let paths = fixture.manual_run("exit 0", None);
+    fs::set_permissions(&paths.events, fs::Permissions::from_mode(0o444)).unwrap();
+    paths
+        .modify_meta(|meta| meta.session_id = Some("late-executor".into()))
+        .unwrap();
+    fs::set_permissions(&paths.events, fs::Permissions::from_mode(0o644)).unwrap();
+    let events = events::read(&paths).unwrap();
+    let identified: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "executor-identified")
+        .collect();
+    assert_eq!(identified.len(), 1);
+    assert_eq!(identified[0].data["session_id"], "late-executor");
+    assert_eq!(identified[0].data["recovered"], true);
+    assert_eq!(events::read(&paths).unwrap().len(), events.len());
+}
+
+#[test]
+fn terminal_snapshot_uses_meta_without_appending_lifecycle_events() {
+    let fixture = Fixture::new();
+    let paths = fixture.manual_run("exit 0", None);
+    fs::set_permissions(&paths.events, fs::Permissions::from_mode(0o444)).unwrap();
+    paths
+        .modify_meta(|meta| meta.session_id = Some("terminal-executor".into()))
+        .unwrap();
+    paths
+        .write_exit_once(&ExitRecord {
+            status: 0,
+            end_timestamp: Utc::now(),
+            reason: None,
+        })
+        .unwrap();
+    fs::set_permissions(&paths.events, fs::Permissions::from_mode(0o644)).unwrap();
+    let events = events::read(&paths).unwrap();
+    assert!(!events
+        .iter()
+        .any(|event| event.kind == "executor-identified"));
+    let state: RunState = serde_json::from_slice(&fs::read(&paths.state).unwrap()).unwrap();
+    assert_eq!(state.executor_id.as_deref(), Some("terminal-executor"));
+    assert_eq!(events::read(&paths).unwrap().len(), events.len());
+}
+
+#[test]
+fn reader_recovers_all_missing_active_meta_facts_once() {
+    let fixture = Fixture::new();
+    let paths = fixture.manual_run("exit 0", None);
+    fs::set_permissions(&paths.events, fs::Permissions::from_mode(0o444)).unwrap();
+    paths
+        .modify_meta(|meta| {
+            meta.child_pid = Some(12345);
+            meta.session_id = Some("late-session".into());
+            meta.first_artifact = Some(FirstArtifact {
+                kind: FirstArtifactKind::LogBytes,
+                appeared_at: Utc::now(),
+            });
+            meta.rerouted_to = Some("replacement".into());
+        })
+        .unwrap();
+    fs::set_permissions(&paths.events, fs::Permissions::from_mode(0o644)).unwrap();
+    let events = events::read(&paths).unwrap();
+    for kind in ["started", "executor-identified", "first-output", "rerouted"] {
+        let recovered: Vec<_> = events.iter().filter(|event| event.kind == kind).collect();
+        assert_eq!(recovered.len(), 1, "{kind}");
+        assert_eq!(recovered[0].data["recovered"], true);
+    }
+    assert_eq!(events::read(&paths).unwrap().len(), events.len());
 }
