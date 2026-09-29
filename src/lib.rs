@@ -1,6 +1,7 @@
 mod arc;
 mod contracts;
 mod cu;
+pub mod events;
 mod invocation;
 mod process;
 mod route;

@@ -42,6 +42,8 @@ pub struct RunPaths {
     pub queue: PathBuf,
     pub report: PathBuf,
     pub exit: PathBuf,
+    pub events: PathBuf,
+    pub state: PathBuf,
     pub completion_watch: PathBuf,
 }
 
@@ -800,6 +802,10 @@ pub struct RunMeta {
     pub brief_source: String,
     pub label: String,
     #[serde(default)]
+    pub caller: Option<crate::events::Caller>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caller_candidates: Vec<crate::events::Caller>,
+    #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
     pub child_pid: Option<u32>,
@@ -846,6 +852,10 @@ struct RunMetaJson {
     brief_source: String,
     label: String,
     #[serde(default)]
+    caller: Option<crate::events::Caller>,
+    #[serde(default)]
+    caller_candidates: Vec<crate::events::Caller>,
+    #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
     child_pid: Option<u32>,
@@ -886,6 +896,8 @@ impl From<RunMetaJson> for RunMeta {
             brief_path: meta.brief_path,
             brief_source: meta.brief_source,
             label: meta.label,
+            caller: meta.caller,
+            caller_candidates: meta.caller_candidates,
             session_id: meta.session_id,
             child_pid: meta.child_pid,
             start_timestamp: meta.start_timestamp,
@@ -1100,6 +1112,8 @@ impl RunPaths {
             queue: dir.join("queue.json"),
             report: dir.join("report"),
             exit: dir.join("exit"),
+            events: dir.join("events.jsonl"),
+            state: dir.join("state.json"),
             completion_watch: dir.join("watch.json"),
             dir,
         }
@@ -1256,8 +1270,10 @@ impl RunPaths {
     {
         self.with_meta_lock(|| {
             let mut meta = self.read_meta()?;
+            let before = meta.clone();
             update(&mut meta);
             write_json_atomic(&self.meta, &meta)?;
+            self.emit_meta_events(&before, &meta)?;
             Ok(meta)
         })
     }
@@ -1269,10 +1285,42 @@ impl RunPaths {
     {
         self.with_meta_lock(|| {
             let mut meta = self.read_meta()?;
+            let before = meta.clone();
             update(&mut meta)?;
             write_json_atomic(&self.meta, &meta)?;
+            self.emit_meta_events(&before, &meta)?;
             Ok(meta)
         })
+    }
+
+    fn emit_meta_events(&self, before: &RunMeta, after: &RunMeta) -> Result<()> {
+        if !self.events.exists() {
+            return Ok(());
+        }
+        if before.session_id != after.session_id {
+            if let Some(session_id) = &after.session_id {
+                crate::events::append(
+                    self,
+                    "executor-identified",
+                    serde_json::json!({"session_id": session_id}),
+                )?;
+            }
+        }
+        if before.first_artifact != after.first_artifact {
+            if let Some(artifact) = &after.first_artifact {
+                crate::events::append(
+                    self,
+                    "first-output",
+                    serde_json::json!({"artifact_kind": artifact.kind}),
+                )?;
+            }
+        }
+        if before.stall_reason != after.stall_reason {
+            if let Some(reason) = &after.stall_reason {
+                crate::events::append(self, "stalled", serde_json::json!({"evidence": reason}))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn read_meta(&self) -> Result<RunMeta> {
@@ -1284,16 +1332,32 @@ impl RunPaths {
     }
 
     pub fn write_exit(&self, exit: &ExitRecord) -> Result<()> {
-        write_json_atomic(&self.exit, exit)
+        self.with_lifecycle_lock(|| {
+            write_json_atomic(&self.exit, exit)?;
+            if self.events.exists() {
+                crate::events::terminal(self, "exited", exit)?;
+            }
+            Ok(())
+        })
     }
 
     /// Record the first terminal result and preserve it on repeated cleanup.
     pub fn write_exit_once(&self, exit: &ExitRecord) -> Result<ExitRecord> {
+        self.write_terminal_once(exit, "exited")
+    }
+
+    pub fn write_terminal_once(&self, exit: &ExitRecord, kind: &str) -> Result<ExitRecord> {
         self.with_lifecycle_lock(|| {
             if let Some(existing) = self.read_exit()? {
+                if self.events.exists() {
+                    crate::events::terminal(self, kind, &existing)?;
+                }
                 return Ok(existing);
             }
-            self.write_exit(exit)?;
+            write_json_atomic(&self.exit, exit)?;
+            if self.events.exists() {
+                crate::events::terminal(self, kind, exit)?;
+            }
             Ok(exit.clone())
         })
     }
@@ -1685,6 +1749,8 @@ mod tests {
             brief_path: paths.brief.clone(),
             brief_source: "brief.md".to_owned(),
             label: "round-trip".to_owned(),
+            caller: None,
+            caller_candidates: Vec::new(),
             session_id: Some("session".to_owned()),
             child_pid: Some(42),
             start_timestamp,
@@ -1724,6 +1790,8 @@ mod tests {
             brief_path: original.brief.clone(),
             brief_source: "brief.md".to_owned(),
             label: "original".to_owned(),
+            caller: None,
+            caller_candidates: Vec::new(),
             session_id: None,
             child_pid: None,
             start_timestamp,

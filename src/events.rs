@@ -1,0 +1,441 @@
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::{ExitRecord, RunMeta, RunPaths};
+
+pub const EVENT_SCHEMA: &str = "agent-delegate-run-event/1";
+pub const STATE_SCHEMA: &str = "agent-delegate-run-state/1";
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub struct Caller {
+    pub harness: String,
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox: Option<String>,
+}
+
+pub fn capture_caller(
+    harness: Option<&str>,
+    session: Option<&str>,
+) -> (Option<Caller>, Vec<Caller>) {
+    if harness.is_some() || session.is_some() {
+        return match (harness, session) {
+            (Some(harness), Some(session)) => (
+                Some(Caller {
+                    harness: harness.into(),
+                    session: session.into(),
+                    inbox: (harness == "claude")
+                        .then(|| std::env::var("CLAUDE_CODE_MESSAGING_SOCKET").ok())
+                        .flatten(),
+                }),
+                Vec::new(),
+            ),
+            _ => (None, Vec::new()),
+        };
+    }
+    let candidates: Vec<_> = [
+        ("CLAUDE_CODE_SESSION_ID", "claude"),
+        ("CODEX_THREAD_ID", "codex"),
+        ("PI_SESSION_ID", "pi"),
+        ("OPENCODE_SESSION", "opencode"),
+    ]
+    .into_iter()
+    .filter_map(|(name, harness)| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .map(|session| Caller {
+                harness: harness.into(),
+                session,
+                inbox: (harness == "claude")
+                    .then(|| std::env::var("CLAUDE_CODE_MESSAGING_SOCKET").ok())
+                    .flatten(),
+            })
+    })
+    .collect();
+    if candidates.len() == 1 {
+        (Some(candidates[0].clone()), Vec::new())
+    } else {
+        (None, candidates)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RunEvent {
+    pub schema: String,
+    pub handle: String,
+    pub seq: u64,
+    pub id: String,
+    pub ts: DateTime<Utc>,
+    pub attempt: u32,
+    pub kind: String,
+    pub caller: Option<Caller>,
+    pub data: Value,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synthesized: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RunState {
+    pub schema: String,
+    pub handle: String,
+    pub last_seq: u64,
+    pub terminal: Option<String>,
+    pub caller: Option<Caller>,
+    pub dispatch: Option<Value>,
+    pub child_pid: Option<u32>,
+    pub process_group: Option<i32>,
+    pub supervisor_pid: Option<u32>,
+    pub executor_id: Option<String>,
+    pub first_output: Option<String>,
+    pub stall: Option<Value>,
+    pub exit: Option<Value>,
+}
+
+impl RunState {
+    pub fn fold(handle: &str, events: &[RunEvent]) -> Result<Self> {
+        let mut state = Self {
+            schema: STATE_SCHEMA.into(),
+            handle: handle.into(),
+            last_seq: 0,
+            terminal: None,
+            caller: None,
+            dispatch: None,
+            child_pid: None,
+            process_group: None,
+            supervisor_pid: None,
+            executor_id: None,
+            first_output: None,
+            stall: None,
+            exit: None,
+        };
+        for event in events {
+            if event.schema != EVENT_SCHEMA
+                || event.handle != handle
+                || event.seq != state.last_seq + 1
+                || event.id != format!("{handle}#{}", event.seq)
+                || !event.data.is_object()
+            {
+                bail!("invalid event sequence for {handle}");
+            }
+            match event.kind.as_str() {
+                "dispatched" => {
+                    state.caller = event.caller.clone();
+                    state.dispatch = Some(event.data.clone());
+                }
+                "started" => {
+                    state.child_pid = event
+                        .data
+                        .get("child_pid")
+                        .and_then(Value::as_u64)
+                        .and_then(|pid| pid.try_into().ok());
+                    state.process_group = event
+                        .data
+                        .get("process_group")
+                        .and_then(Value::as_i64)
+                        .and_then(|group| group.try_into().ok());
+                    state.supervisor_pid = event
+                        .data
+                        .get("supervisor_pid")
+                        .and_then(Value::as_u64)
+                        .and_then(|pid| pid.try_into().ok());
+                }
+                "executor-identified" => {
+                    state.executor_id = event
+                        .data
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                }
+                "first-output" => {
+                    state.first_output = event
+                        .data
+                        .get("artifact_kind")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                }
+                "stalled" => state.stall = Some(event.data.clone()),
+                kind if is_terminal(kind) => state.exit = Some(event.data.clone()),
+                _ => {}
+            }
+            if is_terminal(&event.kind) {
+                if state.terminal.is_some() {
+                    bail!("duplicate terminal event for {handle}");
+                }
+                state.terminal = Some(event.kind.clone());
+            } else if state.terminal.is_some() && is_lifecycle(&event.kind) {
+                bail!("lifecycle event after terminal for {handle}");
+            }
+            state.last_seq = event.seq;
+        }
+        Ok(state)
+    }
+}
+
+pub fn is_terminal(kind: &str) -> bool {
+    matches!(
+        kind,
+        "exited" | "cancelled" | "launch-failed" | "executor-lost"
+    )
+}
+
+fn is_lifecycle(kind: &str) -> bool {
+    matches!(
+        kind,
+        "dispatched"
+            | "started"
+            | "executor-identified"
+            | "first-output"
+            | "stalled"
+            | "cancel-requested"
+            | "exited"
+            | "cancelled"
+            | "launch-failed"
+            | "executor-lost"
+    )
+}
+
+fn lock(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == -1 {
+        return Err(std::io::Error::last_os_error()).context("lock run events");
+    }
+    Ok(file)
+}
+
+fn read_complete(paths: &RunPaths) -> Result<(Vec<RunEvent>, u64)> {
+    let bytes = fs::read(&paths.events)?;
+    let complete = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |at| at + 1);
+    let mut events = Vec::new();
+    for line in bytes[..complete]
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        events.push(
+            serde_json::from_slice(line)
+                .with_context(|| format!("parse {}", paths.events.display()))?,
+        );
+    }
+    RunState::fold(&paths.handle, &events)?;
+    Ok((events, complete as u64))
+}
+
+fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let suffix = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!("tmp-{}-{suffix}", std::process::id()));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        serde_json::to_writer(&mut file, value)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+fn repair_snapshot(paths: &RunPaths, events: &[RunEvent]) -> Result<RunState> {
+    let folded = RunState::fold(&paths.handle, events)?;
+    let current = fs::read(&paths.state)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<RunState>(&bytes).ok());
+    if current.as_ref() != Some(&folded) {
+        atomic_json(&paths.state, &folded)?;
+    }
+    Ok(folded)
+}
+
+pub fn append(paths: &RunPaths, kind: &str, data: Value) -> Result<Option<RunEvent>> {
+    Ok(transition(paths, Some((kind, data)), false)?.1)
+}
+
+fn transition(
+    paths: &RunPaths,
+    request: Option<(&str, Value)>,
+    initialize: bool,
+) -> Result<(Vec<RunEvent>, Option<RunEvent>)> {
+    if let Some((_, data)) = &request {
+        if !data.is_object() {
+            bail!("event data must be an object");
+        }
+    }
+    if !initialize && !paths.events.exists() {
+        return Ok((Vec::new(), None));
+    }
+    let _guard = lock(&paths.dir.join(".events.lock"))?;
+    if initialize {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&paths.events)?;
+    }
+    let (mut events, complete) = read_complete(paths)?;
+    if let Some((kind, data)) = request {
+        let mut file = OpenOptions::new().append(true).open(&paths.events)?;
+        if file.metadata()?.len() != complete {
+            file.set_len(complete)?;
+            file.seek(SeekFrom::End(0))?;
+        }
+        let state = repair_snapshot(paths, &events)?;
+        if state.terminal.is_some() && is_lifecycle(kind) {
+            return Ok((events, None));
+        }
+        let meta = paths.read_meta()?;
+        let seq = state.last_seq + 1;
+        let event = RunEvent {
+            schema: EVENT_SCHEMA.into(),
+            handle: paths.handle.clone(),
+            seq,
+            id: format!("{}#{seq}", paths.handle),
+            ts: Utc::now(),
+            attempt: paths.read_context()?.map_or(1, |context| context.attempt),
+            kind: kind.into(),
+            caller: meta.caller.clone(),
+            data,
+            synthesized: false,
+        };
+        serde_json::to_writer(&mut file, &event)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        events.push(event.clone());
+        atomic_json(&paths.state, &RunState::fold(&paths.handle, &events)?)?;
+        return Ok((events, Some(event)));
+    }
+    repair_snapshot(paths, &events)?;
+    Ok((events, None))
+}
+
+pub fn dispatch(paths: &RunPaths, meta: &RunMeta) -> Result<()> {
+    let data = json!({"route": meta.route, "backend": meta.backend, "mode": meta.mode, "parent_handle": meta.parent_handle, "label": meta.label, "repo": meta.repo, "caller": meta.caller, "caller_candidates": meta.caller_candidates, "arc_change": meta.arc.as_ref().and_then(|arc| arc.change.clone())});
+    transition(paths, Some(("dispatched", data)), true)?;
+    Ok(())
+}
+
+pub fn terminal(paths: &RunPaths, kind: &str, exit: &ExitRecord) -> Result<()> {
+    append(
+        paths,
+        kind,
+        json!({"status": exit.status, "reason": exit.reason, "report_path": paths.read_meta()?.report_path}),
+    )?;
+    Ok(())
+}
+
+pub fn write_cursor(path: &Path, cursor: &BTreeMap<String, u64>) -> Result<()> {
+    atomic_json(path, cursor)
+}
+
+pub struct EventMonitor {
+    fd: libc::c_int,
+}
+
+impl EventMonitor {
+    pub fn new() -> Result<Self> {
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+        if fd == -1 {
+            return Err(std::io::Error::last_os_error()).context("initialize event monitor");
+        }
+        Ok(Self { fd })
+    }
+
+    pub fn watch(&self, path: &Path) -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        let mask = libc::IN_CREATE
+            | libc::IN_CLOSE_WRITE
+            | libc::IN_MOVED_TO
+            | libc::IN_DELETE_SELF
+            | libc::IN_MOVE_SELF
+            | libc::IN_Q_OVERFLOW;
+        if unsafe { libc::inotify_add_watch(self.fd, name.as_ptr(), mask) } == -1 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("watch {}", path.display()));
+        }
+        Ok(())
+    }
+
+    pub fn wait(&self) -> Result<()> {
+        let mut buffer = [0u8; 8192];
+        loop {
+            let size = unsafe { libc::read(self.fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+            if size > 0 {
+                return Ok(());
+            }
+            if size == -1
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            bail!("event monitor stopped: {}", std::io::Error::last_os_error());
+        }
+    }
+}
+
+impl Drop for EventMonitor {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
+}
+
+pub fn read(paths: &RunPaths) -> Result<Vec<RunEvent>> {
+    if !paths.events.exists() {
+        return legacy(paths);
+    }
+    if paths.read_exit()?.is_some() {
+        let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"))?;
+        let (events, _) = transition(paths, None, false)?;
+        if RunState::fold(&paths.handle, &events)?.terminal.is_none() {
+            terminal(
+                paths,
+                "exited",
+                &paths.read_exit()?.context("missing terminal exit")?,
+            )?;
+        }
+    }
+    Ok(transition(paths, None, false)?.0)
+}
+
+fn legacy(paths: &RunPaths) -> Result<Vec<RunEvent>> {
+    let meta = paths.read_meta()?;
+    let attempt = paths.read_context()?.map_or(1, |context| context.attempt);
+    let mut events = vec![RunEvent {
+        schema: EVENT_SCHEMA.into(),
+        handle: paths.handle.clone(),
+        seq: 1,
+        id: format!("{}#1", paths.handle),
+        ts: meta.start_timestamp,
+        attempt,
+        kind: "dispatched".into(),
+        caller: meta.caller.clone(),
+        data: json!({"route": meta.route, "backend": meta.backend, "mode": meta.mode, "parent_handle": meta.parent_handle, "label": meta.label, "repo": meta.repo, "caller": meta.caller, "arc_change": meta.arc.as_ref().and_then(|arc| arc.change.clone())}),
+        synthesized: true,
+    }];
+    if let Some(exit) = paths.read_exit()? {
+        events.push(RunEvent { schema: EVENT_SCHEMA.into(), handle: paths.handle.clone(), seq: 2, id: format!("{}#2", paths.handle), ts: exit.end_timestamp, attempt, kind: "exited".into(), caller: meta.caller, data: json!({"status": exit.status, "reason": exit.reason, "report_path": meta.report_path}), synthesized: true });
+    }
+    Ok(events)
+}
