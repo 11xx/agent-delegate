@@ -342,9 +342,12 @@ has no structured activity source. Activity data has `type` (`turn-start`, `turn
 most 200 characters), `call_id`, `tokens` (`input`, `cached_input`, `output`),
 and backend `source_ts` when present. Tool arguments, output, and message text
 stay in backend transcripts. Usage is coalesced to at most one event per turn.
-An unanswered tool call older than the run's stall threshold emits one
-`stalled` event with `signal: unanswered-tool-call`, `tool`, `summary`, `since`,
-and `age_secs`. The next activity emits `stall-cleared`. Ordinary runs are
+Tool results pair with their calls by `call_id`, and a turn boundary closes
+every open call. When the oldest unanswered tool call is older than the run's
+stall threshold, it emits one `stalled` event with `signal:
+unanswered-tool-call`, `tool`, `summary`, `since`, and `age_secs`. That call's
+result, or the end of its turn, emits `stall-cleared`; results of other
+parallel calls leave the stall in place. Ordinary runs are
 tailed through child exit; computer-use rounds are outside this tailer.
 `exit-annotated` carries a later exit record and updates the snapshot's exit
 fields. `rerouted` names the replacement on the original run, while the

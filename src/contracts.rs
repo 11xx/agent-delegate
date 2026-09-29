@@ -44,8 +44,9 @@ one, prints it, and exits with its status (124 on timeout).
 dash [--caller-session SESSION | --all] [--once] shows runs live for an operator.
 activity records turn starts and ends, tool calls and results, messages and
 coalesced usage with bounded metadata; raw content stays in backend files.
-An unanswered tool call emits stalled with its tool, since and age, and the
-next activity emits stall-cleared. Computer-use rounds are not tailed.
+The oldest unanswered tool call, paired with results by call_id, emits stalled
+with its tool, since and age; its result or the end of its turn emits
+stall-cleared. Computer-use rounds are not tailed.
 exit-annotated carries a later exit record and updates the snapshot;
 rerouted names the replacement on the original run, while dispatched carries
 rerouted_from on the replacement. Both relationships fold into state.json.

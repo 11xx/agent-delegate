@@ -189,6 +189,58 @@ pub fn normalize(backend: &str, line: &str) -> Vec<Activity> {
     result
 }
 
+/// Tool calls still waiting for their result, oldest first.
+#[derive(Default)]
+struct OpenCalls {
+    calls: Vec<OpenCall>,
+    next_id: u64,
+}
+
+struct OpenCall {
+    id: u64,
+    activity: Activity,
+    since: DateTime<Utc>,
+}
+
+impl OpenCalls {
+    /// Pair a result with its call by `call_id`, or with the oldest call when
+    /// the result names none. A turn boundary closes every call.
+    fn observe(&mut self, activity: &Activity, now: DateTime<Utc>) {
+        match activity.data["type"].as_str() {
+            Some("tool-call") => {
+                self.calls.push(OpenCall {
+                    id: self.next_id,
+                    activity: activity.clone(),
+                    since: now,
+                });
+                self.next_id += 1;
+            }
+            Some("tool-result") => {
+                let index = match activity.data.get("call_id") {
+                    Some(id) => self
+                        .calls
+                        .iter()
+                        .position(|call| call.activity.data.get("call_id") == Some(id)),
+                    None => (!self.calls.is_empty()).then_some(0),
+                };
+                if let Some(index) = index {
+                    self.calls.remove(index);
+                }
+            }
+            Some("turn-start" | "turn-end") => self.calls.clear(),
+            _ => {}
+        }
+    }
+
+    fn oldest(&self) -> Option<&OpenCall> {
+        self.calls.first()
+    }
+
+    fn is_open(&self, id: u64) -> bool {
+        self.calls.iter().any(|call| call.id == id)
+    }
+}
+
 pub struct Tailer {
     backend: String,
     path: Option<PathBuf>,
@@ -199,8 +251,8 @@ pub struct Tailer {
     pending: Vec<u8>,
     usage: Option<Activity>,
     usage_emitted: bool,
-    last_call: Option<(Activity, DateTime<Utc>)>,
-    stalled: bool,
+    open_calls: OpenCalls,
+    stalled: Option<u64>,
     stall_after: u64,
     stopping: Option<Arc<AtomicBool>>,
 }
@@ -217,8 +269,8 @@ impl Tailer {
             pending: Vec::new(),
             usage: None,
             usage_emitted: false,
-            last_call: None,
-            stalled: false,
+            open_calls: OpenCalls::default(),
+            stalled: None,
             stall_after,
             stopping: None,
         }
@@ -354,24 +406,20 @@ impl Tailer {
             self.flush_usage(paths);
             self.usage_emitted = false;
         }
-        if self.stalled {
+        self.open_calls.observe(&activity, Utc::now());
+        if self.stalled.is_some_and(|id| !self.open_calls.is_open(id)) {
             crate::events::emit_best_effort(
                 paths,
                 "stall-cleared",
                 json!({"signal":"unanswered-tool-call"}),
             );
-            self.stalled = false;
-        }
-        if kind == "tool-call" {
-            self.last_call = Some((activity.clone(), Utc::now()));
-        } else if kind != "usage" {
-            self.last_call = None;
+            self.stalled = None;
         }
         crate::events::emit_best_effort(paths, "activity", activity.data);
     }
 
     fn check_stall(&mut self, paths: &RunPaths) {
-        if self.stalled
+        if self.stalled.is_some()
             || self
                 .stopping
                 .as_ref()
@@ -379,7 +427,12 @@ impl Tailer {
         {
             return;
         }
-        let Some((call, since)) = &self.last_call else {
+        let Some(OpenCall {
+            id,
+            activity: call,
+            since,
+        }) = self.open_calls.oldest()
+        else {
             return;
         };
         let age = (Utc::now() - *since).num_seconds().max(0) as u64;
@@ -397,7 +450,7 @@ impl Tailer {
                 "age_secs": age
             }),
         );
-        self.stalled = true;
+        self.stalled = Some(*id);
     }
 }
 
@@ -466,6 +519,71 @@ mod tests {
             tailer.source(&paths);
         }
         assert_eq!(tailer.discovery_delay, DISCOVERY_MAX_DELAY);
+    }
+
+    fn call(kind: &str, tool: Option<&str>, call_id: Option<&str>) -> Activity {
+        Activity::new(kind, &Value::Null).tool(tool, call_id)
+    }
+
+    #[test]
+    fn stall_follows_the_oldest_unanswered_parallel_call() {
+        let paths = test_paths();
+        let mut tailer = Tailer::new("codex", 0);
+
+        tailer.record(&paths, call("tool-call", Some("read"), Some("a")));
+        tailer.record(&paths, call("tool-call", Some("shell"), Some("b")));
+        tailer.check_stall(&paths);
+        let first = tailer.stalled;
+        assert!(first.is_some());
+        assert_eq!(
+            tailer.open_calls.oldest().unwrap().activity.data["call_id"],
+            "a"
+        );
+
+        tailer.record(&paths, call("tool-result", None, Some("b")));
+        assert_eq!(
+            tailer.stalled, first,
+            "another call's result keeps the stall"
+        );
+        tailer.record(&paths, call("message", None, None));
+        assert_eq!(tailer.stalled, first, "other activity keeps the stall");
+
+        tailer.record(&paths, call("tool-result", None, Some("a")));
+        assert_eq!(tailer.stalled, None);
+        assert!(tailer.open_calls.oldest().is_none());
+    }
+
+    #[test]
+    fn stall_moves_to_the_next_open_call_when_the_oldest_is_answered() {
+        let paths = test_paths();
+        let mut tailer = Tailer::new("claude", 0);
+
+        tailer.record(&paths, call("tool-call", Some("read"), Some("a")));
+        tailer.record(&paths, call("tool-call", Some("shell"), Some("b")));
+        tailer.check_stall(&paths);
+        tailer.record(&paths, call("tool-result", None, Some("a")));
+        assert_eq!(tailer.stalled, None);
+
+        tailer.check_stall(&paths);
+        assert!(tailer.stalled.is_some());
+        assert_eq!(
+            tailer.open_calls.oldest().unwrap().activity.data["call_id"],
+            "b"
+        );
+    }
+
+    #[test]
+    fn unidentified_results_and_turn_boundaries_close_calls() {
+        let mut open = OpenCalls::default();
+        let now = Utc::now();
+        open.observe(&call("tool-call", Some("read"), None), now);
+        open.observe(&call("tool-call", Some("shell"), Some("b")), now);
+        open.observe(&call("tool-result", None, None), now);
+        assert_eq!(open.oldest().unwrap().activity.data["call_id"], "b");
+        open.observe(&call("tool-result", None, Some("unknown")), now);
+        assert!(open.oldest().is_some());
+        open.observe(&call("turn-end", None, None), now);
+        assert!(open.oldest().is_none());
     }
 
     #[test]
