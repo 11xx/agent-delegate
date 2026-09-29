@@ -36,8 +36,8 @@ pub use process::{
     spawn_detached, spawn_detached_with_supervisor, spawn_queue_keeper, CancelOutcome,
 };
 pub use route::{
-    resolve_route, route_command_args, validate_command_args, validate_selection, DirectedRequest,
-    Route, RouteRequest, SelectionKind,
+    resolve_route, resolve_route_from, route_command_args, validate_command_args,
+    validate_selection, DirectedRequest, Route, RouteRequest, SelectionKind,
 };
 pub use status::{
     detect_first_artifact, inspect_status, inspect_status_with_observations, is_process_alive,

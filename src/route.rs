@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::process::{Command, Stdio};
 
 /// Present on every [`Route`] so it cannot be built outside this crate. It
@@ -552,9 +553,19 @@ pub(crate) fn parse_selection(raw_json: &str) -> Result<Route> {
     Ok(selection.into())
 }
 
-/// Resolve a route through the separate `agent-routing` policy CLI.
+/// Resolve a route through the separate `agent-routing` policy CLI, found on
+/// `PATH`.
 pub fn resolve_route(request: &RouteRequest) -> Result<Route> {
-    let output = Command::new("agent-routing")
+    resolve_route_from("agent-routing", request)
+}
+
+/// Resolve a route through the policy CLI at `program`.
+///
+/// The route still comes from a resolver process's answer, never from the
+/// caller; `program` only says which process to ask, so a caller that must
+/// not depend on the process-wide `PATH` can name the resolver directly.
+pub fn resolve_route_from(program: impl AsRef<OsStr>, request: &RouteRequest) -> Result<Route> {
+    let output = Command::new(program)
         .args(route_command_args(request))
         .stdin(Stdio::null())
         .output()
