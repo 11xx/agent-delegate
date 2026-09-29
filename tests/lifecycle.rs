@@ -657,9 +657,14 @@ fn assert_codex_invocation(
     assert_eq!(invocation.stdin, StdinSource::Prompt(prompt.to_owned()));
 }
 
+/// A fresh directory that only the calling test owns, so a test may remove it
+/// without disturbing a sibling.
 fn test_root() -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("target/lifecycle-tests-{}", std::process::id()));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "target/lifecycle-tests-{}-{}",
+        std::process::id(),
+        TEST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     fs::create_dir_all(&root).unwrap();
     root
 }
