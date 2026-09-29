@@ -2,6 +2,7 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -71,6 +72,8 @@ enum Command {
     List(ListArgs),
     /// Show a delegated-task log.
     Log(LogArgs),
+    /// Print ordered run events as JSON lines.
+    Events(EventsArgs),
     /// Show the invocation contract for every backend.
     Backends,
     /// Explain experimental desktop worker setup, context and follow-ups.
@@ -161,6 +164,10 @@ struct FollowArgs {
 
 #[derive(Debug, Args, Clone)]
 struct LaunchOptions {
+    #[arg(long, requires = "caller_session")]
+    caller_harness: Option<String>,
+    #[arg(long, requires = "caller_harness")]
+    caller_session: Option<String>,
     #[arg(long)]
     repo: Option<PathBuf>,
     #[arg(long)]
@@ -201,6 +208,10 @@ struct LaunchOptions {
 
 #[derive(Debug, Args, Clone)]
 struct FollowOptions {
+    #[arg(long, requires = "caller_session")]
+    caller_harness: Option<String>,
+    #[arg(long, requires = "caller_harness")]
+    caller_session: Option<String>,
     #[command(flatten)]
     directed: DirectedArgs,
     #[arg(long)]
@@ -308,6 +319,10 @@ enum StallAction {
 
 #[derive(Debug, Args)]
 struct RerunArgs {
+    #[arg(long, requires = "caller_session")]
+    caller_harness: Option<String>,
+    #[arg(long, requires = "caller_harness")]
+    caller_session: Option<String>,
     #[arg(value_name = "HANDLE")]
     handle: String,
     #[arg(long)]
@@ -342,6 +357,22 @@ struct LogArgs {
 }
 
 #[derive(Debug, Args)]
+struct EventsArgs {
+    #[arg(long = "run", value_name = "HANDLE", conflicts_with = "caller_session")]
+    runs: Vec<String>,
+    #[arg(long, value_name = "SESSION", conflicts_with = "runs")]
+    caller_session: Option<String>,
+    #[arg(long, value_name = "HANDLE#SEQ")]
+    after: Option<String>,
+    #[arg(long, value_name = "FILE")]
+    cursor: Option<PathBuf>,
+    #[arg(long)]
+    follow: bool,
+    #[arg(long, requires = "follow")]
+    until_terminal: bool,
+}
+
+#[derive(Debug, Args)]
 struct SuperviseArgs {
     #[arg(long)]
     run_dir: PathBuf,
@@ -363,6 +394,8 @@ struct WatchInternalArgs {
 
 #[derive(Debug, Clone)]
 struct LaunchPlan {
+    caller: Option<agent_delegate::events::Caller>,
+    caller_candidates: Vec<agent_delegate::events::Caller>,
     route: Route,
     backend: Backend,
     repo: PathBuf,
@@ -466,6 +499,10 @@ fn run_cli() -> Result<Option<i32>> {
             command_log(args)?;
             Ok(None)
         }
+        Command::Events(args) => {
+            command_events(args)?;
+            Ok(None)
+        }
         Command::Supervise(args) => match run_supervisor(&args.run_dir) {
             Ok(()) => Ok(None),
             Err(error) => {
@@ -513,7 +550,13 @@ fn command_run(args: RunArgs) -> Result<()> {
         args.options.change.clone(),
         args.options.on_behalf_of.clone(),
     );
+    let (caller, caller_candidates) = agent_delegate::events::capture_caller(
+        args.options.caller_harness.as_deref(),
+        args.options.caller_session.as_deref(),
+    );
     let plan = LaunchPlan {
+        caller,
+        caller_candidates,
         route,
         backend: args.backend,
         repo,
@@ -634,7 +677,13 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
         change: arc.change.clone(),
         on_behalf_of: arc.on_behalf_of.clone(),
     });
+    let (caller, caller_candidates) = agent_delegate::events::capture_caller(
+        args.caller_harness.as_deref(),
+        args.caller_session.as_deref(),
+    );
     let plan = LaunchPlan {
+        caller,
+        caller_candidates,
         route,
         backend,
         repo,
@@ -802,7 +851,13 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         args.options.change.clone(),
         args.options.on_behalf_of.clone(),
     );
+    let (caller, caller_candidates) = agent_delegate::events::capture_caller(
+        args.options.caller_harness.as_deref(),
+        args.options.caller_session.as_deref(),
+    );
     let plan = LaunchPlan {
+        caller,
+        caller_candidates,
         route,
         backend,
         repo: parent.repo.clone(),
@@ -885,7 +940,13 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         args.options.change.clone(),
         args.options.on_behalf_of.clone(),
     );
+    let (caller, caller_candidates) = agent_delegate::events::capture_caller(
+        args.options.caller_harness.as_deref(),
+        args.options.caller_session.as_deref(),
+    );
     let plan = LaunchPlan {
+        caller,
+        caller_candidates,
         route,
         backend,
         repo,
@@ -1008,6 +1069,8 @@ fn start_plan(
         brief_path: paths.brief.clone(),
         brief_source,
         label: plan.label.clone(),
+        caller: plan.caller.clone(),
+        caller_candidates: plan.caller_candidates.clone(),
         session_id,
         child_pid: None,
         start_timestamp,
@@ -1033,6 +1096,14 @@ fn start_plan(
         paths.write_context(context)?;
     }
     paths.write_meta(&meta)?;
+    agent_delegate::events::dispatch(&paths, &meta)?;
+    if let Some(session_id) = &meta.session_id {
+        agent_delegate::events::emit_best_effort(
+            &paths,
+            "executor-identified",
+            serde_json::json!({"session_id": session_id}),
+        );
+    }
     paths.ensure_log()?;
     let printed_child_pid = if let Some(parent_handle) = &plan.queue_parent {
         if let Err(error) =
@@ -1517,6 +1588,11 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
             }
             match args.on_stall {
                 StallAction::Report => {
+                    agent_delegate::events::emit_best_effort(
+                        &paths,
+                        "stalled",
+                        serde_json::json!({"evidence": format!("no first artifact by {}", first_output_deadline.to_rfc3339())}),
+                    );
                     eprintln!(
                         "first-artifact stall for {}; no artifact appeared by {}; the child was not killed",
                         paths.handle,
@@ -1666,6 +1742,164 @@ struct ListedRun {
     paths: RunPaths,
     meta: Option<RunMeta>,
     exit: Option<ExitRecord>,
+}
+
+fn command_events(args: EventsArgs) -> Result<()> {
+    let store = RunStore::from_env()?;
+    let mut cursor: BTreeMap<String, u64> = match &args.cursor {
+        Some(path) if path.exists() => serde_json::from_slice(&fs::read(path)?)
+            .with_context(|| format!("parse cursor {}", path.display()))?,
+        _ => BTreeMap::new(),
+    };
+    if let Some(after) = &args.after {
+        let (handle, sequence) = after
+            .rsplit_once('#')
+            .context("--after expects HANDLE#SEQ")?;
+        store.paths(handle)?;
+        let sequence: u64 = sequence
+            .parse()
+            .context("--after has an invalid sequence")?;
+        cursor
+            .entry(handle.to_owned())
+            .and_modify(|value| *value = (*value).max(sequence))
+            .or_insert(sequence);
+    }
+    if args.follow {
+        fs::create_dir_all(store.runs_dir())?;
+    }
+    let monitor = args
+        .follow
+        .then(|| agent_delegate::events::EventMonitor::new(&store.runs_dir()))
+        .transpose()?;
+    let fixed: Option<Vec<RunPaths>> = if !args.runs.is_empty() {
+        Some(
+            args.runs
+                .iter()
+                .map(|handle| {
+                    let paths = store.paths(handle)?;
+                    if !paths.dir.is_dir() {
+                        bail!("run {handle} does not exist");
+                    }
+                    Ok(paths)
+                })
+                .collect::<Result<_>>()?,
+        )
+    } else if args.until_terminal {
+        Some(matching_event_runs(&store, args.caller_session.as_deref())?)
+    } else {
+        None
+    };
+    if let Some(monitor) = &monitor {
+        for path in store.list_paths()? {
+            monitor.watch(&path.dir)?;
+        }
+    }
+    let mut pending = match &fixed {
+        Some(paths) => paths.clone(),
+        None => matching_event_runs(&store, args.caller_session.as_deref())?,
+    };
+    let mut terminal_runs = std::collections::BTreeSet::new();
+    loop {
+        for path in &pending {
+            let events = agent_delegate::events::read(path)?;
+            let terminal = events
+                .iter()
+                .any(|event| agent_delegate::events::is_terminal(&event.kind));
+            if terminal {
+                terminal_runs.insert(path.handle.clone());
+            }
+            for event in events {
+                if event.seq <= cursor.get(&event.handle).copied().unwrap_or(0) {
+                    continue;
+                }
+                println!("{}", serde_json::to_string(&event)?);
+                io::stdout().flush()?;
+                cursor.insert(event.handle.clone(), event.seq);
+                if let Some(path) = &args.cursor {
+                    agent_delegate::events::write_cursor(path, &cursor)?;
+                }
+            }
+        }
+        if !args.follow
+            || fixed.as_ref().is_some_and(|paths| {
+                paths
+                    .iter()
+                    .all(|path| terminal_runs.contains(&path.handle))
+            })
+        {
+            return Ok(());
+        }
+        let monitor = monitor.as_ref().expect("follow has monitor");
+        let changes = monitor.wait()?;
+        let mut candidates = BTreeMap::new();
+        if changes.rescan {
+            monitor.watch(&store.runs_dir())?;
+            for path in store.list_paths()? {
+                monitor.watch(&path.dir)?;
+                candidates.insert(path.handle.clone(), path);
+            }
+        } else {
+            for handle in changes.new_runs {
+                if let Ok(path) = store.paths(&handle) {
+                    if path.dir.is_dir() {
+                        monitor.watch(&path.dir)?;
+                        candidates.insert(handle, path);
+                    }
+                }
+            }
+            for directory in changes.directories {
+                if let Some(handle) = directory.file_name().and_then(|name| name.to_str()) {
+                    if let Ok(path) = store.paths(handle) {
+                        candidates.insert(handle.to_owned(), path);
+                    }
+                }
+            }
+        }
+        pending = candidates
+            .into_values()
+            .filter_map(|path| {
+                let selected = match &fixed {
+                    Some(paths) => paths.iter().any(|fixed| fixed.handle == path.handle),
+                    None => match event_run_matches(&path, args.caller_session.as_deref()) {
+                        Ok(matches) => matches,
+                        Err(error) => return Some(Err(error)),
+                    },
+                };
+                selected.then_some(Ok(path))
+            })
+            .collect::<Result<Vec<_>>>()?;
+    }
+}
+
+fn matching_event_runs(store: &RunStore, caller_session: Option<&str>) -> Result<Vec<RunPaths>> {
+    let paths = store.list_paths()?;
+    paths
+        .into_iter()
+        .filter_map(|path| match event_run_matches(&path, caller_session) {
+            Ok(true) => Some(Ok(path)),
+            Ok(false) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect()
+}
+
+fn event_run_matches(path: &RunPaths, caller_session: Option<&str>) -> Result<bool> {
+    match path.read_meta() {
+        Ok(meta) => Ok(caller_session.is_none_or(|session| {
+            meta.caller
+                .as_ref()
+                .is_some_and(|caller| caller.session == session)
+        })),
+        Err(error)
+            if error
+                .root_cause()
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn command_list(args: ListArgs) -> Result<()> {
@@ -3082,6 +3316,8 @@ mod tests {
             brief_path: PathBuf::from("/run/brief"),
             brief_source: "brief.md".to_owned(),
             label: "run".to_owned(),
+            caller: None,
+            caller_candidates: Vec::new(),
             session_id: None,
             child_pid: None,
             start_timestamp,
@@ -3199,6 +3435,8 @@ mod tests {
             brief_path: PathBuf::from("/run/brief"),
             brief_source: "brief.md".to_owned(),
             label: "run".to_owned(),
+            caller: None,
+            caller_candidates: Vec::new(),
             session_id: None,
             child_pid: None,
             start_timestamp,

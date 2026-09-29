@@ -827,6 +827,8 @@ fn stored_codex_metadata_preserves_the_linked_worktree_root_for_followups() {
             brief_path: paths.brief.clone(),
             brief_source: "initial.md".to_owned(),
             label: "codex".to_owned(),
+            caller: None,
+            caller_candidates: Vec::new(),
             session_id: Some("stored-session".to_owned()),
             child_pid: None,
             start_timestamp: start,
@@ -922,6 +924,8 @@ fn detached_supervisor_runs_a_local_command_and_records_exit() {
             brief_path: paths.brief.clone(),
             brief_source: "-".to_owned(),
             label: "local".to_owned(),
+            caller: None,
+            caller_candidates: Vec::new(),
             session_id: Some("local-test-session".to_owned()),
             child_pid: None,
             start_timestamp: start,
@@ -999,6 +1003,8 @@ impl StoreFixture {
                 brief_path: paths.brief.clone(),
                 brief_source: "-".to_owned(),
                 label: label.to_owned(),
+                caller: None,
+                caller_candidates: Vec::new(),
                 session_id: Some(format!("{label}-session")),
                 child_pid: None,
                 start_timestamp: started,
@@ -1282,6 +1288,18 @@ fn computer_use_cancel_releases_before_the_next_worker() {
         cancelled_meta.lifecycle.unwrap().state,
         WorkerLifecycleState::Aborted
     );
+    let kinds: Vec<_> = agent_delegate::events::read(&fixture.paths(&cancelled))
+        .unwrap()
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    let requested = kinds
+        .iter()
+        .position(|kind| kind == "cancel-requested")
+        .unwrap();
+    let terminal = kinds.iter().position(|kind| kind == "cancelled").unwrap();
+    assert!(requested < terminal);
+    assert_eq!(kinds.iter().filter(|kind| *kind == "cancelled").count(), 1);
     assert_eq!(
         fixture
             .paths(&cancelled)
@@ -2569,6 +2587,15 @@ fn computer_use_failed_startup_is_terminal_and_typed() {
         Some(WorkerTerminationReason::FailedStartup)
     );
     assert_eq!(lifecycle.cleanup, WorkerCleanupState::Complete);
+    let kinds: Vec<_> = agent_delegate::events::read(&paths)
+        .unwrap()
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    assert_eq!(
+        kinds.iter().filter(|kind| *kind == "launch-failed").count(),
+        1
+    );
 }
 
 #[test]

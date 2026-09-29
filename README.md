@@ -254,6 +254,52 @@ caching as best effort and do not commit to a cache duration.
 
 ## Commands
 
+### `events`
+
+`agent-delegate events --run HANDLE --follow` prints only JSON lines. Select
+several runs with repeated `--run`, or select runs by exact
+`--caller-session SESSION`; with neither, all retained runs match. Each event
+uses `agent-delegate-run-event/1` and carries `schema`, `handle`, `seq`, `id`
+(`HANDLE#SEQ`), UTC `ts`, CU `attempt` (1 otherwise), `kind`, `caller`, and an
+object `data`. Dispatch records the route including selection kind and
+`route_version`, backend, mode, parent, label, repo, caller, and Arc change.
+`--caller-harness` and `--caller-session` on dispatch override harness session
+variables; an ambiguous environment records candidates and leaves `caller`
+null. A Claude caller's messaging socket is retained as `inbox` only when the
+environment session matches the recorded caller session.
+
+Lifecycle kinds are `dispatched`, `started`, `executor-identified`,
+`first-output`, `stalled`, `cancel-requested`, `exited`, `cancelled`,
+`launch-failed`, and `executor-lost`. The terminal kinds are `exited`,
+`cancelled`, `launch-failed`, and `executor-lost`: each run has at most one,
+and only non-lifecycle events may follow it. The reserved kinds `activity`,
+`stall-cleared`, `needs-input`, `notified`, `acknowledged`, `steer`, and
+`follow-up` are valid for readers; unrecognized kinds remain readable.
+`exit-annotated` carries a later exit record and updates the snapshot's exit
+fields. `rerouted` names the replacement on the original run, while the
+replacement's `dispatched` event names `rerouted_from`; both fold into the
+snapshot.
+
+`--after HANDLE#SEQ` excludes events through that sequence. `--cursor FILE`
+loads a `{handle: seq}` map and atomically saves it after each printed line;
+the two options combine by taking the later sequence for that handle. A
+run-scoped follow ends after all selected runs' terminal events are printed.
+Caller-scoped and unfiltered follows include newly dispatched runs and remain
+open; `--until-terminal` fixes their scope to the matching runs at startup and
+ends when those runs are terminal. `state.json` uses
+`agent-delegate-run-state/1` and folds the ordered log. An `exit` file without
+a terminal event yields one backfilled `exited` event. When status, reason or
+end timestamp in `exit` differs from the folded terminal record, the next
+reader or writer appends one `exit-annotated` event. While a run is active,
+missing child PID, executor ID, first artifact and reroute target facts in
+`meta.json` produce events with `"recovered": true`. After a terminal event,
+the snapshot fills those missing fields from meta without appending lifecycle
+events. Repeated reads add no duplicate events. Runs without a log are read as
+synthesized events without writing files. Lifecycle commands use the `exit`
+file as their result even if event recording fails; event emission waits up
+to five seconds for the lifecycle and event locks before reporting once in
+the run log. `events` reports malformed or unreadable event logs as errors.
+
 ### `run`
 
 Start a new bounded task and return a handle immediately:
@@ -521,6 +567,10 @@ Each run directory contains:
 
 ```text
 meta.json
+events.jsonl           # ordered run events
+state.json              # event-derived snapshot
+.events.lock            # run event transition lock
+.events-error-reported  # one-time error-report marker, when needed
 .meta.lock              # internal metadata-write lock
 .lifecycle.lock         # at-most-once terminal-record lock
 .watch.lock             # concurrent completion-watch arm lock
@@ -544,6 +594,15 @@ exit                   # written after the child exits
   `on_behalf_of`, `dispatch_event_id`, and `end_recorded` state. Computer-use
   lifecycle metadata also records any supervisor-owned playground identity,
   URL, readiness, lifetime, retention and cleanup state.
+- `events.jsonl` carries `agent-delegate-run-event/1` objects with per-run
+  sequence numbers starting at 1. `state.json` carries the
+  `agent-delegate-run-state/1` fold and is rebuilt from complete event lines
+  when missing or behind. Terminal snapshots fill missing child PID, executor
+  ID, first artifact and reroute target fields from `meta.json`. The transition
+  writer truncates an incomplete final line before appending. Runs without an event file yield synthesized
+  `dispatched` and, when an exit exists, `exited` events without changing the
+  directory. A later rewrite of `exit` appends `exit-annotated` with the new
+  status, reason and timestamp; the snapshot applies the annotation.
 - `.meta.lock` serializes metadata updates from the supervisor and the caller.
 - `log` contains merged backend stdout and stderr.
 - `brief` is the retained prompt sent to the backend.

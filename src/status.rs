@@ -902,6 +902,8 @@ mod tests {
                 brief_path: paths.brief.clone(),
                 brief_source: "-".to_owned(),
                 label: "status".to_owned(),
+                caller: None,
+                caller_candidates: Vec::new(),
                 session_id: None,
                 child_pid: Some(0),
                 start_timestamp: start,

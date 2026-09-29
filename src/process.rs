@@ -17,6 +17,7 @@ use crate::store::{
 use crate::terminal::detect_backend_terminal_error;
 use crate::{extract_claude_result, extract_claude_session_id, extract_codex_session_id};
 use chrono::Utc;
+use serde_json::json;
 
 const OWNER_TOKEN_ENV: &str = "AGENT_DELEGATE_WORKER_OWNER";
 const CLEANUP_WAIT: Duration = Duration::from_secs(5);
@@ -619,6 +620,11 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
     std::io::stdout()
         .flush()
         .context("flush supervisor child-pid announcement")?;
+    crate::events::emit_best_effort(
+        paths,
+        "started",
+        json!({"child_pid": child_pid, "process_group": child_pid, "supervisor_pid": std::process::id()}),
+    );
     let identity = if computer_use {
         match process_identity(child_pid) {
             Ok(identity) => Some(identity),
@@ -1178,11 +1184,14 @@ fn finish_playground_failure(paths: &RunPaths, error: &PlaygroundFailure) -> Res
             }
         }
     })?;
-    paths.write_exit_once(&ExitRecord {
-        status: 1,
-        end_timestamp: Utc::now(),
-        reason: Some(reason),
-    })?;
+    paths.write_terminal_once(
+        &ExitRecord {
+            status: 1,
+            end_timestamp: Utc::now(),
+            reason: Some(reason),
+        },
+        "launch-failed",
+    )?;
     Ok(())
 }
 
@@ -1446,11 +1455,14 @@ fn finish_reservation_failure(paths: &RunPaths, error: &BoundaryError) -> Result
             }
         }
     })?;
-    paths.write_exit_once(&ExitRecord {
-        status: 1,
-        end_timestamp: Utc::now(),
-        reason: Some(reason),
-    })?;
+    paths.write_terminal_once(
+        &ExitRecord {
+            status: 1,
+            end_timestamp: Utc::now(),
+            reason: Some(reason),
+        },
+        "launch-failed",
+    )?;
     Ok(())
 }
 
@@ -1564,6 +1576,9 @@ fn annotate_exit_with_playground_uncertainty(paths: &RunPaths, detail: &str) -> 
 
 fn finish_run(paths: &RunPaths, status: ExitStatus) -> Result<()> {
     let log_output = read_log(&paths.log)?;
+    if !log_output.is_empty() {
+        remember_log_artifact(paths)?;
+    }
     let meta = paths.modify_meta(|meta| {
         if meta.session_id.is_none() {
             meta.session_id = extract_backend_session_id(&meta.backend, &log_output);
@@ -1756,11 +1771,18 @@ fn finish_computer_use_round(
             }
         }
     })?;
-    paths.write_exit_once(&ExitRecord {
-        status: status_code,
-        end_timestamp: Utc::now(),
-        reason: exit_reason,
-    })?;
+    paths.write_terminal_once(
+        &ExitRecord {
+            status: status_code,
+            end_timestamp: Utc::now(),
+            reason: exit_reason,
+        },
+        if reason == Some(WorkerTerminationReason::UserCancellation) {
+            "cancelled"
+        } else {
+            "exited"
+        },
+    )?;
     Ok(())
 }
 
@@ -1811,11 +1833,18 @@ fn finish_without_child(
             lifecycle.cleanup = cleanup;
         }
     })?;
-    paths.write_exit_once(&ExitRecord {
-        status,
-        end_timestamp: Utc::now(),
-        reason: Some(text),
-    })?;
+    paths.write_terminal_once(
+        &ExitRecord {
+            status,
+            end_timestamp: Utc::now(),
+            reason: Some(text),
+        },
+        match reason {
+            WorkerTerminationReason::UserCancellation => "cancelled",
+            WorkerTerminationReason::SupervisorCrash => "executor-lost",
+            _ => "exited",
+        },
+    )?;
     Ok(())
 }
 
@@ -2266,6 +2295,7 @@ pub fn cancel_computer_use_run(paths: &RunPaths) -> Result<()> {
         wait_for_host_cleanup(paths)?;
         return Ok(());
     }
+    crate::events::emit_best_effort(paths, "cancel-requested", json!({}));
     if meta
         .lifecycle
         .as_ref()
@@ -2328,13 +2358,16 @@ fn cancel_queued_follow_up(paths: &RunPaths) -> Result<bool> {
                 lifecycle.cleanup = WorkerCleanupState::Complete;
             }
         })?;
-        paths.write_exit_once(&ExitRecord {
-            status: 130,
-            end_timestamp: Utc::now(),
-            reason: Some(
-                "user-cancellation: queued follow-up cancelled before dispatch".to_owned(),
-            ),
-        })?;
+        paths.write_terminal_once(
+            &ExitRecord {
+                status: 130,
+                end_timestamp: Utc::now(),
+                reason: Some(
+                    "user-cancellation: queued follow-up cancelled before dispatch".to_owned(),
+                ),
+            },
+            "cancelled",
+        )?;
         Ok(true)
     })
 }
@@ -2498,11 +2531,14 @@ fn finish_startup_failure(paths: &RunPaths, error: &anyhow::Error) -> Result<()>
             }
         })?;
     }
-    paths.write_exit_once(&ExitRecord {
-        status: 1,
-        end_timestamp: Utc::now(),
-        reason: Some(reason),
-    })?;
+    paths.write_terminal_once(
+        &ExitRecord {
+            status: 1,
+            end_timestamp: Utc::now(),
+            reason: Some(reason),
+        },
+        "launch-failed",
+    )?;
     Ok(())
 }
 
@@ -2730,7 +2766,8 @@ fn exit_status_code(status: ExitStatus) -> i32 {
 /// remain indistinguishable from a backend that is still working.
 pub fn record_supervisor_failure(run_dir: &Path, error: &anyhow::Error) -> Result<()> {
     let paths = paths_for_directory(run_dir)?;
-    if paths.read_meta()?.lifecycle.is_some() {
+    let meta = paths.read_meta().ok();
+    if meta.as_ref().is_some_and(|meta| meta.lifecycle.is_some()) {
         return finish_startup_failure(&paths, error);
     }
     let reason = format!("supervisor failure: {error:#}");
@@ -2741,11 +2778,18 @@ pub fn record_supervisor_failure(run_dir: &Path, error: &anyhow::Error) -> Resul
     {
         let _ = writeln!(log, "{reason}");
     }
-    paths.write_exit_once(&ExitRecord {
-        status: 1,
-        end_timestamp: Utc::now(),
-        reason: Some(reason),
-    })?;
+    paths.write_terminal_once(
+        &ExitRecord {
+            status: 1,
+            end_timestamp: Utc::now(),
+            reason: Some(reason),
+        },
+        if meta.as_ref().is_some_and(|meta| meta.child_pid.is_some()) {
+            "exited"
+        } else {
+            "launch-failed"
+        },
+    )?;
     Ok(())
 }
 
@@ -2813,6 +2857,8 @@ mod tests {
             brief_path: std::path::PathBuf::from("/brief"),
             brief_source: "test".to_owned(),
             label: "orphan".to_owned(),
+            caller: None,
+            caller_candidates: Vec::new(),
             session_id: None,
             child_pid: None,
             start_timestamp: started,
@@ -2925,6 +2971,8 @@ mod tests {
                 brief_path: paths.brief.clone(),
                 brief_source: "test".to_owned(),
                 label: "parent".to_owned(),
+                caller: None,
+                caller_candidates: Vec::new(),
                 session_id: Some("backend-session".to_owned()),
                 child_pid: None,
                 start_timestamp: started,
@@ -3001,6 +3049,8 @@ mod tests {
                 brief_path: child_paths.brief.clone(),
                 brief_source: "test".to_owned(),
                 label: "child".to_owned(),
+                caller: None,
+                caller_candidates: Vec::new(),
                 session_id: Some("backend-session".to_owned()),
                 child_pid: None,
                 start_timestamp: started,
