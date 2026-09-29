@@ -191,7 +191,8 @@ fn status_json_reports_signals_and_folded_state() {
     let output = run(&fixture, &["status", &handle, "--json"]);
     assert!(output.status.success());
     let object = json_out(&output);
-    assert_eq!(object["schema"], "agent-delegate-status/1");
+    assert_eq!(object["schema"], "agent-delegate-status/2");
+    assert!(object["backend_session_file"]["state"].is_string());
     assert_eq!(object["signals"]["handle"], handle.as_str());
     assert!(object["signals"]["exit"].is_string());
     assert_eq!(object["state"]["terminal"], "exited");

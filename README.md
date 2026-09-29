@@ -565,8 +565,12 @@ authority answered without this session. The status line identifies whether
 the backend reports, does not report, or has an unknown reporting expectation.
 
 `status HANDLE --json` prints one object with schema
-`agent-delegate-status/1`, the same observations under `signals`, and the
-run's folded event state under `state`. A run without an event log folds its
+`agent-delegate-status/2`, the same observations under `signals`, the
+backend session file under `backend_session_file`, and the run's folded event
+state under `state`. `backend_session_file.state` is `found` with `path` and
+`age_secs` (seconds since its last write, or null when unreadable), `missing`
+with the `expected` path, `unavailable` with a `detail`, or `not-applicable`.
+Read the path from this object; the `signals` strings are rendered prose. A run without an event log folds its
 synthesized events. `--json` requires a handle; `list` is the plural form.
 
 When an Arc-enabled run has exited, the first `status` observation records its

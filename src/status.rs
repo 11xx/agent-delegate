@@ -55,11 +55,14 @@ pub enum HarnessObservation {
 }
 
 /// The result of locating the backend's own retained session file.
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
 pub enum SessionFileObservation {
     Found {
         path: PathBuf,
-        last_write_age: String,
+        /// Seconds since the last write, or null when the file's modification
+        /// time cannot be read.
+        age_secs: Option<u64>,
     },
     Missing {
         expected: PathBuf,
@@ -87,6 +90,10 @@ pub struct StatusSignals {
     pub first_output: String,
     pub harness_status: String,
     pub backend_session_file: String,
+    /// The observation `backend_session_file` renders, reported beside the
+    /// signals so consumers read the path without parsing prose.
+    #[serde(skip)]
+    pub backend_session: SessionFileObservation,
     pub exit: String,
     pub stall: Option<String>,
     pub completion_watch: Option<String>,
@@ -248,6 +255,7 @@ fn build_status_signals(
         first_output,
         harness_status: harness.render_for_backend(&meta.backend),
         backend_session_file: session_file.to_string(),
+        backend_session: session_file,
         exit,
         stall: crate::activity::active_stall(paths).map(|(tool, age)| {
             format!(
@@ -393,13 +401,11 @@ impl std::fmt::Display for FirstArtifactKind {
 impl std::fmt::Display for SessionFileObservation {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Found {
-                path,
-                last_write_age,
-            } => write!(
+            Self::Found { path, age_secs } => write!(
                 formatter,
-                "exists: {}; last write age {last_write_age}",
-                path.display()
+                "exists: {}; last write age {}",
+                path.display(),
+                age_secs.map_or_else(|| "unknown".to_owned(), format_duration)
             ),
             Self::Missing { expected } => {
                 write!(formatter, "absent: expected {}", expected.display())
@@ -770,14 +776,16 @@ fn find_codex_file(directory: &Path, session_id: &str, found: &mut Option<PathBu
 }
 
 fn found_session_file(path: PathBuf) -> SessionFileObservation {
-    let age = fs::metadata(&path)
+    let age_secs = fs::metadata(&path)
         .and_then(|metadata| metadata.modified())
-        .map(|modified| age_since(modified, SystemTime::now()))
-        .unwrap_or_else(|_| "unknown".to_owned());
-    SessionFileObservation::Found {
-        path,
-        last_write_age: age,
-    }
+        .ok()
+        .map(|modified| {
+            SystemTime::now()
+                .duration_since(modified)
+                .unwrap_or(Duration::ZERO)
+                .as_secs()
+        });
+    SessionFileObservation::Found { path, age_secs }
 }
 
 fn pi_project_slug(cwd: &Path) -> String {
@@ -942,6 +950,37 @@ mod tests {
     }
 
     #[test]
+    fn backend_session_file_serializes_its_path_and_age() {
+        let found = SessionFileObservation::Found {
+            path: PathBuf::from("/sessions/rollout.jsonl"),
+            age_secs: Some(26),
+        };
+        assert_eq!(
+            serde_json::to_value(&found).unwrap(),
+            serde_json::json!({
+                "state": "found",
+                "path": "/sessions/rollout.jsonl",
+                "age_secs": 26
+            })
+        );
+        assert_eq!(
+            found.to_string(),
+            "exists: /sessions/rollout.jsonl; last write age 26s"
+        );
+        assert_eq!(
+            serde_json::to_value(SessionFileObservation::Missing {
+                expected: PathBuf::from("/sessions/absent.jsonl")
+            })
+            .unwrap(),
+            serde_json::json!({"state": "missing", "expected": "/sessions/absent.jsonl"})
+        );
+        assert_eq!(
+            serde_json::to_value(SessionFileObservation::NotApplicable).unwrap(),
+            serde_json::json!({"state": "not-applicable"})
+        );
+    }
+
+    #[test]
     fn fabricated_run_reports_independent_status_sources() {
         let (store, paths) = test_store();
         fs::write(&paths.log, "partial output\n").unwrap();
@@ -1081,7 +1120,7 @@ mod tests {
                 fs::write(&path, "session\n").unwrap();
                 SessionFileObservation::Found {
                     path,
-                    last_write_age: "0s".to_owned(),
+                    age_secs: Some(0),
                 }
             } else {
                 SessionFileObservation::Missing {

@@ -34,7 +34,9 @@ are never pending.
 
 Harness adapters read JSON: status HANDLE --json, wait --json, watch --json,
 list --caller-session SESSION, and list --summary [--consumer NAME] --json for
-running, ready and stalled counts. ack --consumer NAME and events --pending
+running, ready and stalled counts. status --json (agent-delegate-status/2)
+carries backend_session_file {state, path, age_secs} beside the rendered
+signals; read the session path there, never from signal prose. ack --consumer NAME and events --pending
 --consumer NAME [--ack] consume each finished run once. To collect whichever
 run finishes next:
   agent-delegate wait-any (--run HANDLE... | --caller-session SESSION)
