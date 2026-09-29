@@ -11,7 +11,7 @@ command = "cargo test"
 command = "cargo clippy --all-targets -- -D warnings && cargo fmt --check"
 
 [gates.consumers]
-# The lint resolves this repository under AI_AGENT_CODE_ROOT, so the gate
-# builds a root whose ai-agent-delegate entry is the tree being gated rather
+# The lint resolves this repository under AGENT_CODE_ROOT, so the gate
+# builds a root whose agent-delegate entry is the tree being gated rather
 # than the main checkout.
-command = 'root=$(mktemp -d) && for r in "$HOME"/code/*/; do ln -s "$r" "$root/$(basename "$r")"; done && ln -sfn "$PWD" "$root/ai-agent-delegate" && AI_AGENT_CODE_ROOT="$root" "$HOME/code/ai-agent-routing/bin/lint-consumers"; rc=$?; rm -rf "$root"; exit $rc'
+command = 'root=$(mktemp -d) && for r in "$HOME"/code/*/; do ln -s "$r" "$root/$(basename "$r")"; done && ln -sfn "$PWD" "$root/agent-delegate" && AGENT_CODE_ROOT="$root" "$HOME/code/agent-routing/bin/lint-consumers"; rc=$?; rm -rf "$root"; exit $rc'
