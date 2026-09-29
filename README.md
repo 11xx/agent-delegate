@@ -778,7 +778,8 @@ once finished) and the latest activity:
 | `?` | `?` | the event log is unreadable |
 
 Keys: `j`/`k` or arrows move; `Enter` toggles a detail pane with the last 15
-events and the first 40 report lines; `c` cancels after a `y/N` confirmation;
+events and the first 40 report lines, where activity reads as `seq type tool`
+and other events show their data as JSON; `c` cancels after a `y/N` confirmation;
 `a` acknowledges for `collect`; `f` opens `$EDITOR` (default `vi`) on a
 follow-up brief and runs `resume` with it when saved non-empty; `r` refreshes;
 `q` or Ctrl-C quits. The screen redraws on run-event changes and every second.

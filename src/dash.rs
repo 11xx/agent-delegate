@@ -246,24 +246,33 @@ pub fn snapshot(rows: &[Row]) -> String {
     text
 }
 
+/// One detail-pane event line. Activity reads as `seq type tool`; other
+/// kinds keep their data as compact JSON.
+fn event_line(event: &RunEvent) -> String {
+    let text = if event.kind == "activity" {
+        let kind = event.data["type"].as_str().unwrap_or("activity");
+        match event.data["tool"].as_str() {
+            Some(tool) => format!("{} {kind} {tool}", event.seq),
+            None => format!("{} {kind}", event.seq),
+        }
+    } else {
+        let data = match &event.data {
+            Value::Object(map) if map.is_empty() => String::new(),
+            Value::Null => String::new(),
+            data => data.to_string(),
+        };
+        format!("{} {} {data}", event.seq, event.kind)
+    };
+    text.trim_end().to_owned()
+}
+
 /// The detail pane for one run: its last events, then its report excerpt.
 pub fn detail_lines(paths: &RunPaths) -> Vec<String> {
     let mut lines = vec!["events:".to_owned()];
     match events::read(paths) {
         Ok(events) => {
             let skip = events.len().saturating_sub(DETAIL_EVENTS);
-            for event in &events[skip..] {
-                let data = match &event.data {
-                    Value::Object(map) if map.is_empty() => String::new(),
-                    Value::Null => String::new(),
-                    data => data.to_string(),
-                };
-                lines.push(
-                    format!("{} {} {data}", event.seq, event.kind)
-                        .trim_end()
-                        .to_owned(),
-                );
-            }
+            lines.extend(events[skip..].iter().map(event_line));
         }
         Err(error) => lines.push(format!("unreadable event log: {error:#}")),
     }
@@ -799,6 +808,46 @@ mod tests {
         assert!(position("1 dispatched") < position("2 exited {\"status\":0}"));
         assert!(position("2 exited {\"status\":0}") < position("report:"));
         assert!(position("report:") < position("report line one"));
+    }
+
+    #[test]
+    fn detail_reads_activity_as_type_and_tool() {
+        let event = |seq, kind: &str, data| RunEvent {
+            schema: events::EVENT_SCHEMA.into(),
+            handle: "a".into(),
+            seq,
+            id: format!("a#{seq}"),
+            ts: Utc::now(),
+            attempt: 1,
+            kind: kind.into(),
+            caller: None,
+            data,
+            synthesized: false,
+        };
+        assert_eq!(
+            event_line(&event(
+                4,
+                "activity",
+                serde_json::json!({"call_id": "c1", "summary": "grep call", "tool": "grep", "type": "tool-call"})
+            )),
+            "4 tool-call grep"
+        );
+        assert_eq!(
+            event_line(&event(
+                5,
+                "activity",
+                serde_json::json!({"type": "turn-end"})
+            )),
+            "5 turn-end"
+        );
+        assert_eq!(
+            event_line(&event(6, "exited", serde_json::json!({"status": 0}))),
+            "6 exited {\"status\":0}"
+        );
+        assert_eq!(
+            event_line(&event(7, "acknowledged", serde_json::json!({}))),
+            "7 acknowledged"
+        );
     }
 
     #[test]
