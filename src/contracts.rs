@@ -234,7 +234,8 @@ claude
   Fresh: claude -p --model <model> --effort <effort>
          --output-format stream-json --verbose --disable-slash-commands
          --no-chrome --disallowedTools Agent
-         --permission-mode <plan|bypassPermissions> -- <prompt>
+         --permission-mode <plan|bypassPermissions>
+         --append-system-prompt <headless-notice> -- <prompt>
   Claude has no -C flag, so the child cwd is the repository. Read-only runs
   use plan mode; implement, execute and computer-use use bypassPermissions and
   therefore have unfenced user access. A write-capable run requires an explicit
@@ -244,7 +245,10 @@ claude
   and child stdin is null. Resume uses --resume <id>; fork adds
   --fork-session. Slash commands, Chrome, and the Agent tool are disabled so
   an executor cannot delegate onward; bypassPermissions still leaves Bash,
-  which is what a write profile is for. Stream-json supplies the native
+  which is what a write profile is for. Every launch, follow-ups included,
+  appends a fixed system prompt saying the session is non-interactive and ends
+  with its turn, so commands run in the foreground and a turn never ends on
+  background work. Stream-json supplies the native
   session id for retained follow-ups. Claude reports its native session to
   harness-status.
 
