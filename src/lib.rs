@@ -2,6 +2,7 @@ pub mod activity;
 mod arc;
 mod contracts;
 mod cu;
+pub mod dash;
 pub mod events;
 mod invocation;
 mod process;
