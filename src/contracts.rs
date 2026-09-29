@@ -24,13 +24,19 @@ rerouted_from on the replacement. Both relationships fold into state.json.
 state.json uses agent-delegate-run-state/1 and folds events.jsonl. Missing
 snapshots are rebuilt; incomplete final lines are ignored until a writer
 truncates them. An exit without a terminal event gains one exited event.
+An exit whose status, reason or end timestamp differs from the folded record
+gains one exit-annotated event. Active runs recover missing child PID, executor
+ID, first artifact and reroute target events from meta with recovered: true.
+After terminal, the snapshot fills those missing fields from meta without
+late lifecycle events. Repeated readers add no duplicates.
 Legacy runs yield synthesized events without writes. --cursor FILE is a
 {handle: seq} map saved atomically after each printed line; --after supplies
 a lower bound for one handle. A run-scoped follow ends when each run is
 terminal. Caller-scoped and unfiltered follows include future runs and remain
 open; --until-terminal fixes them to runs matching at startup.
 Lifecycle commands take their outcome from exit even when event recording
-fails; the run log records the event error. events itself reports malformed
+fails; emission waits up to five seconds for the lifecycle and event locks,
+then reports once in the run log. events itself reports malformed
 or unreadable logs as errors.
 
 The completion-friendly order is:

@@ -288,10 +288,17 @@ Caller-scoped and unfiltered follows include newly dispatched runs and remain
 open; `--until-terminal` fixes their scope to the matching runs at startup and
 ends when those runs are terminal. `state.json` uses
 `agent-delegate-run-state/1` and folds the ordered log. An `exit` file without
-a terminal event yields one backfilled `exited` event. Runs without a log are
-read as synthesized events without writing files. Lifecycle commands use the
-`exit` file as their result even if event recording fails; the run log records
-the event error. `events` reports malformed or unreadable event logs as errors.
+a terminal event yields one backfilled `exited` event. When status, reason or
+end timestamp in `exit` differs from the folded terminal record, the next
+reader or writer appends one `exit-annotated` event. While a run is active,
+missing child PID, executor ID, first artifact and reroute target facts in
+`meta.json` produce events with `"recovered": true`. After a terminal event,
+the snapshot fills those missing fields from meta without appending lifecycle
+events. Repeated reads add no duplicate events. Runs without a log are read as
+synthesized events without writing files. Lifecycle commands use the `exit`
+file as their result even if event recording fails; event emission waits up
+to five seconds for the lifecycle and event locks before reporting once in
+the run log. `events` reports malformed or unreadable event logs as errors.
 
 ### `run`
 
@@ -590,8 +597,9 @@ exit                   # written after the child exits
 - `events.jsonl` carries `agent-delegate-run-event/1` objects with per-run
   sequence numbers starting at 1. `state.json` carries the
   `agent-delegate-run-state/1` fold and is rebuilt from complete event lines
-  when missing or behind. The transition writer truncates an incomplete final
-  line before appending. Runs without an event file yield synthesized
+  when missing or behind. Terminal snapshots fill missing child PID, executor
+  ID, first artifact and reroute target fields from `meta.json`. The transition
+  writer truncates an incomplete final line before appending. Runs without an event file yield synthesized
   `dispatched` and, when an exit exists, `exited` events without changing the
   directory. A later rewrite of `exit` appends `exit-annotated` with the new
   status, reason and timestamp; the snapshot applies the annotation.
