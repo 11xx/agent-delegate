@@ -1492,10 +1492,13 @@ fn repeated_command_after_canceller_death_sends_one_term() {
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !count.exists() && Instant::now() < deadline {
+    while (!count.exists() || paths.read_meta().unwrap().cancel_signal_sent.is_none())
+        && Instant::now() < deadline
+    {
         thread::sleep(Duration::from_millis(10));
     }
     assert!(count.exists());
+    assert!(paths.read_meta().unwrap().cancel_signal_sent.is_some());
     unsafe {
         libc::kill(canceller.id() as i32, libc::SIGKILL);
     }
