@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,10 +12,11 @@ use std::time::{Duration, Instant};
 
 use crate::cu::{self, BoundaryError, Reservation};
 use crate::store::{
-    with_computer_use_context, without_computer_use_context, CancelCommand, ComputerUseContext,
-    ComputerUseLifecycle, ExitRecord, FirstArtifact, FirstArtifactKind, PlaygroundResource,
-    PlaygroundRetention, PlaygroundState, RunMeta, RunPaths, RunStore, WorkerCleanupState,
-    WorkerLifecycleState, WorkerOutcome, WorkerRoundState, WorkerTerminationReason,
+    with_computer_use_context, without_computer_use_context, CancelCommand, CancelSignal,
+    ComputerUseContext, ComputerUseLifecycle, ExitRecord, FirstArtifact, FirstArtifactKind,
+    PlaygroundResource, PlaygroundRetention, PlaygroundState, RunMeta, RunPaths, RunStore,
+    WorkerCleanupState, WorkerLifecycleState, WorkerOutcome, WorkerRoundState,
+    WorkerTerminationReason,
 };
 use crate::terminal::detect_backend_terminal_error;
 use crate::{extract_claude_result, extract_claude_session_id, extract_codex_session_id};
@@ -325,6 +327,7 @@ fn finish_queued_superseded(paths: &RunPaths, replacement: &str) -> Result<()> {
     })?;
     paths.write_exit_once(&ExitRecord {
         kind: None,
+        signal: None,
         status: 0,
         end_timestamp: Utc::now(),
         reason: Some(format!(
@@ -728,6 +731,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             tailer.finish(&tail_paths);
         });
         let status = child.wait().context("wait for backend child")?;
+        let observed_at = Utc::now();
         stop.store(true, Ordering::Release);
         let drain_deadline = Instant::now() + Duration::from_millis(150);
         while !tail_thread.is_finished() && Instant::now() < drain_deadline {
@@ -737,7 +741,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             let _ = writer.join();
         }
 
-        let result = finish_run(paths, status);
+        let result = finish_run_observed(paths, status, observed_at);
         let _ = tail_thread.join();
         result
     }
@@ -1223,6 +1227,7 @@ fn finish_playground_failure(paths: &RunPaths, error: &PlaygroundFailure) -> Res
     paths.write_terminal_once(
         &ExitRecord {
             kind: None,
+            signal: None,
             status: 1,
             end_timestamp: Utc::now(),
             reason: Some(reason),
@@ -1495,6 +1500,7 @@ fn finish_reservation_failure(paths: &RunPaths, error: &BoundaryError) -> Result
     paths.write_terminal_once(
         &ExitRecord {
             kind: None,
+            signal: None,
             status: 1,
             end_timestamp: Utc::now(),
             reason: Some(reason),
@@ -1613,6 +1619,28 @@ fn annotate_exit_with_playground_uncertainty(paths: &RunPaths, detail: &str) -> 
 }
 
 fn finish_run(paths: &RunPaths, status: ExitStatus) -> Result<()> {
+    finish_run_observed(paths, status, Utc::now())
+}
+
+fn finish_run_observed(
+    paths: &RunPaths,
+    status: ExitStatus,
+    observed_at: chrono::DateTime<Utc>,
+) -> Result<()> {
+    if paths.read_meta()?.lifecycle.is_none() {
+        paths.with_cancel_lock_bounded(Duration::from_secs(10), || {
+            finish_run_locked(paths, status, observed_at)
+        })
+    } else {
+        finish_run_locked(paths, status, observed_at)
+    }
+}
+
+fn finish_run_locked(
+    paths: &RunPaths,
+    status: ExitStatus,
+    observed_at: chrono::DateTime<Utc>,
+) -> Result<()> {
     let log_output = read_log(&paths.log)?;
     if !log_output.is_empty() {
         remember_log_artifact(paths)?;
@@ -1651,21 +1679,30 @@ fn finish_run(paths: &RunPaths, status: ExitStatus) -> Result<()> {
         )
         .map(|error| format!("terminal backend error: {}", error.reason()))
     });
-    use std::os::unix::process::ExitStatusExt;
-    let cancelled =
-        status.signal() == Some(libc::SIGTERM) && meta.cancel_signal_command_id.is_some();
+    let cancelled = meta
+        .cancel_signal_sent
+        .as_ref()
+        .filter(|signal| signal.sent_at <= observed_at);
     paths.write_terminal_once(
         &ExitRecord {
             kind: None,
+            signal: status.signal(),
             status: exit_status_code(status),
             end_timestamp: Utc::now(),
-            reason: if cancelled {
-                Some("user-cancellation: child terminated by cancel signal".into())
+            reason: if let Some(signal) = cancelled {
+                Some(format!(
+                    "user-cancellation: command {} signalled backend",
+                    signal.command_id
+                ))
             } else {
                 reason
             },
         },
-        if cancelled { "cancelled" } else { "exited" },
+        if cancelled.is_some() {
+            "cancelled"
+        } else {
+            "exited"
+        },
     )?;
     Ok(())
 }
@@ -1824,6 +1861,7 @@ fn finish_computer_use_round(
     paths.write_terminal_once(
         &ExitRecord {
             kind: None,
+            signal: status.signal(),
             status: status_code,
             end_timestamp: Utc::now(),
             reason: exit_reason,
@@ -1887,6 +1925,7 @@ fn finish_without_child(
     paths.write_terminal_once(
         &ExitRecord {
             kind: None,
+            signal: None,
             status,
             end_timestamp: Utc::now(),
             reason: Some(text),
@@ -2214,6 +2253,7 @@ pub fn reconcile_lost_executor(paths: &RunPaths) -> Result<Option<ExitRecord>> {
     paths.write_terminal_once(
         &ExitRecord {
             kind: None,
+            signal: None,
             status: 1,
             end_timestamp: Utc::now(),
             reason: Some(reason),
@@ -2252,28 +2292,28 @@ pub fn cancel_run(
     if command_id.trim().is_empty() {
         bail!("command id must not be empty");
     }
-    paths.with_cancel_lock(|| {
+    let finished = |outcome: &str, reason: Option<String>| CancelOutcome {
+        handle: paths.handle.clone(),
+        command_id: command_id.into(),
+        outcome: outcome.into(),
+        reason,
+    };
+    let started = paths.with_cancel_lock(|| {
         let meta = paths.read_meta()?;
         if let Some(existing) = meta
             .cancel_commands
             .iter()
             .find(|entry| entry.command_id == command_id)
         {
-            return Ok(CancelOutcome {
-                handle: paths.handle.clone(),
-                command_id: command_id.into(),
-                outcome: existing.outcome.clone(),
-                reason: existing.reason.clone(),
-            });
+            let outcome = if existing.outcome == "in-flight" {
+                "accepted"
+            } else {
+                &existing.outcome
+            };
+            return Ok(Err(finished(outcome, existing.reason.clone())));
         }
-        let mut outcome = CancelOutcome {
-            handle: paths.handle.clone(),
-            command_id: command_id.into(),
-            outcome: "rejected".into(),
-            reason: None,
-        };
-        if paths.read_exit()?.is_some() {
-            outcome.reason = Some("run is already terminal".into());
+        let rejection = if paths.read_exit()?.is_some() {
+            Some("run is already terminal".to_owned())
         } else {
             let queued = meta
                 .lifecycle
@@ -2287,69 +2327,109 @@ pub fn cancel_run(
                 validate_ordinary_child(&meta)
             };
             match ownership {
-                StopAttempt::Uncertain(detail) => outcome.reason = Some(detail),
-                StopAttempt::AlreadyGone => {
-                    outcome.reason = Some("recorded child is already gone".into())
-                }
-                StopAttempt::Terminated => {
-                    let (requester, _) = crate::events::capture_caller(None, None);
-                    crate::events::emit_best_effort(
-                        paths,
-                        "cancel-requested",
-                        json!({"command_id": command_id, "requester": requester, "reason": reason}),
-                    );
-                    paths.modify_meta(|stored| {
-                        stored.cancel_signal_command_id = Some(command_id.into())
-                    })?;
-                    if meta.lifecycle.is_some() {
-                        cancel_computer_use_run(paths)?;
-                    } else {
-                        let pid = meta.child_pid.context("missing child pid")?;
-                        let result = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) };
-                        if result != 0 {
-                            let error = std::io::Error::last_os_error();
-                            paths.modify_meta(|stored| stored.cancel_signal_command_id = None)?;
-                            outcome.reason = Some(format!("signal failed: {error}"));
-                        }
-                    }
-                    if outcome.reason.is_none() {
-                        let deadline = Instant::now() + CLEANUP_WAIT;
-                        while paths.read_exit()?.is_none() && Instant::now() < deadline {
-                            thread::sleep(SUPERVISOR_POLL);
-                        }
-                        outcome.outcome = match paths.read_exit()? {
-                            Some(exit)
-                                if exit.reason.as_deref().is_some_and(|reason| {
-                                    reason.starts_with("user-cancellation:")
-                                }) && cancellation_recorded(paths, command_id) =>
-                            {
-                                "applied"
-                            }
-                            Some(exit)
-                                if !exit.reason.as_deref().is_some_and(|reason| {
-                                    reason.starts_with("user-cancellation:")
-                                }) =>
-                            {
-                                outcome.reason =
-                                    Some("run exited before cancellation took effect".into());
-                                "rejected"
-                            }
-                            _ => "accepted",
-                        }
-                        .into();
-                    }
-                }
+                StopAttempt::Uncertain(detail) => Some(detail),
+                StopAttempt::AlreadyGone => Some("recorded child is already gone".into()),
+                StopAttempt::Terminated => None,
             }
+        };
+        if let Some(detail) = rejection {
+            paths.modify_meta(|stored| {
+                stored.cancel_commands.push(CancelCommand {
+                    command_id: command_id.into(),
+                    outcome: "rejected".into(),
+                    reason: Some(detail.clone()),
+                })
+            })?;
+            return Ok(Err(finished("rejected", Some(detail))));
         }
         paths.modify_meta(|stored| {
             stored.cancel_commands.push(CancelCommand {
                 command_id: command_id.into(),
-                outcome: outcome.outcome.clone(),
-                reason: outcome.reason.clone(),
+                outcome: "in-flight".into(),
+                reason: None,
             })
         })?;
-        Ok(outcome)
-    })
+        let (requester, _) = crate::events::capture_caller(None, None);
+        crate::events::emit_best_effort(
+            paths,
+            "cancel-requested",
+            json!({"command_id": command_id, "requester": requester, "reason": reason}),
+        );
+        if meta.lifecycle.is_some() {
+            paths
+                .modify_meta(|stored| stored.cancel_signal_command_id = Some(command_id.into()))?;
+            cancel_computer_use_run(paths)?;
+            return Ok(Ok(None));
+        }
+        let pid = meta.child_pid.context("missing child pid")?;
+        let sent_at = Utc::now();
+        if unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) } != 0 {
+            let detail = format!("signal failed: {}", std::io::Error::last_os_error());
+            paths.modify_meta(|stored| {
+                if let Some(command) = stored
+                    .cancel_commands
+                    .iter_mut()
+                    .find(|entry| entry.command_id == command_id)
+                {
+                    command.outcome = "rejected".into();
+                    command.reason = Some(detail.clone());
+                }
+            })?;
+            return Ok(Err(finished("rejected", Some(detail))));
+        }
+        paths.modify_meta(|stored| {
+            stored.cancel_signal_command_id = Some(command_id.into());
+            stored.cancel_signal_sent = Some(CancelSignal {
+                command_id: command_id.into(),
+                sent_at,
+            });
+        })?;
+        Ok(Ok(Some(pid)))
+    })?;
+    let pid = match started {
+        Ok(pid) => pid,
+        Err(outcome) => return Ok(outcome),
+    };
+    let deadline = Instant::now() + CLEANUP_WAIT;
+    while paths.read_exit()?.is_none() && Instant::now() < deadline {
+        thread::sleep(SUPERVISOR_POLL);
+    }
+    if let Some(pid) = pid {
+        if paths.read_exit()?.is_none()
+            && matches!(
+                validate_ordinary_child(&paths.read_meta()?),
+                StopAttempt::Terminated
+            )
+        {
+            let _ = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+            let deadline = Instant::now() + CLEANUP_WAIT;
+            while paths.read_exit()?.is_none() && Instant::now() < deadline {
+                thread::sleep(SUPERVISOR_POLL);
+            }
+        }
+    }
+    let outcome = if paths
+        .read_exit()?
+        .as_ref()
+        .is_some_and(|exit| exit.kind.as_deref() == Some("cancelled"))
+        && cancellation_recorded(paths, command_id)
+    {
+        "applied"
+    } else {
+        "accepted"
+    };
+    paths.with_cancel_lock(|| {
+        paths.modify_meta(|stored| {
+            if let Some(command) = stored
+                .cancel_commands
+                .iter_mut()
+                .find(|entry| entry.command_id == command_id)
+            {
+                command.outcome = outcome.into();
+            }
+        })
+    })?;
+    Ok(finished(outcome, None))
 }
 
 fn kill_owned_process(meta: &RunMeta) -> Result<StopAttempt> {
@@ -2628,6 +2708,7 @@ fn cancel_queued_follow_up(paths: &RunPaths) -> Result<bool> {
         paths.write_terminal_once(
             &ExitRecord {
                 kind: None,
+                signal: None,
                 status: 130,
                 end_timestamp: Utc::now(),
                 reason: Some(
@@ -2802,6 +2883,7 @@ fn finish_startup_failure(paths: &RunPaths, error: &anyhow::Error) -> Result<()>
     paths.write_terminal_once(
         &ExitRecord {
             kind: None,
+            signal: None,
             status: 1,
             end_timestamp: Utc::now(),
             reason: Some(reason),
@@ -3050,6 +3132,7 @@ pub fn record_supervisor_failure(run_dir: &Path, error: &anyhow::Error) -> Resul
     paths.write_terminal_once(
         &ExitRecord {
             kind: None,
+            signal: None,
             status: 1,
             end_timestamp: Utc::now(),
             reason: Some(reason),
@@ -3143,6 +3226,7 @@ mod tests {
             supervisor_start_time_ticks: None,
             cancel_commands: Vec::new(),
             cancel_signal_command_id: None,
+            cancel_signal_sent: None,
             start_timestamp: started,
             first_output_deadline: deadline,
             first_output_timeout_secs: 5,
@@ -3263,6 +3347,7 @@ mod tests {
                 supervisor_start_time_ticks: None,
                 cancel_commands: Vec::new(),
                 cancel_signal_command_id: None,
+                cancel_signal_sent: None,
                 start_timestamp: started,
                 first_output_deadline: deadline,
                 first_output_timeout_secs: 5,
@@ -3306,6 +3391,7 @@ mod tests {
         paths
             .write_exit(&ExitRecord {
                 kind: None,
+                signal: None,
                 status: 0,
                 end_timestamp: Utc::now(),
                 reason: None,
@@ -3348,6 +3434,7 @@ mod tests {
                 supervisor_start_time_ticks: None,
                 cancel_commands: Vec::new(),
                 cancel_signal_command_id: None,
+                cancel_signal_sent: None,
                 start_timestamp: started,
                 first_output_deadline: deadline,
                 first_output_timeout_secs: 5,

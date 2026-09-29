@@ -684,6 +684,7 @@ fn exit_writers_succeed_when_the_event_file_is_unwritable() {
     fs::set_permissions(&paths.events, fs::Permissions::from_mode(0o444)).unwrap();
     let first = ExitRecord {
         kind: Some("exited".into()),
+        signal: None,
         status: 9,
         end_timestamp: Utc::now(),
         reason: Some("first".into()),
@@ -691,6 +692,7 @@ fn exit_writers_succeed_when_the_event_file_is_unwritable() {
     assert_eq!(paths.write_exit_once(&first).unwrap(), first);
     let revised = ExitRecord {
         kind: Some("exited".into()),
+        signal: None,
         status: 9,
         end_timestamp: first.end_timestamp,
         reason: Some("annotated".into()),
@@ -708,6 +710,7 @@ fn terminal_kind_survives_event_backfill() {
         .write_terminal_once(
             &ExitRecord {
                 kind: None,
+                signal: None,
                 status: 1,
                 end_timestamp: Utc::now(),
                 reason: Some("executor-lost: recorded processes disappeared".into()),
@@ -774,6 +777,7 @@ fn annotated_exit_is_visible_in_the_log_and_fold() {
     let paths = fixture.manual_run("exit 0", None);
     let first = ExitRecord {
         kind: Some("exited".into()),
+        signal: None,
         status: 1,
         end_timestamp: Utc::now(),
         reason: Some("initial".into()),
@@ -781,6 +785,7 @@ fn annotated_exit_is_visible_in_the_log_and_fold() {
     paths.write_exit_once(&first).unwrap();
     let revised = ExitRecord {
         kind: Some("exited".into()),
+        signal: None,
         status: 2,
         end_timestamp: first.end_timestamp,
         reason: Some("cleanup uncertain".into()),
@@ -928,6 +933,7 @@ fn cancelled_terminal_waits_for_an_event_lock_held_by_another_process() {
     let mut holder = hold_lock(&paths.dir.join(".events.lock"));
     let exit = ExitRecord {
         kind: Some("cancelled".into()),
+        signal: None,
         status: 130,
         end_timestamp: Utc::now(),
         reason: Some("user-cancellation".into()),
@@ -960,6 +966,7 @@ fn reader_recovers_a_lost_exit_annotation_once() {
     let paths = fixture.manual_run("exit 0", None);
     let first = ExitRecord {
         kind: Some("exited".into()),
+        signal: None,
         status: 0,
         end_timestamp: Utc::now(),
         reason: None,
@@ -968,6 +975,7 @@ fn reader_recovers_a_lost_exit_annotation_once() {
     fs::set_permissions(&paths.events, fs::Permissions::from_mode(0o444)).unwrap();
     let changed = ExitRecord {
         kind: Some("exited".into()),
+        signal: None,
         status: 42,
         end_timestamp: first.end_timestamp + ChronoDuration::seconds(1),
         reason: Some("cleanup uncertain".into()),
@@ -1023,6 +1031,7 @@ fn terminal_snapshot_uses_meta_without_appending_lifecycle_events() {
     paths
         .write_exit_once(&ExitRecord {
             kind: None,
+            signal: None,
             status: 0,
             end_timestamp: Utc::now(),
             reason: None,

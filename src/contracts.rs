@@ -290,15 +290,20 @@ run lifecycle
 
 cancel and waiter lifetime
   cancel <HANDLE> [--command-id ID] [--reason TEXT] [--json] returns applied
-  after a terminal cancellation, accepted when signaling succeeded but the
-  terminal record is pending, or rejected for a terminal run or unproven
+  after a terminal cancellation, accepted while a recorded request is in
+  flight or its terminal record is pending, or rejected for a terminal run or unproven
   ownership. The JSON result includes handle, command_id, outcome and an
-  optional reason. Repeating an ID returns its recorded outcome without
-  signaling again. Ordinary child groups require matching PID and start-time
-  identities; computer-use workers also require their owner token.
+  optional reason. An ID is recorded before signaling. Repeating it returns
+  its recorded outcome, or accepted while in flight, without signaling again.
+  Ordinary child groups require matching PID and start-time identities;
+  computer-use workers also require their owner token. A successful signal
+  records cancelled after the child exits, regardless of its exit status;
+  the exit retains the actual status and signal. A group still alive after
+  TERM receives SIGKILL only after its identity is verified again.
   wait <HANDLE> --cancel-on-hangup gives the waiter a separate-session guardian.
   The guardian requests cancellation when the waiter dies, including SIGKILL,
-  and exits when the waiter returns normally or the run is terminal. It needs
+  and exits when the waiter returns normally or the run is terminal, even
+  while the waiter is stopped. It needs
   the local run store and a provable child identity to complete cancellation.
 
 completion watch

@@ -921,6 +921,7 @@ mod tests {
                 supervisor_start_time_ticks: None,
                 cancel_commands: Vec::new(),
                 cancel_signal_command_id: None,
+                cancel_signal_sent: None,
                 start_timestamp: start,
                 first_output_deadline: deadline_from(start, 60),
                 first_output_timeout_secs: 60,

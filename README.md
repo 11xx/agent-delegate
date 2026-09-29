@@ -528,13 +528,19 @@ agent-delegate cancel HANDLE --command-id request-123 --reason 'stop requested' 
 ```
 
 The command returns `applied` when cancellation reaches a terminal cancelled
-record within the bounded wait, `accepted` when the signal was sent but the
-terminal record is pending, or `rejected` when the run is terminal or its
+record within the bounded wait, `accepted` while a recorded request is in
+flight or its terminal record is pending, or `rejected` when the run is terminal or its
 process identity cannot be proved. The JSON object includes `handle`,
 `command_id`, `outcome`, and an optional rejection `reason`. An omitted command
-ID is generated. Repeating an ID returns its recorded outcome without another
-signal. Ordinary runs require the recorded PID and start time and a process
+ID is generated. The command ID is recorded before signalling; repeating it
+returns the recorded outcome, or `accepted` while it is in flight, without
+another signal. Ordinary runs require the recorded PID and start time and a process
 group still led by that PID. Computer-use runs also verify their owner token.
+A successful ordinary cancel signal makes the eventual terminal kind
+`cancelled`, including when the backend handles TERM and exits normally. The
+exit record retains the backend's actual status and signal. An ordinary child
+that remains alive after the bounded TERM wait receives SIGKILL only after its
+recorded group identity is verified again.
 A terminal run and any retained playground stay unchanged; `close` ends the
 playground.
 
@@ -585,8 +591,9 @@ call past the stall threshold is also reported without killing the child.
 
 `--cancel-on-hangup` starts a small guardian tied to the waiter's pipe. If the
 waiter dies before the run is terminal, including from SIGKILL, the pipe closes
-and the guardian requests cancellation. The guardian exits when the waiter
-returns normally or the run is already terminal. It runs in its own process
+and the guardian requests cancellation. It watches the run's exit record and
+exits as soon as the run is terminal, even if the waiter remains alive or is
+stopped. A normal waiter return also ends the guardian. It runs in its own process
 session so a signal to the waiter's process group leaves it alive. The
 guarantee depends on the guardian process and local run store remaining
 available; it cannot cancel a process whose recorded identity is unproven.

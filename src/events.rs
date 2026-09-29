@@ -413,6 +413,7 @@ fn exit_matches(data: Option<&Value>, exit: &ExitRecord) -> bool {
         data.get("status") == Some(&json!(exit.status))
             && data.get("reason") == Some(&json!(exit.reason))
             && data.get("end_timestamp") == Some(&json!(exit.end_timestamp))
+            && data.get("signal").and_then(Value::as_i64) == exit.signal.map(i64::from)
     })
 }
 
@@ -432,7 +433,7 @@ fn request_matches(state: &RunState, kind: &str, data: &Value) -> bool {
             state.rerouted_to.is_some() && data.get("to") == Some(&json!(state.rerouted_to))
         }
         "exit-annotated" => state.exit.as_ref().is_some_and(|exit| {
-            ["status", "reason", "end_timestamp"]
+            ["status", "reason", "end_timestamp", "signal"]
                 .iter()
                 .all(|field| exit.get(*field) == data.get(*field))
         }),
@@ -488,7 +489,7 @@ pub fn append(paths: &RunPaths, kind: &str, data: Value) -> Result<Option<RunEve
 
 fn exit_data(paths: &RunPaths, exit: &ExitRecord) -> Value {
     let meta = paths.read_meta().ok();
-    let mut data = json!({"status": exit.status, "reason": exit.reason, "end_timestamp": exit.end_timestamp, "report_path": meta.as_ref().and_then(|meta| meta.report_path.as_ref())});
+    let mut data = json!({"status": exit.status, "signal": exit.signal, "reason": exit.reason, "end_timestamp": exit.end_timestamp, "report_path": meta.as_ref().and_then(|meta| meta.report_path.as_ref())});
     if exit
         .reason
         .as_deref()
@@ -650,6 +651,10 @@ pub struct EventChanges {
 }
 
 impl EventMonitor {
+    pub fn as_raw_fd(&self) -> libc::c_int {
+        self.fd
+    }
+
     pub fn new(root: &Path) -> Result<Self> {
         let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
         if fd == -1 {
@@ -818,7 +823,7 @@ fn legacy(paths: &RunPaths) -> Result<Vec<RunEvent>> {
         synthesized: true,
     }];
     if let Some(exit) = paths.read_exit_unchecked()? {
-        events.push(RunEvent { schema: EVENT_SCHEMA.into(), handle: paths.handle.clone(), seq: 2, id: format!("{}#2", paths.handle), ts: exit.end_timestamp, attempt, kind: exit.kind.clone().unwrap_or_else(|| "exited".into()), caller: meta.caller, data: json!({"status": exit.status, "reason": exit.reason, "report_path": meta.report_path}), synthesized: true });
+        events.push(RunEvent { schema: EVENT_SCHEMA.into(), handle: paths.handle.clone(), seq: 2, id: format!("{}#2", paths.handle), ts: exit.end_timestamp, attempt, kind: exit.kind.clone().unwrap_or_else(|| "exited".into()), caller: meta.caller, data: json!({"status": exit.status, "signal": exit.signal, "reason": exit.reason, "report_path": meta.report_path}), synthesized: true });
     }
     Ok(events)
 }

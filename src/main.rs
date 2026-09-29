@@ -874,6 +874,7 @@ fn kill_stalled_run(paths: &RunPaths, meta: &RunMeta) -> Result<ExitRecord> {
 
     let mut exit = paths.read_exit()?.unwrap_or(ExitRecord {
         kind: None,
+        signal: None,
         status: 137,
         end_timestamp: Utc::now(),
         reason: None,
@@ -1197,6 +1198,7 @@ fn start_plan(
         supervisor_start_time_ticks: None,
         cancel_commands: Vec::new(),
         cancel_signal_command_id: None,
+        cancel_signal_sent: None,
         start_timestamp,
         first_output_deadline: deadline_from(start_timestamp, plan.first_output_timeout_secs),
         first_output_timeout_secs: plan.first_output_timeout_secs,
@@ -1603,7 +1605,9 @@ impl WaitGuardian {
             .arg(&paths.dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::from(
+                fs::OpenOptions::new().append(true).open(&paths.log)?,
+            ));
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() < 0 {
@@ -1632,6 +1636,7 @@ impl Drop for WaitGuardian {
 }
 
 fn run_wait_guardian(run_dir: &Path) -> Result<()> {
+    use std::os::fd::AsRawFd;
     let handle = run_dir
         .file_name()
         .and_then(|name| name.to_str())
@@ -1640,13 +1645,54 @@ fn run_wait_guardian(run_dir: &Path) -> Result<()> {
     if paths.dir != run_dir {
         bail!("guardian run directory does not match the run store");
     }
-    let mut byte = [0u8; 1];
-    if io::stdin().read(&mut byte)? == 0 && paths.read_exit()?.is_none() {
-        let id = format!("hangup-{}-{}", process::id(), Utc::now().timestamp_micros());
-        let _ =
-            agent_delegate::cancel_run(&paths, &id, Some("waiter ended before terminal result"));
+    let monitor = agent_delegate::events::EventMonitor::new(
+        run_dir.parent().context("run directory has no parent")?,
+    )?;
+    monitor.watch(run_dir)?;
+    let stdin = io::stdin();
+    loop {
+        if paths.read_exit()?.is_some() {
+            return Ok(());
+        }
+        let mut fds = [
+            libc::pollfd {
+                fd: stdin.as_raw_fd(),
+                events: libc::POLLIN | libc::POLLHUP,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: monitor.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error).context("watch wait guardian inputs");
+        }
+        if paths.read_exit()?.is_some() {
+            return Ok(());
+        }
+        if fds[0].revents != 0 {
+            let mut byte = [0u8; 1];
+            if stdin.lock().read(&mut byte)? == 0 && paths.read_exit()?.is_none() {
+                let id = format!("hangup-{}-{}", process::id(), Utc::now().timestamp_micros());
+                let _ = agent_delegate::cancel_run(
+                    &paths,
+                    &id,
+                    Some("waiter ended before terminal result"),
+                );
+            }
+            return Ok(());
+        }
+        if fds[1].revents != 0 {
+            let _ = monitor.wait_until(Some(Instant::now()))?;
+        }
     }
-    Ok(())
 }
 
 /// An expired `--timeout`, distinct from any status a child can report and
@@ -3891,6 +3937,7 @@ mod tests {
             supervisor_start_time_ticks: None,
             cancel_commands: Vec::new(),
             cancel_signal_command_id: None,
+            cancel_signal_sent: None,
             start_timestamp,
             first_output_deadline: deadline_from(start_timestamp, 90),
             first_output_timeout_secs: 90,
@@ -4016,6 +4063,7 @@ mod tests {
             supervisor_start_time_ticks: None,
             cancel_commands: Vec::new(),
             cancel_signal_command_id: None,
+            cancel_signal_sent: None,
             start_timestamp,
             first_output_deadline: deadline_from(start_timestamp, 90),
             first_output_timeout_secs: 90,

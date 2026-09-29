@@ -495,6 +495,20 @@ fn reap_processes_under(root: &Path) {
     }
 }
 
+fn guardian_pids_for(run_dir: &Path) -> Vec<i32> {
+    let needle = run_dir.to_string_lossy();
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_string_lossy().parse::<i32>().ok()?;
+            let cmdline = fs::read(entry.path().join("cmdline")).ok()?;
+            let line = String::from_utf8_lossy(&cmdline);
+            (line.contains("__wait_guardian") && line.contains(needle.as_ref())).then_some(pid)
+        })
+        .collect()
+}
+
 struct GitFixture {
     root: PathBuf,
     primary: PathBuf,
@@ -836,6 +850,7 @@ fn stored_codex_metadata_preserves_the_linked_worktree_root_for_followups() {
             supervisor_start_time_ticks: None,
             cancel_commands: Vec::new(),
             cancel_signal_command_id: None,
+            cancel_signal_sent: None,
             start_timestamp: start,
             first_output_deadline: deadline_from(start, DEFAULT_FIRST_OUTPUT_TIMEOUT),
             first_output_timeout_secs: DEFAULT_FIRST_OUTPUT_TIMEOUT,
@@ -939,6 +954,7 @@ fn detached_supervisor_runs_a_local_command_and_records_exit() {
             supervisor_start_time_ticks: None,
             cancel_commands: Vec::new(),
             cancel_signal_command_id: None,
+            cancel_signal_sent: None,
             start_timestamp: start,
             first_output_deadline: deadline_from(start, DEFAULT_FIRST_OUTPUT_TIMEOUT),
             first_output_timeout_secs: DEFAULT_FIRST_OUTPUT_TIMEOUT,
@@ -1024,6 +1040,7 @@ impl StoreFixture {
                 supervisor_start_time_ticks: None,
                 cancel_commands: Vec::new(),
                 cancel_signal_command_id: None,
+                cancel_signal_sent: None,
                 start_timestamp: started,
                 first_output_deadline: deadline_from(started, DEFAULT_FIRST_OUTPUT_TIMEOUT),
                 first_output_timeout_secs: DEFAULT_FIRST_OUTPUT_TIMEOUT,
@@ -1052,11 +1069,15 @@ impl StoreFixture {
     }
 
     fn launch_sleep(&self) -> RunPaths {
+        self.launch_command("/bin/sleep", vec!["30".into()])
+    }
+
+    fn launch_command(&self, program: &str, argv: Vec<String>) -> RunPaths {
         let paths = self.record("sleep", Utc::now());
         let meta = paths
             .modify_meta(|meta| {
-                meta.program = "/bin/sleep".into();
-                meta.argv = vec!["30".into()];
+                meta.program = program.into();
+                meta.argv = argv;
             })
             .unwrap();
         agent_delegate::events::dispatch(&paths, &meta).unwrap();
@@ -1093,6 +1114,7 @@ fn listing_retains_finished_runs_for_the_window_and_counts_what_it_hides() {
     recent
         .write_exit(&ExitRecord {
             kind: None,
+            signal: None,
             status: 0,
             end_timestamp: recent_end,
             reason: None,
@@ -1102,6 +1124,7 @@ fn listing_retains_finished_runs_for_the_window_and_counts_what_it_hides() {
     let old = fixture.record("old", now - chrono::Duration::days(4));
     old.write_exit(&ExitRecord {
         kind: None,
+        signal: None,
         status: 3,
         end_timestamp: now - chrono::Duration::days(3),
         reason: None,
@@ -1153,6 +1176,7 @@ fn json_listing_carries_the_state_and_exit_of_each_run() {
     finished
         .write_exit(&ExitRecord {
             kind: None,
+            signal: None,
             status: 2,
             end_timestamp: end,
             reason: Some("usage limit".to_owned()),
@@ -1209,6 +1233,7 @@ fn json_listing_exposes_playground_identity_and_lifetime_separately() {
     paths
         .write_exit(&ExitRecord {
             kind: None,
+            signal: None,
             status: 0,
             end_timestamp: Utc::now(),
             reason: None,
@@ -1389,6 +1414,143 @@ fn ordinary_cancel_refuses_a_reused_pid_identity() {
 }
 
 #[test]
+fn graceful_term_exit_is_cancelled_with_its_real_status() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.launch_command(
+        "/bin/sh",
+        vec![
+            "-c".into(),
+            "trap 'exit 0' TERM; while :; do sleep 0.05; done".into(),
+        ],
+    );
+    let output = fixture
+        .command()
+        .args(["cancel", &paths.handle, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["outcome"],
+        "applied"
+    );
+    let exit = paths.read_exit().unwrap().unwrap();
+    assert_eq!(exit.kind.as_deref(), Some("cancelled"));
+    assert_eq!(exit.status, 0);
+    assert_eq!(exit.signal, None);
+}
+
+#[test]
+fn an_unsent_cancel_request_does_not_classify_a_self_signal_as_cancelled() {
+    let fixture = StoreFixture::new();
+    let gate = fixture.root.join("self-term-gate");
+    let script = format!(
+        "while [ ! -e '{}' ]; do sleep 0.01; done; kill -TERM $$",
+        gate.display()
+    );
+    let paths = fixture.launch_command("/bin/sh", vec!["-c".into(), script]);
+    paths
+        .modify_meta(|meta| meta.cancel_signal_command_id = Some("unsent".into()))
+        .unwrap();
+    fs::write(&gate, "go").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while paths.read_exit().unwrap().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let exit = paths.read_exit().unwrap().unwrap();
+    assert_eq!(exit.kind.as_deref(), Some("exited"));
+    assert_eq!(exit.signal, Some(libc::SIGTERM));
+    let cancelled = fixture
+        .command()
+        .args(["cancel", &paths.handle, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&cancelled.stdout).unwrap()["outcome"],
+        "rejected"
+    );
+}
+
+#[test]
+fn repeated_command_after_canceller_death_sends_one_term() {
+    let fixture = StoreFixture::new();
+    let count = fixture.root.join("term-count");
+    let script = format!(
+        "trap 'printf x >> {}; sleep 2; exit 0' TERM; while :; do sleep 0.05; done",
+        count.display()
+    );
+    let paths = fixture.launch_command("/bin/sh", vec!["-c".into(), script]);
+    let mut canceller = fixture
+        .command()
+        .args([
+            "cancel",
+            &paths.handle,
+            "--command-id",
+            "one-term",
+            "--json",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !count.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(count.exists());
+    unsafe {
+        libc::kill(canceller.id() as i32, libc::SIGKILL);
+    }
+    canceller.wait().unwrap();
+    let repeated = fixture
+        .command()
+        .args([
+            "cancel",
+            &paths.handle,
+            "--command-id",
+            "one-term",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&repeated.stdout).unwrap()["outcome"],
+        "accepted"
+    );
+    assert_eq!(fs::read(&count).unwrap(), b"x");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while paths.read_exit().unwrap().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        paths.read_exit().unwrap().unwrap().kind.as_deref(),
+        Some("cancelled")
+    );
+}
+
+#[test]
+fn term_ignoring_child_is_escalated_after_the_bound() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.launch_command(
+        "/bin/sh",
+        vec![
+            "-c".into(),
+            "trap '' TERM; while :; do sleep 0.05; done".into(),
+        ],
+    );
+    let output = fixture
+        .command()
+        .args(["cancel", &paths.handle, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["outcome"],
+        "applied"
+    );
+    let exit = paths.read_exit().unwrap().unwrap();
+    assert_eq!(exit.kind.as_deref(), Some("cancelled"));
+    assert_eq!(exit.signal, Some(libc::SIGKILL));
+}
+
+#[test]
 fn ordinary_lost_executor_is_recorded_once() {
     let fixture = StoreFixture::new();
     let paths = fixture.launch_sleep();
@@ -1467,13 +1629,16 @@ fn wait_hangup_cancels_on_term_and_kill_but_normal_return_preserves_run() {
         while paths.read_exit().unwrap().is_none() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        assert!(paths
-            .read_exit()
-            .unwrap()
-            .unwrap()
-            .reason
-            .unwrap()
-            .starts_with("user-cancellation:"));
+        let exit = paths.read_exit().unwrap();
+        assert!(
+            exit.as_ref()
+                .and_then(|exit| exit.reason.as_deref())
+                .is_some_and(|reason| reason.starts_with("user-cancellation:")),
+            "signal={signal}, exit={exit:?}, meta={:?}, guardians={:?}, log={}",
+            paths.read_meta().unwrap().cancel_commands,
+            guardian_pids_for(&paths.dir),
+            fs::read_to_string(&paths.log).unwrap_or_default()
+        );
     }
     let paths = fixture.launch_sleep();
     let normal = fixture
@@ -1505,20 +1670,55 @@ fn wait_hangup_cancels_on_term_and_kill_but_normal_return_preserves_run() {
         .output()
         .unwrap();
     assert_eq!(terminal.status.code(), Some(143));
-    let run_dir = paths.dir.to_string_lossy();
-    let guardians = fs::read_dir("/proc")
-        .unwrap()
-        .flatten()
-        .filter(|entry| {
-            fs::read(entry.path().join("cmdline"))
-                .ok()
-                .is_some_and(|cmdline| {
-                    let line = String::from_utf8_lossy(&cmdline);
-                    line.contains("__wait_guardian") && line.contains(run_dir.as_ref())
-                })
-        })
-        .count();
-    assert_eq!(guardians, 0);
+    assert!(guardian_pids_for(&paths.dir).is_empty());
+}
+
+#[test]
+fn guardian_exits_on_terminal_run_while_waiter_is_stopped() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.launch_sleep();
+    let mut waiter = fixture
+        .command()
+        .args([
+            "wait",
+            &paths.handle,
+            "--cancel-on-hangup",
+            "--timeout",
+            "20",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while guardian_pids_for(&paths.dir).is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let armed = !guardian_pids_for(&paths.dir).is_empty();
+    unsafe {
+        libc::kill(waiter.id() as i32, libc::SIGSTOP);
+    }
+    let cancelled = fixture
+        .command()
+        .args(["cancel", &paths.handle, "--json"])
+        .output()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !guardian_pids_for(&paths.dir).is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let gone = guardian_pids_for(&paths.dir).is_empty();
+    unsafe {
+        libc::kill(waiter.id() as i32, libc::SIGCONT);
+    }
+    let waited = waiter.wait().unwrap();
+    assert!(armed);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&cancelled.stdout).unwrap()["outcome"],
+        "applied"
+    );
+    assert_eq!(waited.code(), Some(143));
+    assert!(gone);
 }
 
 #[test]
@@ -3288,6 +3488,7 @@ fn finish_direct_live_watch(paths: &RunPaths, child: &mut std::process::Child, s
     paths
         .write_exit(&ExitRecord {
             kind: None,
+            signal: None,
             status,
             end_timestamp: Utc::now(),
             reason: None,
@@ -3302,6 +3503,7 @@ fn finish_live_watch(paths: &RunPaths, status: i32) {
     paths
         .write_exit(&ExitRecord {
             kind: None,
+            signal: None,
             status,
             end_timestamp: Utc::now(),
             reason: None,
@@ -3509,6 +3711,7 @@ fn wait_guard_matches_harness_and_canonical_session_id() {
     paths
         .write_exit(&ExitRecord {
             kind: None,
+            signal: None,
             status: 0,
             end_timestamp: Utc::now(),
             reason: None,
@@ -3561,6 +3764,7 @@ fn wait_collects_a_terminal_run_even_when_a_watch_targets_this_thread() {
     paths
         .write_exit(&ExitRecord {
             kind: None,
+            signal: None,
             status: 3,
             end_timestamp: Utc::now(),
             reason: None,
@@ -3702,6 +3906,7 @@ fn wait_does_not_confuse_a_child_status_three_with_a_watch_refusal() {
     paths
         .write_exit(&ExitRecord {
             kind: None,
+            signal: None,
             status: 3,
             end_timestamp: Utc::now(),
             reason: None,
@@ -4070,6 +4275,7 @@ fn watch_handles_a_completion_racing_the_arm_and_notifies_once() {
     paths
         .write_exit(&ExitRecord {
             kind: None,
+            signal: None,
             status: 0,
             end_timestamp: Utc::now(),
             reason: Some("private failure detail".to_owned()),
@@ -4092,6 +4298,7 @@ fn watch_notifies_a_finished_nonzero_run_with_the_fixed_wake_line() {
     paths
         .write_exit(&ExitRecord {
             kind: None,
+            signal: None,
             status: 7,
             end_timestamp: Utc::now(),
             reason: Some("backend prompt and log content".to_owned()),
@@ -4319,6 +4526,7 @@ fn watch_queue_failure_is_visible_and_requires_explicit_rearm() {
     paths
         .write_exit(&ExitRecord {
             kind: None,
+            signal: None,
             status: 3,
             end_timestamp: Utc::now(),
             reason: None,
@@ -4398,6 +4606,7 @@ fn concurrent_watch_arms_at_most_one_notification() {
     paths
         .write_exit(&ExitRecord {
             kind: None,
+            signal: None,
             status: 0,
             end_timestamp: Utc::now(),
             reason: None,

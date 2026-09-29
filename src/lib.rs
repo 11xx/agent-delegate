@@ -43,7 +43,7 @@ pub use status::{
 };
 pub use store::{
     deadline_from, default_first_output_timeout, format_handle, sanitize_label,
-    with_computer_use_context, without_computer_use_context, ArcMeta, CancelCommand,
+    with_computer_use_context, without_computer_use_context, ArcMeta, CancelCommand, CancelSignal,
     CompletionWatch, CompletionWatchState, ComputerUseContext, ComputerUseFollowUp,
     ComputerUseLifecycle, ComputerUseQueue, ComputerUseQueueEntry, ComputerUseResourceReference,
     ComputerUseRuntimeBindings, ComputerUseScope, ExitRecord, FirstArtifact, FirstArtifactKind,

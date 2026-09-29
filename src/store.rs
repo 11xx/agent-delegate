@@ -5,7 +5,7 @@ use std::fs::{self, create_dir_all, read_dir, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration as StdDuration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::route::RouteJson;
 use crate::Route;
@@ -792,6 +792,12 @@ pub struct CancelCommand {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct CancelSignal {
+    pub command_id: String,
+    pub sent_at: DateTime<Utc>,
+}
+
 /// The durable record of the exact child invocation.
 #[derive(Debug, Clone, Serialize, Eq, PartialEq)]
 pub struct RunMeta {
@@ -828,6 +834,8 @@ pub struct RunMeta {
     pub cancel_commands: Vec<CancelCommand>,
     #[serde(default)]
     pub cancel_signal_command_id: Option<String>,
+    #[serde(default)]
+    pub cancel_signal_sent: Option<CancelSignal>,
     pub start_timestamp: DateTime<Utc>,
     pub first_output_deadline: DateTime<Utc>,
     #[serde(default)]
@@ -890,6 +898,8 @@ struct RunMetaJson {
     cancel_commands: Vec<CancelCommand>,
     #[serde(default)]
     cancel_signal_command_id: Option<String>,
+    #[serde(default)]
+    cancel_signal_sent: Option<CancelSignal>,
     start_timestamp: DateTime<Utc>,
     first_output_deadline: DateTime<Utc>,
     #[serde(default)]
@@ -938,6 +948,7 @@ impl From<RunMetaJson> for RunMeta {
             supervisor_start_time_ticks: meta.supervisor_start_time_ticks,
             cancel_commands: meta.cancel_commands,
             cancel_signal_command_id: meta.cancel_signal_command_id,
+            cancel_signal_sent: meta.cancel_signal_sent,
             start_timestamp: meta.start_timestamp,
             first_output_deadline: meta.first_output_deadline,
             first_output_timeout_secs: meta.first_output_timeout_secs,
@@ -960,6 +971,8 @@ impl From<RunMetaJson> for RunMeta {
 pub struct ExitRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
     pub status: i32,
     pub end_timestamp: DateTime<Utc>,
     #[serde(default)]
@@ -1312,6 +1325,36 @@ impl RunPaths {
             .write(true)
             .open(&path)?;
         lock_metadata(&lock)?;
+        operation()
+    }
+
+    pub fn with_cancel_lock_bounded<T, F>(&self, wait: StdDuration, operation: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        use std::os::fd::AsRawFd;
+        let path = self.dir.join(".cancel.lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        let deadline = Instant::now() + wait;
+        loop {
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if error.kind() != std::io::ErrorKind::WouldBlock || Instant::now() >= deadline {
+                return Err(error)
+                    .with_context(|| format!("lock cancellation for {}", self.handle));
+            }
+            std::thread::sleep(StdDuration::from_millis(10));
+        }
         operation()
     }
 
@@ -1862,6 +1905,7 @@ mod tests {
             supervisor_start_time_ticks: None,
             cancel_commands: Vec::new(),
             cancel_signal_command_id: None,
+            cancel_signal_sent: None,
             start_timestamp,
             first_output_deadline: deadline_from(start_timestamp, 60),
             first_output_timeout_secs: 60,
@@ -1909,6 +1953,7 @@ mod tests {
             supervisor_start_time_ticks: None,
             cancel_commands: Vec::new(),
             cancel_signal_command_id: None,
+            cancel_signal_sent: None,
             start_timestamp,
             first_output_deadline: deadline_from(start_timestamp, 90),
             first_output_timeout_secs: 90,
@@ -1966,12 +2011,14 @@ mod tests {
         let paths = store.create_run(Some("once"), "pi").unwrap();
         let first = ExitRecord {
             kind: Some("exited".into()),
+            signal: None,
             status: 137,
             end_timestamp: Utc::now(),
             reason: Some("task-timeout: round deadline elapsed".to_owned()),
         };
         let second = ExitRecord {
             kind: None,
+            signal: None,
             status: 1,
             end_timestamp: Utc::now(),
             reason: Some("model-failure: status 1".to_owned()),
