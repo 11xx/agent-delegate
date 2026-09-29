@@ -334,8 +334,10 @@ records consumer `collect` when it returns a terminal result, never on a
 timeout, stall or refusal; a failure to record it does not change what `wait`
 prints or returns.
 The supervisor records bounded `activity` from Claude stream-json stdout,
-Codex rollout records, and Pi session records. OpenCode has no structured
-activity source. Activity data has `type` (`turn-start`, `turn-end`, `tool-call`,
+Codex rollout records, and Pi session records. Until a Codex or Pi session
+file appears, the tailer looks for it with a backoff that grows to five
+seconds, taking the Codex session id from the head of the run log. OpenCode
+has no structured activity source. Activity data has `type` (`turn-start`, `turn-end`, `tool-call`,
 `tool-result`, `message`, or `usage`), optional bounded `tool`, `summary` (at
 most 200 characters), `call_id`, `tokens` (`input`, `cached_input`, `output`),
 and backend `source_ts` when present. Tool arguments, output, and message text

@@ -5,6 +5,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::status::{locate_session_file, SessionFileObservation};
 use crate::{extract_codex_session_id, RunPaths};
@@ -14,6 +15,11 @@ pub fn default_stall_after() -> u64 {
     DEFAULT_STALL_AFTER
 }
 const MAX_LINE: usize = 1024 * 1024;
+/// Codex prints its `session id:` header at startup, so discovery reads only
+/// this much of the run log.
+const CODEX_HEADER_BYTES: u64 = 64 * 1024;
+const DISCOVERY_FIRST_DELAY: Duration = Duration::from_millis(100);
+const DISCOVERY_MAX_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct Activity {
@@ -186,6 +192,9 @@ pub fn normalize(backend: &str, line: &str) -> Vec<Activity> {
 pub struct Tailer {
     backend: String,
     path: Option<PathBuf>,
+    session_id: Option<String>,
+    next_discovery: Instant,
+    discovery_delay: Duration,
     offset: u64,
     pending: Vec<u8>,
     usage: Option<Activity>,
@@ -201,6 +210,9 @@ impl Tailer {
         Self {
             backend: backend.into(),
             path: None,
+            session_id: None,
+            next_discovery: Instant::now(),
+            discovery_delay: DISCOVERY_FIRST_DELAY,
             offset: 0,
             pending: Vec::new(),
             usage: None,
@@ -216,7 +228,10 @@ impl Tailer {
         self.stopping = Some(stopping);
     }
 
-    fn source(&self, paths: &RunPaths) -> Option<PathBuf> {
+    /// Locate the backend session file, backing off exponentially while it is
+    /// absent so a store that never receives it costs a lookup every few
+    /// seconds rather than every poll.
+    fn source(&mut self, paths: &RunPaths) -> Option<PathBuf> {
         if let Some(path) = &self.path {
             if path.is_file() {
                 return Some(path.clone());
@@ -225,10 +240,27 @@ impl Tailer {
         if self.backend == "claude" {
             return Some(paths.log.clone());
         }
+        let now = Instant::now();
+        if now < self.next_discovery {
+            return None;
+        }
+        let found = self.discover(paths);
+        if found.is_some() {
+            self.discovery_delay = DISCOVERY_FIRST_DELAY;
+        } else {
+            self.next_discovery = now + self.discovery_delay;
+            self.discovery_delay = (self.discovery_delay * 2).min(DISCOVERY_MAX_DELAY);
+        }
+        found
+    }
+
+    fn discover(&mut self, paths: &RunPaths) -> Option<PathBuf> {
         let mut meta = paths.read_meta().ok()?;
         if meta.session_id.is_none() && self.backend == "codex" {
-            let log = std::fs::read_to_string(&paths.log).ok()?;
-            meta.session_id = extract_codex_session_id(&log);
+            if self.session_id.is_none() {
+                self.session_id = codex_header_session_id(paths);
+            }
+            meta.session_id = self.session_id.clone();
         }
         match locate_session_file(&meta) {
             SessionFileObservation::Found { path, .. } => Some(path),
@@ -284,6 +316,7 @@ impl Tailer {
     }
 
     pub fn finish(&mut self, paths: &RunPaths) {
+        self.next_discovery = Instant::now();
         loop {
             let before = self.offset;
             self.poll(paths);
@@ -368,6 +401,16 @@ impl Tailer {
     }
 }
 
+fn codex_header_session_id(paths: &RunPaths) -> Option<String> {
+    let mut head = Vec::new();
+    File::open(&paths.log)
+        .ok()?
+        .take(CODEX_HEADER_BYTES)
+        .read_to_end(&mut head)
+        .ok()?;
+    extract_codex_session_id(&String::from_utf8_lossy(&head))
+}
+
 /// Return live unanswered-tool-call evidence from the folded event state.
 pub fn active_stall(paths: &RunPaths) -> Option<(String, u64)> {
     let state: crate::events::RunState =
@@ -384,4 +427,59 @@ pub fn active_stall(paths: &RunPaths) -> Option<(String, u64)> {
         .num_seconds()
         .max(0) as u64;
     Some((stall["tool"].as_str().unwrap_or("tool").to_owned(), age))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::atomic::AtomicUsize;
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn test_paths() -> RunPaths {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/activity-tests-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        RunPaths::from_dir("activity".to_owned(), dir)
+    }
+
+    #[test]
+    fn missing_session_file_discovery_backs_off() {
+        let paths = test_paths();
+        let mut tailer = Tailer::new("codex", DEFAULT_STALL_AFTER);
+
+        let before = Instant::now();
+        assert_eq!(tailer.source(&paths), None);
+        let next = tailer.next_discovery;
+        assert!(next > before);
+        assert_eq!(tailer.discovery_delay, DISCOVERY_FIRST_DELAY * 2);
+
+        assert_eq!(tailer.source(&paths), None);
+        assert_eq!(tailer.next_discovery, next, "no lookup before the backoff");
+
+        for _ in 0..16 {
+            tailer.next_discovery = Instant::now();
+            tailer.source(&paths);
+        }
+        assert_eq!(tailer.discovery_delay, DISCOVERY_MAX_DELAY);
+    }
+
+    #[test]
+    fn codex_session_id_is_read_from_the_log_head() {
+        let paths = test_paths();
+        let id = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+        std::fs::write(&paths.log, format!("OpenAI Codex\nsession id: {id}\n")).unwrap();
+        assert_eq!(codex_header_session_id(&paths).as_deref(), Some(id));
+
+        let late = format!(
+            "{}\nsession id: {id}\n",
+            "x".repeat(CODEX_HEADER_BYTES as usize)
+        );
+        std::fs::write(&paths.log, late).unwrap();
+        assert_eq!(codex_header_session_id(&paths), None);
+    }
 }
