@@ -252,6 +252,12 @@ impl RunState {
                         .map(str::to_owned)
                 }
                 "stalled" => state.stall = Some(event.data.clone()),
+                "stall-cleared"
+                    if state.stall.as_ref().and_then(|stall| stall.get("signal"))
+                        == event.data.get("signal") =>
+                {
+                    state.stall = None
+                }
                 "rerouted" => {
                     state.rerouted_to = event
                         .data

@@ -813,6 +813,8 @@ pub struct RunMeta {
     pub first_output_deadline: DateTime<Utc>,
     #[serde(default)]
     pub first_output_timeout_secs: u64,
+    #[serde(default = "crate::activity::default_stall_after")]
+    pub stall_after_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_artifact: Option<FirstArtifact>,
     #[serde(default)]
@@ -863,6 +865,8 @@ struct RunMetaJson {
     first_output_deadline: DateTime<Utc>,
     #[serde(default)]
     first_output_timeout_secs: u64,
+    #[serde(default = "crate::activity::default_stall_after")]
+    stall_after_secs: u64,
     #[serde(default)]
     first_artifact: Option<FirstArtifact>,
     #[serde(default)]
@@ -903,6 +907,7 @@ impl From<RunMetaJson> for RunMeta {
             start_timestamp: meta.start_timestamp,
             first_output_deadline: meta.first_output_deadline,
             first_output_timeout_secs: meta.first_output_timeout_secs,
+            stall_after_secs: meta.stall_after_secs,
             first_artifact: meta.first_artifact,
             parent_handle: meta.parent_handle,
             rerouted_from: meta.rerouted_from,
@@ -1784,6 +1789,7 @@ mod tests {
             start_timestamp,
             first_output_deadline: deadline_from(start_timestamp, 60),
             first_output_timeout_secs: 60,
+            stall_after_secs: crate::activity::DEFAULT_STALL_AFTER,
             first_artifact: None,
             parent_handle: Some("parent-20260829T004500Z-0001".to_owned()),
             rerouted_from: None,
@@ -1825,6 +1831,7 @@ mod tests {
             start_timestamp,
             first_output_deadline: deadline_from(start_timestamp, 90),
             first_output_timeout_secs: 90,
+            stall_after_secs: crate::activity::DEFAULT_STALL_AFTER,
             first_artifact: None,
             parent_handle: None,
             rerouted_from: None,

@@ -88,6 +88,7 @@ pub struct StatusSignals {
     pub harness_status: String,
     pub backend_session_file: String,
     pub exit: String,
+    pub stall: Option<String>,
     pub completion_watch: Option<String>,
     pub lifecycle: Option<String>,
 }
@@ -163,6 +164,9 @@ pub fn render_status(signals: &StatusSignals) -> String {
         signals.backend_session_file,
         signals.exit,
     );
+    if let Some(stall) = &signals.stall {
+        report.push_str(&format!("stall: {stall}\n"));
+    }
     if let Some(completion_watch) = &signals.completion_watch {
         report.push_str(&format!("completion watch: {completion_watch}\n"));
     }
@@ -245,6 +249,12 @@ fn build_status_signals(
         harness_status: harness.render_for_backend(&meta.backend),
         backend_session_file: session_file.to_string(),
         exit,
+        stall: crate::activity::active_stall(paths).map(|(tool, age)| {
+            format!(
+                "last event: unanswered `{tool}` call, {} ago",
+                age_since(Utc::now() - chrono::Duration::seconds(age as i64), Utc::now())
+            )
+        }),
         completion_watch,
         lifecycle: meta.lifecycle.as_ref().map(|lifecycle| {
             format!(
@@ -648,7 +658,7 @@ fn harness_state(state: String, matched_by: RegistryMatch) -> HarnessObservation
     }
 }
 
-fn locate_session_file(meta: &RunMeta) -> SessionFileObservation {
+pub(crate) fn locate_session_file(meta: &RunMeta) -> SessionFileObservation {
     let Some(session_id) = meta.session_id.as_deref() else {
         return SessionFileObservation::Unavailable {
             detail: "session id is not recorded".to_owned(),
@@ -909,6 +919,7 @@ mod tests {
                 start_timestamp: start,
                 first_output_deadline: deadline_from(start, 60),
                 first_output_timeout_secs: 60,
+                stall_after_secs: crate::activity::DEFAULT_STALL_AFTER,
                 first_artifact: None,
                 parent_handle: None,
                 rerouted_from: None,
