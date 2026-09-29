@@ -653,8 +653,34 @@ impl EventMonitor {
     }
 
     pub fn wait(&self) -> Result<EventChanges> {
+        Ok(self
+            .wait_until(None)?
+            .expect("an unbounded wait returns changes"))
+    }
+
+    /// Wait for changes, or return `None` once `deadline` passes.
+    pub fn wait_until(&self, deadline: Option<Instant>) -> Result<Option<EventChanges>> {
         let mut buffer = [0u8; 8192];
         loop {
+            if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let millis = remaining.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
+                let mut descriptor = libc::pollfd {
+                    fd: self.fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut descriptor, 1, millis) };
+                if ready == 0 {
+                    return Ok(None);
+                }
+                if ready == -1 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    bail!("event monitor stopped: {}", std::io::Error::last_os_error());
+                }
+            }
             let size = unsafe { libc::read(self.fd, buffer.as_mut_ptr().cast(), buffer.len()) };
             if size > 0 {
                 let mut changes = EventChanges {
@@ -714,7 +740,7 @@ impl EventMonitor {
                 }
                 if changes.rescan || !changes.directories.is_empty() || !changes.new_runs.is_empty()
                 {
-                    return Ok(changes);
+                    return Ok(Some(changes));
                 }
                 continue;
             }
@@ -763,4 +789,60 @@ fn legacy(paths: &RunPaths) -> Result<Vec<RunEvent>> {
         events.push(RunEvent { schema: EVENT_SCHEMA.into(), handle: paths.handle.clone(), seq: 2, id: format!("{}#2", paths.handle), ts: exit.end_timestamp, attempt, kind: "exited".into(), caller: meta.caller, data: json!({"status": exit.status, "reason": exit.reason, "report_path": meta.report_path}), synthesized: true });
     }
     Ok(events)
+}
+
+/// The consumer `wait` acknowledges when it returns a terminal result.
+pub const COLLECT_CONSUMER: &str = "collect";
+
+/// The terminal event of a run that `consumer` has not yet acknowledged. A run
+/// without an event log is never pending.
+pub fn pending(paths: &RunPaths, consumer: &str) -> Result<Option<RunEvent>> {
+    if !paths.events.exists() {
+        return Ok(None);
+    }
+    Ok(pending_in(&read(paths)?, consumer))
+}
+
+/// The terminal event among a logged run's events that `consumer` has not yet
+/// acknowledged.
+pub fn pending_in(events: &[RunEvent], consumer: &str) -> Option<RunEvent> {
+    let terminal = events
+        .iter()
+        .find(|event| is_terminal(&event.kind))?
+        .clone();
+    let acknowledged = events.iter().any(|event| {
+        event.kind == "acknowledged"
+            && event.data.get("consumer").and_then(Value::as_str) == Some(consumer)
+            && event
+                .data
+                .get("through_seq")
+                .and_then(Value::as_u64)
+                .is_some_and(|through| through >= terminal.seq)
+    });
+    (!acknowledged).then_some(terminal)
+}
+
+/// Record that `consumer` took the run's terminal result. Returns the
+/// acknowledged terminal event, or `None` when the run was not pending.
+pub fn acknowledge(paths: &RunPaths, consumer: &str) -> Result<Option<RunEvent>> {
+    let Some(terminal) = pending(paths, consumer)? else {
+        return Ok(None);
+    };
+    append(
+        paths,
+        "acknowledged",
+        json!({"consumer": consumer, "through_seq": terminal.seq}),
+    )?;
+    Ok(Some(terminal))
+}
+
+/// `acknowledge` for callers whose output must not depend on the event log.
+pub fn acknowledge_best_effort(paths: &RunPaths, consumer: &str) {
+    if let Ok(Some(terminal)) = pending(paths, consumer) {
+        emit_best_effort(
+            paths,
+            "acknowledged",
+            json!({"consumer": consumer, "through_seq": terminal.seq}),
+        );
+    }
 }

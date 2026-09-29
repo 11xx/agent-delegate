@@ -1,6 +1,6 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -79,7 +79,7 @@ pub enum FirstArtifactObservation {
 
 /// Each liveness signal is retained separately so a process cannot stand in
 /// for progress, and an unregistered harness session cannot stand in for death.
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct StatusSignals {
     pub handle: String,
     pub process: String,

@@ -16,8 +16,22 @@ messaging socket as inbox only when its environment session matches. Lifecycle k
 executor-identified, first-output, stalled, cancel-requested, exited,
 cancelled, launch-failed and executor-lost. Exactly one terminal kind (exited,
 cancelled, launch-failed or executor-lost) may occur; only non-lifecycle kinds
-follow it. activity, stall-cleared, needs-input, notified, acknowledged, steer
-and follow-up are reserved, and readers accept unknown future kinds.
+follow it. activity, stall-cleared, needs-input, notified, steer and
+follow-up are reserved, and readers accept unknown future kinds.
+acknowledged {consumer, through_seq} records that a consumer took a run's
+terminal result; a run is pending for a consumer until then. wait records
+consumer collect when it returns a terminal result. Runs without an event log
+are never pending.
+
+Harness adapters read JSON: status HANDLE --json, wait --json, watch --json,
+list --caller-session SESSION, and list --summary [--consumer NAME] --json for
+running, ready and stalled counts. ack --consumer NAME and events --pending
+--consumer NAME [--ack] consume each finished run once. To collect whichever
+run finishes next:
+  agent-delegate wait-any (--run HANDLE... | --caller-session SESSION)
+      [--consumer NAME] [--timeout SECS] [--json]
+It blocks until a selected run is pending, acknowledges the earliest finished
+one, prints it, and exits with its status (124 on timeout).
 exit-annotated carries a later exit record and updates the snapshot;
 rerouted names the replacement on the original run, while dispatched carries
 rerouted_from on the replacement. Both relationships fold into state.json.
