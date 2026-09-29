@@ -10,6 +10,7 @@ use std::process::{self, Child, ChildStdin, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use agent_delegate::memory::{self, MemoryLimit};
 use agent_delegate::{
     arc_outcome, arm_completion_watch, backend_contracts, build_claude_invocation_with_steering,
     build_codex_invocation, build_opencode_invocation, build_pi_invocation_with_steering,
@@ -40,6 +41,8 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 }
+
+const MEMORY_HELP: &str = "Memory: each backend runs in a user systemd scope (default 6G per run) under agent-delegate.slice (default 16G total), with swap disabled. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a user systemd memory controller, the run proceeds unbounded and records why.";
 
 #[derive(Debug, Subcommand)]
 enum Command {
@@ -98,6 +101,9 @@ enum Command {
     /// Internal Rust supervisor for a detached backend child.
     #[command(name = "__supervise", hide = true)]
     Supervise(SuperviseArgs),
+    /// Internal entry point for a scoped backend process.
+    #[command(name = "__scope_exec", hide = true)]
+    ScopeExec(SuperviseArgs),
     /// Internal keeper for an ordered computer-use follow-up.
     #[command(name = "__queue", hide = true)]
     Queue(QueueArgs),
@@ -141,6 +147,7 @@ impl SandboxArg {
 }
 
 #[derive(Debug, Args)]
+#[command(after_help = MEMORY_HELP)]
 struct RunArgs {
     #[arg(long)]
     profile: String,
@@ -176,6 +183,7 @@ struct DirectedArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(after_help = MEMORY_HELP)]
 struct FollowArgs {
     #[arg(value_name = "HANDLE|SESSION-ID")]
     target: String,
@@ -187,6 +195,9 @@ struct FollowArgs {
 
 #[derive(Debug, Args, Clone)]
 struct LaunchOptions {
+    /// Limit this run's memory (bytes, K, M, or G; default 6G).
+    #[arg(long, value_name = "SIZE")]
+    memory_max: Option<String>,
     #[arg(long)]
     steerable: bool,
     #[arg(long, value_name = "LIST", value_parser = agent_delegate::parse_tools, help = agent_delegate::tools_help())]
@@ -237,6 +248,9 @@ struct LaunchOptions {
 
 #[derive(Debug, Args, Clone)]
 struct FollowOptions {
+    /// Limit this run's memory (bytes, K, M, or G; default 6G).
+    #[arg(long, value_name = "SIZE")]
+    memory_max: Option<String>,
     #[arg(long)]
     steerable: bool,
     #[arg(long, value_name = "LIST", value_parser = agent_delegate::parse_tools, help = agent_delegate::tools_help())]
@@ -370,7 +384,11 @@ enum StallAction {
 }
 
 #[derive(Debug, Args)]
+#[command(after_help = MEMORY_HELP)]
 struct RerunArgs {
+    /// Limit this run's memory (bytes, K, M, or G; default 6G).
+    #[arg(long, value_name = "SIZE")]
+    memory_max: Option<String>,
     #[arg(long, requires = "caller_session")]
     caller_harness: Option<String>,
     #[arg(long, requires = "caller_harness")]
@@ -552,6 +570,7 @@ type ToolList = Vec<String>;
 
 #[derive(Debug, Clone)]
 struct LaunchPlan {
+    memory: MemoryLimit,
     caller: Option<agent_delegate::events::Caller>,
     caller_candidates: Vec<agent_delegate::events::Caller>,
     route: Route,
@@ -698,6 +717,7 @@ fn run_cli() -> Result<Option<i32>> {
                 Err(error)
             }
         },
+        Command::ScopeExec(args) => agent_delegate::run_scope_exec(&args.run_dir).map(Some),
         Command::Queue(args) => match run_queued_follow_up(&args.run_dir) {
             Ok(()) => Ok(None),
             Err(error) => {
@@ -746,6 +766,7 @@ fn command_run(args: RunArgs) -> Result<()> {
         args.options.caller_session.as_deref(),
     );
     let plan = LaunchPlan {
+        memory: memory::selected(args.options.memory_max.as_deref())?,
         caller,
         caller_candidates,
         route,
@@ -879,6 +900,7 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
         args.caller_session.as_deref(),
     );
     let plan = LaunchPlan {
+        memory: memory::selected(args.memory_max.as_deref())?,
         caller,
         caller_candidates,
         route,
@@ -1059,6 +1081,7 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         args.options.caller_session.as_deref(),
     );
     let plan = LaunchPlan {
+        memory: memory::selected(args.options.memory_max.as_deref())?,
         caller,
         caller_candidates,
         route,
@@ -1151,6 +1174,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         args.options.caller_session.as_deref(),
     );
     let plan = LaunchPlan {
+        memory: memory::selected(args.options.memory_max.as_deref())?,
         caller,
         caller_candidates,
         route,
@@ -1275,6 +1299,7 @@ fn start_plan(
         });
     }
     let meta = RunMeta {
+        memory: Some(plan.memory.clone()),
         route: plan.route.clone(),
         backend: plan.backend.as_str().to_owned(),
         mode: plan.mode,
@@ -1366,6 +1391,7 @@ fn start_plan(
         Some(child_pid)
     };
     let mut recorded_meta = paths.read_meta()?;
+    warn_unbounded_once(&paths);
     if let Some(options) = plan.arc.as_ref() {
         if let Some(event_id) = record_dispatch(&plan.route, &plan.repo, options, &paths.handle) {
             match paths.modify_meta(|meta| {
@@ -1590,11 +1616,32 @@ fn print_started(
     Ok(())
 }
 
+fn warn_unbounded_once(paths: &RunPaths) {
+    let reason = paths
+        .read_meta()
+        .ok()
+        .and_then(|meta| meta.memory.and_then(|memory| memory.unavailable_reason));
+    let Some(reason) = reason else { return };
+    let marker = paths.dir.join(".memory-warning-reported");
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker)
+    {
+        Ok(_) => eprintln!("agent-delegate: memory limit unavailable; running unbounded: {reason}"),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(_) => {
+            eprintln!("agent-delegate: memory limit unavailable; running unbounded: {reason}")
+        }
+    }
+}
+
 fn command_status(args: StatusArgs) -> Result<()> {
     let store = RunStore::from_env()?;
     if args.json {
         let handle = args.handle.context("status --json requires a handle")?;
         let paths = store.paths(&handle)?;
+        warn_unbounded_once(&paths);
         let _ = reconcile_orphaned_computer_use_run(&paths);
         let _ = agent_delegate::reconcile_lost_executor(&paths);
         let signals = inspect_status(&store, &paths.handle)?;
@@ -1625,6 +1672,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
         return Ok(());
     }
     for paths in paths {
+        warn_unbounded_once(&paths);
         let _ = reconcile_orphaned_computer_use_run(&paths);
         let _ = agent_delegate::reconcile_lost_executor(&paths);
         let inspection = inspect_status(&store, &paths.handle);
@@ -2054,6 +2102,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
             let _ = agent_delegate::reconcile_lost_executor(&paths);
         }
         if let Some(exit) = paths.read_exit()? {
+            warn_unbounded_once(&paths);
             let cleanup_pending = computer_use
                 && paths
                     .read_meta()?
@@ -2453,6 +2502,7 @@ fn command_wait_any(args: WaitAnyArgs) -> Result<Option<i32>> {
             }
         }
         if let Some((paths, terminal)) = earliest {
+            warn_unbounded_once(&paths);
             let exit = paths.read_exit()?.with_context(|| {
                 format!("run {} has a terminal event but no exit", paths.handle)
             })?;
@@ -4096,6 +4146,7 @@ mod tests {
     fn pi_meta(profile: &str, argv: &[&str]) -> RunMeta {
         let start_timestamp = Utc::now();
         RunMeta {
+            memory: None,
             route: resolved_test_route(
                 profile,
                 "pi",
@@ -4225,6 +4276,7 @@ mod tests {
         let paths = store.create_run(Some("run"), "pi").unwrap();
         let start_timestamp = Utc::now() - Duration::from_secs(120);
         let meta = RunMeta {
+            memory: None,
             route: resolved_test_route(
                 "extract",
                 "pi",

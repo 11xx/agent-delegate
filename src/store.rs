@@ -147,6 +147,7 @@ impl WorkerRoundState {
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorkerTerminationReason {
+    MemoryLimit,
     FirstOutputTimeout,
     UserCancellation,
     TaskTimeout,
@@ -165,6 +166,7 @@ pub enum WorkerTerminationReason {
 impl WorkerTerminationReason {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::MemoryLimit => "memory-limit",
             Self::FirstOutputTimeout => "first-output-timeout",
             Self::UserCancellation => "user-cancellation",
             Self::TaskTimeout => "task-timeout",
@@ -801,6 +803,8 @@ pub struct CancelSignal {
 /// The durable record of the exact child invocation.
 #[derive(Debug, Clone, Serialize, Eq, PartialEq)]
 pub struct RunMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<crate::memory::MemoryLimit>,
     pub route: Route,
     pub backend: String,
     pub mode: RunMode,
@@ -871,6 +875,8 @@ pub struct RunMeta {
 /// state can be restored without making `Route` caller-constructible.
 #[derive(Deserialize)]
 struct RunMetaJson {
+    #[serde(default)]
+    memory: Option<crate::memory::MemoryLimit>,
     route: RouteJson,
     backend: String,
     mode: RunMode,
@@ -934,6 +940,7 @@ struct RunMetaJson {
 impl From<RunMetaJson> for RunMeta {
     fn from(meta: RunMetaJson) -> Self {
         Self {
+            memory: meta.memory,
             route: meta.route.into(),
             backend: meta.backend,
             mode: meta.mode,
@@ -1892,6 +1899,7 @@ mod tests {
         let paths = store.create_run(Some("round-trip"), "pi").unwrap();
         let start_timestamp = Utc::now();
         let meta = RunMeta {
+            memory: None,
             route: route(),
             backend: "pi".to_owned(),
             mode: RunMode::Resume,
@@ -1941,6 +1949,7 @@ mod tests {
         let rerouted = store.create_run(Some("rerouted"), "pi").unwrap();
         let start_timestamp = Utc::now();
         let meta = RunMeta {
+            memory: None,
             route: route(),
             backend: "pi".to_owned(),
             mode: RunMode::Run,
@@ -1979,6 +1988,7 @@ mod tests {
         original.write_meta(&meta).unwrap();
         rerouted
             .write_meta(&RunMeta {
+                memory: None,
                 brief_path: rerouted.brief.clone(),
                 label: "rerouted".to_owned(),
                 ..meta

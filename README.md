@@ -6,6 +6,30 @@ detaching, retaining, and inspecting that run. A caller supplies the task
 profile and backend; the resolved route and the child invocation are retained
 as facts.
 
+## Memory limits
+
+Every backend runs in a transient user systemd scope with `MemorySwapMax=0`.
+The per-run `MemoryMax` defaults to 6 GiB, and the shared
+`agent-delegate.slice` has a 16 GiB `MemoryMax`. On a 31 GB workstation this
+leaves about half the memory outside delegated runs while allowing several
+smaller runs or two default-size runs at once. `run`, `resume`, `fork`, and
+`rerun` accept `--memory-max SIZE` (bytes, `K`, `M`, or `G`). The selected
+per-run limit cannot exceed the shared budget.
+
+Optional defaults live in
+`${XDG_CONFIG_HOME:-$HOME/.config}/agent-delegate/config.json`:
+
+```json
+{"memory_max":"6G","memory_total":"16G"}
+```
+
+The run record and dispatch event carry the selected cap. A scope OOM records
+its `memory.events` `oom_kill` count and exit status 137 in the terminal
+reason. Cancellation still targets the scoped backend's process group. When a
+user systemd manager or delegated memory controller is unavailable, the
+backend runs without a limit; the run record gives the reason and launch or
+first collection warns once on stderr.
+
 With no arguments, the CLI prints the workflow guide. The completion-friendly
 sequence is start, arm one native-session notification, yield the supervising
 turn, receive the event, then collect with wait and status. Codex is currently

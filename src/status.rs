@@ -893,6 +893,7 @@ mod tests {
         let start = Utc::now();
         paths
             .write_meta(&RunMeta {
+                memory: None,
                 route: Route {
                     validated: Default::default(),
                     selection_kind: crate::SelectionKind::Resolved,

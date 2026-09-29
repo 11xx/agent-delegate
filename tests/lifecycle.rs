@@ -837,6 +837,7 @@ fn stored_codex_metadata_preserves_the_linked_worktree_root_for_followups() {
     let start = Utc::now();
     paths
         .write_meta(&RunMeta {
+            memory: None,
             route: route.clone(),
             backend: "codex".to_owned(),
             mode: RunMode::Run,
@@ -937,6 +938,7 @@ fn detached_supervisor_runs_a_local_command_and_records_exit() {
         .unwrap();
     paths
         .write_meta(&RunMeta {
+            memory: None,
             route: common::resolved_route(
                 "extract",
                 "pi",
@@ -1024,6 +1026,7 @@ impl StoreFixture {
         paths.write_brief("fixture brief").unwrap();
         paths
             .write_meta(&RunMeta {
+                memory: None,
                 route: common::resolved_route(
                     "extract",
                     "pi",
