@@ -782,7 +782,9 @@ events and the first 40 report lines, where activity reads as `seq type tool`
 and other events show their data as JSON; `c` cancels after a `y/N` confirmation;
 `a` acknowledges for `collect`; `f` opens `$EDITOR` (default `vi`) on a
 follow-up brief and runs `resume` with it when saved non-empty; `r` refreshes;
-`q` or Ctrl-C quits. The screen redraws on run-event changes and every second.
+`q` or Ctrl-C quits. The screen redraws on run-event changes and every second;
+it re-reads only the runs whose files changed and new run directories, and `r`
+re-reads every run.
 It needs a terminal on stdin and stdout; `--once` instead prints one plain-text
 snapshot with the text labels and no escapes, then exits 0.
 

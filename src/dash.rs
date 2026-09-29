@@ -1,12 +1,14 @@
 //! Terminal dashboard over delegated runs.
 //!
 //! Rows, rendering and key handling are pure; only [`run_interactive`]
-//! touches the terminal. The dashboard reads the run event log and the store
-//! and keeps no state of its own.
+//! touches the terminal. The dashboard reads the run event log and the store;
+//! between redraws it keeps only the rows it read, re-reading a run when its
+//! files change.
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -162,13 +164,19 @@ fn in_scope(paths: &RunPaths, scope: &Scope) -> bool {
 /// One row per run in `scope`, newest dispatch first. Finished runs older
 /// than the default listing window are left out.
 pub fn rows(store: &RunStore, scope: &Scope) -> Vec<Row> {
-    let now = Utc::now();
-    let mut rows: Vec<Row> = store
-        .list_paths()
-        .unwrap_or_default()
-        .iter()
-        .filter(|paths| in_scope(paths, scope))
-        .map(row)
+    visible(
+        store
+            .list_paths()
+            .unwrap_or_default()
+            .iter()
+            .filter(|paths| in_scope(paths, scope))
+            .map(row),
+        Utc::now(),
+    )
+}
+
+fn visible(rows: impl Iterator<Item = Row>, now: DateTime<Utc>) -> Vec<Row> {
+    let mut rows: Vec<Row> = rows
         .filter(|row| {
             matches!(
                 row.indicator,
@@ -182,6 +190,41 @@ pub fn rows(store: &RunStore, scope: &Scope) -> Vec<Row> {
             .then(b.handle.cmp(&a.handle))
     });
     rows
+}
+
+/// The rows of every in-scope run, keyed by handle, so a redraw re-reads
+/// only the runs whose files changed.
+#[derive(Default)]
+struct RowCache {
+    rows: BTreeMap<String, Row>,
+}
+
+impl RowCache {
+    fn load(store: &RunStore, scope: &Scope) -> Self {
+        let rows = store
+            .list_paths()
+            .unwrap_or_default()
+            .iter()
+            .filter(|paths| in_scope(paths, scope))
+            .map(|paths| (paths.handle.clone(), row(paths)))
+            .collect();
+        Self { rows }
+    }
+
+    fn update(&mut self, store: &RunStore, scope: &Scope, handle: &str) {
+        match store.paths(handle) {
+            Ok(paths) if paths.dir.is_dir() && in_scope(&paths, scope) => {
+                self.rows.insert(handle.to_owned(), row(&paths));
+            }
+            _ => {
+                self.rows.remove(handle);
+            }
+        }
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        visible(self.rows.values().cloned(), Utc::now())
+    }
 }
 
 fn age(row: &Row, now: DateTime<Utc>) -> String {
@@ -663,7 +706,8 @@ pub fn run_interactive(store: &RunStore, scope: &Scope) -> Result<()> {
             .into(),
         ..DashState::default()
     };
-    let mut rows = rows(store, scope);
+    let mut cache = RowCache::load(store, scope);
+    let mut rows = cache.rows();
     loop {
         state.selected = state.selected.min(rows.len().saturating_sub(1));
         let detail = detail_for(store, &rows, &state);
@@ -700,8 +744,21 @@ pub fn run_interactive(store: &RunStore, scope: &Scope) -> Result<()> {
             if let Some(changes) = monitor.wait_until(Some(Instant::now()))? {
                 if changes.rescan {
                     monitor.watch(&store.runs_dir())?;
+                    watch_all(&monitor, store);
+                    cache = RowCache::load(store, scope);
+                } else {
+                    for handle in &changes.new_runs {
+                        if let Ok(paths) = store.paths(handle) {
+                            let _ = monitor.watch(&paths.dir);
+                        }
+                        cache.update(store, scope, handle);
+                    }
+                    for directory in &changes.directories {
+                        if let Some(handle) = directory.file_name().and_then(|name| name.to_str()) {
+                            cache.update(store, scope, handle);
+                        }
+                    }
                 }
-                watch_all(&monitor, store);
             }
         }
         if descriptors[0].revents != 0 {
@@ -713,18 +770,25 @@ pub fn run_interactive(store: &RunStore, scope: &Scope) -> Result<()> {
             for key in parse_keys(&buffer[..size]) {
                 match state.handle(key, &rows) {
                     Some(Action::Quit) => return Ok(()),
-                    Some(Action::Cancel(handle)) => state.footer = cancel(store, &handle),
-                    Some(Action::Ack(handle)) => state.footer = acknowledge(store, &handle),
+                    Some(Action::Cancel(handle)) => {
+                        state.footer = cancel(store, &handle);
+                        cache.update(store, scope, &handle);
+                    }
+                    Some(Action::Ack(handle)) => {
+                        state.footer = acknowledge(store, &handle);
+                        cache.update(store, scope, &handle);
+                    }
                     Some(Action::FollowUp(handle)) => {
                         state.footer = follow_up(store, &handle)
                             .unwrap_or_else(|error| format!("follow-up failed: {error:#}"));
                         print!("\x1b[2J");
                     }
-                    Some(Action::Refresh) | None => {}
+                    Some(Action::Refresh) => cache = RowCache::load(store, scope),
+                    None => {}
                 }
             }
         }
-        rows = self::rows(store, scope);
+        rows = cache.rows();
     }
 }
 
@@ -848,6 +912,31 @@ mod tests {
             event_line(&event(7, "acknowledged", serde_json::json!({}))),
             "7 acknowledged"
         );
+    }
+
+    #[test]
+    fn row_cache_rereads_only_updated_runs() {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/dash-cache-tests-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let store = RunStore::new(&root);
+        let first = store.create_run(Some("first"), "claude").unwrap();
+        let mut cache = RowCache::load(&store, &Scope::All);
+        assert_eq!(cache.rows().len(), 1);
+
+        let second = store.create_run(Some("second"), "claude").unwrap();
+        assert_eq!(cache.rows().len(), 1, "an unannounced run is not re-read");
+        cache.update(&store, &Scope::All, &second.handle);
+        assert_eq!(cache.rows().len(), 2);
+
+        std::fs::remove_dir_all(&first.dir).unwrap();
+        cache.update(&store, &Scope::All, &first.handle);
+        let handles: Vec<_> = cache.rows().into_iter().map(|row| row.handle).collect();
+        assert_eq!(handles, vec![second.handle.clone()]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
