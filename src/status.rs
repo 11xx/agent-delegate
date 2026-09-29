@@ -935,6 +935,7 @@ mod tests {
                 report_path: None,
                 arc: None,
                 lifecycle: None,
+                tools: None,
             })
             .unwrap();
         (store, paths)

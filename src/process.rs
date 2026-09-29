@@ -3276,6 +3276,7 @@ mod tests {
             report_path: None,
             arc: None,
             lifecycle: Some(lifecycle),
+            tools: None,
         }
     }
 
@@ -3397,6 +3398,7 @@ mod tests {
                 report_path: None,
                 arc: None,
                 lifecycle: Some(lifecycle),
+                tools: None,
             })
             .unwrap();
 
@@ -3484,6 +3486,7 @@ mod tests {
                 report_path: None,
                 arc: None,
                 lifecycle: Some(child_lifecycle),
+                tools: None,
             })
             .unwrap();
 

@@ -397,7 +397,45 @@ pub fn build_claude_invocation(
     mode: ClaudeMode,
     prompt: impl Into<String>,
 ) -> Result<Invocation> {
-    build_claude_invocation_with_steering(route, repo, sandbox, mode, prompt, false)
+    build_claude_invocation_with_steering(route, repo, sandbox, mode, prompt, false, None)
+}
+
+/// The canonical tool names an exact `--tools` allowlist may contain.
+pub const TOOL_NAMES: [&str; 7] = ["read", "grep", "find", "ls", "bash", "edit", "write"];
+
+/// Parse a comma-separated allowlist of canonical tool names.
+pub fn parse_tools(list: &str) -> Result<Vec<String>> {
+    let mut tools: Vec<String> = Vec::new();
+    for name in list.split(',').map(str::trim) {
+        if !TOOL_NAMES.contains(&name) {
+            bail!(
+                "unknown tool {name:?}; allowed tools: {}",
+                TOOL_NAMES.join(", ")
+            );
+        }
+        if tools.iter().any(|tool| tool == name) {
+            bail!("duplicate tool {name:?}");
+        }
+        tools.push(name.to_owned());
+    }
+    Ok(tools)
+}
+
+fn claude_tool_name(tool: &str) -> Result<&'static str> {
+    Ok(match tool {
+        "read" => "Read",
+        "grep" => "Grep",
+        "find" => "Glob",
+        "bash" => "Bash",
+        "edit" => "Edit",
+        "write" => "Write",
+        other => bail!("Claude cannot preserve tool restriction {other}"),
+    })
+}
+
+/// Map canonical tool names onto Claude's built-in tool names.
+pub fn claude_tools(tools: &[String]) -> Result<Vec<&'static str>> {
+    tools.iter().map(|tool| claude_tool_name(tool)).collect()
 }
 
 pub fn build_claude_invocation_with_steering(
@@ -407,8 +445,10 @@ pub fn build_claude_invocation_with_steering(
     mode: ClaudeMode,
     prompt: impl Into<String>,
     steerable: bool,
+    tools: Option<&[String]>,
 ) -> Result<Invocation> {
     ensure_backend(route, Backend::Claude)?;
+    let tools = tools.map(claude_tools).transpose()?;
     let prompt = prompt.into();
     let permission_mode = match sandbox {
         CodexSandbox::ReadOnly => "plan",
@@ -431,6 +471,11 @@ pub fn build_claude_invocation_with_steering(
         "--permission-mode".to_owned(),
         permission_mode.to_owned(),
     ];
+    // Claude's `--tools` is variadic: a separate value would swallow every
+    // following argument, the prompt included.
+    if let Some(tools) = tools {
+        args.push(format!("--tools={}", tools.join(",")));
+    }
 
     match mode {
         ClaudeMode::Fresh => {}
@@ -545,7 +590,7 @@ pub fn build_pi_invocation(
     operation: PiOperation,
     prompt: impl Into<String>,
 ) -> Result<Invocation> {
-    build_pi_invocation_with_steering(route, repo, options, operation, prompt, false)
+    build_pi_invocation_with_steering(route, repo, options, operation, prompt, false, None)
 }
 
 pub fn build_pi_invocation_with_steering(
@@ -555,6 +600,7 @@ pub fn build_pi_invocation_with_steering(
     operation: PiOperation,
     prompt: impl Into<String>,
     steerable: bool,
+    tools: Option<&[String]>,
 ) -> Result<Invocation> {
     ensure_backend(route, Backend::Pi)?;
     let prompt = prompt.into();
@@ -591,7 +637,9 @@ pub fn build_pi_invocation_with_steering(
     // executor from delegating onward. A brief can say it, but a brief is not
     // a mechanism.
     args.extend(["--exclude-tools".to_owned(), "subagent".to_owned()]);
-    if options.mode == PiMode::ReadOnly {
+    if let Some(tools) = tools {
+        args.extend(["--tools".to_owned(), tools.join(",")]);
+    } else if options.mode == PiMode::ReadOnly {
         args.extend(["--tools".to_owned(), "read,grep,find,ls".to_owned()]);
     }
     if options.context == PiContext::CleanRoom {
@@ -1413,6 +1461,7 @@ mod tests {
             ClaudeMode::Fresh,
             "brief",
             false,
+            None,
         )
         .unwrap();
         assert_eq!(claude, claude_default);
@@ -1425,6 +1474,7 @@ mod tests {
             ClaudeMode::Fresh,
             "brief",
             true,
+            None,
         )
         .unwrap();
         assert!(claude_stream
@@ -1455,6 +1505,7 @@ mod tests {
             operation.clone(),
             "brief",
             false,
+            None,
         )
         .unwrap();
         assert_eq!(pi, pi_default);
@@ -1466,6 +1517,7 @@ mod tests {
             operation,
             "brief",
             true,
+            None,
         )
         .unwrap();
         assert!(pi_stream
@@ -1474,5 +1526,136 @@ mod tests {
             .any(|part| part == ["--mode", "rpc"]));
         assert_eq!(pi_stream.stdin, StdinSource::StreamPrompt("brief".into()));
         assert!(!pi_stream.args.contains(&"-p".into()));
+    }
+
+    fn tools(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    fn pi_with_tools(options: PiOperationOptions, names: Option<&[&str]>) -> Invocation {
+        let names = names.map(tools);
+        build_pi_invocation_with_steering(
+            &route("pi"),
+            Path::new("/repo"),
+            options,
+            PiOperation::Fresh {
+                session_id: "session".into(),
+            },
+            "brief",
+            false,
+            names.as_deref(),
+        )
+        .unwrap()
+    }
+
+    fn claude_with_tools(names: Option<&[&str]>) -> Result<Invocation> {
+        let names = names.map(tools);
+        build_claude_invocation_with_steering(
+            &route("claude"),
+            Path::new("/repo"),
+            CodexSandbox::ReadOnly,
+            ClaudeMode::Fresh,
+            "brief",
+            false,
+            names.as_deref(),
+        )
+    }
+
+    fn tools_values(invocation: &Invocation) -> Vec<&str> {
+        invocation
+            .args
+            .windows(2)
+            .filter(|pair| pair[0] == "--tools")
+            .map(|pair| pair[1].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn pi_read_only_tools_replace_the_default_list() {
+        let invocation = pi_with_tools(
+            PiOperationOptions::read_only(),
+            Some(&["read", "grep", "find", "ls", "bash"]),
+        );
+        assert_eq!(tools_values(&invocation), ["read,grep,find,ls,bash"]);
+    }
+
+    #[test]
+    fn pi_write_mode_passes_tools() {
+        let invocation = pi_with_tools(PiOperationOptions::write(), Some(&["read", "bash"]));
+        assert_eq!(tools_values(&invocation), ["read,bash"]);
+    }
+
+    #[test]
+    fn pi_without_tools_is_unchanged() {
+        let invocation = pi_with_tools(PiOperationOptions::read_only(), None);
+        assert_eq!(
+            invocation.args,
+            [
+                "-p",
+                "--provider",
+                &route("pi").provider,
+                "--model",
+                &route("pi").model,
+                "--thinking",
+                &route("pi").effort,
+                "--session-id",
+                "session",
+                "--exclude-tools",
+                "subagent",
+                "--tools",
+                "read,grep,find,ls",
+                "--",
+                "brief",
+            ]
+        );
+        assert!(tools_values(&pi_with_tools(PiOperationOptions::write(), None)).is_empty());
+    }
+
+    #[test]
+    fn claude_tools_join_into_one_argument_before_the_prompt() {
+        let invocation = claude_with_tools(Some(&["read", "grep", "find"])).unwrap();
+        let tools = invocation
+            .args
+            .iter()
+            .position(|arg| arg == "--tools=Read,Grep,Glob")
+            .expect("joined --tools argument");
+        let end = invocation.args.iter().position(|arg| arg == "--").unwrap();
+        assert!(tools < end);
+        assert!(!invocation.args.contains(&"--tools".to_owned()));
+    }
+
+    #[test]
+    fn claude_refuses_ls() {
+        let error = claude_with_tools(Some(&["read", "ls"])).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Claude cannot preserve tool restriction ls"));
+    }
+
+    #[test]
+    fn claude_without_tools_is_unchanged() {
+        let invocation = claude_with_tools(None).unwrap();
+        let plain = build_claude_invocation(
+            &route("claude"),
+            Path::new("/repo"),
+            CodexSandbox::ReadOnly,
+            ClaudeMode::Fresh,
+            "brief",
+        )
+        .unwrap();
+        assert_eq!(invocation, plain);
+        assert!(!invocation.args.iter().any(|arg| arg.starts_with("--tools")));
+    }
+
+    #[test]
+    fn parse_tools_refuses_unknown_empty_and_duplicate_names() {
+        assert_eq!(parse_tools("read,bash").unwrap(), tools(&["read", "bash"]));
+        for bad in ["read,nope", "read,,bash", "", "read,read"] {
+            assert!(parse_tools(bad).is_err(), "{bad}");
+        }
+        assert!(parse_tools("nope")
+            .unwrap_err()
+            .to_string()
+            .contains("read, grep, find, ls, bash, edit, write"));
     }
 }
