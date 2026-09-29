@@ -26,23 +26,37 @@ const PLAYGROUND_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const PLAYGROUND_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
 const PLAYGROUND_READINESS_POLL: Duration = Duration::from_millis(50);
 
-/// Session variables a harness sets for itself and for the children it
-/// launches. A delegated backend is its own harness session, so a child that
-/// inherits one of these reports the caller's harness, session, and model in
-/// its own records — an attribution that outlives the run. Delegate sets none
-/// of these for a child, so all of them are cleared.
-const HARNESS_SESSION_ENV: [&str; 5] = [
+/// Values the calling harness sets for its own session and identity. A
+/// delegated backend child is its own harness session, so it receives none of
+/// them. Only the backend child is scrubbed; the supervisor keeps the caller's
+/// full environment.
+const CALLER_PRIVATE_ENV: [&str; 20] = [
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_SESSION_ID",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDECODE",
+    "CLAUDE_PID",
+    "CLAUDE_EFFORT",
     "CODEX_THREAD_ID",
     "OPENCODE_SESSION",
     "PI_SESSION_ID",
+    "ARC_HARNESS",
+    "ARC_SESSION",
+    "ARC_MODEL",
+    "ARC_ACTOR",
+    "ARC_ROLE",
+    "ARC_ON_BEHALF_OF",
 ];
 
-/// Clear the caller's harness session variables from a backend child's
+/// Clear the caller's private variables from a backend child's
 /// environment. Variables delegate sets deliberately are applied afterwards.
-fn scrub_harness_session_env(command: &mut Command) {
-    for name in HARNESS_SESSION_ENV {
+fn scrub_caller_private_env(command: &mut Command) {
+    for name in CALLER_PRIVATE_ENV {
         command.env_remove(name);
     }
 }
@@ -538,7 +552,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
     } else {
         command.stdin(Stdio::null());
     }
-    scrub_harness_session_env(&mut command);
+    scrub_caller_private_env(&mut command);
     if let Some(lifecycle) = &initial_meta.lifecycle {
         command.env(OWNER_TOKEN_ENV, &lifecycle.ownership_token);
         if computer_use {

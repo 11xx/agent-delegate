@@ -4399,13 +4399,28 @@ fn watch_refuses_a_codex_cli_without_queue_capability() {
     assert!(paths.read_completion_watch().unwrap().is_none());
 }
 
-/// Harness session variables a launch must not pass to a delegated child.
-const HARNESS_SESSION_ENV: [&str; 5] = [
+/// Caller-private variables a launch must not pass to a delegated child.
+const CALLER_PRIVATE_ENV: [&str; 20] = [
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_SESSION_ID",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDECODE",
+    "CLAUDE_PID",
+    "CLAUDE_EFFORT",
     "CODEX_THREAD_ID",
     "OPENCODE_SESSION",
     "PI_SESSION_ID",
+    "ARC_HARNESS",
+    "ARC_SESSION",
+    "ARC_MODEL",
+    "ARC_ACTOR",
+    "ARC_ROLE",
+    "ARC_ON_BEHALF_OF",
 ];
 
 /// A launch fixture whose fake `pi` records the harness session variables it
@@ -4439,7 +4454,7 @@ impl ChildEnvironmentFixture {
         )
         .unwrap();
         let observed = root.join("child-environment");
-        let names = HARNESS_SESSION_ENV.join(" ");
+        let names = CALLER_PRIVATE_ENV.join(" ");
         fs::write(
             bin.join("pi"),
             format!(
@@ -4486,7 +4501,7 @@ impl ChildEnvironmentFixture {
             .env("PATH", path)
             .env("XDG_STATE_HOME", &self.state)
             .env("CHILD_ENVIRONMENT_LOG", &self.observed);
-        for name in HARNESS_SESSION_ENV {
+        for name in CALLER_PRIVATE_ENV {
             command.env_remove(name);
         }
         command
@@ -4510,15 +4525,39 @@ impl ChildEnvironmentFixture {
 }
 
 #[test]
-fn a_backend_child_does_not_inherit_the_parent_harness_session() {
+fn a_backend_child_does_not_inherit_the_callers_private_environment() {
     let fixture = ChildEnvironmentFixture::new();
     let output = fixture
         .command()
-        .env("CLAUDE_CODE_SESSION_ID", "parent-claude-session")
-        .env("CLAUDE_SESSION_ID", "parent-claude-session-legacy")
-        .env("CODEX_THREAD_ID", "parent-codex-thread")
-        .env("OPENCODE_SESSION", "parent-opencode-session")
-        .env("PI_SESSION_ID", "parent-pi-session")
+        .env("CLAUDE_CODE_SESSION_ID", "sentinel-claude-code-session-id")
+        .env("CLAUDE_SESSION_ID", "sentinel-claude-session-id")
+        .env(
+            "CLAUDE_CODE_MESSAGING_SOCKET",
+            "sentinel-claude-code-messaging-socket",
+        )
+        .env("CLAUDE_CODE_MESSAGING_TOKEN", "sentinel-messaging-token")
+        .env(
+            "CLAUDE_CODE_CHILD_SESSION",
+            "sentinel-claude-code-child-session",
+        )
+        .env(
+            "CLAUDE_CODE_SESSION_ATTENDED",
+            "sentinel-claude-code-session-attended",
+        )
+        .env("CLAUDE_CODE_ENTRYPOINT", "sentinel-claude-code-entrypoint")
+        .env("CLAUDE_CODE_EXECPATH", "sentinel-claude-code-execpath")
+        .env("CLAUDECODE", "sentinel-claudecode")
+        .env("CLAUDE_PID", "sentinel-claude-pid")
+        .env("CLAUDE_EFFORT", "sentinel-claude-effort")
+        .env("CODEX_THREAD_ID", "sentinel-codex-thread-id")
+        .env("OPENCODE_SESSION", "sentinel-opencode-session")
+        .env("PI_SESSION_ID", "sentinel-pi-session-id")
+        .env("ARC_HARNESS", "sentinel-arc-harness")
+        .env("ARC_SESSION", "sentinel-arc-session")
+        .env("ARC_MODEL", "sentinel-arc-model")
+        .env("ARC_ACTOR", "sentinel-arc-actor")
+        .env("ARC_ROLE", "sentinel-arc-role")
+        .env("ARC_ON_BEHALF_OF", "sentinel-arc-on-behalf-of")
         .env("DELEGATE_CHILD_CONTROL", "inherited")
         .arg("run")
         .args(["--profile", "implement", "--backend", "pi"])
@@ -4539,7 +4578,7 @@ fn a_backend_child_does_not_inherit_the_parent_harness_session() {
         observed.contains("CONTROL=inherited"),
         "the child did not inherit the launch environment at all: {observed}"
     );
-    for name in HARNESS_SESSION_ENV {
+    for name in CALLER_PRIVATE_ENV {
         assert!(
             observed.contains(&format!("{name}=<unset>")),
             "the child inherited {name}: {observed}"
