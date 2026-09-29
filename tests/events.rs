@@ -1,5 +1,8 @@
 use agent_delegate::events::{self, RunEvent, RunState};
-use agent_delegate::RunStore;
+use agent_delegate::{
+    record_supervisor_failure, spawn_detached_with_supervisor, ExitRecord, RunPaths, RunStore,
+};
+use chrono::{Duration as ChronoDuration, Utc};
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::fs;
@@ -142,6 +145,30 @@ impl Fixture {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap()
+    }
+
+    fn manual_run(&self, script: &str, rerouted_from: Option<&str>) -> RunPaths {
+        let source = self.launch(&[], None);
+        self.finish(&source);
+        let mut meta = self.paths(&source).read_meta().unwrap();
+        let store = RunStore::new(self.state.join("agent-delegate"));
+        let paths = store.create_run(Some("manual"), "claude").unwrap();
+        meta.program = "/bin/sh".into();
+        meta.argv = vec!["-c".into(), script.into()];
+        meta.brief_path = paths.brief.clone();
+        meta.label = "manual".into();
+        meta.session_id = None;
+        meta.child_pid = None;
+        meta.first_artifact = None;
+        meta.rerouted_from = rerouted_from.map(str::to_owned);
+        meta.rerouted_to = None;
+        meta.start_timestamp = Utc::now();
+        meta.first_output_deadline = meta.start_timestamp + ChronoDuration::seconds(90);
+        meta.report_path = None;
+        meta.prompt_on_stdin = false;
+        paths.write_meta(&meta).unwrap();
+        events::dispatch(&paths, &meta).unwrap();
+        paths
     }
 }
 
@@ -558,4 +585,248 @@ fn caller_follow_discovers_a_later_run() {
         .iter()
         .any(|event| event["handle"] == handle && event["kind"] == "exited"));
     assert!(observed.iter().all(|event| event["handle"] == handle));
+}
+
+#[test]
+fn malformed_event_does_not_change_wait_status() {
+    let fixture = Fixture::new();
+    let paths = fixture.manual_run("exit 7", None);
+    let pid =
+        spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
+            .unwrap();
+    assert!(pid > 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while paths.read_exit().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&paths.events)
+        .unwrap()
+        .write_all(b"{malformed}\n")
+        .unwrap();
+    let output = fixture
+        .command()
+        .args(["wait", &paths.handle])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(paths.read_exit().unwrap().unwrap().status, 7);
+    assert_eq!(
+        fs::read_to_string(&paths.log)
+            .unwrap()
+            .matches("run event recording failed")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn failed_started_append_still_announces_pid_and_finishes() {
+    let fixture = Fixture::new();
+    let paths = fixture.manual_run("exit 0", None);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&paths.events)
+        .unwrap()
+        .write_all(b"{malformed}\n")
+        .unwrap();
+    let pid =
+        spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
+            .unwrap();
+    assert!(pid > 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while paths.read_exit().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(paths.read_meta().unwrap().child_pid, Some(pid));
+    assert_eq!(paths.read_exit().unwrap().unwrap().status, 0);
+}
+
+#[test]
+fn exit_writers_succeed_when_the_event_file_is_unwritable() {
+    let fixture = Fixture::new();
+    let paths = fixture.manual_run("exit 0", None);
+    fs::set_permissions(&paths.events, fs::Permissions::from_mode(0o444)).unwrap();
+    let first = ExitRecord {
+        status: 9,
+        end_timestamp: Utc::now(),
+        reason: Some("first".into()),
+    };
+    assert_eq!(paths.write_exit_once(&first).unwrap(), first);
+    let revised = ExitRecord {
+        status: 9,
+        end_timestamp: first.end_timestamp,
+        reason: Some("annotated".into()),
+    };
+    paths.write_exit(&revised).unwrap();
+    assert_eq!(paths.read_exit().unwrap(), Some(revised));
+}
+
+#[test]
+fn supervisor_failure_writes_exit_with_unreadable_meta() {
+    let fixture = Fixture::new();
+    let store = RunStore::new(fixture.state.join("agent-delegate"));
+    let paths = store.create_run(Some("broken"), "claude").unwrap();
+    fs::write(&paths.meta, b"{unreadable").unwrap();
+    record_supervisor_failure(&paths.dir, &anyhow::anyhow!("supervisor unavailable")).unwrap();
+    let exit = paths.read_exit().unwrap().unwrap();
+    assert_eq!(exit.status, 1);
+    assert!(exit.reason.unwrap().contains("supervisor unavailable"));
+}
+
+#[test]
+fn a_writer_backfills_an_exit_before_its_next_event() {
+    let fixture = Fixture::new();
+    let handle = fixture.launch(&[], None);
+    fixture.finish(&handle);
+    let paths = fixture.paths(&handle);
+    let retained: String = fs::read_to_string(&paths.events)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.contains("\"kind\":\"exited\""))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write(&paths.events, retained).unwrap();
+    fs::remove_file(&paths.state).unwrap();
+    events::append(&paths, "activity", json!({"source":"later"})).unwrap();
+    let events = fixture.events(&handle);
+    assert_eq!(&kinds(&events)[events.len() - 2..], ["exited", "activity"]);
+    assert_eq!(
+        events.iter().filter(|event| event.kind == "exited").count(),
+        1
+    );
+}
+
+#[test]
+fn annotated_exit_is_visible_in_the_log_and_fold() {
+    let fixture = Fixture::new();
+    let paths = fixture.manual_run("exit 0", None);
+    let first = ExitRecord {
+        status: 1,
+        end_timestamp: Utc::now(),
+        reason: Some("initial".into()),
+    };
+    paths.write_exit_once(&first).unwrap();
+    let revised = ExitRecord {
+        status: 2,
+        end_timestamp: first.end_timestamp,
+        reason: Some("cleanup uncertain".into()),
+    };
+    paths.write_exit(&revised).unwrap();
+    let events = events::read(&paths).unwrap();
+    assert_eq!(kinds(&events), ["dispatched", "exited", "exit-annotated"]);
+    let state: RunState = serde_json::from_slice(&fs::read(&paths.state).unwrap()).unwrap();
+    assert_eq!(state, RunState::fold(&paths.handle, &events).unwrap());
+    assert_eq!(state.exit.as_ref().unwrap()["status"], revised.status);
+    assert_eq!(state.exit.as_ref().unwrap()["reason"], "cleanup uncertain");
+    assert_eq!(paths.read_exit().unwrap(), Some(revised));
+}
+
+#[test]
+fn reroute_provenance_is_in_both_event_streams() {
+    let fixture = Fixture::new();
+    let original = fixture.launch(&[], None);
+    fixture.finish(&original);
+    let replacement = fixture.manual_run("exit 0", Some(&original));
+    let old = fixture.paths(&original);
+    RunPaths::link_rerouted_runs(&old, &replacement).unwrap();
+    let old_events = events::read(&old).unwrap();
+    let new_events = events::read(&replacement).unwrap();
+    assert_eq!(old_events.last().unwrap().kind, "rerouted");
+    assert_eq!(old_events.last().unwrap().data["to"], replacement.handle);
+    assert_eq!(new_events[0].data["rerouted_from"], original);
+    let old_state: RunState = serde_json::from_slice(&fs::read(&old.state).unwrap()).unwrap();
+    let new_state: RunState =
+        serde_json::from_slice(&fs::read(&replacement.state).unwrap()).unwrap();
+    assert_eq!(
+        old_state.rerouted_to.as_deref(),
+        Some(replacement.handle.as_str())
+    );
+    assert_eq!(new_state.rerouted_from.as_deref(), Some(original.as_str()));
+}
+
+#[test]
+fn explicit_claude_inbox_requires_the_matching_environment_session() {
+    let fixture = Fixture::new();
+    for (environment, expected) in [("different", None), ("explicit", Some("/private/inbox"))] {
+        let output = fixture
+            .command()
+            .env("CLAUDE_CODE_SESSION_ID", environment)
+            .env("CLAUDE_CODE_MESSAGING_SOCKET", "/private/inbox")
+            .args([
+                "run",
+                "--profile",
+                "implement",
+                "--backend",
+                "claude",
+                "--repo",
+            ])
+            .arg(&fixture.repo)
+            .arg("--brief")
+            .arg(&fixture.brief)
+            .args(["--caller-harness", "claude", "--caller-session", "explicit"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let handle = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("handle: "))
+            .unwrap()
+            .to_owned();
+        fixture.finish(&handle);
+        assert_eq!(
+            fixture
+                .paths(&handle)
+                .read_meta()
+                .unwrap()
+                .caller
+                .unwrap()
+                .inbox
+                .as_deref(),
+            expected
+        );
+    }
+}
+
+fn cpu_ticks(pid: u32) -> u64 {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    stat.rsplit_once(") ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(11)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn idle_follow_does_not_wake_on_its_own_lock_files() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("gate");
+    let handle = fixture.launch(&[], Some(&gate));
+    fixture.await_events(&handle, 2);
+    let mut child = fixture.follow(&["--run", &handle, "--follow"]);
+    thread::sleep(Duration::from_millis(100));
+    let before = cpu_ticks(child.id());
+    thread::sleep(Duration::from_secs(1));
+    let after = cpu_ticks(child.id());
+    assert!(
+        after - before < 10,
+        "idle follow used {} CPU ticks",
+        after - before
+    );
+    child.kill().unwrap();
+    let _ = child.wait();
+    fs::write(gate, "go").unwrap();
+    fixture.finish(&handle);
 }
