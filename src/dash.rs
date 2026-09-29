@@ -8,9 +8,10 @@
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::io::{Read, Write};
 use std::sync::OnceLock;
+use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use crate::events::{self, RunEvent, COLLECT_CONSUMER};
@@ -602,6 +603,59 @@ fn cancel(store: &RunStore, handle: &str) -> String {
     }
 }
 
+/// Cancellations in flight, each on its own thread so the grace wait and
+/// escalation never block redraws.
+#[derive(Default)]
+struct Cancels {
+    running: BTreeMap<String, JoinHandle<String>>,
+}
+
+impl Cancels {
+    fn start(&mut self, store: &RunStore, handle: String) -> String {
+        let footer = format!("cancelling {handle}…");
+        if let Entry::Vacant(entry) = self.running.entry(handle) {
+            let store = store.clone();
+            let run = entry.key().clone();
+            entry.insert(thread::spawn(move || cancel(&store, &run)));
+        }
+        footer
+    }
+
+    /// Take the outcome of every cancellation that has finished.
+    fn finished(&mut self) -> Vec<(String, String)> {
+        let done: Vec<String> = self
+            .running
+            .iter()
+            .filter(|(_, thread)| thread.is_finished())
+            .map(|(handle, _)| handle.clone())
+            .collect();
+        done.into_iter()
+            .filter_map(|handle| {
+                let thread = self.running.remove(&handle)?;
+                Some((handle.clone(), join_cancel(&handle, thread)))
+            })
+            .collect()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.running.is_empty()
+    }
+
+    /// Wait for the cancellations still running once the screen is restored.
+    fn wait(self) {
+        for (handle, thread) in self.running {
+            eprintln!("waiting for cancel of {handle}…");
+            eprintln!("{}", join_cancel(&handle, thread));
+        }
+    }
+}
+
+fn join_cancel(handle: &str, thread: JoinHandle<String>) -> String {
+    thread
+        .join()
+        .unwrap_or_else(|_| format!("cancel {handle} failed: the cancel thread panicked"))
+}
+
 fn acknowledge(store: &RunStore, handle: &str) -> String {
     match store
         .paths(handle)
@@ -700,7 +754,19 @@ pub fn run_interactive(store: &RunStore, scope: &Scope) -> Result<()> {
     std::fs::create_dir_all(store.runs_dir())?;
     let monitor = events::EventMonitor::new(&store.runs_dir())?;
     watch_all(&monitor, store);
-    let _guard = TerminalGuard::new()?;
+    let mut cancels = Cancels::default();
+    let result =
+        TerminalGuard::new().and_then(|_guard| dash_loop(store, scope, &monitor, &mut cancels));
+    cancels.wait();
+    result
+}
+
+fn dash_loop(
+    store: &RunStore,
+    scope: &Scope,
+    monitor: &events::EventMonitor,
+    cancels: &mut Cancels,
+) -> Result<()> {
     let mut state = DashState {
         footer: "j/k move  enter detail  c cancel  a collect  f follow-up  r refresh  q quit"
             .into(),
@@ -709,6 +775,11 @@ pub fn run_interactive(store: &RunStore, scope: &Scope) -> Result<()> {
     let mut cache = RowCache::load(store, scope);
     let mut rows = cache.rows();
     loop {
+        for (handle, outcome) in cancels.finished() {
+            state.footer = outcome;
+            cache.update(store, scope, &handle);
+            rows = cache.rows();
+        }
         state.selected = state.selected.min(rows.len().saturating_sub(1));
         let detail = detail_for(store, &rows, &state);
         let (width, height) = terminal_size();
@@ -732,7 +803,8 @@ pub fn run_interactive(store: &RunStore, scope: &Scope) -> Result<()> {
                 revents: 0,
             },
         ];
-        let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, 1000) };
+        let timeout = if cancels.is_empty() { 1000 } else { 100 };
+        let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, timeout) };
         if ready == -1 {
             let error = std::io::Error::last_os_error();
             if error.kind() == std::io::ErrorKind::Interrupted {
@@ -744,7 +816,7 @@ pub fn run_interactive(store: &RunStore, scope: &Scope) -> Result<()> {
             if let Some(changes) = monitor.wait_until(Some(Instant::now()))? {
                 if changes.rescan {
                     monitor.watch(&store.runs_dir())?;
-                    watch_all(&monitor, store);
+                    watch_all(monitor, store);
                     cache = RowCache::load(store, scope);
                 } else {
                     for handle in &changes.new_runs {
@@ -770,10 +842,7 @@ pub fn run_interactive(store: &RunStore, scope: &Scope) -> Result<()> {
             for key in parse_keys(&buffer[..size]) {
                 match state.handle(key, &rows) {
                     Some(Action::Quit) => return Ok(()),
-                    Some(Action::Cancel(handle)) => {
-                        state.footer = cancel(store, &handle);
-                        cache.update(store, scope, &handle);
-                    }
+                    Some(Action::Cancel(handle)) => state.footer = cancels.start(store, handle),
                     Some(Action::Ack(handle)) => {
                         state.footer = acknowledge(store, &handle);
                         cache.update(store, scope, &handle);
@@ -937,6 +1006,41 @@ mod tests {
         let handles: Vec<_> = cache.rows().into_iter().map(|row| row.handle).collect();
         assert_eq!(handles, vec![second.handle.clone()]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_runs_off_the_ui_loop_and_reports_its_outcome() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/dash-cancel-tests-{}", std::process::id()));
+        let store = RunStore::new(&root);
+        let mut cancels = Cancels::default();
+        assert_eq!(
+            cancels.start(&store, "missing-run".into()),
+            "cancelling missing-run…"
+        );
+        assert_eq!(
+            cancels.start(&store, "missing-run".into()),
+            "cancelling missing-run…"
+        );
+        assert_eq!(cancels.running.len(), 1, "one cancellation per run");
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let finished = loop {
+            let finished = cancels.finished();
+            if !finished.is_empty() {
+                break finished;
+            }
+            assert!(Instant::now() < deadline, "cancel thread did not finish");
+            thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].0, "missing-run");
+        assert!(
+            finished[0].1.starts_with("cancel missing-run failed"),
+            "{}",
+            finished[0].1
+        );
+        assert!(cancels.is_empty());
     }
 
     #[test]

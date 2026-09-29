@@ -779,7 +779,9 @@ once finished) and the latest activity:
 
 Keys: `j`/`k` or arrows move; `Enter` toggles a detail pane with the last 15
 events and the first 40 report lines, where activity reads as `seq type tool`
-and other events show their data as JSON; `c` cancels after a `y/N` confirmation;
+and other events show their data as JSON; `c` cancels after a `y/N` confirmation, showing `cancelling…` while the
+cancel's grace wait and escalation run without blocking the screen, and
+quitting waits for a cancel still in flight;
 `a` acknowledges for `collect`; `f` opens `$EDITOR` (default `vi`) on a
 follow-up brief and runs `resume` with it when saved non-empty; `r` refreshes;
 `q` or Ctrl-C quits. The screen redraws on run-event changes and every second;
