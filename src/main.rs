@@ -1098,11 +1098,11 @@ fn start_plan(
     paths.write_meta(&meta)?;
     agent_delegate::events::dispatch(&paths, &meta)?;
     if let Some(session_id) = &meta.session_id {
-        agent_delegate::events::append(
+        agent_delegate::events::emit_best_effort(
             &paths,
             "executor-identified",
             serde_json::json!({"session_id": session_id}),
-        )?;
+        );
     }
     paths.ensure_log()?;
     let printed_child_pid = if let Some(parent_handle) = &plan.queue_parent {
@@ -1588,11 +1588,11 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
             }
             match args.on_stall {
                 StallAction::Report => {
-                    agent_delegate::events::append(
+                    agent_delegate::events::emit_best_effort(
                         &paths,
                         "stalled",
                         serde_json::json!({"evidence": format!("no first artifact by {}", first_output_deadline.to_rfc3339())}),
-                    )?;
+                    );
                     eprintln!(
                         "first-artifact stall for {}; no artifact appeared by {}; the child was not killed",
                         paths.handle,
@@ -1764,14 +1764,13 @@ fn command_events(args: EventsArgs) -> Result<()> {
             .and_modify(|value| *value = (*value).max(sequence))
             .or_insert(sequence);
     }
+    if args.follow {
+        fs::create_dir_all(store.runs_dir())?;
+    }
     let monitor = args
         .follow
-        .then(agent_delegate::events::EventMonitor::new)
+        .then(|| agent_delegate::events::EventMonitor::new(&store.runs_dir()))
         .transpose()?;
-    if let Some(monitor) = &monitor {
-        fs::create_dir_all(store.runs_dir())?;
-        monitor.watch(&store.runs_dir())?;
-    }
     let fixed: Option<Vec<RunPaths>> = if !args.runs.is_empty() {
         Some(
             args.runs
@@ -1790,29 +1789,25 @@ fn command_events(args: EventsArgs) -> Result<()> {
     } else {
         None
     };
+    if let Some(monitor) = &monitor {
+        for path in store.list_paths()? {
+            monitor.watch(&path.dir)?;
+        }
+    }
+    let mut pending = match &fixed {
+        Some(paths) => paths.clone(),
+        None => matching_event_runs(&store, args.caller_session.as_deref())?,
+    };
+    let mut terminal_runs = std::collections::BTreeSet::new();
     loop {
-        if let Some(monitor) = &monitor {
-            monitor.watch(&store.runs_dir())?;
-            for path in store.list_paths()? {
-                monitor.watch(&path.dir)?;
-            }
-        }
-        let paths = match &fixed {
-            Some(paths) => paths.clone(),
-            None => matching_event_runs(&store, args.caller_session.as_deref())?,
-        };
-        if let Some(monitor) = &monitor {
-            for path in &paths {
-                monitor.watch(&path.dir)?;
-            }
-        }
-        let mut all_terminal = true;
-        for path in &paths {
+        for path in &pending {
             let events = agent_delegate::events::read(path)?;
             let terminal = events
                 .iter()
                 .any(|event| agent_delegate::events::is_terminal(&event.kind));
-            all_terminal &= terminal;
+            if terminal {
+                terminal_runs.insert(path.handle.clone());
+            }
             for event in events {
                 if event.seq <= cursor.get(&event.handle).copied().unwrap_or(0) {
                     continue;
@@ -1825,10 +1820,54 @@ fn command_events(args: EventsArgs) -> Result<()> {
                 }
             }
         }
-        if !args.follow || (fixed.is_some() && all_terminal) {
+        if !args.follow
+            || fixed.as_ref().is_some_and(|paths| {
+                paths
+                    .iter()
+                    .all(|path| terminal_runs.contains(&path.handle))
+            })
+        {
             return Ok(());
         }
-        monitor.as_ref().expect("follow has monitor").wait()?;
+        let monitor = monitor.as_ref().expect("follow has monitor");
+        let changes = monitor.wait()?;
+        let mut candidates = BTreeMap::new();
+        if changes.rescan {
+            monitor.watch(&store.runs_dir())?;
+            for path in store.list_paths()? {
+                monitor.watch(&path.dir)?;
+                candidates.insert(path.handle.clone(), path);
+            }
+        } else {
+            for handle in changes.new_runs {
+                if let Ok(path) = store.paths(&handle) {
+                    if path.dir.is_dir() {
+                        monitor.watch(&path.dir)?;
+                        candidates.insert(handle, path);
+                    }
+                }
+            }
+            for directory in changes.directories {
+                if let Some(handle) = directory.file_name().and_then(|name| name.to_str()) {
+                    if let Ok(path) = store.paths(handle) {
+                        candidates.insert(handle.to_owned(), path);
+                    }
+                }
+            }
+        }
+        pending = candidates
+            .into_values()
+            .filter_map(|path| {
+                let selected = match &fixed {
+                    Some(paths) => paths.iter().any(|fixed| fixed.handle == path.handle),
+                    None => match event_run_matches(&path, args.caller_session.as_deref()) {
+                        Ok(matches) => matches,
+                        Err(error) => return Some(Err(error)),
+                    },
+                };
+                selected.then_some(Ok(path))
+            })
+            .collect::<Result<Vec<_>>>()?;
     }
 }
 
@@ -1836,28 +1875,31 @@ fn matching_event_runs(store: &RunStore, caller_session: Option<&str>) -> Result
     let paths = store.list_paths()?;
     paths
         .into_iter()
-        .filter_map(|path| match path.read_meta() {
-            Ok(meta)
-                if caller_session.is_none_or(|session| {
-                    meta.caller
-                        .as_ref()
-                        .is_some_and(|caller| caller.session == session)
-                }) =>
-            {
-                Some(Ok(path))
-            }
-            Ok(_) => None,
-            Err(error)
-                if error
-                    .root_cause()
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                None
-            }
+        .filter_map(|path| match event_run_matches(&path, caller_session) {
+            Ok(true) => Some(Ok(path)),
+            Ok(false) => None,
             Err(error) => Some(Err(error)),
         })
         .collect()
+}
+
+fn event_run_matches(path: &RunPaths, caller_session: Option<&str>) -> Result<bool> {
+    match path.read_meta() {
+        Ok(meta) => Ok(caller_session.is_none_or(|session| {
+            meta.caller
+                .as_ref()
+                .is_some_and(|caller| caller.session == session)
+        })),
+        Err(error)
+            if error
+                .root_cause()
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn command_list(args: ListArgs) -> Result<()> {

@@ -2,18 +2,84 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use crate::{ExitRecord, RunMeta, RunPaths};
 
 pub const EVENT_SCHEMA: &str = "agent-delegate-run-event/1";
 pub const STATE_SCHEMA: &str = "agent-delegate-run-state/1";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static REPORTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn best_effort(paths: &RunPaths, operation: impl FnOnce() -> Result<()>) {
+    let Err(error) = operation() else {
+        return;
+    };
+    let marker = paths.dir.join(".events-error-reported");
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+    {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return,
+        Err(_) => {
+            let reported = REPORTED.get_or_init(|| Mutex::new(HashSet::new()));
+            if let Ok(mut handles) = reported.try_lock() {
+                if !handles.insert(paths.dir.to_string_lossy().into_owned()) {
+                    return;
+                }
+            }
+        }
+    }
+    let message = format!("run event recording failed for {}: {error:#}", paths.handle);
+    if let Ok(mut log) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&paths.log)
+    {
+        if writeln!(log, "{message}").is_ok() {
+            return;
+        }
+    }
+    eprintln!("{message}");
+}
+
+pub fn emit_best_effort(paths: &RunPaths, kind: &str, data: Value) {
+    if !paths.events.exists() {
+        return;
+    }
+    best_effort(paths, || {
+        let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), true)?;
+        transition(paths, Some((kind, data)), false, true).map(|_| ())
+    })
+}
+
+pub(crate) fn terminal_best_effort(paths: &RunPaths, kind: &str, exit: &ExitRecord) {
+    if !paths.events.exists() {
+        return;
+    }
+    best_effort(paths, || {
+        transition(paths, Some((kind, exit_data(paths, exit))), false, true).map(|_| ())
+    })
+}
+
+pub(crate) fn backfill_best_effort(paths: &RunPaths) {
+    if !paths.events.exists() {
+        return;
+    }
+    best_effort(paths, || {
+        let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), true)?;
+        transition(paths, None, false, true).map(|_| ())
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
 pub struct Caller {
@@ -33,9 +99,11 @@ pub fn capture_caller(
                 Some(Caller {
                     harness: harness.into(),
                     session: session.into(),
-                    inbox: (harness == "claude")
-                        .then(|| std::env::var("CLAUDE_CODE_MESSAGING_SOCKET").ok())
-                        .flatten(),
+                    inbox: (harness == "claude"
+                        && std::env::var("CLAUDE_CODE_SESSION_ID").ok().as_deref()
+                            == Some(session))
+                    .then(|| std::env::var("CLAUDE_CODE_MESSAGING_SOCKET").ok())
+                    .flatten(),
                 }),
                 Vec::new(),
             ),
@@ -99,6 +167,8 @@ pub struct RunState {
     pub first_output: Option<String>,
     pub stall: Option<Value>,
     pub exit: Option<Value>,
+    pub rerouted_from: Option<String>,
+    pub rerouted_to: Option<String>,
 }
 
 impl RunState {
@@ -117,6 +187,8 @@ impl RunState {
             first_output: None,
             stall: None,
             exit: None,
+            rerouted_from: None,
+            rerouted_to: None,
         };
         for event in events {
             if event.schema != EVENT_SCHEMA
@@ -131,6 +203,11 @@ impl RunState {
                 "dispatched" => {
                     state.caller = event.caller.clone();
                     state.dispatch = Some(event.data.clone());
+                    state.rerouted_from = event
+                        .data
+                        .get("rerouted_from")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
                 }
                 "started" => {
                     state.child_pid = event
@@ -164,6 +241,14 @@ impl RunState {
                         .map(str::to_owned)
                 }
                 "stalled" => state.stall = Some(event.data.clone()),
+                "rerouted" => {
+                    state.rerouted_to = event
+                        .data
+                        .get("to")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                }
+                "exit-annotated" => state.exit = Some(event.data.clone()),
                 kind if is_terminal(kind) => state.exit = Some(event.data.clone()),
                 _ => {}
             }
@@ -204,14 +289,15 @@ fn is_lifecycle(kind: &str) -> bool {
     )
 }
 
-fn lock(path: &Path) -> Result<File> {
+fn lock(path: &Path, nonblocking: bool) -> Result<File> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(path)?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == -1 {
+    let operation = libc::LOCK_EX | if nonblocking { libc::LOCK_NB } else { 0 };
+    if unsafe { libc::flock(file.as_raw_fd(), operation) } == -1 {
         return Err(std::io::Error::last_os_error()).context("lock run events");
     }
     Ok(file)
@@ -269,13 +355,19 @@ fn repair_snapshot(paths: &RunPaths, events: &[RunEvent]) -> Result<RunState> {
 }
 
 pub fn append(paths: &RunPaths, kind: &str, data: Value) -> Result<Option<RunEvent>> {
-    Ok(transition(paths, Some((kind, data)), false)?.1)
+    let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), false)?;
+    Ok(transition(paths, Some((kind, data)), false, false)?.1)
+}
+
+fn exit_data(paths: &RunPaths, exit: &ExitRecord) -> Value {
+    json!({"status": exit.status, "reason": exit.reason, "end_timestamp": exit.end_timestamp, "report_path": paths.read_meta().ok().and_then(|meta| meta.report_path)})
 }
 
 fn transition(
     paths: &RunPaths,
     request: Option<(&str, Value)>,
     initialize: bool,
+    nonblocking: bool,
 ) -> Result<(Vec<RunEvent>, Option<RunEvent>)> {
     if let Some((_, data)) = &request {
         if !data.is_object() {
@@ -285,7 +377,7 @@ fn transition(
     if !initialize && !paths.events.exists() {
         return Ok((Vec::new(), None));
     }
-    let _guard = lock(&paths.dir.join(".events.lock"))?;
+    let _guard = lock(&paths.dir.join(".events.lock"), nonblocking)?;
     if initialize {
         OpenOptions::new()
             .write(true)
@@ -293,54 +385,76 @@ fn transition(
             .open(&paths.events)?;
     }
     let (mut events, complete) = read_complete(paths)?;
+    let state = repair_snapshot(paths, &events)?;
+    let mut planned: Vec<(String, Value, bool)> = Vec::new();
+    let request_is_terminal = request.as_ref().is_some_and(|(kind, _)| is_terminal(kind));
+    if !initialize && state.terminal.is_none() && !request_is_terminal {
+        if let Some(exit) = paths.read_exit_unchecked()? {
+            planned.push(("exited".into(), exit_data(paths, &exit), false));
+        }
+    }
     if let Some((kind, data)) = request {
+        planned.push((kind.into(), data, true));
+    }
+    let mut requested_event = None;
+    if !planned.is_empty() {
         let mut file = OpenOptions::new().append(true).open(&paths.events)?;
         if file.metadata()?.len() != complete {
             file.set_len(complete)?;
             file.seek(SeekFrom::End(0))?;
         }
-        let state = repair_snapshot(paths, &events)?;
-        if state.terminal.is_some() && is_lifecycle(kind) {
-            return Ok((events, None));
+        let meta = paths.read_meta().ok();
+        let attempt = paths
+            .read_context()
+            .ok()
+            .flatten()
+            .map_or(1, |context| context.attempt);
+        for (kind, data, requested) in planned {
+            if RunState::fold(&paths.handle, &events)?.terminal.is_some() && is_lifecycle(&kind) {
+                continue;
+            }
+            let seq = events.len() as u64 + 1;
+            let event = RunEvent {
+                schema: EVENT_SCHEMA.into(),
+                handle: paths.handle.clone(),
+                seq,
+                id: format!("{}#{seq}", paths.handle),
+                ts: Utc::now(),
+                attempt,
+                kind,
+                caller: meta.as_ref().and_then(|meta| meta.caller.clone()),
+                data,
+                synthesized: false,
+            };
+            serde_json::to_writer(&mut file, &event)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            events.push(event.clone());
+            atomic_json(&paths.state, &RunState::fold(&paths.handle, &events)?)?;
+            if requested {
+                requested_event = Some(event);
+            }
         }
-        let meta = paths.read_meta()?;
-        let seq = state.last_seq + 1;
-        let event = RunEvent {
-            schema: EVENT_SCHEMA.into(),
-            handle: paths.handle.clone(),
-            seq,
-            id: format!("{}#{seq}", paths.handle),
-            ts: Utc::now(),
-            attempt: paths.read_context()?.map_or(1, |context| context.attempt),
-            kind: kind.into(),
-            caller: meta.caller.clone(),
-            data,
-            synthesized: false,
-        };
-        serde_json::to_writer(&mut file, &event)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        events.push(event.clone());
-        atomic_json(&paths.state, &RunState::fold(&paths.handle, &events)?)?;
-        return Ok((events, Some(event)));
     }
-    repair_snapshot(paths, &events)?;
-    Ok((events, None))
+    Ok((events, requested_event))
 }
 
 pub fn dispatch(paths: &RunPaths, meta: &RunMeta) -> Result<()> {
-    let data = json!({"route": meta.route, "backend": meta.backend, "mode": meta.mode, "parent_handle": meta.parent_handle, "label": meta.label, "repo": meta.repo, "caller": meta.caller, "caller_candidates": meta.caller_candidates, "arc_change": meta.arc.as_ref().and_then(|arc| arc.change.clone())});
-    transition(paths, Some(("dispatched", data)), true)?;
+    let data = json!({"route": meta.route, "backend": meta.backend, "mode": meta.mode, "parent_handle": meta.parent_handle, "rerouted_from": meta.rerouted_from, "label": meta.label, "repo": meta.repo, "caller": meta.caller, "caller_candidates": meta.caller_candidates, "arc_change": meta.arc.as_ref().and_then(|arc| arc.change.clone())});
+    transition(paths, Some(("dispatched", data)), true, false)?;
     Ok(())
 }
 
-pub fn terminal(paths: &RunPaths, kind: &str, exit: &ExitRecord) -> Result<()> {
-    append(
-        paths,
-        kind,
-        json!({"status": exit.status, "reason": exit.reason, "report_path": paths.read_meta()?.report_path}),
-    )?;
-    Ok(())
+pub(crate) fn annotated_best_effort(paths: &RunPaths, exit: &ExitRecord) {
+    best_effort(paths, || {
+        transition(
+            paths,
+            Some(("exit-annotated", exit_data(paths, exit))),
+            false,
+            true,
+        )
+        .map(|_| ())
+    })
 }
 
 pub fn write_cursor(path: &Path, cursor: &BTreeMap<String, u64>) -> Result<()> {
@@ -349,15 +463,29 @@ pub fn write_cursor(path: &Path, cursor: &BTreeMap<String, u64>) -> Result<()> {
 
 pub struct EventMonitor {
     fd: libc::c_int,
+    root: std::path::PathBuf,
+    watched: RefCell<HashMap<libc::c_int, std::path::PathBuf>>,
+}
+
+pub struct EventChanges {
+    pub rescan: bool,
+    pub directories: BTreeSet<std::path::PathBuf>,
+    pub new_runs: BTreeSet<String>,
 }
 
 impl EventMonitor {
-    pub fn new() -> Result<Self> {
+    pub fn new(root: &Path) -> Result<Self> {
         let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
         if fd == -1 {
             return Err(std::io::Error::last_os_error()).context("initialize event monitor");
         }
-        Ok(Self { fd })
+        let monitor = Self {
+            fd,
+            root: root.to_path_buf(),
+            watched: RefCell::new(HashMap::new()),
+        };
+        monitor.watch(root)?;
+        Ok(monitor)
     }
 
     pub fn watch(&self, path: &Path) -> Result<()> {
@@ -369,19 +497,82 @@ impl EventMonitor {
             | libc::IN_DELETE_SELF
             | libc::IN_MOVE_SELF
             | libc::IN_Q_OVERFLOW;
-        if unsafe { libc::inotify_add_watch(self.fd, name.as_ptr(), mask) } == -1 {
+        let descriptor = unsafe { libc::inotify_add_watch(self.fd, name.as_ptr(), mask) };
+        if descriptor == -1 {
             return Err(std::io::Error::last_os_error())
                 .with_context(|| format!("watch {}", path.display()));
         }
+        self.watched
+            .borrow_mut()
+            .insert(descriptor, path.to_path_buf());
         Ok(())
     }
 
-    pub fn wait(&self) -> Result<()> {
+    pub fn wait(&self) -> Result<EventChanges> {
         let mut buffer = [0u8; 8192];
         loop {
             let size = unsafe { libc::read(self.fd, buffer.as_mut_ptr().cast(), buffer.len()) };
             if size > 0 {
-                return Ok(());
+                let mut changes = EventChanges {
+                    rescan: false,
+                    directories: BTreeSet::new(),
+                    new_runs: BTreeSet::new(),
+                };
+                let mut offset = 0usize;
+                let event_size = std::mem::size_of::<libc::inotify_event>();
+                while offset + event_size <= size as usize {
+                    let event = unsafe {
+                        std::ptr::read_unaligned(
+                            buffer[offset..].as_ptr().cast::<libc::inotify_event>(),
+                        )
+                    };
+                    let end = offset + event_size + event.len as usize;
+                    if end > size as usize {
+                        bail!("truncated inotify event");
+                    }
+                    if event.mask
+                        & (libc::IN_Q_OVERFLOW
+                            | libc::IN_IGNORED
+                            | libc::IN_DELETE_SELF
+                            | libc::IN_MOVE_SELF)
+                        != 0
+                    {
+                        changes.rescan = true;
+                    }
+                    if let Some(directory) = self.watched.borrow().get(&event.wd) {
+                        let name_bytes = &buffer[offset + event_size..end];
+                        let name = name_bytes
+                            .split(|byte| *byte == 0)
+                            .next()
+                            .unwrap_or_default();
+                        if directory == &self.root {
+                            if event.mask & libc::IN_ISDIR != 0
+                                && event.mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0
+                            {
+                                if let Ok(handle) = std::str::from_utf8(name) {
+                                    changes.new_runs.insert(handle.to_owned());
+                                }
+                            }
+                        } else if matches!(
+                            name,
+                            b"events.jsonl" | b"exit" | b"state.json" | b"meta.json"
+                        ) && event.mask
+                            & (libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE)
+                            != 0
+                        {
+                            changes.directories.insert(directory.clone());
+                        }
+                    }
+                    offset = end;
+                }
+                if offset != size as usize {
+                    bail!("invalid inotify event size");
+                }
+                if changes.rescan || !changes.directories.is_empty() || !changes.new_runs.is_empty()
+                {
+                    return Ok(changes);
+                }
+                continue;
             }
             if size == -1
                 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
@@ -405,26 +596,8 @@ pub fn read(paths: &RunPaths) -> Result<Vec<RunEvent>> {
     if !paths.events.exists() {
         return legacy(paths);
     }
-    backfill_terminal(paths)?;
-    Ok(transition(paths, None, false)?.0)
-}
-
-pub(crate) fn backfill_terminal(paths: &RunPaths) -> Result<()> {
-    if !paths.events.exists() || paths.read_exit_unchecked()?.is_none() {
-        return Ok(());
-    }
-    let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"))?;
-    let (events, _) = transition(paths, None, false)?;
-    if RunState::fold(&paths.handle, &events)?.terminal.is_none() {
-        terminal(
-            paths,
-            "exited",
-            &paths
-                .read_exit_unchecked()?
-                .context("missing terminal exit")?,
-        )?;
-    }
-    Ok(())
+    let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), false)?;
+    Ok(transition(paths, None, false, false)?.0)
 }
 
 fn legacy(paths: &RunPaths) -> Result<Vec<RunEvent>> {

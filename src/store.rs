@@ -1273,7 +1273,7 @@ impl RunPaths {
             let before = meta.clone();
             update(&mut meta);
             write_json_atomic(&self.meta, &meta)?;
-            self.emit_meta_events(&before, &meta)?;
+            self.emit_meta_events(&before, &meta);
             Ok(meta)
         })
     }
@@ -1288,39 +1288,42 @@ impl RunPaths {
             let before = meta.clone();
             update(&mut meta)?;
             write_json_atomic(&self.meta, &meta)?;
-            self.emit_meta_events(&before, &meta)?;
+            self.emit_meta_events(&before, &meta);
             Ok(meta)
         })
     }
 
-    fn emit_meta_events(&self, before: &RunMeta, after: &RunMeta) -> Result<()> {
+    fn emit_meta_events(&self, before: &RunMeta, after: &RunMeta) {
         if !self.events.exists() {
-            return Ok(());
+            return;
         }
         if before.session_id != after.session_id {
             if let Some(session_id) = &after.session_id {
-                crate::events::append(
+                crate::events::emit_best_effort(
                     self,
                     "executor-identified",
                     serde_json::json!({"session_id": session_id}),
-                )?;
+                );
             }
         }
         if before.first_artifact != after.first_artifact {
             if let Some(artifact) = &after.first_artifact {
-                crate::events::append(
+                crate::events::emit_best_effort(
                     self,
                     "first-output",
                     serde_json::json!({"artifact_kind": artifact.kind}),
-                )?;
+                );
             }
         }
         if before.stall_reason != after.stall_reason {
             if let Some(reason) = &after.stall_reason {
-                crate::events::append(self, "stalled", serde_json::json!({"evidence": reason}))?;
+                crate::events::emit_best_effort(
+                    self,
+                    "stalled",
+                    serde_json::json!({"evidence": reason}),
+                );
             }
         }
-        Ok(())
     }
 
     pub fn read_meta(&self) -> Result<RunMeta> {
@@ -1333,9 +1336,21 @@ impl RunPaths {
 
     pub fn write_exit(&self, exit: &ExitRecord) -> Result<()> {
         self.with_lifecycle_lock(|| {
+            let previous = self.read_exit_unchecked()?;
+            if let Some(previous) = &previous {
+                if self.events.exists() {
+                    crate::events::terminal_best_effort(self, "exited", previous);
+                }
+            }
             write_json_atomic(&self.exit, exit)?;
             if self.events.exists() {
-                crate::events::terminal(self, "exited", exit)?;
+                match previous {
+                    Some(previous) if previous != *exit => {
+                        crate::events::annotated_best_effort(self, exit)
+                    }
+                    Some(_) => {}
+                    None => crate::events::terminal_best_effort(self, "exited", exit),
+                }
             }
             Ok(())
         })
@@ -1350,13 +1365,13 @@ impl RunPaths {
         self.with_lifecycle_lock(|| {
             if let Some(existing) = self.read_exit_unchecked()? {
                 if self.events.exists() {
-                    crate::events::terminal(self, kind, &existing)?;
+                    crate::events::terminal_best_effort(self, "exited", &existing);
                 }
                 return Ok(existing);
             }
             write_json_atomic(&self.exit, exit)?;
             if self.events.exists() {
-                crate::events::terminal(self, kind, exit)?;
+                crate::events::terminal_best_effort(self, kind, exit);
             }
             Ok(exit.clone())
         })
@@ -1365,7 +1380,7 @@ impl RunPaths {
     pub fn read_exit(&self) -> Result<Option<ExitRecord>> {
         let exit = self.read_exit_unchecked()?;
         if exit.is_some() && self.events.exists() {
-            crate::events::backfill_terminal(self)?;
+            crate::events::backfill_best_effort(self);
         }
         Ok(exit)
     }
@@ -1444,6 +1459,11 @@ impl RunPaths {
     pub fn link_rerouted_runs(original: &RunPaths, rerouted: &RunPaths) -> Result<()> {
         rerouted.modify_meta(|meta| meta.rerouted_from = Some(original.handle.clone()))?;
         original.modify_meta(|meta| meta.rerouted_to = Some(rerouted.handle.clone()))?;
+        crate::events::emit_best_effort(
+            original,
+            "rerouted",
+            serde_json::json!({"to": rerouted.handle}),
+        );
         Ok(())
     }
 

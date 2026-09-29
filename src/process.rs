@@ -616,15 +616,15 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
 
     let child_pid = child.id();
     paths.modify_meta(|meta| meta.child_pid = Some(child_pid))?;
-    crate::events::append(
-        paths,
-        "started",
-        json!({"child_pid": child_pid, "process_group": child_pid, "supervisor_pid": std::process::id()}),
-    )?;
     println!("child-pid:{child_pid}");
     std::io::stdout()
         .flush()
         .context("flush supervisor child-pid announcement")?;
+    crate::events::emit_best_effort(
+        paths,
+        "started",
+        json!({"child_pid": child_pid, "process_group": child_pid, "supervisor_pid": std::process::id()}),
+    );
     let identity = if computer_use {
         match process_identity(child_pid) {
             Ok(identity) => Some(identity),
@@ -2295,7 +2295,7 @@ pub fn cancel_computer_use_run(paths: &RunPaths) -> Result<()> {
         wait_for_host_cleanup(paths)?;
         return Ok(());
     }
-    crate::events::append(paths, "cancel-requested", json!({}))?;
+    crate::events::emit_best_effort(paths, "cancel-requested", json!({}));
     if meta
         .lifecycle
         .as_ref()
@@ -2766,7 +2766,8 @@ fn exit_status_code(status: ExitStatus) -> i32 {
 /// remain indistinguishable from a backend that is still working.
 pub fn record_supervisor_failure(run_dir: &Path, error: &anyhow::Error) -> Result<()> {
     let paths = paths_for_directory(run_dir)?;
-    if paths.read_meta()?.lifecycle.is_some() {
+    let meta = paths.read_meta().ok();
+    if meta.as_ref().is_some_and(|meta| meta.lifecycle.is_some()) {
         return finish_startup_failure(&paths, error);
     }
     let reason = format!("supervisor failure: {error:#}");
@@ -2783,7 +2784,7 @@ pub fn record_supervisor_failure(run_dir: &Path, error: &anyhow::Error) -> Resul
             end_timestamp: Utc::now(),
             reason: Some(reason),
         },
-        if paths.read_meta()?.child_pid.is_some() {
+        if meta.as_ref().is_some_and(|meta| meta.child_pid.is_some()) {
             "exited"
         } else {
             "launch-failed"
