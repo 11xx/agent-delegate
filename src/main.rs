@@ -82,6 +82,9 @@ enum Command {
     /// The exit status is the collected run's own status, or 124 when
     /// `--timeout` expires first.
     WaitAny(WaitAnyArgs),
+    /// Harness hook entry points; they always exit 0.
+    #[command(subcommand)]
+    Hook(HookCommand),
     /// Show the invocation contract for every backend.
     Backends,
     /// Explain experimental desktop worker setup, context and follow-ups.
@@ -408,6 +411,13 @@ struct EventsArgs {
     ack: bool,
 }
 
+#[derive(Debug, Subcommand)]
+enum HookCommand {
+    /// Codex `UserPromptSubmit` hook: print the finished, unreported runs of
+    /// the payload's `session_id` thread as context and mark them reported.
+    Codex,
+}
+
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("selection").required(true).args(["runs", "caller_session"])))]
 struct AckArgs {
@@ -576,6 +586,12 @@ fn run_cli() -> Result<Option<i32>> {
             Ok(None)
         }
         Command::WaitAny(args) => command_wait_any(args),
+        Command::Hook(HookCommand::Codex) => {
+            if let Err(error) = command_hook_codex() {
+                eprintln!("agent-delegate hook codex: {error:#}");
+            }
+            Ok(None)
+        }
         Command::Supervise(args) => match run_supervisor(&args.run_dir) {
             Ok(()) => Ok(None),
             Err(error) => {
@@ -1941,6 +1957,94 @@ fn command_ack(args: AckArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+const CODEX_HOOK_CONSUMER: &str = "codex-hook";
+const CODEX_HOOK_OUTPUT_LIMIT: usize = 8000;
+
+fn command_hook_codex() -> Result<()> {
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    let payload: serde_json::Value = serde_json::from_str(&input).context("parse hook payload")?;
+    let thread = payload
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .context("hook payload has no session_id")?;
+    let store = RunStore::from_env()?;
+    let mut finished = Vec::new();
+    for paths in matching_event_runs(&store, Some(thread))? {
+        let Some(terminal) = agent_delegate::events::pending(&paths, CODEX_HOOK_CONSUMER)? else {
+            continue;
+        };
+        if agent_delegate::events::pending(&paths, agent_delegate::events::COLLECT_CONSUMER)?
+            .is_some()
+        {
+            finished.push((paths, terminal));
+        }
+    }
+    finished.sort_by_key(|(_, terminal)| terminal.ts);
+
+    let mut output = String::new();
+    let mut printed = 0;
+    for (paths, terminal) in &finished {
+        let block = codex_hook_block(paths, terminal);
+        if output.len() + block.len() > CODEX_HOOK_OUTPUT_LIMIT {
+            break;
+        }
+        output.push_str(&block);
+        printed += 1;
+        agent_delegate::events::emit_best_effort(
+            paths,
+            "acknowledged",
+            serde_json::json!({"consumer": CODEX_HOOK_CONSUMER, "through_seq": terminal.seq}),
+        );
+    }
+    let remaining = finished.len() - printed;
+    if remaining > 0 {
+        output.push_str(&format!(
+            "[agent-delegate] {remaining} more finished runs: agent-delegate events --pending --consumer {CODEX_HOOK_CONSUMER} --caller-session {thread}\n"
+        ));
+    }
+    print!("{output}");
+    Ok(())
+}
+
+fn codex_hook_block(paths: &RunPaths, terminal: &agent_delegate::events::RunEvent) -> String {
+    let status = terminal
+        .data
+        .get("status")
+        .map_or_else(|| "unknown".to_owned(), |status| status.to_string());
+    let reason = terminal
+        .data
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(
+            || "none".to_owned(),
+            |reason| reason.chars().take(300).collect(),
+        );
+    let report_path = terminal
+        .data
+        .get("report_path")
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| paths.report.clone(), PathBuf::from);
+    let mut block = format!(
+        "[agent-delegate] run {} {} status {status}\nreason: {reason}\nreport: {}\n",
+        paths.handle,
+        terminal.kind,
+        report_path.display()
+    );
+    if let Ok(report) = fs::read_to_string(&report_path) {
+        let excerpt: String = report.chars().take(1500).collect();
+        if !excerpt.is_empty() {
+            block.push_str(excerpt.trim_end());
+            block.push('\n');
+        }
+    }
+    block.push_str(&format!(
+        "collect the full result with: agent-delegate wait {}\n",
+        paths.handle
+    ));
+    block
 }
 
 fn command_wait_any(args: WaitAnyArgs) -> Result<Option<i32>> {
