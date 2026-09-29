@@ -1,6 +1,7 @@
 pub mod activity;
 mod arc;
 mod contracts;
+pub mod control;
 mod cu;
 pub mod dash;
 pub mod events;
@@ -20,11 +21,12 @@ pub use contracts::{
     backend_contracts, cli_guide, computer_use_brief_template, computer_use_contract,
 };
 pub use invocation::{
-    build_claude_invocation, build_codex_invocation, build_opencode_invocation,
-    build_pi_invocation, extract_claude_result, extract_claude_session_id,
-    extract_codex_session_id, profile_is_write_shaped, sandbox_for_profile, Backend, ClaudeMode,
-    CodexMode, CodexSandbox, CodexSession, Invocation, OpenCodeMode, PiContext, PiMode,
-    PiOperation, PiOperationOptions, StdinSource, OPENCODE_PROGRAM,
+    build_claude_invocation, build_claude_invocation_with_steering, build_codex_invocation,
+    build_opencode_invocation, build_pi_invocation, build_pi_invocation_with_steering,
+    extract_claude_result, extract_claude_session_id, extract_codex_session_id,
+    profile_is_write_shaped, sandbox_for_profile, Backend, ClaudeMode, CodexMode, CodexSandbox,
+    CodexSession, Invocation, OpenCodeMode, PiContext, PiMode, PiOperation, PiOperationOptions,
+    StdinSource, OPENCODE_PROGRAM,
 };
 pub use process::{
     cancel_computer_use_run, cancel_run, close_computer_use_playground, hand_off_playground,

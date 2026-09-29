@@ -62,6 +62,12 @@ started carries the child PID, process group, start-time ticks and supervisor
 PID. cancel-requested carries command_id, requester and reason. cancelled
 carries command_id and confirmed_by with its exit fields. executor-lost
 carries the recorded supervisor and child identities as evidence.
+steer HANDLE (--message TEXT | --brief FILE) [--command-id ID] [--json]
+delivers to a running --steerable Claude or Pi run. A terminal run rejects it
+and names resume. follow-up HANDLE --brief FILE [--command-id ID] [--json]
+queues one resume while a run is active, replacing an earlier queued brief;
+on a terminal run it launches the resume immediately. Both commands dedupe
+by command id and record their outcomes as run events.
 
 The completion-friendly order is:
 
@@ -174,6 +180,8 @@ policy, harness-status owns registry observations, and tapes owns transcript
 recovery.
 
 codex
+  steer: unsupported (codex queue is consumed after the exec turn ends)
+  follow-up: supported (supervised resume after exit)
   Fresh: codex exec -s <sandbox> -C <repo>
          [--add-dir <git-common-dir>] -m <model>
          -c model_reasoning_effort="<effort>" [-o <report>] -
@@ -192,6 +200,8 @@ codex
   TOML setting. The session id is printed in a 'session id:' header.
 
 claude
+  steer: supported with run --steerable (stream-json input)
+  follow-up: supported (supervised resume after exit)
   Fresh: claude -p --model <model> --effort <effort>
          --output-format stream-json --verbose --disable-slash-commands
          --no-chrome --disallowedTools Agent
@@ -210,6 +220,8 @@ claude
   harness-status.
 
 pi
+  steer: supported with run --steerable (RPC input)
+  follow-up: supported (supervised resume after exit)
   Fresh: pi -p --provider <provider> --model <model> --thinking <effort>
         --session-id <caller-minted-id> [isolation flags] -- <prompt>
   Pi has no -C flag, so the child cwd is the repository. --provider is always
@@ -224,6 +236,8 @@ pi
   default also loads skills and context files.
 
 opencode
+  steer: unsupported (no verified live input channel)
+  follow-up: supported (supervised resume after exit)
   Fresh: opencode2 run -m <provider>/<model> <prompt>
   OpenCode v2 has no --dir flag, so the child cwd is the repository. Its
   --model/-m syntax permits provider/model#variant, but the provider declares
@@ -238,6 +252,8 @@ opencode
   OpenCode has no OS sandbox; an unfenced write run has full user access.
 
 cross-cutting
+  computer-use steer: unsupported (round input is bounded)
+  computer-use follow-up: supported after round cleanup
   Usage-limit and authentication failures are terminal: relay the error and
   stop without retrying or switching providers or models. Detection requires a
   failed child exit plus a backend error channel, never arbitrary successful

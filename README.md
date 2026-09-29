@@ -272,6 +272,40 @@ caching as best effort and do not commit to a cache duration.
 
 ## Commands
 
+### `steer`
+
+```sh
+agent-delegate run --profile explore --backend pi --repo /path/to/task \
+  --brief task.md --steerable
+agent-delegate steer HANDLE --message 'Use the corrected premise' \
+  --command-id correction-1 --json
+agent-delegate steer HANDLE --brief correction.md
+```
+
+Steering delivers one message to a running run's input channel. Claude uses
+stream-json input and Pi uses RPC input when the run was launched with
+`--steerable`. A command ID deduplicates retries. `accepted` means the input
+was handed to the backend without a consumption receipt. `applied` requires
+a matching user turn in the backend session file. A terminal run returns
+`rejected` with a reminder to use `resume`. Codex, OpenCode and computer-use
+rounds reject live steering. A steer never starts another round.
+
+### `follow-up`
+
+```sh
+agent-delegate follow-up HANDLE --brief next-step.md \
+  --command-id next-step-1 --json
+```
+
+An active run retains one follow-up brief. A later follow-up replaces it and
+records the displaced command as `rejected`. After the run exits and any
+computer-use cleanup finishes, a keeper launches one `resume` from the
+retained brief. A terminal run launches the resume immediately. The
+`follow-up` event records the new handle when dispatch succeeds; `accepted`
+while queued means the brief is retained, and `applied` means the resume was
+launched. The command ID makes a retry return the recorded outcome without
+launching a second resume.
+
 ### `events`
 
 `agent-delegate events --run HANDLE --follow` prints only JSON lines. Select
@@ -293,6 +327,12 @@ Lifecycle kinds are `dispatched`, `started`, `executor-identified`,
 and only non-lifecycle events may follow it. The reserved kinds `activity`,
 `stall-cleared`, `needs-input`, `notified`, `steer`, and `follow-up` are
 valid for readers; unrecognized kinds remain readable.
+`steer` and `follow-up` data contain `command_id`, `requester`,
+`text_digest` or `brief_digest`, `outcome`, and `detail`. A dispatched
+follow-up also carries `new_handle`. Replacements produce a `rejected`
+follow-up event for the displaced command. Events contain digests rather
+than the message or brief text. Delivery outcomes come from the durable
+control record even if best-effort event emission fails.
 `acknowledged` records that a named consumer took a run's terminal result;
 its data is `{"consumer": NAME, "through_seq": N}`. A run is pending for a
 consumer when it has a terminal event and no `acknowledged` event from that
@@ -777,6 +817,8 @@ brief
 context.json             # versioned caller-managed computer-use context
 follow-up.json           # ordered parent/supersession link, when queued
 queue.json               # parent-owned ordered follow-up entries
+controls.json            # steer and automatic follow-up command outcomes
+control-follow-up-N.md   # retained automatic follow-up brief, when queued
 report                 # optional Codex report
 watch.json             # durable completion notification state, when armed
 exit                   # written after the child exits
@@ -808,6 +850,9 @@ exit                   # written after the child exits
   supersession link for a queued computer-use round.
 - `queue.json` is the parent-owned ordered queue; it is not a general task
   scheduler or recipe engine.
+- `controls.json` records command IDs, digests, requesters and outcomes for
+  live steers and automatic follow-ups. A queued follow-up uses its retained
+  `control-follow-up-N.md` brief when the keeper launches `resume`.
 - `playground.log` contains the foreground playground's announcement and
   diagnostics; its durable identity and cleanup state remain in `meta.json`.
 - `report` holds Codex's `-o` output or Claude's final stream-json result.
