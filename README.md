@@ -536,6 +536,10 @@ ID is generated. The command ID is recorded before signalling; repeating it
 returns the recorded outcome, or `accepted` while it is in flight, without
 another signal. Ordinary runs require the recorded PID and start time and a process
 group still led by that PID. Computer-use runs also verify their owner token.
+A child already gone or zombie at the final ownership check is not signalled;
+its own exit remains `exited`. A child that exits in the same instant as a
+successful signal can still be recorded as `cancelled`: the operating system
+does not reveal which action caused that exit.
 A successful ordinary cancel signal makes the eventual terminal kind
 `cancelled`, including when the backend handles TERM and exits normally. The
 exit record retains the backend's actual status and signal. An ordinary child

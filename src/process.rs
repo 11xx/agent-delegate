@@ -2361,7 +2361,22 @@ pub fn cancel_run(
             cancel_computer_use_run(paths)?;
             return Ok(Ok(None));
         }
-        let pid = meta.child_pid.context("missing child pid")?;
+        let latest = paths.read_meta()?;
+        if !matches!(validate_ordinary_child(&latest), StopAttempt::Terminated) {
+            let detail = "run exited before the signal was sent".to_owned();
+            paths.modify_meta(|stored| {
+                if let Some(command) = stored
+                    .cancel_commands
+                    .iter_mut()
+                    .find(|entry| entry.command_id == command_id)
+                {
+                    command.outcome = "rejected".into();
+                    command.reason = Some(detail.clone());
+                }
+            })?;
+            return Ok(Err(finished("rejected", Some(detail))));
+        }
+        let pid = latest.child_pid.expect("validated child has a pid");
         let sent_at = Utc::now();
         if unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) } != 0 {
             let detail = format!("signal failed: {}", std::io::Error::last_os_error());
@@ -2395,11 +2410,10 @@ pub fn cancel_run(
         thread::sleep(SUPERVISOR_POLL);
     }
     if let Some(pid) = pid {
+        let latest = paths.read_meta()?;
         if paths.read_exit()?.is_none()
-            && matches!(
-                validate_ordinary_child(&paths.read_meta()?),
-                StopAttempt::Terminated
-            )
+            && latest.child_pid == Some(pid)
+            && matches!(validate_ordinary_child(&latest), StopAttempt::Terminated)
         {
             let _ = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
             let deadline = Instant::now() + CLEANUP_WAIT;

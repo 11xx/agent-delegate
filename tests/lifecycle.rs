@@ -11,7 +11,8 @@ use agent_delegate::{
 };
 use chrono::Utc;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1467,6 +1468,159 @@ fn an_unsent_cancel_request_does_not_classify_a_self_signal_as_cancelled() {
         serde_json::from_slice::<serde_json::Value>(&cancelled.stdout).unwrap()["outcome"],
         "rejected"
     );
+}
+
+#[test]
+fn a_child_that_exits_before_the_signal_is_not_cancelled() {
+    struct ResumeOnDrop(Option<i32>);
+    impl Drop for ResumeOnDrop {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                unsafe {
+                    libc::kill(pid, libc::SIGCONT);
+                }
+            }
+        }
+    }
+
+    let fixture = StoreFixture::new();
+    let gate = fixture.root.join("exit-gate");
+    let script = format!(
+        "while [ ! -e '{}' ]; do sleep 0.01; done; exit 17",
+        gate.display()
+    );
+    let paths = fixture.launch_command("/bin/sh", vec!["-c".into(), script]);
+    let meta = paths.read_meta().unwrap();
+    let supervisor = meta.supervisor_pid.unwrap() as i32;
+    let child = meta.child_pid.unwrap();
+    let mut resume = ResumeOnDrop(Some(supervisor));
+    let locks: Vec<_> = [".lifecycle.lock", ".meta.lock", ".events.lock"]
+        .into_iter()
+        .map(|name| {
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(paths.dir.join(name))
+                .unwrap()
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let held = loop {
+        assert_eq!(unsafe { libc::kill(supervisor, libc::SIGSTOP) }, 0);
+        let acquired: Vec<_> = locks
+            .iter()
+            .map(
+                |lock| unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+            )
+            .collect();
+        if acquired.iter().all(|value| *value) {
+            for lock in &locks[1..] {
+                assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+            }
+            break true;
+        }
+        for (lock, acquired) in locks.iter().zip(acquired) {
+            if acquired {
+                assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+            }
+        }
+        unsafe {
+            libc::kill(supervisor, libc::SIGCONT);
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    if !held {
+        fs::write(&gate, "go").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while paths.read_exit().unwrap().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("could not hold the lifecycle lock with the supervisor paused");
+    }
+    let canceller = fixture
+        .command()
+        .args([
+            "cancel",
+            &paths.handle,
+            "--command-id",
+            "zombie-race",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !paths
+        .read_meta()
+        .unwrap()
+        .cancel_commands
+        .iter()
+        .any(|entry| entry.command_id == "zombie-race")
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let in_flight = paths
+        .read_meta()
+        .unwrap()
+        .cancel_commands
+        .iter()
+        .any(|entry| entry.command_id == "zombie-race" && entry.outcome == "in-flight");
+    fs::write(&gate, "go").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let zombie = loop {
+        let is_zombie = fs::read_to_string(format!("/proc/{child}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(')')
+                    .map(|(_, fields)| fields.split_whitespace().next() == Some("Z"))
+            })
+            .unwrap_or(false);
+        if is_zombie || Instant::now() >= deadline {
+            break is_zombie;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(
+        unsafe { libc::flock(locks[0].as_raw_fd(), libc::LOCK_UN) },
+        0
+    );
+    drop(locks);
+    unsafe {
+        libc::kill(supervisor, libc::SIGCONT);
+    }
+    resume.0 = None;
+    let output = canceller.wait_with_output().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while paths.read_exit().unwrap().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(in_flight);
+    assert!(zombie);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["outcome"], "rejected");
+    assert_eq!(result["reason"], "run exited before the signal was sent");
+    let exit = paths.read_exit().unwrap().unwrap();
+    assert_eq!(exit.kind.as_deref(), Some("exited"));
+    assert_eq!(exit.status, 17);
+    let terminal: Vec<_> = agent_delegate::events::read(&paths)
+        .unwrap()
+        .into_iter()
+        .filter(|event| agent_delegate::events::is_terminal(&event.kind))
+        .map(|event| event.kind)
+        .collect();
+    assert_eq!(terminal, ["exited"]);
 }
 
 #[test]

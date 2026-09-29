@@ -296,7 +296,11 @@ cancel and waiter lifetime
   optional reason. An ID is recorded before signaling. Repeating it returns
   its recorded outcome, or accepted while in flight, without signaling again.
   Ordinary child groups require matching PID and start-time identities;
-  computer-use workers also require their owner token. A successful signal
+  computer-use workers also require their owner token. The signal follows a
+  final liveness check; an already dead or zombie child is not
+  signalled and keeps its own exit. If exit and signal happen in the same
+  instant, cancelled is possible because the host cannot reveal causality.
+  A successful signal
   records cancelled after the child exits, regardless of its exit status;
   the exit retains the actual status and signal. A group still alive after
   TERM receives SIGKILL only after its identity is verified again.
