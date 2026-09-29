@@ -2215,6 +2215,11 @@ fn log_delta<'a>(log: &'a [u8], offset: &mut usize) -> &'a [u8] {
     &log[start..]
 }
 
+/// The stub-resolver fixture the integration tests share.
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
 #[cfg(test)]
 mod wait_follow_tests {
     use super::log_delta;
@@ -4036,15 +4041,7 @@ mod tests {
             .is_none());
     }
 
-    use std::ffi::OsString;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex;
-
-    static MAIN_RESOLVER_COUNTER: AtomicUsize = AtomicUsize::new(0);
-    static MAIN_RESOLVER_LOCK: Mutex<()> = Mutex::new(());
+    use crate::common;
 
     #[test]
     fn a_reroute_keeps_the_profile_resolvable_and_never_widens_access() {
@@ -4094,39 +4091,7 @@ mod tests {
     }
 
     fn resolved_test_route(profile: &str, backend: &str, json: &str) -> Route {
-        let _guard = MAIN_RESOLVER_LOCK.lock().unwrap();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!(
-                "main-resolver-fixture-{}-{}",
-                process::id(),
-                MAIN_RESOLVER_COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-        let bin = root.join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        fs::write(root.join("route.json"), json).unwrap();
-        let resolver = bin.join("agent-routing");
-        fs::write(
-            &resolver,
-            "#!/bin/sh\nexec cat \"$(dirname \"$0\")/../route.json\"\n",
-        )
-        .unwrap();
-        fs::set_permissions(&resolver, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let previous_path = std::env::var_os("PATH");
-        let mut path = OsString::from(&bin);
-        if let Some(previous) = &previous_path {
-            path.push(":");
-            path.push(previous);
-        }
-        std::env::set_var("PATH", path);
-        let result = resolve_route(&RouteRequest::new(profile, backend));
-        match previous_path {
-            Some(previous) => std::env::set_var("PATH", previous),
-            None => std::env::remove_var("PATH"),
-        }
-        let _ = fs::remove_dir_all(root);
-        result.unwrap()
+        common::resolved_route(profile, backend, json)
     }
 
     fn pi_meta(profile: &str, argv: &[&str]) -> RunMeta {
