@@ -406,9 +406,9 @@ follow-ups
   The queue is a bounded serialization record, not a general scheduler.
 
 terminal output
-  Authentication and usage-limit markers, including Pi's
-  `refresh_token_invalidated` and Codex's `You've hit your usage limit`, are
-  recorded as terminal reasons in `exit` only after the child exits non-zero.
+  Authentication, usage-limit, and model-capacity markers, including Pi's
+  `refresh_token_invalidated` and Codex's `You've hit your usage limit` and
+  `Selected model is at capacity`, are recorded as terminal reasons in `exit` only after the child exits non-zero.
   Codex is checked in its final report and trailing error log; Claude, Pi, and
   OpenCode are checked in their trailing merged log. Reset information is retained when
   the backend prints it. No terminal error causes a retry or route switch.

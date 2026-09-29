@@ -631,7 +631,7 @@ agent-delegate wait implement-20260828T120000Z-01ab --follow
 ```
 
 It prints the Codex or Claude report when one exists, otherwise a log tail. Terminal
-usage-limit and authentication errors are printed on stderr. The detector
+usage-limit, authentication, and model-capacity errors are printed on stderr. The detector
 requires a non-zero child exit and reads only backend error channels: Codex's
 final report and error-bearing log, or the trailing merged log for Claude, Pi,
 and OpenCode. Successful-run prose is never a terminal verdict. A wait timeout
@@ -666,8 +666,8 @@ current Codex session causes a typed refusal. The refusal's final stderr JSON
 object has schema `agent-delegate-wait-refusal/2`, because a child may itself
 exit 3. A stalled run may be rerouted; a run that outlasted a `--timeout` may only be waited on again. The first
 `wait` observation of an Arc-enabled exit records the Arc end outcome.
-Arc maps a zero exit to `completed`, a detected usage-limit or authentication
-failure to `stopped` with the error as its note, and another non-zero exit to
+Arc maps a zero exit to `completed`, a detected usage-limit, authentication,
+or model-capacity failure to `stopped` with the error as its note, and another non-zero exit to
 `unknown` with its status as the note.
 
 `--json` changes only the output, never the exit status. A terminal result
@@ -891,7 +891,7 @@ eligible `rerun` operations.
 
 ## Deliberate omissions
 
-This tool does not retry a usage-limit or authentication failure, kill another
+This tool does not retry a usage-limit, authentication, or capacity failure, kill another
 agent's run on an ordinary wait timeout, provide a general task scheduler or
 recipe engine, or express an opinion about which model should do the work.
 The ordered queue exists only to serialize explicitly requested computer-use

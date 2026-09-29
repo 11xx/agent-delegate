@@ -219,7 +219,9 @@ fn is_terminal_backend_reason(reason: &str) -> bool {
         return false;
     };
     let reason = reason.trim_start();
-    reason.starts_with("authentication:") || reason.starts_with("usage-limit:")
+    reason.starts_with("authentication:")
+        || reason.starts_with("usage-limit:")
+        || reason.starts_with("capacity:")
 }
 
 fn is_computer_use_stop_reason(reason: &str) -> bool {
@@ -346,6 +348,18 @@ mod tests {
         assert_eq!(
             arc_outcome(&terminal),
             (ArcOutcome::Stopped, Some(terminal.reason.clone().unwrap()))
+        );
+
+        let capacity = ExitRecord {
+            reason: Some(
+                "terminal backend error: capacity: ERROR: Selected model is at capacity."
+                    .to_owned(),
+            ),
+            ..terminal.clone()
+        };
+        assert_eq!(
+            arc_outcome(&capacity),
+            (ArcOutcome::Stopped, Some(capacity.reason.clone().unwrap()))
         );
 
         let failed = ExitRecord {
