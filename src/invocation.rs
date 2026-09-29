@@ -474,6 +474,11 @@ pub fn claude_tools(tools: &[String]) -> Result<Vec<&'static str>> {
     tools.iter().map(|tool| claude_tool_name(tool)).collect()
 }
 
+/// System-prompt text every Claude run carries. The process exits when the
+/// model ends its turn, so work parked on a background notification is
+/// silently abandoned.
+pub const CLAUDE_HEADLESS_INSTRUCTION: &str = "This session is non-interactive and ends when your turn ends; no notification or background task will resume it. Run every command in the foreground with a generous timeout, and never end a turn while waiting on background work.";
+
 pub fn build_claude_invocation_with_steering(
     route: &Route,
     repo: &Path,
@@ -506,6 +511,8 @@ pub fn build_claude_invocation_with_steering(
         "Agent".to_owned(),
         "--permission-mode".to_owned(),
         permission_mode.to_owned(),
+        "--append-system-prompt".to_owned(),
+        CLAUDE_HEADLESS_INSTRUCTION.to_owned(),
     ];
     // Claude's `--tools` is variadic: a separate value would swallow every
     // following argument, the prompt included.
@@ -1658,6 +1665,57 @@ mod tests {
         let end = invocation.args.iter().position(|arg| arg == "--").unwrap();
         assert!(tools < end);
         assert!(!invocation.args.contains(&"--tools".to_owned()));
+    }
+
+    #[test]
+    fn claude_runs_carry_the_headless_instruction_in_every_mode() {
+        for (mode, steerable) in [
+            (ClaudeMode::Fresh, false),
+            (
+                ClaudeMode::Resume {
+                    session_id: "session".into(),
+                },
+                false,
+            ),
+            (
+                ClaudeMode::Fork {
+                    session_id: "session".into(),
+                },
+                false,
+            ),
+            (ClaudeMode::Fresh, true),
+        ] {
+            let invocation = build_claude_invocation_with_steering(
+                &route("claude"),
+                Path::new("/repo"),
+                CodexSandbox::ReadOnly,
+                mode.clone(),
+                "brief",
+                steerable,
+                Some(&tools(&["read"])),
+            )
+            .unwrap();
+            let flag = invocation
+                .args
+                .iter()
+                .position(|arg| arg == "--append-system-prompt")
+                .unwrap_or_else(|| panic!("{mode:?} lacks --append-system-prompt"));
+            assert_eq!(invocation.args[flag + 1], CLAUDE_HEADLESS_INSTRUCTION);
+            assert_eq!(
+                invocation
+                    .args
+                    .iter()
+                    .filter(|arg| *arg == "--append-system-prompt")
+                    .count(),
+                1
+            );
+            if !steerable {
+                assert_eq!(invocation.args.last().map(String::as_str), Some("brief"));
+                let end = invocation.args.iter().position(|arg| arg == "--").unwrap();
+                assert!(flag + 1 < end);
+                assert_prompt(&invocation, "brief");
+            }
+        }
     }
 
     #[test]
