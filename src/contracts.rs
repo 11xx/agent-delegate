@@ -1,5 +1,14 @@
-pub fn cli_guide() -> &'static str {
-    r#"agent-delegate workflow guide
+use crate::invocation::{claude_tool_names, pi_tool_names};
+
+/// Fill the per-backend `--tools` name placeholders from the allowlist table.
+fn with_tool_names(text: &str) -> String {
+    text.replace("{PI_TOOLS}", &pi_tool_names().join(","))
+        .replace("{CLAUDE_TOOLS}", &claude_tool_names().join(","))
+}
+
+pub fn cli_guide() -> String {
+    with_tool_names(
+        r#"agent-delegate workflow guide
 
 Use this tool for bounded backend dispatches. The caller chooses the profile,
 backend and follow-up shape; the retained handle is the authority for one run.
@@ -68,8 +77,9 @@ and names resume. follow-up HANDLE --brief FILE [--command-id ID] [--json]
 queues one resume while a run is active, replacing an earlier queued brief;
 on a terminal run it launches the resume immediately. Both commands dedupe
 by command id and record their outcomes as run events.
---tools read,grep,find,ls,bash,edit,write on run, resume, fork and rerun
-launches Pi or Claude with that exact allowlist; other backends refuse it.
+--tools LIST on run, resume, fork and rerun launches Pi or Claude with that
+exact allowlist; other backends refuse it. Pi accepts {PI_TOOLS}; Claude
+accepts {CLAUDE_TOOLS}, and refuses any other canonical name.
 
 The completion-friendly order is:
 
@@ -172,11 +182,13 @@ network-bound harness burns no CPU, and a live process proves nothing about
 progress. Registry absence is evidence only for a harness known to report;
 Claude, Codex, and Pi report their non-interactive runs, and other backends
 have unknown reporting.
-"#
+"#,
+    )
 }
 
-pub fn backend_contracts() -> &'static str {
-    r#"agent-delegate owns backend invocation mechanics only. The caller selects a
+pub fn backend_contracts() -> String {
+    with_tool_names(
+        r#"agent-delegate owns backend invocation mechanics only. The caller selects a
 task profile and whether to start, resume, or fork; agent-routing owns route
 policy, harness-status owns registry observations, and tapes owns transcript
 recovery.
@@ -204,7 +216,7 @@ codex
 
 claude
   steer: supported with run --steerable (stream-json input)
-  tools: supported (ls refused)
+  tools: supported (accepts {CLAUDE_TOOLS})
   follow-up: supported (supervised resume after exit)
   Fresh: claude -p --model <model> --effort <effort>
          --output-format stream-json --verbose --disable-slash-commands
@@ -225,7 +237,7 @@ claude
 
 pi
   steer: supported with run --steerable (RPC input)
-  tools: supported
+  tools: supported (accepts {PI_TOOLS})
   follow-up: supported (supervised resume after exit)
   Fresh: pi -p --provider <provider> --model <model> --thinking <effort>
         --session-id <caller-minted-id> [isolation flags] -- <prompt>
@@ -400,7 +412,8 @@ terminal output
   Codex is checked in its final report and trailing error log; Claude, Pi, and
   OpenCode are checked in their trailing merged log. Reset information is retained when
   the backend prints it. No terminal error causes a retry or route switch.
-"#
+"#,
+    )
 }
 
 pub fn computer_use_contract() -> &'static str {
