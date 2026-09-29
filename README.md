@@ -48,6 +48,10 @@ recorded. A failed watch requires an explicit rearm:
 
     agent-delegate watch HANDLE --notify SESSION-ID --rearm
 
+`--json` prints the arm result as one `agent-delegate-watch/1` object with
+`handle`, `outcome` (`armed`, or `existing` for a watch already recorded),
+`watch_state`, `watch_record`, and the `collect` command.
+
 A failure whose queue command had already started is retained as uncertain,
 and rearming it is an explicit acceptance of possible duplicate delivery.
 Concurrent and duplicate watches are refused. A duplicate arm trusts a
@@ -273,8 +277,16 @@ Lifecycle kinds are `dispatched`, `started`, `executor-identified`,
 `launch-failed`, and `executor-lost`. The terminal kinds are `exited`,
 `cancelled`, `launch-failed`, and `executor-lost`: each run has at most one,
 and only non-lifecycle events may follow it. The reserved kinds `activity`,
-`stall-cleared`, `needs-input`, `notified`, `acknowledged`, `steer`, and
-`follow-up` are valid for readers; unrecognized kinds remain readable.
+`stall-cleared`, `needs-input`, `notified`, `steer`, and `follow-up` are
+valid for readers; unrecognized kinds remain readable.
+`acknowledged` records that a named consumer took a run's terminal result;
+its data is `{"consumer": NAME, "through_seq": N}`. A run is pending for a
+consumer when it has a terminal event and no `acknowledged` event from that
+consumer whose `through_seq` reaches the terminal event's `seq`. A run without
+an event log is never pending, and acknowledging it writes nothing. `wait`
+records consumer `collect` when it returns a terminal result, never on a
+timeout, stall or refusal; a failure to record it does not change what `wait`
+prints or returns.
 `exit-annotated` carries a later exit record and updates the snapshot's exit
 fields. `rerouted` names the replacement on the original run, while the
 replacement's `dispatched` event names `rerouted_from`; both fold into the
@@ -299,6 +311,43 @@ synthesized events without writing files. Lifecycle commands use the `exit`
 file as their result even if event recording fails; event emission waits up
 to five seconds for the lifecycle and event locks before reporting once in
 the run log. `events` reports malformed or unreadable event logs as errors.
+
+`--pending --consumer NAME` prints, as JSON lines, the terminal event of each
+selected run pending for that consumer, and exits. With `--ack` each printed
+run is then acknowledged, so repeated calls print each terminal event once.
+`--pending` does not combine with `--follow`, `--after` or `--cursor`.
+
+### `ack`
+
+Acknowledge finished runs for a consumer:
+
+```sh
+agent-delegate ack --consumer dashboard --caller-session SESSION --json
+```
+
+Select runs with repeated `--run HANDLE` or with `--caller-session SESSION`.
+Every selected run pending for the consumer gains one `acknowledged` event
+through its terminal `seq`; a run that is not pending is left unchanged.
+`--json` prints the acknowledged handles as an array, and the plain output is
+one `acknowledged: HANDLE` line each. Event log errors are reported.
+
+### `wait-any`
+
+Collect whichever selected run finishes next:
+
+```sh
+agent-delegate wait-any --caller-session SESSION --timeout 3600 --json
+```
+
+Select runs with repeated `--run HANDLE` or with `--caller-session SESSION`; a
+caller-scoped wait includes runs dispatched while it waits. It blocks on the
+same file-change monitor `events --follow` uses until at least one selected run
+is pending for `--consumer` (default `collect`), then acknowledges the one
+whose terminal event has the earliest `ts` and prints its handle, or with
+`--json` the object `wait --json` prints. The exit status is that run's status.
+When `--timeout` expires first it exits `124` and prints nothing, or
+`{"outcome":"timeout"}` with `--json`. Runs already collected by `wait` or an
+earlier `wait-any` are not returned again.
 
 ### `run`
 
@@ -402,6 +451,11 @@ a matched state reports the authority's state, and `not registered` means the
 authority answered without this session. The status line identifies whether
 the backend reports, does not report, or has an unknown reporting expectation.
 
+`status HANDLE --json` prints one object with schema
+`agent-delegate-status/1`, the same observations under `signals`, and the
+run's folded event state under `state`. A run without an event log folds its
+synthesized events. `--json` requires a handle; `list` is the plural form.
+
 When an Arc-enabled run has exited, the first `status` observation records its
 Arc end outcome. The call is best effort and never changes the status command's
 answer.
@@ -479,6 +533,14 @@ Arc maps a zero exit to `completed`, a detected usage-limit or authentication
 failure to `stopped` with the error as its note, and another non-zero exit to
 `unknown` with its status as the note.
 
+`--json` changes only the output, never the exit status. A terminal result
+prints one `agent-delegate-wait/1` object with `handle`, `terminal` (the
+terminal event kind), `status`, `reason`, `report_path`, and `report`, the
+report text or null. A timeout prints `{"schema":"agent-delegate-wait/1",
+"handle":…, "outcome":"timeout"}`, and a first-output stall prints
+`"outcome":"stall"` with its `evidence`. The watch refusal keeps its stderr
+object.
+
 ### `rerun`
 
 Reroute a run that produced no first artifact by its deadline:
@@ -530,6 +592,21 @@ When a playground was requested they also expose `playground_state`,
 `playground_lifetime_deadline`, `playground_cleanup`, `playground_pid`,
 any `playground_error`, and, once a warm resume took the process over,
 `playground_handed_off_to`.
+
+`--caller-session SESSION` keeps only runs whose recorded caller session
+equals `SESSION`, and combines with `--json`, `--all` and `--since`.
+
+`--summary` counts the same selection instead of listing it:
+
+```sh
+agent-delegate list --summary --caller-session SESSION --json
+```
+
+`running` counts runs without a terminal event, `ready` counts runs pending for
+`--consumer` (default `collect`), `stalled` counts running runs whose latest
+`stalled` event has no later `stall-cleared`, and `total` counts every selected
+run. `--json` prints them in an `agent-delegate-summary/1` object; the plain
+output is one `N running · N ready · N stalled` line.
 
 ### `log`
 

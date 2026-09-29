@@ -213,7 +213,8 @@ fn ordinary_run_has_ordered_events_and_a_folded_snapshot() {
             "started",
             "first-output",
             "executor-identified",
-            "exited"
+            "exited",
+            "acknowledged"
         ]
     );
     assert!(events
@@ -281,7 +282,9 @@ fn exit_without_terminal_backfills_once_with_concurrent_readers() {
     let lines = fs::read_to_string(&path.events).unwrap();
     let retained: String = lines
         .lines()
-        .filter(|line| !line.contains("\"kind\":\"exited\""))
+        .filter(|line| {
+            !line.contains("\"kind\":\"exited\"") && !line.contains("\"kind\":\"acknowledged\"")
+        })
         .map(|line| format!("{line}\n"))
         .collect();
     fs::write(&path.events, retained).unwrap();
@@ -467,7 +470,13 @@ fn run_follow_and_until_terminal_wait_for_the_terminal_event() {
             .map(|line| serde_json::from_slice(line).unwrap())
             .collect();
         assert_eq!(lines.last().unwrap()["kind"], "exited");
-        assert_eq!(lines.len(), fixture.events(&handle).len());
+        let through_terminal = fixture
+            .events(&handle)
+            .iter()
+            .position(|event| events::is_terminal(&event.kind))
+            .unwrap()
+            + 1;
+        assert_eq!(lines.len(), through_terminal);
     }
 }
 
@@ -708,7 +717,9 @@ fn a_writer_backfills_an_exit_before_its_next_event() {
     let retained: String = fs::read_to_string(&paths.events)
         .unwrap()
         .lines()
-        .filter(|line| !line.contains("\"kind\":\"exited\""))
+        .filter(|line| {
+            !line.contains("\"kind\":\"exited\"") && !line.contains("\"kind\":\"acknowledged\"")
+        })
         .map(|line| format!("{line}\n"))
         .collect();
     fs::write(&paths.events, retained).unwrap();

@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -74,6 +74,13 @@ enum Command {
     Log(LogArgs),
     /// Print ordered run events as JSON lines.
     Events(EventsArgs),
+    /// Acknowledge finished runs for a named consumer.
+    Ack(AckArgs),
+    /// Wait for whichever selected run finishes next and collect it.
+    ///
+    /// The exit status is the collected run's own status, or 124 when
+    /// `--timeout` expires first.
+    WaitAny(WaitAnyArgs),
     /// Show the invocation contract for every backend.
     Backends,
     /// Explain experimental desktop worker setup, context and follow-ups.
@@ -263,6 +270,9 @@ struct FollowOptions {
 struct StatusArgs {
     #[arg(value_name = "HANDLE")]
     handle: Option<String>,
+    /// Print the run's signals and folded event state as one JSON object.
+    #[arg(long, requires = "handle")]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -297,6 +307,9 @@ struct WaitArgs {
     /// Explain why synchronous blocking is deliberate.
     #[arg(long, value_name = "TEXT", requires = "allow_watched_wait")]
     reason: Option<String>,
+    /// Print the result as one JSON object instead of the report.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -309,6 +322,9 @@ struct WatchArgs {
     /// Re-arm a failed or uncertain watch after checking its persisted state.
     #[arg(long)]
     rearm: bool,
+    /// Print the arm result as one JSON object.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -345,6 +361,15 @@ struct ListArgs {
     /// Print one JSON object per run as a single array.
     #[arg(long)]
     json: bool,
+    /// Keep only runs dispatched by this caller session.
+    #[arg(long, value_name = "SESSION")]
+    caller_session: Option<String>,
+    /// Count running, ready and stalled runs instead of listing them.
+    #[arg(long)]
+    summary: bool,
+    /// Consumer whose unacknowledged finished runs count as ready.
+    #[arg(long, value_name = "NAME", requires = "summary", default_value = agent_delegate::events::COLLECT_CONSUMER)]
+    consumer: String,
 }
 
 #[derive(Debug, Args)]
@@ -370,6 +395,45 @@ struct EventsArgs {
     follow: bool,
     #[arg(long, requires = "follow")]
     until_terminal: bool,
+    /// Print the terminal event of each run not yet acknowledged by `--consumer`.
+    #[arg(long, requires = "consumer", conflicts_with_all = ["follow", "after", "cursor"])]
+    pending: bool,
+    #[arg(long, value_name = "NAME", requires = "pending")]
+    consumer: Option<String>,
+    /// Acknowledge each pending run after printing its terminal event.
+    #[arg(long, requires = "pending")]
+    ack: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("selection").required(true).args(["runs", "caller_session"])))]
+struct AckArgs {
+    #[arg(long, value_name = "NAME")]
+    consumer: String,
+    #[arg(long = "run", value_name = "HANDLE")]
+    runs: Vec<String>,
+    #[arg(long, value_name = "SESSION")]
+    caller_session: Option<String>,
+    /// Print the acknowledged handles as a JSON array.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("selection").required(true).args(["runs", "caller_session"])))]
+struct WaitAnyArgs {
+    #[arg(long = "run", value_name = "HANDLE")]
+    runs: Vec<String>,
+    #[arg(long, value_name = "SESSION")]
+    caller_session: Option<String>,
+    #[arg(long, value_name = "NAME", default_value = agent_delegate::events::COLLECT_CONSUMER)]
+    consumer: String,
+    /// Stop waiting after this many seconds and exit 124.
+    #[arg(long, value_name = "SECS")]
+    timeout: Option<u64>,
+    /// Print the collected run as `wait --json` does.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -503,6 +567,11 @@ fn run_cli() -> Result<Option<i32>> {
             command_events(args)?;
             Ok(None)
         }
+        Command::Ack(args) => {
+            command_ack(args)?;
+            Ok(None)
+        }
+        Command::WaitAny(args) => command_wait_any(args),
         Command::Supervise(args) => match run_supervisor(&args.run_dir) {
             Ok(()) => Ok(None),
             Err(error) => {
@@ -1329,6 +1398,23 @@ fn print_started(
 
 fn command_status(args: StatusArgs) -> Result<()> {
     let store = RunStore::from_env()?;
+    if args.json {
+        let handle = args.handle.context("status --json requires a handle")?;
+        let paths = store.paths(&handle)?;
+        let _ = reconcile_orphaned_computer_use_run(&paths);
+        let signals = inspect_status(&store, &paths.handle)?;
+        let state = agent_delegate::events::RunState::fold(
+            &paths.handle,
+            &agent_delegate::events::read(&paths)?,
+        )?;
+        let object = serde_json::json!({
+            "schema": "agent-delegate-status/1",
+            "signals": signals,
+            "state": state,
+        });
+        println!("{}", serde_json::to_string(&object)?);
+        return Ok(());
+    }
     let paths = if let Some(handle) = args.handle {
         vec![store.paths(&handle)?]
     } else {
@@ -1395,7 +1481,24 @@ fn command_watch(args: WatchArgs) -> Result<()> {
         bail!("unknown run handle {}", args.handle);
     }
     let _ = paths.read_meta()?;
-    match arm_completion_watch(&paths, &args.notify, args.rearm)? {
+    let result = arm_completion_watch(&paths, &args.notify, args.rearm)?;
+    if args.json {
+        let (outcome, watch) = match &result {
+            WatchArmResult::Armed(watch) => ("armed", watch),
+            WatchArmResult::Existing(watch) => ("existing", watch),
+        };
+        let object = serde_json::json!({
+            "schema": "agent-delegate-watch/1",
+            "handle": paths.handle,
+            "outcome": outcome,
+            "watch_state": render_completion_watch(watch),
+            "watch_record": paths.completion_watch,
+            "collect": format!("agent-delegate wait {}", paths.handle),
+        });
+        println!("{}", serde_json::to_string(&object)?);
+        return Ok(());
+    }
+    match result {
         WatchArmResult::Armed(watch) => {
             println!("watch armed: {}", paths.handle);
             println!("watch state: {}", render_completion_watch(&watch));
@@ -1565,6 +1668,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
                         "wait timeout for {}; the run exited with status {} but its host cleanup is still pending",
                         paths.handle, exit.status
                     );
+                    print_wait_outcome(&paths, args.json, "timeout", None)?;
                     return Ok(Some(WAIT_TIMEOUT_EXIT));
                 }
                 thread::sleep(Duration::from_millis(20));
@@ -1574,7 +1678,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
                 stream_log_delta(&paths, &mut log_offset)?;
             }
             maybe_record_arc_end(&paths, &exit);
-            print_final_output(&paths, &exit, args.follow)?;
+            collect_wait_result(&paths, &exit, args.follow, args.json)?;
             return Ok(Some(exit.status));
         }
         let first_artifact_observed = if computer_use {
@@ -1588,11 +1692,16 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
             }
             match args.on_stall {
                 StallAction::Report => {
+                    let evidence = format!(
+                        "no first artifact by {}",
+                        first_output_deadline.to_rfc3339()
+                    );
                     agent_delegate::events::emit_best_effort(
                         &paths,
                         "stalled",
-                        serde_json::json!({"evidence": format!("no first artifact by {}", first_output_deadline.to_rfc3339())}),
+                        serde_json::json!({"evidence": evidence}),
                     );
+                    print_wait_outcome(&paths, args.json, "stall", Some(&evidence))?;
                     eprintln!(
                         "first-artifact stall for {}; no artifact appeared by {}; the child was not killed",
                         paths.handle,
@@ -1603,7 +1712,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
                 StallAction::Kill => {
                     let exit = kill_stalled_run(&paths, &meta)?;
                     maybe_record_arc_end(&paths, &exit);
-                    print_final_output(&paths, &exit, args.follow)?;
+                    collect_wait_result(&paths, &exit, args.follow, args.json)?;
                     return Ok(Some(exit.status));
                 }
             }
@@ -1616,6 +1725,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
                 "wait timeout for {}; the child was not killed",
                 paths.handle
             );
+            print_wait_outcome(&paths, args.json, "timeout", None)?;
             return Ok(Some(WAIT_TIMEOUT_EXIT));
         }
 
@@ -1706,6 +1816,147 @@ mod wait_follow_tests {
     }
 }
 
+/// Print a finished run's result and record that `wait` collected it.
+fn collect_wait_result(
+    paths: &RunPaths,
+    exit: &ExitRecord,
+    log_followed: bool,
+    json: bool,
+) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(&wait_json(paths, exit)?)?);
+    } else {
+        print_final_output(paths, exit, log_followed)?;
+    }
+    agent_delegate::events::acknowledge_best_effort(
+        paths,
+        agent_delegate::events::COLLECT_CONSUMER,
+    );
+    Ok(())
+}
+
+fn wait_json(paths: &RunPaths, exit: &ExitRecord) -> Result<serde_json::Value> {
+    let terminal = agent_delegate::events::read(paths)?
+        .into_iter()
+        .find(|event| agent_delegate::events::is_terminal(&event.kind))
+        .map_or_else(|| "exited".to_owned(), |event| event.kind);
+    let report = match fs::read(&paths.report) {
+        Ok(report) if !report.is_empty() => Some(String::from_utf8_lossy(&report).into_owned()),
+        _ => None,
+    };
+    Ok(serde_json::json!({
+        "schema": "agent-delegate-wait/1",
+        "handle": paths.handle,
+        "terminal": terminal,
+        "status": exit.status,
+        "reason": exit.reason,
+        "report_path": paths.report,
+        "report": report,
+    }))
+}
+
+fn print_wait_outcome(
+    paths: &RunPaths,
+    json: bool,
+    outcome: &str,
+    evidence: Option<&str>,
+) -> Result<()> {
+    if json {
+        let mut object = serde_json::json!({
+            "schema": "agent-delegate-wait/1",
+            "handle": paths.handle,
+            "outcome": outcome,
+        });
+        if let Some(evidence) = evidence {
+            object["evidence"] = evidence.into();
+        }
+        println!("{}", serde_json::to_string(&object)?);
+    }
+    Ok(())
+}
+
+/// Resolve `--run` handles, or every run a caller session dispatched.
+fn select_runs(
+    store: &RunStore,
+    runs: &[String],
+    caller_session: Option<&str>,
+) -> Result<Vec<RunPaths>> {
+    if runs.is_empty() {
+        return matching_event_runs(store, caller_session);
+    }
+    runs.iter()
+        .map(|handle| {
+            let paths = store.paths(handle)?;
+            if !paths.dir.is_dir() {
+                bail!("run {handle} does not exist");
+            }
+            Ok(paths)
+        })
+        .collect()
+}
+
+fn command_ack(args: AckArgs) -> Result<()> {
+    let store = RunStore::from_env()?;
+    let mut acknowledged = Vec::new();
+    for paths in select_runs(&store, &args.runs, args.caller_session.as_deref())? {
+        if agent_delegate::events::acknowledge(&paths, &args.consumer)?.is_some() {
+            acknowledged.push(paths.handle);
+        }
+    }
+    if args.json {
+        println!("{}", serde_json::to_string(&acknowledged)?);
+    } else {
+        for handle in acknowledged {
+            println!("acknowledged: {handle}");
+        }
+    }
+    Ok(())
+}
+
+fn command_wait_any(args: WaitAnyArgs) -> Result<Option<i32>> {
+    let store = RunStore::from_env()?;
+    let deadline = args
+        .timeout
+        .map(|seconds| Instant::now() + Duration::from_secs(seconds));
+    fs::create_dir_all(store.runs_dir())?;
+    let monitor = agent_delegate::events::EventMonitor::new(&store.runs_dir())?;
+    loop {
+        let selected = select_runs(&store, &args.runs, args.caller_session.as_deref())?;
+        for paths in &selected {
+            monitor.watch(&paths.dir)?;
+        }
+        let mut earliest: Option<(RunPaths, agent_delegate::events::RunEvent)> = None;
+        for paths in selected {
+            if let Some(terminal) = agent_delegate::events::pending(&paths, &args.consumer)? {
+                if earliest
+                    .as_ref()
+                    .is_none_or(|(_, current)| terminal.ts < current.ts)
+                {
+                    earliest = Some((paths, terminal));
+                }
+            }
+        }
+        if let Some((paths, terminal)) = earliest {
+            let exit = paths.read_exit()?.with_context(|| {
+                format!("run {} has a terminal event but no exit", paths.handle)
+            })?;
+            agent_delegate::events::acknowledge(&paths, &args.consumer)?;
+            if args.json {
+                println!("{}", serde_json::to_string(&wait_json(&paths, &exit)?)?);
+            } else {
+                println!("{}", terminal.handle);
+            }
+            return Ok(Some(exit.status));
+        }
+        if monitor.wait_until(deadline)?.is_none() {
+            if args.json {
+                println!("{}", serde_json::json!({"outcome": "timeout"}));
+            }
+            return Ok(Some(WAIT_TIMEOUT_EXIT));
+        }
+    }
+}
+
 fn print_final_output(paths: &RunPaths, exit: &ExitRecord, log_followed: bool) -> Result<()> {
     if let Some(reason) = &exit.reason {
         eprintln!("terminal error: {reason}");
@@ -1746,6 +1997,19 @@ struct ListedRun {
 
 fn command_events(args: EventsArgs) -> Result<()> {
     let store = RunStore::from_env()?;
+    if args.pending {
+        let consumer = args.consumer.as_deref().expect("pending requires consumer");
+        for paths in select_runs(&store, &args.runs, args.caller_session.as_deref())? {
+            if let Some(terminal) = agent_delegate::events::pending(&paths, consumer)? {
+                println!("{}", serde_json::to_string(&terminal)?);
+                io::stdout().flush()?;
+                if args.ack {
+                    agent_delegate::events::acknowledge(&paths, consumer)?;
+                }
+            }
+        }
+        return Ok(());
+    }
     let mut cursor: BTreeMap<String, u64> = match &args.cursor {
         Some(path) if path.exists() => serde_json::from_slice(&fs::read(path)?)
             .with_context(|| format!("parse cursor {}", path.display()))?,
@@ -1919,7 +2183,17 @@ fn command_list(args: ListArgs) -> Result<()> {
             }
         }
         let meta = paths.read_meta().ok();
+        if let Some(session) = &args.caller_session {
+            let caller = meta.as_ref().and_then(|meta| meta.caller.as_ref());
+            if caller.is_none_or(|caller| &caller.session != session) {
+                continue;
+            }
+        }
         shown.push(ListedRun { paths, meta, exit });
+    }
+
+    if args.summary {
+        return print_summary(&shown, &args.consumer, args.json);
     }
 
     if args.json {
@@ -1936,6 +2210,42 @@ fn command_list(args: ListArgs) -> Result<()> {
     }
     if hidden > 0 {
         println!("{hidden} finished runs ended more than {} ago; use --all to list them, or --since <duration> to widen the window", args.since);
+    }
+    Ok(())
+}
+
+fn print_summary(runs: &[ListedRun], consumer: &str, json: bool) -> Result<()> {
+    let (mut running, mut ready, mut stalled) = (0usize, 0usize, 0usize);
+    for run in runs {
+        let events = agent_delegate::events::read(&run.paths)?;
+        if !events
+            .iter()
+            .any(|event| agent_delegate::events::is_terminal(&event.kind))
+        {
+            running += 1;
+            let latest_stall = events
+                .iter()
+                .rev()
+                .find(|event| matches!(event.kind.as_str(), "stalled" | "stall-cleared"));
+            if latest_stall.is_some_and(|event| event.kind == "stalled") {
+                stalled += 1;
+            }
+        }
+        if agent_delegate::events::pending(&run.paths, consumer)?.is_some() {
+            ready += 1;
+        }
+    }
+    if json {
+        let object = serde_json::json!({
+            "schema": "agent-delegate-summary/1",
+            "running": running,
+            "ready": ready,
+            "stalled": stalled,
+            "total": runs.len(),
+        });
+        println!("{}", serde_json::to_string(&object)?);
+    } else {
+        println!("{running} running · {ready} ready · {stalled} stalled");
     }
     Ok(())
 }
