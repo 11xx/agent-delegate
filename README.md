@@ -27,8 +27,8 @@ The run record and dispatch event carry the selected cap. A scope OOM records
 its `memory.events` `oom_kill` count and exit status 137 in the terminal
 reason. Cancellation still targets the scoped backend's process group. When a
 user systemd manager or delegated memory controller is unavailable, the
-backend runs without a limit; the run record gives the reason and launch
-warns on stderr.
+backend runs without a limit; the run record gives the reason and launch or
+first collection warns once on stderr.
 
 With no arguments, the CLI prints the workflow guide. The completion-friendly
 sequence is start, arm one native-session notification, yield the supervising

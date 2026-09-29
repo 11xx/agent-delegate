@@ -1391,13 +1391,7 @@ fn start_plan(
         Some(child_pid)
     };
     let mut recorded_meta = paths.read_meta()?;
-    if let Some(reason) = recorded_meta
-        .memory
-        .as_ref()
-        .and_then(|memory| memory.unavailable_reason.as_deref())
-    {
-        eprintln!("agent-delegate: memory limit unavailable; running unbounded: {reason}");
-    }
+    warn_unbounded_once(&paths);
     if let Some(options) = plan.arc.as_ref() {
         if let Some(event_id) = record_dispatch(&plan.route, &plan.repo, options, &paths.handle) {
             match paths.modify_meta(|meta| {
@@ -1622,11 +1616,32 @@ fn print_started(
     Ok(())
 }
 
+fn warn_unbounded_once(paths: &RunPaths) {
+    let reason = paths
+        .read_meta()
+        .ok()
+        .and_then(|meta| meta.memory.and_then(|memory| memory.unavailable_reason));
+    let Some(reason) = reason else { return };
+    let marker = paths.dir.join(".memory-warning-reported");
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker)
+    {
+        Ok(_) => eprintln!("agent-delegate: memory limit unavailable; running unbounded: {reason}"),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(_) => {
+            eprintln!("agent-delegate: memory limit unavailable; running unbounded: {reason}")
+        }
+    }
+}
+
 fn command_status(args: StatusArgs) -> Result<()> {
     let store = RunStore::from_env()?;
     if args.json {
         let handle = args.handle.context("status --json requires a handle")?;
         let paths = store.paths(&handle)?;
+        warn_unbounded_once(&paths);
         let _ = reconcile_orphaned_computer_use_run(&paths);
         let _ = agent_delegate::reconcile_lost_executor(&paths);
         let signals = inspect_status(&store, &paths.handle)?;
@@ -1657,6 +1672,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
         return Ok(());
     }
     for paths in paths {
+        warn_unbounded_once(&paths);
         let _ = reconcile_orphaned_computer_use_run(&paths);
         let _ = agent_delegate::reconcile_lost_executor(&paths);
         let inspection = inspect_status(&store, &paths.handle);
@@ -2086,6 +2102,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
             let _ = agent_delegate::reconcile_lost_executor(&paths);
         }
         if let Some(exit) = paths.read_exit()? {
+            warn_unbounded_once(&paths);
             let cleanup_pending = computer_use
                 && paths
                     .read_meta()?
@@ -2485,6 +2502,7 @@ fn command_wait_any(args: WaitAnyArgs) -> Result<Option<i32>> {
             }
         }
         if let Some((paths, terminal)) = earliest {
+            warn_unbounded_once(&paths);
             let exit = paths.read_exit()?.with_context(|| {
                 format!("run {} has a terminal event but no exit", paths.handle)
             })?;

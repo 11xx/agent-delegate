@@ -242,6 +242,13 @@ fn unavailable_manager_runs_unbounded_and_records_why() {
     let exit = fixture.wait_exit(&handle);
     assert_eq!(exit["status"], 0);
     assert_eq!(stderr.matches("running unbounded").count(), 1);
+    let inspected = fixture
+        .command("fast")
+        .args(["status", &handle])
+        .output()
+        .unwrap();
+    assert!(inspected.status.success());
+    assert!(!String::from_utf8_lossy(&inspected.stderr).contains("running unbounded"));
     let paths = fixture.paths(&handle);
     let memory = paths.read_meta().unwrap().memory.unwrap();
     assert_eq!(memory.requested_bytes, 48 * 1024 * 1024);
