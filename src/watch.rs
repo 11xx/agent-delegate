@@ -279,7 +279,7 @@ pub fn run_completion_watcher(run_dir: &Path, attempt: u32) -> Result<()> {
         Some(target) => target,
         None => return Ok(()),
     };
-    let message = completion_notification_message(&paths.handle, exit.status);
+    let message = completion_notification_message(&notify_target.session_id);
     if let Err(error) = ensure_codex_target(&notify_target) {
         record_watch_failure(
             &paths,
@@ -345,9 +345,12 @@ pub fn render_completion_watch(watch: &CompletionWatch) -> String {
     result
 }
 
-/// Keep the notification metadata-only and stable for parent-side parsing.
-pub fn completion_notification_message(handle: &str, status: i32) -> String {
-    format!("agent-delegate completion: handle={handle} status={status}")
+/// The wake line is identical for every run of a thread, so a repeated wake is
+/// harmless; run details reach the thread through `hook codex`.
+pub fn completion_notification_message(thread: &str) -> String {
+    format!(
+        "[agent-delegate] delegated work finished. Results for this thread are attached as context; if none are, run: agent-delegate events --pending --consumer codex-hook --caller-session {thread} --ack"
+    )
 }
 
 /// Classify the persisted watcher identity without treating PID presence as
@@ -1204,13 +1207,12 @@ mod tests {
     use super::completion_notification_message;
 
     #[test]
-    fn notification_contains_only_handle_and_terminal_status() {
-        let message = completion_notification_message("run-123", 7);
+    fn notification_is_one_fixed_line_per_thread() {
+        let message = completion_notification_message("thread-1");
         assert_eq!(
             message,
-            "agent-delegate completion: handle=run-123 status=7"
+            "[agent-delegate] delegated work finished. Results for this thread are attached as context; if none are, run: agent-delegate events --pending --consumer codex-hook --caller-session thread-1 --ack"
         );
-        assert!(!message.contains("reason"));
-        assert!(!message.contains("prompt"));
+        assert!(!message.contains('\n'));
     }
 }

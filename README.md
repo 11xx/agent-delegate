@@ -41,7 +41,21 @@ fallbacks, logs, or prompts. The arm and the wait guard do inspect the
 detached watcher itself through its versioned readiness identity. Both Codex
 calls run under a deadline, so a hung CLI is reported rather than waited on.
 
-The notification contains only the handle and terminal status. A successful
+The notification is one fixed line per thread, carrying no run details, so a
+repeated wake is harmless:
+
+    [agent-delegate] delegated work finished. Results for this thread are attached as context; if none are, run: agent-delegate events --pending --consumer codex-hook --caller-session THREAD --ack
+
+The queue is the only unsolicited wake Codex offers. The run details reach the
+thread through [`hook codex`](#hook-codex), installed in the
+`UserPromptSubmit` array of `~/.codex/hooks.json`:
+
+```json
+{"hooks":[{"command":"agent-delegate hook codex","timeout":5,"type":"command"}]}
+```
+
+Without the hook, the command the wake line names prints and acknowledges the
+same runs. A successful
 queue call is recorded as queued; that proves acceptance by the Codex CLI, not
 delivery to the parent. There is no receipt channel, so delivery is never
 recorded. A failed watch requires an explicit rearm:
@@ -341,6 +355,28 @@ Every selected run pending for the consumer gains one `acknowledged` event
 through its terminal `seq`; a run that is not pending is left unchanged.
 `--json` prints the acknowledged handles as an array, and the plain output is
 one `acknowledged: HANDLE` line each. Event log errors are reported.
+
+### `hook codex`
+
+Codex `UserPromptSubmit` hook: attach finished runs to the thread as context.
+
+```sh
+agent-delegate hook codex < payload.json
+```
+
+It reads the Codex hook payload from stdin and uses its `session_id` as the
+thread. It selects runs whose caller session is that thread and that are
+pending for both consumer `codex-hook` and `collect`, so a run already
+collected with `wait` is not reported. For each, oldest terminal `ts` first, it
+prints a block naming the handle, terminal kind, status, the first 300
+characters of the reason, the report path, the first 1500 characters of the
+report, and the `wait` command that collects the full result, then
+acknowledges the run for `codex-hook`. Output stops before exceeding 8000
+characters and ends with an `N more finished runs` line naming the command
+that lists them; unprinted runs stay pending for the next invocation. With
+nothing pending it prints nothing. It always exits 0: malformed stdin, a
+missing `session_id`, or an unreadable store prints nothing on stdout and one
+diagnostic line on stderr.
 
 ### `wait-any`
 

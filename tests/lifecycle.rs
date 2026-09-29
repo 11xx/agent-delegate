@@ -3778,12 +3778,13 @@ fn watch_handles_a_completion_racing_the_arm_and_notifies_once() {
     assert_eq!(watch.terminal_status, Some(0));
     assert_eq!(queue_call_count(&calls), 1);
     let calls_text = fs::read_to_string(calls).unwrap();
-    assert!(calls_text.contains("status=0"));
+    assert!(calls_text.contains("[agent-delegate] delegated work finished."));
+    assert!(!calls_text.contains("status"));
     assert!(!calls_text.contains("private failure detail"));
 }
 
 #[test]
-fn watch_notifies_a_finished_nonzero_run_with_metadata_only_status() {
+fn watch_notifies_a_finished_nonzero_run_with_the_fixed_wake_line() {
     let fixture = StoreFixture::new();
     let paths = fixture.record("failed", Utc::now());
     paths
@@ -3816,7 +3817,8 @@ fn watch_notifies_a_finished_nonzero_run_with_metadata_only_status() {
     assert_eq!(watch.state, CompletionWatchState::Queued);
     assert_eq!(watch.terminal_status, Some(7));
     let calls_text = fs::read_to_string(calls).unwrap();
-    assert!(calls_text.contains("status=7"));
+    assert!(calls_text.contains("--caller-session parent-failed"));
+    assert!(!calls_text.contains(paths.handle.as_str()));
     assert!(!calls_text.contains("backend prompt and log content"));
     let status = fixture
         .command()
