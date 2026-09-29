@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::cu::{self, BoundaryError, Reservation};
 use crate::store::{
-    with_computer_use_context, without_computer_use_context, ComputerUseContext,
+    with_computer_use_context, without_computer_use_context, CancelCommand, ComputerUseContext,
     ComputerUseLifecycle, ExitRecord, FirstArtifact, FirstArtifactKind, PlaygroundResource,
     PlaygroundRetention, PlaygroundState, RunMeta, RunPaths, RunStore, WorkerCleanupState,
     WorkerLifecycleState, WorkerOutcome, WorkerRoundState, WorkerTerminationReason,
@@ -88,6 +88,10 @@ pub fn spawn_detached_with_supervisor(supervisor_program: &Path, paths: &RunPath
 
     let supervisor_pid = supervisor.id();
     let supervisor_start_time_ticks = process_start_time_ticks(supervisor_pid);
+    paths.modify_meta(|meta| {
+        meta.supervisor_pid = Some(supervisor_pid);
+        meta.supervisor_start_time_ticks = supervisor_start_time_ticks;
+    })?;
     if paths
         .read_meta()
         .ok()
@@ -514,6 +518,10 @@ pub fn run_supervisor(run_dir: &Path) -> Result<()> {
 
 fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
     let initial_meta = paths.read_meta()?;
+    paths.modify_meta(|meta| {
+        meta.supervisor_pid = Some(std::process::id());
+        meta.supervisor_start_time_ticks = process_start_time_ticks(std::process::id());
+    })?;
     let computer_use = initial_meta.lifecycle.is_some();
     if computer_use {
         if paths.read_exit()?.is_some() {
@@ -617,7 +625,11 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
     };
 
     let child_pid = child.id();
-    paths.modify_meta(|meta| meta.child_pid = Some(child_pid))?;
+    let child_identity = process_identity(child_pid)?;
+    paths.modify_meta(|meta| {
+        meta.child_pid = Some(child_pid);
+        meta.child_start_time_ticks = child_identity.start_time_ticks;
+    })?;
     println!("child-pid:{child_pid}");
     std::io::stdout()
         .flush()
@@ -625,7 +637,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
     crate::events::emit_best_effort(
         paths,
         "started",
-        json!({"child_pid": child_pid, "process_group": child_pid, "supervisor_pid": std::process::id()}),
+        json!({"child_pid": child_pid, "child_start_time_ticks": child_identity.start_time_ticks, "process_group": child_pid, "supervisor_pid": std::process::id()}),
     );
     let identity = if computer_use {
         match process_identity(child_pid) {
@@ -1636,11 +1648,22 @@ fn finish_run(paths: &RunPaths, status: ExitStatus) -> Result<()> {
         )
         .map(|error| format!("terminal backend error: {}", error.reason()))
     });
-    paths.write_exit(&ExitRecord {
-        status: exit_status_code(status),
-        end_timestamp: Utc::now(),
-        reason,
-    })
+    use std::os::unix::process::ExitStatusExt;
+    let cancelled =
+        status.signal() == Some(libc::SIGTERM) && meta.cancel_signal_command_id.is_some();
+    paths.write_terminal_once(
+        &ExitRecord {
+            status: exit_status_code(status),
+            end_timestamp: Utc::now(),
+            reason: if cancelled {
+                Some("user-cancellation: child terminated by cancel signal".into())
+            } else {
+                reason
+            },
+        },
+        if cancelled { "cancelled" } else { "exited" },
+    )?;
+    Ok(())
 }
 
 fn run_computer_use_round(
@@ -2112,13 +2135,191 @@ fn validate_owned_process(meta: &RunMeta) -> StopAttempt {
     let Some(expected_group) = lifecycle.process_group_id else {
         return StopAttempt::Uncertain("run has no recorded process group".to_owned());
     };
+    let Some(start) = lifecycle.child_start_time_ticks else {
+        return StopAttempt::Uncertain("run has no recorded child start time".to_owned());
+    };
     validate_owned_identity(
         pid,
         expected_group,
-        lifecycle.child_start_time_ticks,
+        Some(start),
         &lifecycle.ownership_token,
         OWNER_TOKEN_ENV,
     )
+}
+
+fn validate_ordinary_child(meta: &RunMeta) -> StopAttempt {
+    let Some(pid) = meta.child_pid else {
+        return StopAttempt::Uncertain("run has no recorded child pid".into());
+    };
+    let Some(start) = meta.child_start_time_ticks else {
+        return StopAttempt::Uncertain("run has no recorded child start time".into());
+    };
+    if pid == 0 || pid == std::process::id() {
+        return StopAttempt::Uncertain("invalid recorded child pid".into());
+    }
+    if process_is_zombie(pid) {
+        return StopAttempt::AlreadyGone;
+    }
+    let group = unsafe { libc::getpgid(pid as libc::pid_t) };
+    if group < 0 {
+        return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            StopAttempt::AlreadyGone
+        } else {
+            StopAttempt::Uncertain("could not inspect child process group".into())
+        };
+    }
+    if group != pid as i32 {
+        return StopAttempt::Uncertain(format!("child {pid} is not its recorded group leader"));
+    }
+    match process_start_time_ticks(pid) {
+        Some(actual) if actual == start => StopAttempt::Terminated,
+        Some(actual) => StopAttempt::Uncertain(format!(
+            "process start identity mismatch for pid {pid}: recorded {start}, current {actual}"
+        )),
+        None => StopAttempt::Uncertain(format!("could not inspect child start time for pid {pid}")),
+    }
+}
+
+fn recorded_process_gone(pid: Option<u32>, start: Option<u64>) -> bool {
+    let (Some(pid), Some(start)) = (pid, start) else {
+        return false;
+    };
+    if process_is_zombie(pid) {
+        return process_start_time_ticks(pid) == Some(start);
+    }
+    process_start_time_ticks(pid).is_none() && !Path::new(&format!("/proc/{pid}")).exists()
+}
+
+pub fn reconcile_lost_executor(paths: &RunPaths) -> Result<Option<ExitRecord>> {
+    let meta = paths.read_meta()?;
+    if meta.lifecycle.is_some() || paths.read_exit()?.is_some() {
+        return paths.read_exit();
+    }
+    if !recorded_process_gone(meta.supervisor_pid, meta.supervisor_start_time_ticks)
+        || !recorded_process_gone(meta.child_pid, meta.child_start_time_ticks)
+    {
+        return Ok(None);
+    }
+    let reason = format!(
+        "executor-lost: supervisor {:?} and child {:?} disappeared before recording an exit",
+        meta.supervisor_pid, meta.child_pid
+    );
+    paths.write_terminal_once(
+        &ExitRecord {
+            status: 1,
+            end_timestamp: Utc::now(),
+            reason: Some(reason),
+        },
+        "executor-lost",
+    )?;
+    paths.read_exit()
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CancelOutcome {
+    pub handle: String,
+    pub command_id: String,
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+pub fn cancel_run(
+    paths: &RunPaths,
+    command_id: &str,
+    reason: Option<&str>,
+) -> Result<CancelOutcome> {
+    if command_id.trim().is_empty() {
+        bail!("command id must not be empty");
+    }
+    paths.with_cancel_lock(|| {
+        let meta = paths.read_meta()?;
+        if let Some(existing) = meta
+            .cancel_commands
+            .iter()
+            .find(|entry| entry.command_id == command_id)
+        {
+            return Ok(CancelOutcome {
+                handle: paths.handle.clone(),
+                command_id: command_id.into(),
+                outcome: existing.outcome.clone(),
+                reason: existing.reason.clone(),
+            });
+        }
+        let mut outcome = CancelOutcome {
+            handle: paths.handle.clone(),
+            command_id: command_id.into(),
+            outcome: "rejected".into(),
+            reason: None,
+        };
+        if paths.read_exit()?.is_some() {
+            outcome.reason = Some("run is already terminal".into());
+        } else {
+            let queued = meta
+                .lifecycle
+                .as_ref()
+                .is_some_and(|l| l.state == WorkerLifecycleState::AwaitingContext);
+            let ownership = if queued {
+                StopAttempt::Terminated
+            } else if meta.lifecycle.is_some() {
+                validate_owned_process(&meta)
+            } else {
+                validate_ordinary_child(&meta)
+            };
+            match ownership {
+                StopAttempt::Uncertain(detail) => outcome.reason = Some(detail),
+                StopAttempt::AlreadyGone => {
+                    outcome.reason = Some("recorded child is already gone".into())
+                }
+                StopAttempt::Terminated => {
+                    let (requester, _) = crate::events::capture_caller(None, None);
+                    crate::events::emit_best_effort(
+                        paths,
+                        "cancel-requested",
+                        json!({"command_id": command_id, "requester": requester, "reason": reason}),
+                    );
+                    paths.modify_meta(|stored| {
+                        stored.cancel_signal_command_id = Some(command_id.into())
+                    })?;
+                    if meta.lifecycle.is_some() {
+                        cancel_computer_use_run(paths)?;
+                    } else {
+                        let pid = meta.child_pid.context("missing child pid")?;
+                        let result = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) };
+                        if result != 0 {
+                            let error = std::io::Error::last_os_error();
+                            paths.modify_meta(|stored| stored.cancel_signal_command_id = None)?;
+                            outcome.reason = Some(format!("signal failed: {error}"));
+                        }
+                    }
+                    if outcome.reason.is_none() {
+                        let deadline = Instant::now() + CLEANUP_WAIT;
+                        while paths.read_exit()?.is_none() && Instant::now() < deadline {
+                            thread::sleep(SUPERVISOR_POLL);
+                        }
+                        outcome.outcome = if paths.read_exit()?.as_ref().is_some_and(|exit| {
+                            exit.reason
+                                .as_deref()
+                                .is_some_and(|reason| reason.starts_with("user-cancellation:"))
+                        }) {
+                            "applied"
+                        } else {
+                            "accepted"
+                        }
+                        .into();
+                    }
+                }
+            }
+        }
+        paths.modify_meta(|stored| {
+            stored.cancel_commands.push(CancelCommand {
+                command_id: command_id.into(),
+                outcome: outcome.outcome.clone(),
+                reason: outcome.reason.clone(),
+            })
+        })?;
+        Ok(outcome)
+    })
 }
 
 fn kill_owned_process(meta: &RunMeta) -> Result<StopAttempt> {
@@ -2318,7 +2519,20 @@ pub fn cancel_computer_use_run(paths: &RunPaths) -> Result<()> {
         wait_for_host_cleanup(paths)?;
         return Ok(());
     }
-    crate::events::emit_best_effort(paths, "cancel-requested", json!({}));
+    if meta.cancel_signal_command_id.is_none() {
+        let command_id = format!(
+            "cancel-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_micros()
+        );
+        let (requester, _) = crate::events::capture_caller(None, None);
+        crate::events::emit_best_effort(
+            paths,
+            "cancel-requested",
+            json!({"command_id": command_id, "requester": requester, "reason": null}),
+        );
+        paths.modify_meta(|stored| stored.cancel_signal_command_id = Some(command_id))?;
+    }
     if meta
         .lifecycle
         .as_ref()
@@ -2884,6 +3098,11 @@ mod tests {
             caller_candidates: Vec::new(),
             session_id: None,
             child_pid: None,
+            child_start_time_ticks: None,
+            supervisor_pid: None,
+            supervisor_start_time_ticks: None,
+            cancel_commands: Vec::new(),
+            cancel_signal_command_id: None,
             start_timestamp: started,
             first_output_deadline: deadline,
             first_output_timeout_secs: 5,
@@ -2999,6 +3218,11 @@ mod tests {
                 caller_candidates: Vec::new(),
                 session_id: Some("backend-session".to_owned()),
                 child_pid: None,
+                child_start_time_ticks: None,
+                supervisor_pid: None,
+                supervisor_start_time_ticks: None,
+                cancel_commands: Vec::new(),
+                cancel_signal_command_id: None,
                 start_timestamp: started,
                 first_output_deadline: deadline,
                 first_output_timeout_secs: 5,
@@ -3078,6 +3302,11 @@ mod tests {
                 caller_candidates: Vec::new(),
                 session_id: Some("backend-session".to_owned()),
                 child_pid: None,
+                child_start_time_ticks: None,
+                supervisor_pid: None,
+                supervisor_start_time_ticks: None,
+                cancel_commands: Vec::new(),
+                cancel_signal_command_id: None,
                 start_timestamp: started,
                 first_output_deadline: deadline,
                 first_output_timeout_secs: 5,

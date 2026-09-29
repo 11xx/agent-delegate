@@ -317,6 +317,15 @@ fields. `rerouted` names the replacement on the original run, while the
 replacement's `dispatched` event names `rerouted_from`; both fold into the
 snapshot.
 
+`started` records the child PID, process group, child start-time ticks and
+supervisor PID. `cancel-requested` records `command_id`, `requester` (the
+caller record captured from the invoking harness), and `reason`. A terminal
+`cancelled` event carries the exit fields, `command_id`, and `confirmed_by`.
+`executor-lost` carries the exit fields and `evidence` with the supervisor
+and child PIDs and their recorded start-time ticks. Process identity comes
+from `meta.json`; an event reader may recover `started` after metadata was
+written.
+
 `--after HANDLE#SEQ` excludes events through that sequence. `--cursor FILE`
 loads a `{handle: seq}` map and atomically saves it after each printed line;
 the two options combine by taking the later sequence for that handle. A
@@ -511,16 +520,22 @@ answer.
 
 ### `cancel`
 
-Cancel a live computer-use round by its retained handle:
+Cancel a live run by its retained handle:
 
 ```sh
-agent-delegate cancel computer-use-20260913T120000Z-01ab
+agent-delegate cancel HANDLE --command-id request-123 --reason 'stop requested' --json
 ```
 
-Cancellation is explicit and handle-scoped. It validates the recorded child
-PID, process group, process-start identity, and owner token before signaling;
-an already terminal run is left unchanged, including a playground it retains
-for a warm resume, which only `close` ends, and a stale identity is refused.
+The command returns `applied` when cancellation reaches a terminal cancelled
+record within the bounded wait, `accepted` when the signal was sent but the
+terminal record is pending, or `rejected` when the run is terminal or its
+process identity cannot be proved. The JSON object includes `handle`,
+`command_id`, `outcome`, and an optional rejection `reason`. An omitted command
+ID is generated. Repeating an ID returns its recorded outcome without another
+signal. Ordinary runs require the recorded PID and start time and a process
+group still led by that PID. Computer-use runs also verify their owner token.
+A terminal run and any retained playground stay unchanged; `close` ends the
+playground.
 
 ### Close a retained playground
 
@@ -566,6 +581,14 @@ without killing; `--on-stall kill` explicitly kills it. An unanswered tool
 call past the stall threshold is also reported without killing the child.
 `run --stall-after SECS` sets that threshold in run metadata; it defaults to
 600 seconds.
+
+`--cancel-on-hangup` starts a small guardian tied to the waiter's pipe. If the
+waiter dies before the run is terminal, including from SIGKILL, the pipe closes
+and the guardian requests cancellation. The guardian exits when the waiter
+returns normally or the run is already terminal. It runs in its own process
+session so a signal to the waiter's process group leaves it alive. The
+guarantee depends on the guardian process and local run store remaining
+available; it cannot cancel a process whose recorded identity is unproven.
 
 For computer-use workers, round and first-output deadlines belong to the
 supervisor rather than to `wait`: an expired round is terminated and recorded

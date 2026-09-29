@@ -831,6 +831,11 @@ fn stored_codex_metadata_preserves_the_linked_worktree_root_for_followups() {
             caller_candidates: Vec::new(),
             session_id: Some("stored-session".to_owned()),
             child_pid: None,
+            child_start_time_ticks: None,
+            supervisor_pid: None,
+            supervisor_start_time_ticks: None,
+            cancel_commands: Vec::new(),
+            cancel_signal_command_id: None,
             start_timestamp: start,
             first_output_deadline: deadline_from(start, DEFAULT_FIRST_OUTPUT_TIMEOUT),
             first_output_timeout_secs: DEFAULT_FIRST_OUTPUT_TIMEOUT,
@@ -929,6 +934,11 @@ fn detached_supervisor_runs_a_local_command_and_records_exit() {
             caller_candidates: Vec::new(),
             session_id: Some("local-test-session".to_owned()),
             child_pid: None,
+            child_start_time_ticks: None,
+            supervisor_pid: None,
+            supervisor_start_time_ticks: None,
+            cancel_commands: Vec::new(),
+            cancel_signal_command_id: None,
             start_timestamp: start,
             first_output_deadline: deadline_from(start, DEFAULT_FIRST_OUTPUT_TIMEOUT),
             first_output_timeout_secs: DEFAULT_FIRST_OUTPUT_TIMEOUT,
@@ -1009,6 +1019,11 @@ impl StoreFixture {
                 caller_candidates: Vec::new(),
                 session_id: Some(format!("{label}-session")),
                 child_pid: None,
+                child_start_time_ticks: None,
+                supervisor_pid: None,
+                supervisor_start_time_ticks: None,
+                cancel_commands: Vec::new(),
+                cancel_signal_command_id: None,
                 start_timestamp: started,
                 first_output_deadline: deadline_from(started, DEFAULT_FIRST_OUTPUT_TIMEOUT),
                 first_output_timeout_secs: DEFAULT_FIRST_OUTPUT_TIMEOUT,
@@ -1034,6 +1049,20 @@ impl StoreFixture {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-delegate"));
         command.env("XDG_STATE_HOME", &self.root);
         command
+    }
+
+    fn launch_sleep(&self) -> RunPaths {
+        let paths = self.record("sleep", Utc::now());
+        let meta = paths
+            .modify_meta(|meta| {
+                meta.program = "/bin/sleep".into();
+                meta.argv = vec!["30".into()];
+            })
+            .unwrap();
+        agent_delegate::events::dispatch(&paths, &meta).unwrap();
+        spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
+            .unwrap();
+        paths
     }
 }
 
@@ -1223,7 +1252,7 @@ fn wait_reports_an_expired_timeout_with_its_own_status() {
 }
 
 #[test]
-fn cancel_refuses_an_ordinary_coding_run_without_changing_it() {
+fn cancel_rejects_an_unstarted_ordinary_run_without_changing_it() {
     let fixture = StoreFixture::new();
     let paths = fixture.record("coding", Utc::now());
     let output = fixture
@@ -1231,10 +1260,213 @@ fn cancel_refuses_an_ordinary_coding_run_without_changing_it() {
         .args(["cancel", &paths.handle])
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("cancel is only supported for computer-use workers"));
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("outcome: rejected"));
     assert!(paths.read_exit().unwrap().is_none());
+}
+
+#[test]
+fn ordinary_cancel_is_terminal_and_command_ids_are_idempotent() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.launch_sleep();
+    let first = fixture
+        .command()
+        .args([
+            "cancel",
+            &paths.handle,
+            "--command-id",
+            "test-cancel",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_json: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(first_json["outcome"], "applied");
+    let second = fixture
+        .command()
+        .args([
+            "cancel",
+            &paths.handle,
+            "--command-id",
+            "test-cancel",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(first.stdout, second.stdout);
+    let exit = paths.read_exit().unwrap().unwrap();
+    assert_eq!(exit.status, 143);
+    let events = agent_delegate::events::read(&paths).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "cancel-requested")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "cancelled")
+            .count(),
+        1
+    );
+    assert!(
+        events
+            .iter()
+            .position(|event| event.kind == "cancel-requested")
+            .unwrap()
+            < events
+                .iter()
+                .position(|event| event.kind == "cancelled")
+                .unwrap()
+    );
+    let finished = fixture
+        .command()
+        .args(["cancel", &paths.handle, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&finished.stdout).unwrap()["outcome"],
+        "rejected"
+    );
+    let waited = fixture
+        .command()
+        .args(["wait", &paths.handle])
+        .output()
+        .unwrap();
+    assert_eq!(waited.status.code(), Some(143));
+}
+
+#[test]
+fn ordinary_cancel_refuses_a_reused_pid_identity() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.launch_sleep();
+    let original = paths.read_meta().unwrap().child_start_time_ticks.unwrap();
+    paths
+        .modify_meta(|meta| meta.child_start_time_ticks = Some(original + 1))
+        .unwrap();
+    let refused = fixture
+        .command()
+        .args(["cancel", &paths.handle, "--json"])
+        .output()
+        .unwrap();
+    let outcome: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(outcome["outcome"], "rejected");
+    assert!(paths.read_exit().unwrap().is_none());
+    paths
+        .modify_meta(|meta| meta.child_start_time_ticks = Some(original))
+        .unwrap();
+    let cleanup = fixture
+        .command()
+        .args(["cancel", &paths.handle])
+        .output()
+        .unwrap();
+    assert!(cleanup.status.success());
+}
+
+#[test]
+fn ordinary_lost_executor_is_recorded_once() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.launch_sleep();
+    let meta = paths.read_meta().unwrap();
+    let live = fixture
+        .command()
+        .args(["status", &paths.handle])
+        .output()
+        .unwrap();
+    assert!(live.status.success());
+    assert!(paths.read_exit().unwrap().is_none());
+    unsafe {
+        libc::kill(meta.supervisor_pid.unwrap() as i32, libc::SIGKILL);
+        libc::kill(meta.child_pid.unwrap() as i32, libc::SIGKILL);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while paths.read_exit().unwrap().is_none() && Instant::now() < deadline {
+        fixture
+            .command()
+            .args(["status", &paths.handle])
+            .output()
+            .unwrap();
+        thread::sleep(Duration::from_millis(20));
+    }
+    let exit = paths.read_exit().unwrap().unwrap();
+    assert_eq!(exit.status, 1);
+    assert!(exit.reason.unwrap().starts_with("executor-lost:"));
+    fixture
+        .command()
+        .args(["status", &paths.handle])
+        .output()
+        .unwrap();
+    assert_eq!(
+        agent_delegate::events::read(&paths)
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == "executor-lost")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn wait_hangup_cancels_on_term_and_kill_but_normal_return_preserves_run() {
+    let fixture = StoreFixture::new();
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        let paths = fixture.launch_sleep();
+        let mut waiter = fixture
+            .command()
+            .args([
+                "wait",
+                &paths.handle,
+                "--cancel-on-hangup",
+                "--timeout",
+                "20",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(200));
+        unsafe {
+            libc::kill(waiter.id() as i32, signal);
+        }
+        waiter.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(7);
+        while paths.read_exit().unwrap().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(paths
+            .read_exit()
+            .unwrap()
+            .unwrap()
+            .reason
+            .unwrap()
+            .starts_with("user-cancellation:"));
+    }
+    let paths = fixture.launch_sleep();
+    let normal = fixture
+        .command()
+        .args([
+            "wait",
+            &paths.handle,
+            "--cancel-on-hangup",
+            "--timeout",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(normal.status.code(), Some(124));
+    assert!(paths.read_exit().unwrap().is_none());
+    fixture
+        .command()
+        .args(["cancel", &paths.handle])
+        .output()
+        .unwrap();
 }
 
 #[test]
@@ -1278,13 +1510,17 @@ fn computer_use_cancel_releases_before_the_next_worker() {
 
     let cancel = fixture
         .command("ignored")
-        .args(["cancel", &cancelled])
+        .args(["cancel", &cancelled, "--json"])
         .output()
         .unwrap();
     assert!(
         cancel.status.success(),
         "{}",
         String::from_utf8_lossy(&cancel.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&cancel.stdout).unwrap()["outcome"],
+        "applied"
     );
     let cancelled_meta = fixture.paths(&cancelled).read_meta().unwrap();
     assert_eq!(

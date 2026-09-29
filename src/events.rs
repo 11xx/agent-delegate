@@ -448,7 +448,7 @@ fn missing_meta_events(
     let mut events = Vec::new();
     if state.child_pid.is_none() && requested_kind != Some("started") {
         if let Some(pid) = meta.child_pid {
-            events.push(("started".into(), json!({"child_pid": pid, "process_group": meta.lifecycle.as_ref().and_then(|lifecycle| lifecycle.process_group_id), "supervisor_pid": meta.lifecycle.as_ref().and_then(|lifecycle| lifecycle.supervisor_pid), "recovered": true}), false));
+            events.push(("started".into(), json!({"child_pid": pid, "child_start_time_ticks": meta.child_start_time_ticks, "process_group": meta.lifecycle.as_ref().and_then(|lifecycle| lifecycle.process_group_id).or(Some(pid as i32)), "supervisor_pid": meta.supervisor_pid, "recovered": true}), false));
         }
     }
     if state.executor_id.is_none() && requested_kind != Some("executor-identified") {
@@ -487,7 +487,32 @@ pub fn append(paths: &RunPaths, kind: &str, data: Value) -> Result<Option<RunEve
 }
 
 fn exit_data(paths: &RunPaths, exit: &ExitRecord) -> Value {
-    json!({"status": exit.status, "reason": exit.reason, "end_timestamp": exit.end_timestamp, "report_path": paths.read_meta().ok().and_then(|meta| meta.report_path)})
+    let meta = paths.read_meta().ok();
+    let mut data = json!({"status": exit.status, "reason": exit.reason, "end_timestamp": exit.end_timestamp, "report_path": meta.as_ref().and_then(|meta| meta.report_path.as_ref())});
+    if exit
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.starts_with("user-cancellation:"))
+    {
+        data["command_id"] = json!(meta
+            .as_ref()
+            .and_then(|meta| meta.cancel_signal_command_id.as_ref()));
+        data["confirmed_by"] = json!(
+            if meta.as_ref().is_some_and(|meta| meta.lifecycle.is_some()) {
+                "host"
+            } else {
+                "supervisor"
+            }
+        );
+    }
+    if exit
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.starts_with("executor-lost:"))
+    {
+        data["evidence"] = json!({"supervisor_pid": meta.as_ref().and_then(|meta| meta.supervisor_pid), "supervisor_start_time_ticks": meta.as_ref().and_then(|meta| meta.supervisor_start_time_ticks), "child_pid": meta.as_ref().and_then(|meta| meta.child_pid), "child_start_time_ticks": meta.as_ref().and_then(|meta| meta.child_start_time_ticks)});
+    }
+    data
 }
 
 fn transition(

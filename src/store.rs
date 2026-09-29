@@ -783,6 +783,15 @@ impl ComputerUseLifecycle {
     }
 }
 
+/// One completed cancellation command and its stable response.
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct CancelCommand {
+    pub command_id: String,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// The durable record of the exact child invocation.
 #[derive(Debug, Clone, Serialize, Eq, PartialEq)]
 pub struct RunMeta {
@@ -809,6 +818,16 @@ pub struct RunMeta {
     pub session_id: Option<String>,
     #[serde(default)]
     pub child_pid: Option<u32>,
+    #[serde(default)]
+    pub child_start_time_ticks: Option<u64>,
+    #[serde(default)]
+    pub supervisor_pid: Option<u32>,
+    #[serde(default)]
+    pub supervisor_start_time_ticks: Option<u64>,
+    #[serde(default)]
+    pub cancel_commands: Vec<CancelCommand>,
+    #[serde(default)]
+    pub cancel_signal_command_id: Option<String>,
     pub start_timestamp: DateTime<Utc>,
     pub first_output_deadline: DateTime<Utc>,
     #[serde(default)]
@@ -861,6 +880,16 @@ struct RunMetaJson {
     session_id: Option<String>,
     #[serde(default)]
     child_pid: Option<u32>,
+    #[serde(default)]
+    child_start_time_ticks: Option<u64>,
+    #[serde(default)]
+    supervisor_pid: Option<u32>,
+    #[serde(default)]
+    supervisor_start_time_ticks: Option<u64>,
+    #[serde(default)]
+    cancel_commands: Vec<CancelCommand>,
+    #[serde(default)]
+    cancel_signal_command_id: Option<String>,
     start_timestamp: DateTime<Utc>,
     first_output_deadline: DateTime<Utc>,
     #[serde(default)]
@@ -904,6 +933,11 @@ impl From<RunMetaJson> for RunMeta {
             caller_candidates: meta.caller_candidates,
             session_id: meta.session_id,
             child_pid: meta.child_pid,
+            child_start_time_ticks: meta.child_start_time_ticks,
+            supervisor_pid: meta.supervisor_pid,
+            supervisor_start_time_ticks: meta.supervisor_start_time_ticks,
+            cancel_commands: meta.cancel_commands,
+            cancel_signal_command_id: meta.cancel_signal_command_id,
             start_timestamp: meta.start_timestamp,
             first_output_deadline: meta.first_output_deadline,
             first_output_timeout_secs: meta.first_output_timeout_secs,
@@ -1260,6 +1294,21 @@ impl RunPaths {
             .write(true)
             .open(&lock_path)
             .with_context(|| format!("open queue lock {}", lock_path.display()))?;
+        lock_metadata(&lock)?;
+        operation()
+    }
+
+    pub fn with_cancel_lock<T, F>(&self, operation: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        let path = self.dir.join(".cancel.lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)?;
         lock_metadata(&lock)?;
         operation()
     }
@@ -1786,6 +1835,11 @@ mod tests {
             caller_candidates: Vec::new(),
             session_id: Some("session".to_owned()),
             child_pid: Some(42),
+            child_start_time_ticks: None,
+            supervisor_pid: None,
+            supervisor_start_time_ticks: None,
+            cancel_commands: Vec::new(),
+            cancel_signal_command_id: None,
             start_timestamp,
             first_output_deadline: deadline_from(start_timestamp, 60),
             first_output_timeout_secs: 60,
@@ -1828,6 +1882,11 @@ mod tests {
             caller_candidates: Vec::new(),
             session_id: None,
             child_pid: None,
+            child_start_time_ticks: None,
+            supervisor_pid: None,
+            supervisor_start_time_ticks: None,
+            cancel_commands: Vec::new(),
+            cancel_signal_command_id: None,
             start_timestamp,
             first_output_deadline: deadline_from(start_timestamp, 90),
             first_output_timeout_secs: 90,

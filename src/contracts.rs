@@ -56,6 +56,10 @@ Lifecycle commands take their outcome from exit even when event recording
 fails; emission waits up to five seconds for the lifecycle and event locks,
 then reports once in the run log. events itself reports malformed
 or unreadable logs as errors.
+started carries the child PID, process group, start-time ticks and supervisor
+PID. cancel-requested carries command_id, requester and reason. cancelled
+carries command_id and confirmed_by with its exit fields. executor-lost
+carries the recorded supervisor and child identities as evidence.
 
 The completion-friendly order is:
 
@@ -283,6 +287,19 @@ run lifecycle
   every-run-finished from no-such-run. `--json` emits the same selection using
   the field names of the `meta.json` and `exit` records.
 
+cancel and waiter lifetime
+  cancel <HANDLE> [--command-id ID] [--reason TEXT] [--json] returns applied
+  after a terminal cancellation, accepted when signaling succeeded but the
+  terminal record is pending, or rejected for a terminal run or unproven
+  ownership. The JSON result includes handle, command_id, outcome and an
+  optional reason. Repeating an ID returns its recorded outcome without
+  signaling again. Ordinary child groups require matching PID and start-time
+  identities; computer-use workers also require their owner token.
+  wait <HANDLE> --cancel-on-hangup gives the waiter a separate-session guardian.
+  The guardian requests cancellation when the waiter dies, including SIGKILL,
+  and exits when the waiter returns normally or the run is terminal. It needs
+  the local run store and a provable child identity to complete cancellation.
+
 completion watch
   watch <HANDLE> --notify <SESSION-ID> resolves a native session ID or
   unambiguous prefix through tapes-discovery at arm time, then pins the
@@ -402,7 +419,7 @@ process group until normal exit, signal, cancellation or timeout. A separate
 first-output deadline distinguishes silence before startup from a task that
 started and later exceeded its round budget. `cancel` leaves a terminal run
 and any playground it retains unchanged; `close` ends a retained playground.
-`cancel` accepts only a retained computer-use handle and kills its recorded process group after checking the
+`cancel` kills a retained computer-use process group after checking the
 PID, process-group, process-start and owner-token identities; a stale or
 unrelated process is never targeted. Once the recorded leader is gone, crash
 reconciliation signals its process group only while a member still carries the
