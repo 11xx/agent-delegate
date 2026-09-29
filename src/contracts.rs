@@ -4,7 +4,7 @@ pub fn cli_guide() -> &'static str {
 Use this tool for bounded backend dispatches. The caller chooses the profile,
 backend and follow-up shape; the retained handle is the authority for one run.
 
-events --run HANDLE [--run HANDLE...] [--after HANDLE#SEQ] [--cursor FILE]
+events [--run HANDLE...] [--caller-session SESSION] [--after HANDLE#SEQ] [--cursor FILE]
        [--follow] [--until-terminal]
 prints JSON lines from agent-delegate-run-event/1. Each event has handle,
 monotonic seq, HANDLE#SEQ id, UTC ts, attempt, kind, caller and object data.
@@ -12,12 +12,15 @@ Dispatch includes the route and its selection kind and route_version, backend,
 mode, parent, label, repo, caller and Arc change. Dispatch flags
 --caller-harness and --caller-session override harness variables; ambiguous
 variables keep candidates and leave caller null. A Claude caller records its
-messaging socket as inbox. Lifecycle kinds are dispatched, started,
+messaging socket as inbox only when its environment session matches. Lifecycle kinds are dispatched, started,
 executor-identified, first-output, stalled, cancel-requested, exited,
 cancelled, launch-failed and executor-lost. Exactly one terminal kind (exited,
 cancelled, launch-failed or executor-lost) may occur; only non-lifecycle kinds
 follow it. activity, stall-cleared, needs-input, notified, acknowledged, steer
 and follow-up are reserved, and readers accept unknown future kinds.
+exit-annotated carries a later exit record and updates the snapshot;
+rerouted names the replacement on the original run, while dispatched carries
+rerouted_from on the replacement. Both relationships fold into state.json.
 state.json uses agent-delegate-run-state/1 and folds events.jsonl. Missing
 snapshots are rebuilt; incomplete final lines are ignored until a writer
 truncates them. An exit without a terminal event gains one exited event.
@@ -26,6 +29,9 @@ Legacy runs yield synthesized events without writes. --cursor FILE is a
 a lower bound for one handle. A run-scoped follow ends when each run is
 terminal. Caller-scoped and unfiltered follows include future runs and remain
 open; --until-terminal fixes them to runs matching at startup.
+Lifecycle commands take their outcome from exit even when event recording
+fails; the run log records the event error. events itself reports malformed
+or unreadable logs as errors.
 
 The completion-friendly order is:
 

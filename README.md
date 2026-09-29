@@ -265,7 +265,8 @@ object `data`. Dispatch records the route including selection kind and
 `route_version`, backend, mode, parent, label, repo, caller, and Arc change.
 `--caller-harness` and `--caller-session` on dispatch override harness session
 variables; an ambiguous environment records candidates and leaves `caller`
-null. A Claude caller's messaging socket is retained as `inbox`.
+null. A Claude caller's messaging socket is retained as `inbox` only when the
+environment session matches the recorded caller session.
 
 Lifecycle kinds are `dispatched`, `started`, `executor-identified`,
 `first-output`, `stalled`, `cancel-requested`, `exited`, `cancelled`,
@@ -274,6 +275,10 @@ Lifecycle kinds are `dispatched`, `started`, `executor-identified`,
 and only non-lifecycle events may follow it. The reserved kinds `activity`,
 `stall-cleared`, `needs-input`, `notified`, `acknowledged`, `steer`, and
 `follow-up` are valid for readers; unrecognized kinds remain readable.
+`exit-annotated` carries a later exit record and updates the snapshot's exit
+fields. `rerouted` names the replacement on the original run, while the
+replacement's `dispatched` event names `rerouted_from`; both fold into the
+snapshot.
 
 `--after HANDLE#SEQ` excludes events through that sequence. `--cursor FILE`
 loads a `{handle: seq}` map and atomically saves it after each printed line;
@@ -284,7 +289,9 @@ open; `--until-terminal` fixes their scope to the matching runs at startup and
 ends when those runs are terminal. `state.json` uses
 `agent-delegate-run-state/1` and folds the ordered log. An `exit` file without
 a terminal event yields one backfilled `exited` event. Runs without a log are
-read as synthesized events without writing files.
+read as synthesized events without writing files. Lifecycle commands use the
+`exit` file as their result even if event recording fails; the run log records
+the event error. `events` reports malformed or unreadable event logs as errors.
 
 ### `run`
 
@@ -556,6 +563,7 @@ meta.json
 events.jsonl           # ordered run events
 state.json              # event-derived snapshot
 .events.lock            # run event transition lock
+.events-error-reported  # one-time error-report marker, when needed
 .meta.lock              # internal metadata-write lock
 .lifecycle.lock         # at-most-once terminal-record lock
 .watch.lock             # concurrent completion-watch arm lock
@@ -585,7 +593,8 @@ exit                   # written after the child exits
   when missing or behind. The transition writer truncates an incomplete final
   line before appending. Runs without an event file yield synthesized
   `dispatched` and, when an exit exists, `exited` events without changing the
-  directory.
+  directory. A later rewrite of `exit` appends `exit-annotated` with the new
+  status, reason and timestamp; the snapshot applies the annotation.
 - `.meta.lock` serializes metadata updates from the supervisor and the caller.
 - `log` contains merged backend stdout and stderr.
 - `brief` is the retained prompt sent to the backend.
