@@ -20,6 +20,7 @@ pub struct Invocation {
 pub enum StdinSource {
     Null,
     Prompt(String),
+    StreamPrompt(String),
 }
 
 impl Invocation {
@@ -71,6 +72,10 @@ impl Invocation {
                 Ok(())
             }
             (StdinSource::Null, Some(argument)) if argument == prompt => Ok(()),
+            (StdinSource::StreamPrompt(actual), _) if actual == prompt => Ok(()),
+            (StdinSource::StreamPrompt(_), _) => {
+                bail!("stream prompt does not match the retained brief")
+            }
             (StdinSource::Prompt(_), _) => {
                 bail!("prompt must be supplied by stdin with no prompt argument")
             }
@@ -392,6 +397,17 @@ pub fn build_claude_invocation(
     mode: ClaudeMode,
     prompt: impl Into<String>,
 ) -> Result<Invocation> {
+    build_claude_invocation_with_steering(route, repo, sandbox, mode, prompt, false)
+}
+
+pub fn build_claude_invocation_with_steering(
+    route: &Route,
+    repo: &Path,
+    sandbox: CodexSandbox,
+    mode: ClaudeMode,
+    prompt: impl Into<String>,
+    steerable: bool,
+) -> Result<Invocation> {
     ensure_backend(route, Backend::Claude)?;
     let prompt = prompt.into();
     let permission_mode = match sandbox {
@@ -434,10 +450,19 @@ pub fn build_claude_invocation(
     // A brief is Markdown, and Markdown routinely opens with `- ` or a `---`
     // frontmatter fence. Without the end-of-options marker the parser reads
     // that first line as a flag and the run dies before the model sees it.
-    args.push("--".to_owned());
-    args.push(prompt.clone());
-
-    Invocation::from_argument_prompt("claude", args, Some(repo.to_path_buf()), prompt)
+    if steerable {
+        args.extend(["--input-format".to_owned(), "stream-json".to_owned()]);
+        Ok(Invocation {
+            program: "claude".into(),
+            args,
+            cwd: Some(repo.to_path_buf()),
+            stdin: StdinSource::StreamPrompt(prompt),
+        })
+    } else {
+        args.push("--".to_owned());
+        args.push(prompt.clone());
+        Invocation::from_argument_prompt("claude", args, Some(repo.to_path_buf()), prompt)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -520,10 +545,20 @@ pub fn build_pi_invocation(
     operation: PiOperation,
     prompt: impl Into<String>,
 ) -> Result<Invocation> {
+    build_pi_invocation_with_steering(route, repo, options, operation, prompt, false)
+}
+
+pub fn build_pi_invocation_with_steering(
+    route: &Route,
+    repo: &Path,
+    options: PiOperationOptions,
+    operation: PiOperation,
+    prompt: impl Into<String>,
+    steerable: bool,
+) -> Result<Invocation> {
     ensure_backend(route, Backend::Pi)?;
     let prompt = prompt.into();
     let mut args = vec![
-        "-p".to_owned(),
         "--provider".to_owned(),
         route.provider.clone(),
         "--model".to_owned(),
@@ -531,6 +566,11 @@ pub fn build_pi_invocation(
         "--thinking".to_owned(),
         route.effort.clone(),
     ];
+    if steerable {
+        args.extend(["--mode".to_owned(), "rpc".to_owned()]);
+    } else {
+        args.insert(0, "-p".to_owned());
+    }
 
     match operation {
         PiOperation::Fresh { session_id } => {
@@ -563,10 +603,18 @@ pub fn build_pi_invocation(
     }
     // Same end-of-options marker as the other argument-prompt backends: a
     // brief opening with `- ` or `---` is otherwise read as a flag.
-    args.push("--".to_owned());
-    args.push(prompt.clone());
-
-    Invocation::from_argument_prompt("pi", args, Some(repo.to_path_buf()), prompt)
+    if steerable {
+        Ok(Invocation {
+            program: "pi".into(),
+            args,
+            cwd: Some(repo.to_path_buf()),
+            stdin: StdinSource::StreamPrompt(prompt),
+        })
+    } else {
+        args.push("--".to_owned());
+        args.push(prompt.clone());
+        Invocation::from_argument_prompt("pi", args, Some(repo.to_path_buf()), prompt)
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -1346,5 +1394,85 @@ mod tests {
             direction: None,
             baseline: None,
         }
+    }
+
+    #[test]
+    fn streamed_input_is_opt_in_for_claude_and_pi() {
+        let claude = build_claude_invocation(
+            &route("claude"),
+            Path::new("/repo"),
+            CodexSandbox::ReadOnly,
+            ClaudeMode::Fresh,
+            "brief",
+        )
+        .unwrap();
+        let claude_default = build_claude_invocation_with_steering(
+            &route("claude"),
+            Path::new("/repo"),
+            CodexSandbox::ReadOnly,
+            ClaudeMode::Fresh,
+            "brief",
+            false,
+        )
+        .unwrap();
+        assert_eq!(claude, claude_default);
+        assert_eq!(claude.args.last(), Some(&"brief".into()));
+        assert_eq!(claude.stdin, StdinSource::Null);
+        let claude_stream = build_claude_invocation_with_steering(
+            &route("claude"),
+            Path::new("/repo"),
+            CodexSandbox::ReadOnly,
+            ClaudeMode::Fresh,
+            "brief",
+            true,
+        )
+        .unwrap();
+        assert!(claude_stream
+            .args
+            .windows(2)
+            .any(|part| part == ["--input-format", "stream-json"]));
+        assert_eq!(
+            claude_stream.stdin,
+            StdinSource::StreamPrompt("brief".into())
+        );
+        assert!(!claude_stream.args.contains(&"brief".into()));
+
+        let operation = PiOperation::Fresh {
+            session_id: "session".into(),
+        };
+        let pi = build_pi_invocation(
+            &route("pi"),
+            Path::new("/repo"),
+            PiOperationOptions::read_only(),
+            operation.clone(),
+            "brief",
+        )
+        .unwrap();
+        let pi_default = build_pi_invocation_with_steering(
+            &route("pi"),
+            Path::new("/repo"),
+            PiOperationOptions::read_only(),
+            operation.clone(),
+            "brief",
+            false,
+        )
+        .unwrap();
+        assert_eq!(pi, pi_default);
+        assert_eq!(pi.args.first(), Some(&"-p".into()));
+        let pi_stream = build_pi_invocation_with_steering(
+            &route("pi"),
+            Path::new("/repo"),
+            PiOperationOptions::read_only(),
+            operation,
+            "brief",
+            true,
+        )
+        .unwrap();
+        assert!(pi_stream
+            .args
+            .windows(2)
+            .any(|part| part == ["--mode", "rpc"]));
+        assert_eq!(pi_stream.stdin, StdinSource::StreamPrompt("brief".into()));
+        assert!(!pi_stream.args.contains(&"-p".into()));
     }
 }

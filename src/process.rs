@@ -697,14 +697,35 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
         return Ok(());
     }
 
+    let streamed = initial_meta.backend == "claude"
+        && initial_meta
+            .argv
+            .windows(2)
+            .any(|a| a == ["--input-format", "stream-json"])
+        || initial_meta.backend == "pi"
+            && initial_meta.argv.windows(2).any(|a| a == ["--mode", "rpc"]);
+    let stream_stop = Arc::new(AtomicBool::new(false));
     let prompt_writer = prompt.map(|prompt| {
         let mut stdin = child
             .stdin
             .take()
             .expect("stdin was configured as piped for a prompt");
-        thread::spawn(move || {
-            let _ = stdin.write_all(prompt.as_bytes());
-        })
+        if streamed {
+            let writer_paths = paths.clone();
+            let backend = initial_meta.backend.clone();
+            let stop = Arc::clone(&stream_stop);
+            thread::spawn(move || {
+                if let Ok(line) = crate::control::stream_prompt(&backend, &prompt) {
+                    if stdin.write_all(line.as_bytes()).is_ok() {
+                        crate::control::serve_steers(writer_paths, backend, stdin, stop);
+                    }
+                }
+            })
+        } else {
+            thread::spawn(move || {
+                let _ = stdin.write_all(prompt.as_bytes());
+            })
+        }
     });
 
     if computer_use {
@@ -733,6 +754,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
         let status = child.wait().context("wait for backend child")?;
         let observed_at = Utc::now();
         stop.store(true, Ordering::Release);
+        stream_stop.store(true, Ordering::Release);
         let drain_deadline = Instant::now() + Duration::from_millis(150);
         while !tail_thread.is_finished() && Instant::now() < drain_deadline {
             thread::sleep(Duration::from_millis(10));

@@ -11,8 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_delegate::{
-    arc_outcome, arm_completion_watch, backend_contracts, build_claude_invocation,
-    build_codex_invocation, build_opencode_invocation, build_pi_invocation,
+    arc_outcome, arm_completion_watch, backend_contracts, build_claude_invocation_with_steering,
+    build_codex_invocation, build_opencode_invocation, build_pi_invocation_with_steering,
     close_computer_use_playground, computer_use_contract, deadline_from,
     default_first_output_timeout, hand_off_playground, host_cleanup_pending,
     inspect_completion_watch, inspect_status, is_process_alive, kill_child, observe_first_artifact,
@@ -55,6 +55,10 @@ enum Command {
     Status(StatusArgs),
     /// Cancel a delegated run by its retained handle.
     Cancel(CancelArgs),
+    /// Deliver a message into a running steerable run.
+    Steer(SteerArgs),
+    /// Resume when a run ends, or resume a terminal run now.
+    FollowUp(FollowUpControlArgs),
     /// Close one retained computer-use playground by its owned identity.
     Close(CloseArgs),
     /// Wait for a delegated task.
@@ -97,6 +101,9 @@ enum Command {
     /// Internal keeper for an ordered computer-use follow-up.
     #[command(name = "__queue", hide = true)]
     Queue(QueueArgs),
+    /// Internal keeper for a queued native follow-up.
+    #[command(name = "__follow_up_keeper", hide = true)]
+    FollowUpKeeper(QueueArgs),
     /// Internal detached completion watcher.
     #[command(name = "__watch", hide = true)]
     WatchInternal(WatchInternalArgs),
@@ -180,6 +187,8 @@ struct FollowArgs {
 
 #[derive(Debug, Args, Clone)]
 struct LaunchOptions {
+    #[arg(long)]
+    steerable: bool,
     #[arg(long, requires = "caller_session")]
     caller_harness: Option<String>,
     #[arg(long, requires = "caller_harness")]
@@ -226,6 +235,8 @@ struct LaunchOptions {
 
 #[derive(Debug, Args, Clone)]
 struct FollowOptions {
+    #[arg(long)]
+    steerable: bool,
     #[arg(long, requires = "caller_session")]
     caller_harness: Option<String>,
     #[arg(long, requires = "caller_harness")]
@@ -489,6 +500,33 @@ struct QueueArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(group(ArgGroup::new("content").required(true).args(["message", "brief"])))]
+struct SteerArgs {
+    #[arg(value_name = "HANDLE")]
+    handle: String,
+    #[arg(long, conflicts_with = "brief")]
+    message: Option<String>,
+    #[arg(long, value_name = "FILE", conflicts_with = "message")]
+    brief: Option<PathBuf>,
+    #[arg(long)]
+    command_id: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct FollowUpControlArgs {
+    #[arg(value_name = "HANDLE")]
+    handle: String,
+    #[arg(long, value_name = "FILE")]
+    brief: PathBuf,
+    #[arg(long)]
+    command_id: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 struct WatchInternalArgs {
     #[arg(long)]
     run_dir: PathBuf,
@@ -524,6 +562,7 @@ struct LaunchPlan {
     context: Option<ComputerUseContext>,
     queue_parent: Option<String>,
     supersedes: Option<String>,
+    steerable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -593,6 +632,14 @@ fn run_cli() -> Result<Option<i32>> {
             command_cancel(args)?;
             Ok(None)
         }
+        Command::Steer(args) => {
+            command_steer(args)?;
+            Ok(None)
+        }
+        Command::FollowUp(args) => {
+            command_follow_up_control(args)?;
+            Ok(None)
+        }
         Command::WaitGuardian(args) => {
             run_wait_guardian(&args.run_dir)?;
             Ok(None)
@@ -647,6 +694,9 @@ fn run_cli() -> Result<Option<i32>> {
                 Err(error)
             }
         },
+        Command::FollowUpKeeper(args) => {
+            agent_delegate::control::run_follow_up_keeper(&args.run_dir).map(|_| None)
+        }
         Command::WatchInternal(args) => {
             run_completion_watcher(&args.run_dir, args.attempt).map(|_| None)
         }
@@ -716,6 +766,7 @@ fn command_run(args: RunArgs) -> Result<()> {
         context,
         queue_parent: None,
         supersedes: None,
+        steerable: args.options.steerable,
     };
     start_plan(
         &store,
@@ -836,6 +887,7 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
         context: original_paths.read_context()?,
         queue_parent: None,
         supersedes: None,
+        steerable: false,
     };
 
     let stalled_exit = kill_stalled_run(&original_paths, &original_meta)?;
@@ -1019,6 +1071,7 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         context,
         queue_parent,
         supersedes: args.options.supersedes.clone(),
+        steerable: args.options.steerable,
     };
     start_plan(
         store,
@@ -1106,6 +1159,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         context,
         queue_parent: None,
         supersedes: None,
+        steerable: args.options.steerable,
     };
     start_plan(
         store,
@@ -1122,6 +1176,12 @@ fn start_plan(
     brief: String,
     brief_source: String,
 ) -> Result<RunPaths> {
+    if plan.steerable
+        && (!matches!(plan.backend, Backend::Claude | Backend::Pi)
+            || plan.round_timeout_secs.is_some())
+    {
+        bail!("live steering is unsupported for this backend or computer-use round");
+    }
     let paths = store.create_run(Some(&plan.label), plan.backend.as_str())?;
     let brief = match plan.context.as_ref() {
         Some(context) => with_computer_use_context(&brief, context)?,
@@ -1227,7 +1287,10 @@ fn start_plan(
         rerouted_from: plan.rerouted_from,
         rerouted_to: None,
         stall_reason: None,
-        prompt_on_stdin: matches!(invocation.stdin, StdinSource::Prompt(_)),
+        prompt_on_stdin: matches!(
+            invocation.stdin,
+            StdinSource::Prompt(_) | StdinSource::StreamPrompt(_)
+        ),
         report_path,
         arc: plan.arc.as_ref().map(|options| ArcMeta {
             change: options.change.clone(),
@@ -1340,7 +1403,14 @@ fn build_invocation(
                 },
             };
             let _ = report_path;
-            build_claude_invocation(&plan.route, &plan.repo, sandbox, mode, brief)
+            build_claude_invocation_with_steering(
+                &plan.route,
+                &plan.repo,
+                sandbox,
+                mode,
+                brief,
+                plan.steerable,
+            )
         }
         Backend::Pi => {
             let session_id = match &plan.operation {
@@ -1362,7 +1432,14 @@ fn build_invocation(
                 },
             };
             let _ = report_path;
-            build_pi_invocation(&plan.route, &plan.repo, plan.pi_options, operation, brief)
+            build_pi_invocation_with_steering(
+                &plan.route,
+                &plan.repo,
+                plan.pi_options,
+                operation,
+                brief,
+                plan.steerable,
+            )
         }
         Backend::OpenCode => {
             let mode = match &plan.operation {
@@ -1568,6 +1645,71 @@ fn command_cancel(args: CancelArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn control_command_id(prefix: &str) -> String {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{prefix}-{}-{nonce}", process::id())
+}
+
+fn print_control_outcome(
+    outcome: &agent_delegate::control::ControlOutcome,
+    json: bool,
+) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(outcome)?);
+    } else {
+        println!(
+            "handle: {}\ncommand id: {}\noutcome: {}",
+            outcome.handle, outcome.command_id, outcome.outcome
+        );
+        if let Some(detail) = &outcome.detail {
+            println!("detail: {detail}");
+        }
+        if let Some(handle) = &outcome.new_handle {
+            println!("new handle: {handle}");
+        }
+    }
+    Ok(())
+}
+
+fn command_steer(args: SteerArgs) -> Result<()> {
+    let store = RunStore::from_env()?;
+    let paths = store.paths(&args.handle)?;
+    if !paths.meta.is_file() {
+        bail!("unknown run handle {}", args.handle);
+    }
+    let text = match (args.message, args.brief) {
+        (Some(message), None) => message,
+        (None, Some(path)) => read_brief(&path)?,
+        _ => bail!("supply --message or --brief"),
+    };
+    let id = args
+        .command_id
+        .unwrap_or_else(|| control_command_id("steer"));
+    print_control_outcome(
+        &agent_delegate::control::request_steer(&paths, &id, &text)?,
+        args.json,
+    )
+}
+
+fn command_follow_up_control(args: FollowUpControlArgs) -> Result<()> {
+    let store = RunStore::from_env()?;
+    let paths = store.paths(&args.handle)?;
+    if !paths.meta.is_file() {
+        bail!("unknown run handle {}", args.handle);
+    }
+    let brief = read_brief(&args.brief)?;
+    let id = args
+        .command_id
+        .unwrap_or_else(|| control_command_id("follow-up"));
+    print_control_outcome(
+        &agent_delegate::control::request_follow_up(&paths, &id, &brief)?,
+        args.json,
+    )
 }
 
 fn command_close(args: CloseArgs) -> Result<()> {
