@@ -66,8 +66,8 @@ The completion-friendly order is:
      The full ID or unambiguous prefix resolves through tapes-discovery at arm
      time. The watcher pins the canonical ID and harness without storing a
      store path or transcript content, then listens for the
-     supervisor's atomically published exit record and queues only a compact
-     handle/status message. Only Codex delivery is currently supported;
+     supervisor's atomically published exit record and queues one fixed
+     wake line for the thread, carrying no run details. Only Codex delivery is currently supported;
      unsupported harnesses and incomplete discovery fail before arming.
   3. Yield the supervising turn. Do not turn wait into a sleep-and-poll
      recipe when the caller's execution tool yields and re-enters the model.
@@ -79,10 +79,21 @@ The verified wait path depends on the supervising harness. Only Codex has a
 delivery adapter here; Claude Code, pi, and OpenCode rely on their harness's
 own backgrounding. Native discovery does not imply delivery support.
 
-  Codex: watch <HANDLE> --notify <SESSION-ID>, then yield the turn
-    and collect when the notification arrives (steps 2-4).
-  Claude Code: run `agent-delegate wait <HANDLE>` as a backgrounded Bash call;
-    the harness re-invokes the model when it exits, and nothing polls.
+  Codex: watch <HANDLE> --notify <SESSION-ID>, then yield the turn. The wake
+    is one fixed line. Results arrive as developer context from
+    `agent-delegate hook codex`, installed as a UserPromptSubmit hook in
+    ~/.codex/hooks.json:
+      {"hooks":[{"command":"agent-delegate hook codex","timeout":5,"type":"command"}]}
+    Without the hook, run the command the wake line names.
+    `wait-any --caller-session "$CODEX_THREAD_ID"` is for a lead with nothing
+    else to do; it is not the default, because a blocking wait inside Codex
+    re-enters the model to poll.
+  Claude Code: run `agent-delegate wait <HANDLE>` as a backgrounded Bash call
+    per run; the harness re-invokes the model when it exits. For several runs,
+    Monitor `agent-delegate events --follow --caller-session
+    "$CLAUDE_CODE_SESSION_ID" --cursor <file>`; the cursor makes a re-armed
+    monitor resume without loss or duplicates. The status line's `delegated`
+    group reads `list --summary`.
   pi: its bash tool cannot background a call, so wait through the subagent
     tool, whose supervised background job wakes the parent on completion.
 
