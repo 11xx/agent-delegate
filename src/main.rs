@@ -1836,9 +1836,13 @@ fn collect_wait_result(
 }
 
 fn wait_json(paths: &RunPaths, exit: &ExitRecord) -> Result<serde_json::Value> {
-    let terminal = agent_delegate::events::read(paths)?
-        .into_iter()
-        .find(|event| agent_delegate::events::is_terminal(&event.kind))
+    let terminal = agent_delegate::events::read(paths)
+        .ok()
+        .and_then(|events| {
+            events
+                .into_iter()
+                .find(|event| agent_delegate::events::is_terminal(&event.kind))
+        })
         .map_or_else(|| "exited".to_owned(), |event| event.kind);
     let report = match fs::read(&paths.report) {
         Ok(report) if !report.is_empty() => Some(String::from_utf8_lossy(&report).into_owned()),
@@ -2217,7 +2221,13 @@ fn command_list(args: ListArgs) -> Result<()> {
 fn print_summary(runs: &[ListedRun], consumer: &str, json: bool) -> Result<()> {
     let (mut running, mut ready, mut stalled) = (0usize, 0usize, 0usize);
     for run in runs {
-        let events = agent_delegate::events::read(&run.paths)?;
+        // An unreadable log leaves only the exit record to classify the run.
+        let Ok(events) = agent_delegate::events::read(&run.paths) else {
+            if run.exit.is_none() {
+                running += 1;
+            }
+            continue;
+        };
         if !events
             .iter()
             .any(|event| agent_delegate::events::is_terminal(&event.kind))
@@ -2231,7 +2241,9 @@ fn print_summary(runs: &[ListedRun], consumer: &str, json: bool) -> Result<()> {
                 stalled += 1;
             }
         }
-        if agent_delegate::events::pending(&run.paths, consumer)?.is_some() {
+        if run.paths.events.exists()
+            && agent_delegate::events::pending_in(&events, consumer).is_some()
+        {
             ready += 1;
         }
     }

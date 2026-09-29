@@ -800,10 +800,12 @@ pub fn pending(paths: &RunPaths, consumer: &str) -> Result<Option<RunEvent>> {
     if !paths.events.exists() {
         return Ok(None);
     }
-    Ok(pending_in(read(paths)?, consumer))
+    Ok(pending_in(&read(paths)?, consumer))
 }
 
-fn pending_in(events: Vec<RunEvent>, consumer: &str) -> Option<RunEvent> {
+/// The terminal event among a logged run's events that `consumer` has not yet
+/// acknowledged.
+pub fn pending_in(events: &[RunEvent], consumer: &str) -> Option<RunEvent> {
     let terminal = events
         .iter()
         .find(|event| is_terminal(&event.kind))?

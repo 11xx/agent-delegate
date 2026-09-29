@@ -430,3 +430,53 @@ fn legacy_run_is_never_pending_and_gains_no_files() {
     assert_eq!(idle.status.code(), Some(124));
     assert_eq!(files(&paths.dir), before);
 }
+
+fn corrupt_log(fixture: &Fixture, handle: &str) {
+    let paths = fixture.paths(handle);
+    let mut log = fs::read_to_string(&paths.events).unwrap();
+    log.push_str("not json\n");
+    fs::write(&paths.events, log).unwrap();
+}
+
+#[test]
+fn wait_json_survives_a_malformed_event_log() {
+    let fixture = Fixture::new();
+    let handle = fixture.launch(&[], None);
+    fixture.await_terminal(&handle);
+    corrupt_log(&fixture, &handle);
+    let output = run(&fixture, &["wait", &handle, "--timeout", "10", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let object = json_out(&output);
+    assert_eq!(object["status"], 0);
+    assert_eq!(object["terminal"], "exited");
+    assert!(object["report"].as_str().unwrap().contains("done"));
+}
+
+#[test]
+fn summary_counts_despite_a_malformed_event_log() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("gate");
+    let finished = fixture.launch(&caller("mixed"), None);
+    fixture.await_terminal(&finished);
+    let broken = fixture.launch(&caller("mixed"), None);
+    fixture.await_terminal(&broken);
+    corrupt_log(&fixture, &broken);
+    let running = fixture.launch(&caller("mixed"), Some(&gate));
+    let output = run(
+        &fixture,
+        &["list", "--summary", "--caller-session", "mixed", "--json"],
+    );
+    assert!(output.status.success());
+    let counts = json_out(&output);
+    assert_eq!(
+        (
+            &counts["running"],
+            &counts["ready"],
+            &counts["stalled"],
+            &counts["total"]
+        ),
+        (&json!(1), &json!(1), &json!(0), &json!(3))
+    );
+    fs::write(&gate, "").unwrap();
+    fixture.finish(&running);
+}
