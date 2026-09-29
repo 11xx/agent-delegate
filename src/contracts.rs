@@ -77,8 +77,8 @@ The completion-friendly order is:
        agent-delegate run --profile <profile> --backend <backend> --brief <file>
   2. Arm one notification for a native session:
        agent-delegate watch <HANDLE> --notify <SESSION-ID>
-     The full ID or unambiguous prefix resolves through tapes-discovery at arm
-     time. The watcher pins the canonical ID and harness without storing a
+     The full ID or unambiguous prefix resolves through agent-tapes-discovery
+     at arm time. The watcher pins the canonical ID and harness without storing a
      store path or transcript content, then listens for the
      supervisor's atomically published exit record and queues one fixed
      wake line for the thread, carrying no run details. Only Codex delivery is currently supported;
@@ -335,7 +335,7 @@ cancel and waiter lifetime
 
 completion watch
   watch <HANDLE> --notify <SESSION-ID> resolves a native session ID or
-  unambiguous prefix through tapes-discovery at arm time, then pins the
+  unambiguous prefix through agent-tapes-discovery at arm time, then pins the
   canonical ID and harness in one typed target. Discovery uses native Claude,
   Codex, Pi, and OpenCode stores and refuses unknown, ambiguous, incomplete,
   and unreadable results; supplied recordings do not establish native

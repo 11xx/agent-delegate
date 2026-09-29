@@ -19,8 +19,8 @@ Arm a detached completion notification for a native session:
     agent-delegate watch HANDLE --notify SESSION-ID
 
 At arm time, `SESSION-ID` may be a full native session ID or an unambiguous
-prefix. `tapes-discovery` resolves it from the native Claude, Codex, Pi, and
-OpenCode stores. The resolved harness and canonical ID are pinned together in
+prefix. `agent-tapes-discovery` resolves it from the native Claude, Codex, Pi,
+and OpenCode stores. The resolved harness and canonical ID are pinned together in
 watch.json; it stores no store path or transcript content, and completion
 never resolves the query again. Only Codex delivery is available, so a session
 discovered in Claude, Pi, or OpenCode returns an explicit unsupported-delivery
@@ -95,20 +95,12 @@ are refused without migration.
 
 ## Native session discovery dependency
 
-`tapes-discovery` is required by version (`2026.9.25`, tagged `v2026.9.25`
-in the tapes repository), as a registry dependency. Until that version is
-published, point the requirement at a local tapes checkout from the machine's
-Cargo configuration rather than from this manifest:
-
-```toml
-# $CARGO_HOME/config.toml, or a .cargo/config.toml above the checkout
-[patch.crates-io]
-tapes-discovery = { path = "/path/to/tapes/crates/tapes-discovery" }
-```
-
-A build without that override cannot resolve the crate. Cargo.lock records
-the package version but not a path's Git revision, so keep the local
-checkout at the tagged release.
+`agent-tapes-discovery` is a Git dependency on the tapes repository
+(`https://github.com/11xx/tapes`), pinned to the revision of release
+`v2026.9.29` and required at version `2026.9.29`. Cargo.lock records that
+revision, so every build resolves the same source without any machine-wide
+Cargo patch or local tapes checkout. The crate is not published
+(`publish = false`), since a registry package cannot depend on Git sources.
 
 ## Experimental computer-use workers
 
