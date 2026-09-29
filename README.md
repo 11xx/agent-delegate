@@ -491,7 +491,9 @@ of inheriting an old approval or resolving a different model.
 profile's default access. The list is comma-separated and uses only the
 canonical names `read`, `grep`, `find`, `ls`, `bash`, `edit` and `write`; an
 unknown name, an empty entry or a duplicate is refused before launch with the
-allowed names listed. The list is stored in the run record and the
+allowed names listed. Pi accepts all seven; Claude accepts all but `ls`. The
+workflow guide, `backends` and `run --help` print each backend's accepted names
+from the table the refusal reads. The list is stored in the run record and the
 `dispatched` event. `resume`, `fork` and `rerun` accept `--tools` too; without
 it they inherit the parent run's list.
 

@@ -182,3 +182,57 @@ fn a_rerun_inherits_the_tool_allowlist() {
         .collect();
     assert!(argv.windows(2).any(|pair| pair == ["--tools", "read,bash"]));
 }
+
+/// The comma-separated names following `<backend> accepts ` in `text`.
+fn accepted_names(text: &str, backend: &str) -> Vec<String> {
+    let marker = format!("{backend} accepts ");
+    let start = text
+        .find(&marker)
+        .unwrap_or_else(|| panic!("no {marker:?} in {text}"))
+        + marker.len();
+    text[start..]
+        .split(|c: char| !(c.is_ascii_lowercase() || c == ','))
+        .next()
+        .unwrap()
+        .split(',')
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn stdout_of(command: &mut Command) -> String {
+    let output = command.output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn the_guide_and_help_name_exactly_the_tools_each_backend_accepts() {
+    let fixture = ToolsFixture::new();
+    let guide = stdout_of(&mut fixture.command());
+    let help = stdout_of(fixture.command().args(["run", "--help"]));
+    let canonical = ["read", "grep", "find", "ls", "bash", "edit", "write"];
+
+    for (backend, label) in [("pi", "Pi"), ("claude", "Claude")] {
+        let in_guide = accepted_names(&guide, label);
+        assert_eq!(in_guide, accepted_names(&help, label), "{label} help");
+        for name in canonical {
+            let output = fixture.run(backend, name);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.success(),
+                in_guide.iter().any(|listed| listed == name),
+                "{backend} --tools {name} disagrees with the guide {in_guide:?}: {stderr}"
+            );
+            if !output.status.success() {
+                assert_eq!(accepted_names(&stderr, label), in_guide, "{stderr}");
+            }
+        }
+    }
+    assert!(!accepted_names(&guide, "Claude").contains(&"ls".to_owned()));
+    assert_eq!(accepted_names(&guide, "Pi"), canonical);
+}

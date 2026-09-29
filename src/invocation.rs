@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 use crate::Route;
 
@@ -400,17 +401,54 @@ pub fn build_claude_invocation(
     build_claude_invocation_with_steering(route, repo, sandbox, mode, prompt, false, None)
 }
 
-/// The canonical tool names an exact `--tools` allowlist may contain.
-pub const TOOL_NAMES: [&str; 7] = ["read", "grep", "find", "ls", "bash", "edit", "write"];
+/// Canonical tool names an exact `--tools` allowlist may contain, each with
+/// its Claude built-in equivalent. A name without one is refused for Claude;
+/// Pi accepts every canonical name. Parsing, the refusal, `--help` and the
+/// guide all read this table.
+const TOOLS: [(&str, Option<&str>); 7] = [
+    ("read", Some("Read")),
+    ("grep", Some("Grep")),
+    ("find", Some("Glob")),
+    ("ls", None),
+    ("bash", Some("Bash")),
+    ("edit", Some("Edit")),
+    ("write", Some("Write")),
+];
+
+/// The canonical tool names Pi accepts in an allowlist.
+pub fn pi_tool_names() -> Vec<&'static str> {
+    TOOLS.iter().map(|(name, _)| *name).collect()
+}
+
+/// The canonical tool names Claude accepts in an allowlist.
+pub fn claude_tool_names() -> Vec<&'static str> {
+    TOOLS
+        .iter()
+        .filter(|(_, claude)| claude.is_some())
+        .map(|(name, _)| *name)
+        .collect()
+}
+
+/// Which canonical names each backend accepts, as `--tools` values.
+pub fn tools_help() -> &'static str {
+    static HELP: OnceLock<String> = OnceLock::new();
+    HELP.get_or_init(|| {
+        format!(
+            "Exact tool allowlist, comma-separated canonical names. Pi accepts {}; Claude accepts {}",
+            pi_tool_names().join(","),
+            claude_tool_names().join(",")
+        )
+    })
+}
 
 /// Parse a comma-separated allowlist of canonical tool names.
 pub fn parse_tools(list: &str) -> Result<Vec<String>> {
     let mut tools: Vec<String> = Vec::new();
     for name in list.split(',').map(str::trim) {
-        if !TOOL_NAMES.contains(&name) {
+        if !TOOLS.iter().any(|(canonical, _)| *canonical == name) {
             bail!(
                 "unknown tool {name:?}; allowed tools: {}",
-                TOOL_NAMES.join(", ")
+                pi_tool_names().join(", ")
             );
         }
         if tools.iter().any(|tool| tool == name) {
@@ -422,15 +460,13 @@ pub fn parse_tools(list: &str) -> Result<Vec<String>> {
 }
 
 fn claude_tool_name(tool: &str) -> Result<&'static str> {
-    Ok(match tool {
-        "read" => "Read",
-        "grep" => "Grep",
-        "find" => "Glob",
-        "bash" => "Bash",
-        "edit" => "Edit",
-        "write" => "Write",
-        other => bail!("Claude cannot preserve tool restriction {other}"),
-    })
+    match TOOLS.iter().find(|(name, _)| *name == tool) {
+        Some((_, Some(claude))) => Ok(claude),
+        _ => bail!(
+            "Claude cannot preserve tool restriction {tool}; Claude accepts {}",
+            claude_tool_names().join(",")
+        ),
+    }
 }
 
 /// Map canonical tool names onto Claude's built-in tool names.

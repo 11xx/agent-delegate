@@ -189,8 +189,7 @@ struct FollowArgs {
 struct LaunchOptions {
     #[arg(long)]
     steerable: bool,
-    /// Exact tool allowlist, comma-separated canonical names.
-    #[arg(long, value_name = "LIST", value_parser = agent_delegate::parse_tools)]
+    #[arg(long, value_name = "LIST", value_parser = agent_delegate::parse_tools, help = agent_delegate::tools_help())]
     tools: Option<ToolList>,
     #[arg(long, requires = "caller_session")]
     caller_harness: Option<String>,
@@ -240,8 +239,7 @@ struct LaunchOptions {
 struct FollowOptions {
     #[arg(long)]
     steerable: bool,
-    /// Exact tool allowlist, comma-separated canonical names.
-    #[arg(long, value_name = "LIST", value_parser = agent_delegate::parse_tools)]
+    #[arg(long, value_name = "LIST", value_parser = agent_delegate::parse_tools, help = agent_delegate::tools_help())]
     tools: Option<ToolList>,
     #[arg(long, requires = "caller_session")]
     caller_harness: Option<String>,
@@ -384,8 +382,7 @@ struct RerunArgs {
     profile: Option<String>,
     #[arg(long)]
     sandbox: Option<SandboxArg>,
-    /// Exact tool allowlist, comma-separated canonical names.
-    #[arg(long, value_name = "LIST", value_parser = agent_delegate::parse_tools)]
+    #[arg(long, value_name = "LIST", value_parser = agent_delegate::parse_tools, help = agent_delegate::tools_help())]
     tools: Option<ToolList>,
 }
 

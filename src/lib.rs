@@ -23,10 +23,11 @@ pub use contracts::{
 pub use invocation::{
     build_claude_invocation, build_claude_invocation_with_steering, build_codex_invocation,
     build_opencode_invocation, build_pi_invocation, build_pi_invocation_with_steering,
-    claude_tools, extract_claude_result, extract_claude_session_id, extract_codex_session_id,
-    parse_tools, profile_is_write_shaped, sandbox_for_profile, Backend, ClaudeMode, CodexMode,
-    CodexSandbox, CodexSession, Invocation, OpenCodeMode, PiContext, PiMode, PiOperation,
-    PiOperationOptions, StdinSource, OPENCODE_PROGRAM, TOOL_NAMES,
+    claude_tool_names, claude_tools, extract_claude_result, extract_claude_session_id,
+    extract_codex_session_id, parse_tools, pi_tool_names, profile_is_write_shaped,
+    sandbox_for_profile, tools_help, Backend, ClaudeMode, CodexMode, CodexSandbox, CodexSession,
+    Invocation, OpenCodeMode, PiContext, PiMode, PiOperation, PiOperationOptions, StdinSource,
+    OPENCODE_PROGRAM,
 };
 pub use process::{
     cancel_computer_use_run, cancel_run, close_computer_use_playground, hand_off_playground,
