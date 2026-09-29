@@ -68,6 +68,8 @@ and names resume. follow-up HANDLE --brief FILE [--command-id ID] [--json]
 queues one resume while a run is active, replacing an earlier queued brief;
 on a terminal run it launches the resume immediately. Both commands dedupe
 by command id and record their outcomes as run events.
+--tools read,grep,find,ls,bash,edit,write on run, resume, fork and rerun
+launches Pi or Claude with that exact allowlist; other backends refuse it.
 
 The completion-friendly order is:
 
@@ -181,6 +183,7 @@ recovery.
 
 codex
   steer: unsupported (codex queue is consumed after the exec turn ends)
+  tools: unsupported
   follow-up: supported (supervised resume after exit)
   Fresh: codex exec -s <sandbox> -C <repo>
          [--add-dir <git-common-dir>] -m <model>
@@ -201,6 +204,7 @@ codex
 
 claude
   steer: supported with run --steerable (stream-json input)
+  tools: supported (ls refused)
   follow-up: supported (supervised resume after exit)
   Fresh: claude -p --model <model> --effort <effort>
          --output-format stream-json --verbose --disable-slash-commands
@@ -221,6 +225,7 @@ claude
 
 pi
   steer: supported with run --steerable (RPC input)
+  tools: supported
   follow-up: supported (supervised resume after exit)
   Fresh: pi -p --provider <provider> --model <model> --thinking <effort>
         --session-id <caller-minted-id> [isolation flags] -- <prompt>
@@ -237,6 +242,7 @@ pi
 
 opencode
   steer: unsupported (no verified live input channel)
+  tools: unsupported
   follow-up: supported (supervised resume after exit)
   Fresh: opencode2 run -m <provider>/<model> <prompt>
   OpenCode v2 has no --dir flag, so the child cwd is the repository. Its
