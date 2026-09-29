@@ -18,7 +18,7 @@ fn guide_names_a_wait_path_for_every_supervisor_and_the_follow_up_shapes() {
     for required in [
         "Only Codex has a delivery adapter here",
         "Codex: watch <HANDLE> --notify <SESSION-ID>",
-        "tapes-discovery at arm time",
+        "agent-tapes-discovery at arm time",
         "unsupported harnesses and incomplete discovery fail before arming",
         "Claude Code: run `agent-delegate wait <HANDLE>` as a backgrounded Bash call",
         "pi: its bash tool cannot background a call, so wait through the subagent tool",

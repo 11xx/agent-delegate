@@ -14,7 +14,7 @@ use crate::store::{
     CompletionWatch, CompletionWatchState, ExitRecord, NotificationTarget, RunPaths,
     COMPLETION_WATCH_VERSION,
 };
-use tapes_discovery::Discovery;
+use agent_tapes_discovery::Discovery;
 
 #[cfg(target_os = "linux")]
 const WATCH_RECONNECT_DELAY: Duration = Duration::from_millis(50);

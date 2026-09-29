@@ -6,13 +6,22 @@ version = 4
 name = "agent-delegate"
 version = "0.1.0"
 dependencies = [
+ "agent-tapes-discovery",
  "anyhow",
  "chrono",
  "clap",
  "libc",
  "serde",
  "serde_json",
- "tapes-discovery",
+]
+
+[[package]]
+name = "agent-tapes-discovery"
+version = "2026.9.29"
+source = "git+https://github.com/11xx/tapes?rev=da4a69f5b1c694735646706a5641c946d01a4e2b#da4a69f5b1c694735646706a5641c946d01a4e2b"
+dependencies = [
+ "libc",
+ "serde_json",
 ]
 
 [[package]]
@@ -373,14 +382,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tapes-discovery"
-version = "2026.9.25"
-dependencies = [
- "libc",
- "serde_json",
-]
-
-[[package]]
 name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -598,7 +599,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[patch.unused]]
-name = "tapes-core"
-version = "2026.9.25"

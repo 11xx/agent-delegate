@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Construct bounded coding-agent backend invocations"
 license = "Unlicense"
+publish = false
 
 [dependencies]
 anyhow = "1"
@@ -12,4 +13,4 @@ clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tapes-discovery = "2026.9.25"
+agent-tapes-discovery = { git = "https://github.com/11xx/tapes", rev = "da4a69f5b1c694735646706a5641c946d01a4e2b", version = "2026.9.29" }
