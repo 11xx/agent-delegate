@@ -243,9 +243,14 @@ fn exit_without_terminal_backfills_once_with_concurrent_readers() {
     fs::write(&path.events, retained).unwrap();
     fs::remove_file(&path.state).unwrap();
     let readers: Vec<_> = (0..8)
-        .map(|_| {
+        .map(|index| {
             let path = path.clone();
-            thread::spawn(move || events::read(&path).unwrap())
+            thread::spawn(move || {
+                if index % 2 == 0 {
+                    path.read_exit().unwrap();
+                }
+                events::read(&path).unwrap()
+            })
         })
         .collect();
     for reader in readers {

@@ -405,18 +405,26 @@ pub fn read(paths: &RunPaths) -> Result<Vec<RunEvent>> {
     if !paths.events.exists() {
         return legacy(paths);
     }
-    if paths.read_exit()?.is_some() {
-        let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"))?;
-        let (events, _) = transition(paths, None, false)?;
-        if RunState::fold(&paths.handle, &events)?.terminal.is_none() {
-            terminal(
-                paths,
-                "exited",
-                &paths.read_exit()?.context("missing terminal exit")?,
-            )?;
-        }
-    }
+    backfill_terminal(paths)?;
     Ok(transition(paths, None, false)?.0)
+}
+
+pub(crate) fn backfill_terminal(paths: &RunPaths) -> Result<()> {
+    if !paths.events.exists() || paths.read_exit_unchecked()?.is_none() {
+        return Ok(());
+    }
+    let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"))?;
+    let (events, _) = transition(paths, None, false)?;
+    if RunState::fold(&paths.handle, &events)?.terminal.is_none() {
+        terminal(
+            paths,
+            "exited",
+            &paths
+                .read_exit_unchecked()?
+                .context("missing terminal exit")?,
+        )?;
+    }
+    Ok(())
 }
 
 fn legacy(paths: &RunPaths) -> Result<Vec<RunEvent>> {
@@ -434,7 +442,7 @@ fn legacy(paths: &RunPaths) -> Result<Vec<RunEvent>> {
         data: json!({"route": meta.route, "backend": meta.backend, "mode": meta.mode, "parent_handle": meta.parent_handle, "label": meta.label, "repo": meta.repo, "caller": meta.caller, "arc_change": meta.arc.as_ref().and_then(|arc| arc.change.clone())}),
         synthesized: true,
     }];
-    if let Some(exit) = paths.read_exit()? {
+    if let Some(exit) = paths.read_exit_unchecked()? {
         events.push(RunEvent { schema: EVENT_SCHEMA.into(), handle: paths.handle.clone(), seq: 2, id: format!("{}#2", paths.handle), ts: exit.end_timestamp, attempt, kind: "exited".into(), caller: meta.caller, data: json!({"status": exit.status, "reason": exit.reason, "report_path": meta.report_path}), synthesized: true });
     }
     Ok(events)

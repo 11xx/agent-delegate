@@ -1348,7 +1348,7 @@ impl RunPaths {
 
     pub fn write_terminal_once(&self, exit: &ExitRecord, kind: &str) -> Result<ExitRecord> {
         self.with_lifecycle_lock(|| {
-            if let Some(existing) = self.read_exit()? {
+            if let Some(existing) = self.read_exit_unchecked()? {
                 if self.events.exists() {
                     crate::events::terminal(self, kind, &existing)?;
                 }
@@ -1363,6 +1363,14 @@ impl RunPaths {
     }
 
     pub fn read_exit(&self) -> Result<Option<ExitRecord>> {
+        let exit = self.read_exit_unchecked()?;
+        if exit.is_some() && self.events.exists() {
+            crate::events::backfill_terminal(self)?;
+        }
+        Ok(exit)
+    }
+
+    pub(crate) fn read_exit_unchecked(&self) -> Result<Option<ExitRecord>> {
         match read_json(&self.exit) {
             Ok(exit) => Ok(Some(exit)),
             Err(error) if is_not_found(&error) => Ok(None),
