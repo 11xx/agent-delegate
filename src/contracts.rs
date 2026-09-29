@@ -41,7 +41,8 @@ rerouted names the replacement on the original run, while dispatched carries
 rerouted_from on the replacement. Both relationships fold into state.json.
 state.json uses agent-delegate-run-state/1 and folds events.jsonl. Missing
 snapshots are rebuilt; incomplete final lines are ignored until a writer
-truncates them. An exit without a terminal event gains one exited event.
+truncates them. An exit records its terminal kind, which a reader uses to
+backfill a missing event; older exit records without a kind use exited.
 An exit whose status, reason or end timestamp differs from the folded record
 gains one exit-annotated event. Active runs recover missing child PID, executor
 ID, first artifact and reroute target events from meta with recovered: true.

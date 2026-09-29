@@ -324,6 +324,7 @@ fn finish_queued_superseded(paths: &RunPaths, replacement: &str) -> Result<()> {
         }
     })?;
     paths.write_exit_once(&ExitRecord {
+        kind: None,
         status: 0,
         end_timestamp: Utc::now(),
         reason: Some(format!(
@@ -625,10 +626,10 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
     };
 
     let child_pid = child.id();
-    let child_identity = process_identity(child_pid)?;
+    let child_start_time_ticks = process_start_time_ticks(child_pid);
     paths.modify_meta(|meta| {
         meta.child_pid = Some(child_pid);
-        meta.child_start_time_ticks = child_identity.start_time_ticks;
+        meta.child_start_time_ticks = child_start_time_ticks;
     })?;
     println!("child-pid:{child_pid}");
     std::io::stdout()
@@ -637,7 +638,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
     crate::events::emit_best_effort(
         paths,
         "started",
-        json!({"child_pid": child_pid, "child_start_time_ticks": child_identity.start_time_ticks, "process_group": child_pid, "supervisor_pid": std::process::id()}),
+        json!({"child_pid": child_pid, "child_start_time_ticks": child_start_time_ticks, "process_group": child_pid, "supervisor_pid": std::process::id()}),
     );
     let identity = if computer_use {
         match process_identity(child_pid) {
@@ -1221,6 +1222,7 @@ fn finish_playground_failure(paths: &RunPaths, error: &PlaygroundFailure) -> Res
     })?;
     paths.write_terminal_once(
         &ExitRecord {
+            kind: None,
             status: 1,
             end_timestamp: Utc::now(),
             reason: Some(reason),
@@ -1492,6 +1494,7 @@ fn finish_reservation_failure(paths: &RunPaths, error: &BoundaryError) -> Result
     })?;
     paths.write_terminal_once(
         &ExitRecord {
+            kind: None,
             status: 1,
             end_timestamp: Utc::now(),
             reason: Some(reason),
@@ -1653,6 +1656,7 @@ fn finish_run(paths: &RunPaths, status: ExitStatus) -> Result<()> {
         status.signal() == Some(libc::SIGTERM) && meta.cancel_signal_command_id.is_some();
     paths.write_terminal_once(
         &ExitRecord {
+            kind: None,
             status: exit_status_code(status),
             end_timestamp: Utc::now(),
             reason: if cancelled {
@@ -1819,6 +1823,7 @@ fn finish_computer_use_round(
     })?;
     paths.write_terminal_once(
         &ExitRecord {
+            kind: None,
             status: status_code,
             end_timestamp: Utc::now(),
             reason: exit_reason,
@@ -1881,6 +1886,7 @@ fn finish_without_child(
     })?;
     paths.write_terminal_once(
         &ExitRecord {
+            kind: None,
             status,
             end_timestamp: Utc::now(),
             reason: Some(text),
@@ -2184,10 +2190,11 @@ fn recorded_process_gone(pid: Option<u32>, start: Option<u64>) -> bool {
     let (Some(pid), Some(start)) = (pid, start) else {
         return false;
     };
-    if process_is_zombie(pid) {
-        return process_start_time_ticks(pid) == Some(start);
+    match process_start_time_ticks(pid) {
+        Some(actual) if actual != start => true,
+        Some(_) => process_is_zombie(pid),
+        None => !Path::new(&format!("/proc/{pid}")).exists(),
     }
-    process_start_time_ticks(pid).is_none() && !Path::new(&format!("/proc/{pid}")).exists()
 }
 
 pub fn reconcile_lost_executor(paths: &RunPaths) -> Result<Option<ExitRecord>> {
@@ -2206,6 +2213,7 @@ pub fn reconcile_lost_executor(paths: &RunPaths) -> Result<Option<ExitRecord>> {
     );
     paths.write_terminal_once(
         &ExitRecord {
+            kind: None,
             status: 1,
             end_timestamp: Utc::now(),
             reason: Some(reason),
@@ -2619,6 +2627,7 @@ fn cancel_queued_follow_up(paths: &RunPaths) -> Result<bool> {
         })?;
         paths.write_terminal_once(
             &ExitRecord {
+                kind: None,
                 status: 130,
                 end_timestamp: Utc::now(),
                 reason: Some(
@@ -2792,6 +2801,7 @@ fn finish_startup_failure(paths: &RunPaths, error: &anyhow::Error) -> Result<()>
     }
     paths.write_terminal_once(
         &ExitRecord {
+            kind: None,
             status: 1,
             end_timestamp: Utc::now(),
             reason: Some(reason),
@@ -3039,6 +3049,7 @@ pub fn record_supervisor_failure(run_dir: &Path, error: &anyhow::Error) -> Resul
     }
     paths.write_terminal_once(
         &ExitRecord {
+            kind: None,
             status: 1,
             end_timestamp: Utc::now(),
             reason: Some(reason),
@@ -3054,6 +3065,13 @@ pub fn record_supervisor_failure(run_dir: &Path, error: &anyhow::Error) -> Resul
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_reused_pid_is_gone_for_the_recorded_start_time() {
+        let pid = std::process::id();
+        let actual = super::process_start_time_ticks(pid).unwrap();
+        assert!(!super::recorded_process_gone(Some(pid), Some(actual)));
+        assert!(super::recorded_process_gone(Some(pid), Some(actual + 1)));
+    }
     use super::*;
     use crate::route::Validated;
     use crate::store::RunMode;
@@ -3287,6 +3305,7 @@ mod tests {
             .unwrap();
         paths
             .write_exit(&ExitRecord {
+                kind: None,
                 status: 0,
                 end_timestamp: Utc::now(),
                 reason: None,

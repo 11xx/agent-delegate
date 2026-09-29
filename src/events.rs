@@ -554,9 +554,10 @@ fn transition(
         }
     }
     if backfill_exit {
+        let exit = exit.as_ref().expect("backfill has exit");
         planned.push((
-            "exited".into(),
-            exit_data(paths, exit.as_ref().expect("backfill has exit")),
+            exit.kind.as_deref().unwrap_or("exited").into(),
+            exit_data(paths, exit),
             false,
         ));
     } else if state.terminal.is_some() && requested_kind != Some("exit-annotated") {
@@ -817,7 +818,7 @@ fn legacy(paths: &RunPaths) -> Result<Vec<RunEvent>> {
         synthesized: true,
     }];
     if let Some(exit) = paths.read_exit_unchecked()? {
-        events.push(RunEvent { schema: EVENT_SCHEMA.into(), handle: paths.handle.clone(), seq: 2, id: format!("{}#2", paths.handle), ts: exit.end_timestamp, attempt, kind: "exited".into(), caller: meta.caller, data: json!({"status": exit.status, "reason": exit.reason, "report_path": meta.report_path}), synthesized: true });
+        events.push(RunEvent { schema: EVENT_SCHEMA.into(), handle: paths.handle.clone(), seq: 2, id: format!("{}#2", paths.handle), ts: exit.end_timestamp, attempt, kind: exit.kind.clone().unwrap_or_else(|| "exited".into()), caller: meta.caller, data: json!({"status": exit.status, "reason": exit.reason, "report_path": meta.report_path}), synthesized: true });
     }
     Ok(events)
 }

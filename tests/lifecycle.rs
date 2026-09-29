@@ -1092,6 +1092,7 @@ fn listing_retains_finished_runs_for_the_window_and_counts_what_it_hides() {
     let recent_end = now - chrono::Duration::minutes(5);
     recent
         .write_exit(&ExitRecord {
+            kind: None,
             status: 0,
             end_timestamp: recent_end,
             reason: None,
@@ -1100,6 +1101,7 @@ fn listing_retains_finished_runs_for_the_window_and_counts_what_it_hides() {
 
     let old = fixture.record("old", now - chrono::Duration::days(4));
     old.write_exit(&ExitRecord {
+        kind: None,
         status: 3,
         end_timestamp: now - chrono::Duration::days(3),
         reason: None,
@@ -1150,6 +1152,7 @@ fn json_listing_carries_the_state_and_exit_of_each_run() {
     let end = now - chrono::Duration::minutes(2);
     finished
         .write_exit(&ExitRecord {
+            kind: None,
             status: 2,
             end_timestamp: end,
             reason: Some("usage limit".to_owned()),
@@ -1205,6 +1208,7 @@ fn json_listing_exposes_playground_identity_and_lifetime_separately() {
         .unwrap();
     paths
         .write_exit(&ExitRecord {
+            kind: None,
             status: 0,
             end_timestamp: Utc::now(),
             reason: None,
@@ -3283,6 +3287,7 @@ fn arm_direct_live_watch(
 fn finish_direct_live_watch(paths: &RunPaths, child: &mut std::process::Child, status: i32) {
     paths
         .write_exit(&ExitRecord {
+            kind: None,
             status,
             end_timestamp: Utc::now(),
             reason: None,
@@ -3296,6 +3301,7 @@ fn finish_direct_live_watch(paths: &RunPaths, child: &mut std::process::Child, s
 fn finish_live_watch(paths: &RunPaths, status: i32) {
     paths
         .write_exit(&ExitRecord {
+            kind: None,
             status,
             end_timestamp: Utc::now(),
             reason: None,
@@ -3502,6 +3508,7 @@ fn wait_guard_matches_harness_and_canonical_session_id() {
 
     paths
         .write_exit(&ExitRecord {
+            kind: None,
             status: 0,
             end_timestamp: Utc::now(),
             reason: None,
@@ -3553,6 +3560,7 @@ fn wait_collects_a_terminal_run_even_when_a_watch_targets_this_thread() {
     let (paths, _bin, _calls) = arm_live_watch(&fixture, "terminal-watch", thread);
     paths
         .write_exit(&ExitRecord {
+            kind: None,
             status: 3,
             end_timestamp: Utc::now(),
             reason: None,
@@ -3693,6 +3701,7 @@ fn wait_does_not_confuse_a_child_status_three_with_a_watch_refusal() {
     let paths = fixture.record("child-status-three", Utc::now());
     paths
         .write_exit(&ExitRecord {
+            kind: None,
             status: 3,
             end_timestamp: Utc::now(),
             reason: None,
@@ -4060,6 +4069,7 @@ fn watch_handles_a_completion_racing_the_arm_and_notifies_once() {
 
     paths
         .write_exit(&ExitRecord {
+            kind: None,
             status: 0,
             end_timestamp: Utc::now(),
             reason: Some("private failure detail".to_owned()),
@@ -4081,6 +4091,7 @@ fn watch_notifies_a_finished_nonzero_run_with_the_fixed_wake_line() {
     let paths = fixture.record("failed", Utc::now());
     paths
         .write_exit(&ExitRecord {
+            kind: None,
             status: 7,
             end_timestamp: Utc::now(),
             reason: Some("backend prompt and log content".to_owned()),
@@ -4307,6 +4318,7 @@ fn watch_queue_failure_is_visible_and_requires_explicit_rearm() {
     let paths = fixture.record("queue-fails", Utc::now());
     paths
         .write_exit(&ExitRecord {
+            kind: None,
             status: 3,
             end_timestamp: Utc::now(),
             reason: None,
@@ -4385,6 +4397,7 @@ fn concurrent_watch_arms_at_most_one_notification() {
     let paths = fixture.record("concurrent", Utc::now());
     paths
         .write_exit(&ExitRecord {
+            kind: None,
             status: 0,
             end_timestamp: Utc::now(),
             reason: None,

@@ -873,6 +873,7 @@ fn kill_stalled_run(paths: &RunPaths, meta: &RunMeta) -> Result<ExitRecord> {
     }
 
     let mut exit = paths.read_exit()?.unwrap_or(ExitRecord {
+        kind: None,
         status: 137,
         end_timestamp: Utc::now(),
         reason: None,

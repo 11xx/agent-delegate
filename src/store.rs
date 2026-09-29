@@ -958,6 +958,8 @@ impl From<RunMetaJson> for RunMeta {
 /// The terminal outcome written after the backend child exits.
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
 pub struct ExitRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     pub status: i32,
     pub end_timestamp: DateTime<Utc>,
     #[serde(default)]
@@ -1393,17 +1395,31 @@ impl RunPaths {
             let previous = self.read_exit_unchecked()?;
             if let Some(previous) = &previous {
                 if self.events.exists() {
-                    crate::events::terminal_best_effort(self, "exited", previous);
+                    crate::events::terminal_best_effort(
+                        self,
+                        previous.kind.as_deref().unwrap_or("exited"),
+                        previous,
+                    );
                 }
             }
-            write_json_atomic(&self.exit, exit)?;
+            let mut recorded = exit.clone();
+            recorded.kind = previous
+                .as_ref()
+                .and_then(|exit| exit.kind.clone())
+                .or(recorded.kind)
+                .or(Some("exited".into()));
+            write_json_atomic(&self.exit, &recorded)?;
             if self.events.exists() {
                 match previous {
-                    Some(previous) if previous != *exit => {
-                        crate::events::annotated_best_effort(self, exit)
+                    Some(previous) if previous != recorded => {
+                        crate::events::annotated_best_effort(self, &recorded)
                     }
                     Some(_) => {}
-                    None => crate::events::terminal_best_effort(self, "exited", exit),
+                    None => crate::events::terminal_best_effort(
+                        self,
+                        recorded.kind.as_deref().unwrap_or("exited"),
+                        &recorded,
+                    ),
                 }
             }
             Ok(())
@@ -1419,15 +1435,21 @@ impl RunPaths {
         self.with_lifecycle_lock(|| {
             if let Some(existing) = self.read_exit_unchecked()? {
                 if self.events.exists() {
-                    crate::events::terminal_best_effort(self, "exited", &existing);
+                    crate::events::terminal_best_effort(
+                        self,
+                        existing.kind.as_deref().unwrap_or("exited"),
+                        &existing,
+                    );
                 }
                 return Ok(existing);
             }
-            write_json_atomic(&self.exit, exit)?;
+            let mut recorded = exit.clone();
+            recorded.kind = Some(kind.into());
+            write_json_atomic(&self.exit, &recorded)?;
             if self.events.exists() {
-                crate::events::terminal_best_effort(self, kind, exit);
+                crate::events::terminal_best_effort(self, kind, &recorded);
             }
-            Ok(exit.clone())
+            Ok(recorded)
         })
     }
 
@@ -1943,11 +1965,13 @@ mod tests {
         let store = RunStore::new(&root);
         let paths = store.create_run(Some("once"), "pi").unwrap();
         let first = ExitRecord {
+            kind: Some("exited".into()),
             status: 137,
             end_timestamp: Utc::now(),
             reason: Some("task-timeout: round deadline elapsed".to_owned()),
         };
         let second = ExitRecord {
+            kind: None,
             status: 1,
             end_timestamp: Utc::now(),
             reason: Some("model-failure: status 1".to_owned()),

@@ -333,8 +333,9 @@ run-scoped follow ends after all selected runs' terminal events are printed.
 Caller-scoped and unfiltered follows include newly dispatched runs and remain
 open; `--until-terminal` fixes their scope to the matching runs at startup and
 ends when those runs are terminal. `state.json` uses
-`agent-delegate-run-state/1` and folds the ordered log. An `exit` file without
-a terminal event yields one backfilled `exited` event. When status, reason or
+`agent-delegate-run-state/1` and folds the ordered log. An `exit` file stores
+the terminal kind; a missing terminal event is backfilled with that kind.
+Older exit records without a kind backfill as `exited`. When status, reason or
 end timestamp in `exit` differs from the folded terminal record, the next
 reader or writer appends one `exit-annotated` event. While a run is active,
 missing child PID, executor ID, first artifact and reroute target facts in
