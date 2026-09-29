@@ -343,6 +343,8 @@ Lifecycle kinds are `dispatched`, `started`, `executor-identified`,
 and only non-lifecycle events may follow it. The reserved kinds `activity`,
 `stall-cleared`, `needs-input`, `notified`, `steer`, and `follow-up` are
 valid for readers; unrecognized kinds remain readable.
+`first-output` and `activity` have no guaranteed relative order; `seq` records
+append order.
 `steer` and `follow-up` data contain `command_id`, `requester`,
 `text_digest` or `brief_digest`, `outcome`, and `detail`. A dispatched
 follow-up also carries `new_handle`. Replacements produce a `rejected`

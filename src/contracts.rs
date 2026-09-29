@@ -37,6 +37,8 @@ cancelled, launch-failed and executor-lost. Exactly one terminal kind (exited,
 cancelled, launch-failed or executor-lost) may occur; only non-lifecycle kinds
 follow it. activity, stall-cleared, needs-input, notified, steer and
 follow-up are reserved, and readers accept unknown future kinds.
+first-output and activity have no guaranteed relative order; seq records
+append order.
 acknowledged {consumer, through_seq} records that a consumer took a run's
 terminal result; a run is pending for a consumer until then. wait records
 consumer collect when it returns a terminal result. Runs without an event log

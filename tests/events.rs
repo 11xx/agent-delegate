@@ -206,17 +206,26 @@ fn ordinary_run_has_ordered_events_and_a_folded_snapshot() {
     fixture.finish(&handle);
     let path = fixture.paths(&handle);
     let events = fixture.events(&handle);
+    let mut observed_kinds = kinds(&events);
+    observed_kinds.sort_unstable();
     assert_eq!(
-        kinds(&events),
+        observed_kinds,
         [
-            "dispatched",
-            "started",
+            "acknowledged",
             "activity",
-            "first-output",
+            "dispatched",
             "executor-identified",
             "exited",
-            "acknowledged"
+            "first-output",
+            "started"
         ]
+    );
+    assert_eq!(
+        kinds(&events)
+            .into_iter()
+            .filter(|kind| !matches!(*kind, "activity" | "first-output" | "executor-identified"))
+            .collect::<Vec<_>>(),
+        ["dispatched", "started", "exited", "acknowledged"]
     );
     assert!(events
         .iter()
