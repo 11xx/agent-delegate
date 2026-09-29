@@ -32,6 +32,7 @@ run finishes next:
       [--consumer NAME] [--timeout SECS] [--json]
 It blocks until a selected run is pending, acknowledges the earliest finished
 one, prints it, and exits with its status (124 on timeout).
+dash [--caller-session SESSION | --all] [--once] shows runs live for an operator.
 activity records turn starts and ends, tool calls and results, messages and
 coalesced usage with bounded metadata; raw content stays in backend files.
 An unanswered tool call emits stalled with its tool, since and age, and the
