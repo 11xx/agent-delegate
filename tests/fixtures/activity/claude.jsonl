@@ -1,0 +1,6 @@
+{"type":"system","subtype":"init","session_id":"fixture"}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"call-1","name":"grep","input":{"pattern":"[redacted]"}}],"usage":{"input_tokens":12,"cache_read_input_tokens":2,"output_tokens":3}}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"call-1","content":"[redacted]"}]}}
+{"type":"result","result":"[redacted]"}
+not json
+{"type":"unrecognized"}

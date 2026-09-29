@@ -3,7 +3,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -698,12 +700,33 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             prompt_writer,
         )
     } else {
+        let stop = Arc::new(AtomicBool::new(false));
+        let tail_paths = paths.clone();
+        let tail_backend = initial_meta.backend.clone();
+        let tail_stop = Arc::clone(&stop);
+        let tail_after = initial_meta.stall_after_secs;
+        let tail_thread = thread::spawn(move || {
+            let mut tailer = crate::activity::Tailer::new(&tail_backend, tail_after);
+            tailer.stop_flag(Arc::clone(&tail_stop));
+            while !tail_stop.load(Ordering::Acquire) {
+                tailer.poll(&tail_paths);
+                thread::sleep(Duration::from_millis(100));
+            }
+            tailer.finish(&tail_paths);
+        });
         let status = child.wait().context("wait for backend child")?;
+        stop.store(true, Ordering::Release);
+        let drain_deadline = Instant::now() + Duration::from_millis(150);
+        while !tail_thread.is_finished() && Instant::now() < drain_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
         if let Some(writer) = prompt_writer {
             let _ = writer.join();
         }
 
-        finish_run(paths, status)
+        let result = finish_run(paths, status);
+        let _ = tail_thread.join();
+        result
     }
 }
 
@@ -2864,6 +2887,7 @@ mod tests {
             start_timestamp: started,
             first_output_deadline: deadline,
             first_output_timeout_secs: 5,
+            stall_after_secs: crate::activity::DEFAULT_STALL_AFTER,
             first_artifact: None,
             parent_handle: None,
             rerouted_from: None,
@@ -2978,6 +3002,7 @@ mod tests {
                 start_timestamp: started,
                 first_output_deadline: deadline,
                 first_output_timeout_secs: 5,
+                stall_after_secs: crate::activity::DEFAULT_STALL_AFTER,
                 first_artifact: None,
                 parent_handle: None,
                 rerouted_from: None,
@@ -3056,6 +3081,7 @@ mod tests {
                 start_timestamp: started,
                 first_output_deadline: deadline,
                 first_output_timeout_secs: 5,
+                stall_after_secs: crate::activity::DEFAULT_STALL_AFTER,
                 first_artifact: None,
                 parent_handle: Some(paths.handle.clone()),
                 rerouted_from: None,

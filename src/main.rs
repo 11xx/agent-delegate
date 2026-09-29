@@ -61,7 +61,8 @@ enum Command {
     ///
     /// The exit status is the child's own status once the run finishes, 124
     /// when `--timeout` expires, 125 when no first artifact appears by the
-    /// first-output deadline under `--on-stall report`, and 3 when a verified
+    /// first-output deadline under `--on-stall report`, 126 for an unanswered
+    /// tool call past its stall threshold, and 3 when a verified
     /// live completion watch for this Codex session refuses redundant waiting.
     /// The refusal is typed by its final stderr JSON object; a child may also
     /// exit 3. Neither deadline kills the child.
@@ -193,6 +194,8 @@ struct LaunchOptions {
     clean_room: bool,
     #[arg(long, value_name = "SECS")]
     first_output_timeout: Option<u64>,
+    #[arg(long, value_name = "SECS")]
+    stall_after: Option<u64>,
     /// Bound one computer-use backend round from its dispatch instant.
     #[arg(long, value_name = "SECS")]
     round_timeout: Option<u64>,
@@ -471,6 +474,7 @@ struct LaunchPlan {
     parent_handle: Option<String>,
     rerouted_from: Option<String>,
     first_output_timeout_secs: u64,
+    stall_after_secs: u64,
     round_timeout_secs: Option<u64>,
     playground: Option<PlaygroundPlan>,
     arc: Option<ArcOptions>,
@@ -645,6 +649,10 @@ fn command_run(args: RunArgs) -> Result<()> {
             .first_output_timeout
             .unwrap_or_else(|| default_first_output_timeout(args.backend.as_str())),
         rerouted_from: None,
+        stall_after_secs: args
+            .options
+            .stall_after
+            .unwrap_or(agent_delegate::activity::DEFAULT_STALL_AFTER),
         arc,
         round_timeout_secs,
         playground,
@@ -764,6 +772,7 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
         parent_handle: None,
         rerouted_from: Some(args.handle.clone()),
         first_output_timeout_secs,
+        stall_after_secs: original_meta.stall_after_secs,
         round_timeout_secs,
         playground: None,
         arc,
@@ -944,6 +953,7 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
             }
         }),
         rerouted_from: None,
+        stall_after_secs: parent.stall_after_secs,
         round_timeout_secs,
         playground,
         arc,
@@ -1030,6 +1040,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
             .first_output_timeout
             .unwrap_or_else(|| default_first_output_timeout(backend.as_str())),
         rerouted_from: None,
+        stall_after_secs: agent_delegate::activity::DEFAULT_STALL_AFTER,
         round_timeout_secs,
         playground,
         arc,
@@ -1145,6 +1156,7 @@ fn start_plan(
         start_timestamp,
         first_output_deadline: deadline_from(start_timestamp, plan.first_output_timeout_secs),
         first_output_timeout_secs: plan.first_output_timeout_secs,
+        stall_after_secs: plan.stall_after_secs,
         first_artifact: None,
         parent_handle: plan.parent_handle.clone(),
         rerouted_from: plan.rerouted_from,
@@ -1715,6 +1727,20 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
                     collect_wait_result(&paths, &exit, args.follow, args.json)?;
                     return Ok(Some(exit.status));
                 }
+            }
+        }
+        if !computer_use {
+            if let Some((tool, age)) = agent_delegate::activity::active_stall(&paths) {
+                if paths.read_exit()?.is_some() {
+                    continue;
+                }
+                let evidence = format!("unanswered `{tool}` call, {age}s ago");
+                print_wait_outcome(&paths, args.json, "stall", Some(&evidence))?;
+                eprintln!(
+                    "tool-call stall for {}; {evidence}; the child was not killed",
+                    paths.handle
+                );
+                return Ok(Some(126));
             }
         }
         if overall_timeout.is_some_and(|timeout| started_waiting.elapsed() >= timeout) {
@@ -3645,6 +3671,7 @@ mod tests {
             start_timestamp,
             first_output_deadline: deadline_from(start_timestamp, 90),
             first_output_timeout_secs: 90,
+            stall_after_secs: agent_delegate::activity::DEFAULT_STALL_AFTER,
             first_artifact: None,
             parent_handle: None,
             rerouted_from: None,
@@ -3764,6 +3791,7 @@ mod tests {
             start_timestamp,
             first_output_deadline: deadline_from(start_timestamp, 90),
             first_output_timeout_secs: 90,
+            stall_after_secs: agent_delegate::activity::DEFAULT_STALL_AFTER,
             first_artifact: None,
             parent_handle: None,
             rerouted_from: None,

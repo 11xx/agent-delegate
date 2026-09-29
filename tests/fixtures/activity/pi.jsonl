@@ -1,0 +1,6 @@
+{"type":"message","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":[{"type":"text","text":"[redacted]"}]}}
+{"type":"message","timestamp":"2026-01-01T00:00:01Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"call-1","name":"grep","arguments":{"pattern":"[redacted]"}}],"usage":{"input":12,"cacheRead":2,"output":3},"stopReason":"toolUse"}}
+{"type":"message","timestamp":"2026-01-01T00:00:02Z","message":{"role":"toolResult","toolCallId":"call-1","toolName":"grep","content":[{"type":"text","text":"[redacted]"}]}}
+{"type":"message","timestamp":"2026-01-01T00:00:03Z","message":{"role":"assistant","content":[{"type":"text","text":"[redacted]"}],"stopReason":"stop"}}
+not json
+{"type":"unknown"}

@@ -287,6 +287,17 @@ an event log is never pending, and acknowledging it writes nothing. `wait`
 records consumer `collect` when it returns a terminal result, never on a
 timeout, stall or refusal; a failure to record it does not change what `wait`
 prints or returns.
+The supervisor records bounded `activity` from Claude stream-json stdout,
+Codex rollout records, and Pi session records. OpenCode has no structured
+activity source. Activity data has `type` (`turn-start`, `turn-end`, `tool-call`,
+`tool-result`, `message`, or `usage`), optional bounded `tool`, `summary` (at
+most 200 characters), `call_id`, `tokens` (`input`, `cached_input`, `output`),
+and backend `source_ts` when present. Tool arguments, output, and message text
+stay in backend transcripts. Usage is coalesced to at most one event per turn.
+An unanswered tool call older than the run's stall threshold emits one
+`stalled` event with `signal: unanswered-tool-call`, `tool`, `summary`, `since`,
+and `age_secs`. The next activity emits `stall-cleared`. Ordinary runs are
+tailed through child exit; computer-use rounds are outside this tailer.
 `exit-annotated` carries a later exit record and updates the snapshot's exit
 fields. `rerouted` names the replacement on the original run, while the
 replacement's `dispatched` event names `rerouted_from`; both fold into the
@@ -444,7 +455,9 @@ agent-delegate status implement-20260828T120000Z-01ab
 ```
 
 It prints process, log, first-artifact, `harness-status`, backend-session-file,
-and exit observations separately. A harness match says whether it matched by
+and exit observations separately. A live unanswered tool call past its
+threshold adds a stall line with its tool and age; clearing the stall removes
+that line. A harness match says whether it matched by
 session ID or by cwd; a cwd match is weaker evidence. The three harness
 answers are explicit: `unavailable` means the command was missing or failed,
 a matched state reports the authority's state, and `not registered` means the
@@ -513,7 +526,10 @@ final report and error-bearing log, or the trailing merged log for Claude, Pi,
 and OpenCode. Successful-run prose is never a terminal verdict. A wait timeout
 reports the deadline and does not kill the child. When no first artifact
 appears by its deadline, the default `--on-stall report` reports the stall
-without killing; `--on-stall kill` explicitly kills it.
+without killing; `--on-stall kill` explicitly kills it. An unanswered tool
+call past the stall threshold is also reported without killing the child.
+`run --stall-after SECS` sets that threshold in run metadata; it defaults to
+600 seconds.
 
 For computer-use workers, round and first-output deadlines belong to the
 supervisor rather than to `wait`: an expired round is terminated and recorded
@@ -524,7 +540,8 @@ The exit status separates the outcomes a poller must act on differently: the
 child's own status once the run finishes, `124` when `--timeout` expires while
 the run continues or a finished computer-use run's host cleanup is still
 pending, `125` when the run produced no first artifact by its
-deadline under `--on-stall report`, and `3` when a live completion watch for the
+deadline under `--on-stall report`, `126` for an unanswered tool call past the
+stall threshold, and `3` when a live completion watch for the
 current Codex session causes a typed refusal. The refusal's final stderr JSON
 object has schema `agent-delegate-wait-refusal/2`, because a child may itself
 exit 3. A stalled run may be rerouted; a run that outlasted a `--timeout` may only be waited on again. The first

@@ -834,6 +834,7 @@ fn stored_codex_metadata_preserves_the_linked_worktree_root_for_followups() {
             start_timestamp: start,
             first_output_deadline: deadline_from(start, DEFAULT_FIRST_OUTPUT_TIMEOUT),
             first_output_timeout_secs: DEFAULT_FIRST_OUTPUT_TIMEOUT,
+            stall_after_secs: agent_delegate::activity::DEFAULT_STALL_AFTER,
             first_artifact: None,
             parent_handle: None,
             rerouted_from: None,
@@ -931,6 +932,7 @@ fn detached_supervisor_runs_a_local_command_and_records_exit() {
             start_timestamp: start,
             first_output_deadline: deadline_from(start, DEFAULT_FIRST_OUTPUT_TIMEOUT),
             first_output_timeout_secs: DEFAULT_FIRST_OUTPUT_TIMEOUT,
+            stall_after_secs: agent_delegate::activity::DEFAULT_STALL_AFTER,
             first_artifact: None,
             parent_handle: None,
             rerouted_from: None,
@@ -1010,6 +1012,7 @@ impl StoreFixture {
                 start_timestamp: started,
                 first_output_deadline: deadline_from(started, DEFAULT_FIRST_OUTPUT_TIMEOUT),
                 first_output_timeout_secs: DEFAULT_FIRST_OUTPUT_TIMEOUT,
+                stall_after_secs: agent_delegate::activity::DEFAULT_STALL_AFTER,
                 first_artifact: Some(FirstArtifact {
                     kind: FirstArtifactKind::LogBytes,
                     appeared_at: started,

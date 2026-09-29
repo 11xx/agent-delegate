@@ -211,6 +211,7 @@ fn ordinary_run_has_ordered_events_and_a_folded_snapshot() {
         [
             "dispatched",
             "started",
+            "activity",
             "first-output",
             "executor-identified",
             "exited",
@@ -1021,4 +1022,130 @@ fn reader_recovers_all_missing_active_meta_facts_once() {
         assert_eq!(recovered[0].data["recovered"], true);
     }
     assert_eq!(events::read(&paths).unwrap().len(), events.len());
+}
+
+#[test]
+fn live_tool_call_stalls_once_then_clears_on_result() {
+    let fixture = Fixture::new();
+    let paths = fixture.manual_run(
+        "printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"grep\",\"id\":\"c1\",\"input\":{\"secret\":\"redacted\"}}]}}'; sleep 4; printf '%s\\n' '{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"c1\",\"content\":\"redacted\"}]}}'",
+        None,
+    );
+    paths.modify_meta(|meta| meta.stall_after_secs = 1).unwrap();
+    spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fixture
+        .events(&paths.handle)
+        .iter()
+        .any(|event| event.kind == "stalled")
+    {
+        assert!(Instant::now() < deadline, "stalled event missing");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let wait = fixture
+        .command()
+        .args(["wait", &paths.handle, "--on-stall", "report"])
+        .output()
+        .unwrap();
+    assert_eq!(wait.status.code(), Some(126));
+    assert!(String::from_utf8_lossy(&wait.stderr).contains("unanswered `grep` call"));
+    let json_wait = fixture
+        .command()
+        .args(["wait", &paths.handle, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(json_wait.status.code(), Some(126));
+    let outcome: Value = serde_json::from_slice(&json_wait.stdout).unwrap();
+    assert_eq!(outcome["outcome"], "stall");
+    let status = fixture
+        .command()
+        .args(["status", &paths.handle])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout)
+        .contains("stall: last event: unanswered `grep` call"));
+    let exit_deadline = Instant::now() + Duration::from_secs(6);
+    while paths.read_exit().unwrap().is_none() {
+        assert!(Instant::now() < exit_deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    fixture.finish(&paths.handle);
+    let events = fixture.events(&paths.handle);
+    assert_eq!(
+        events
+            .iter()
+            .filter(
+                |event| event.kind == "stalled" && event.data["signal"] == "unanswered-tool-call"
+            )
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "stall-cleared")
+            .count(),
+        1
+    );
+    let kinds = kinds(&events);
+    assert!(
+        kinds.iter().position(|kind| *kind == "activity").unwrap()
+            < kinds.iter().position(|kind| *kind == "exited").unwrap()
+    );
+    assert!(
+        kinds
+            .iter()
+            .position(|kind| *kind == "stall-cleared")
+            .unwrap()
+            < kinds.iter().position(|kind| *kind == "exited").unwrap()
+    );
+    let state: RunState = serde_json::from_slice(&fs::read(&paths.state).unwrap()).unwrap();
+    assert!(state.stall.is_none());
+    assert!(!fs::read_to_string(&paths.events)
+        .unwrap()
+        .contains("redacted"));
+}
+
+#[test]
+fn missing_structured_source_does_not_delay_exit() {
+    let fixture = Fixture::new();
+    let paths = fixture.manual_run("exit 0", None);
+    paths
+        .modify_meta(|meta| {
+            meta.backend = "pi".into();
+            meta.session_id = Some("missing-source".into());
+        })
+        .unwrap();
+    let started = Instant::now();
+    spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while paths.read_exit().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(fixture.events(&paths.handle).last().unwrap().kind, "exited");
+}
+
+#[test]
+fn usage_is_coalesced_once_per_turn() {
+    let fixture = Fixture::new();
+    let paths = fixture.manual_run("exit 0", None);
+    fs::write(&paths.log, concat!(
+        "{\"type\":\"system\",\"subtype\":\"init\"}\n",
+        "{\"type\":\"assistant\",\"message\":{\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n",
+        "{\"type\":\"assistant\",\"message\":{\"content\":[],\"usage\":{\"input_tokens\":2,\"output_tokens\":2}}}\n",
+        "{\"type\":\"result\"}\n",
+    )).unwrap();
+    let mut tailer = agent_delegate::activity::Tailer::new("claude", 600);
+    tailer.finish(&paths);
+    let usage: Vec<_> = fixture
+        .events(&paths.handle)
+        .into_iter()
+        .filter(|event| event.kind == "activity" && event.data["type"] == "usage")
+        .collect();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].data["tokens"]["input"], 2);
 }

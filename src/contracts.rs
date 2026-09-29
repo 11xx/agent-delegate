@@ -32,6 +32,10 @@ run finishes next:
       [--consumer NAME] [--timeout SECS] [--json]
 It blocks until a selected run is pending, acknowledges the earliest finished
 one, prints it, and exits with its status (124 on timeout).
+activity records turn starts and ends, tool calls and results, messages and
+coalesced usage with bounded metadata; raw content stays in backend files.
+An unanswered tool call emits stalled with its tool, since and age, and the
+next activity emits stall-cleared. Computer-use rounds are not tailed.
 exit-annotated carries a later exit record and updates the snapshot;
 rerouted names the replacement on the original run, while dispatched carries
 rerouted_from on the replacement. Both relationships fold into state.json.
@@ -243,17 +247,22 @@ run lifecycle
   inherits the recorded cwd, and has merged stdout/stderr appended to `log`.
   The first-artifact deadline defaults to 90 seconds for each supported backend
   and can be overridden with `--first-output-timeout`. `status` reports process,
-  log, first-artifact, harness-status, backend-session, and exit signals
+  log, first-artifact, harness-status, backend-session, stall, and exit signals
   separately, including the first artifact and its observation time or the
   silence against the deadline. A live process is not proof of progress.
   Registry matches are typed: a session-ID match is reliable identity and a
-  cwd match is only a guess. `wait --on-stall report` is the default;
+  cwd match is only a guess. The supervisor records bounded Claude, Codex,
+  and Pi structured activity; OpenCode has no structured activity source.
+  `run --stall-after SECS` sets the unanswered-tool-call threshold (default
+  600). An unanswered call appears beside other status signals.
+  `wait --on-stall report` is the default;
   `--on-stall kill` is an explicit caller decision when no first artifact
   appears by the deadline. `wait --follow` streams the retained log while the
   dispatcher waits and stops when its exit record appears. `wait` exits with
   the child's own status once the run finishes, 124 when `--timeout` expires,
   including while a finished computer-use run's host cleanup is pending, 125 when the run produced no first artifact by its deadline under
-  `--on-stall report`, and 3 when it refuses a live completion watch for the
+  `--on-stall report`, 126 for an unanswered tool call past its stall
+  threshold without killing the child, and 3 when it refuses a live completion watch for the
   current Codex session. The exit-3 refusal is typed by its final stderr JSON
   object (`agent-delegate-wait-refusal/2`), because a child may itself exit 3;
   neither deadline kills the child. `list` retains a

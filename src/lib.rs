@@ -1,3 +1,4 @@
+pub mod activity;
 mod arc;
 mod contracts;
 mod cu;
