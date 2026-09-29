@@ -73,6 +73,8 @@ enum Command {
     List(ListArgs),
     /// Show a delegated-task log.
     Log(LogArgs),
+    /// Watch delegated runs in a terminal dashboard.
+    Dash(DashArgs),
     /// Print ordered run events as JSON lines.
     Events(EventsArgs),
     /// Acknowledge finished runs for a named consumer.
@@ -391,6 +393,19 @@ struct ListArgs {
 }
 
 #[derive(Debug, Args)]
+struct DashArgs {
+    /// Show only runs dispatched by this caller session.
+    #[arg(long, value_name = "SESSION", conflicts_with = "all")]
+    caller_session: Option<String>,
+    /// Show every caller's runs.
+    #[arg(long)]
+    all: bool,
+    /// Print one plain-text snapshot and exit.
+    #[arg(long)]
+    once: bool,
+}
+
+#[derive(Debug, Args)]
 struct LogArgs {
     handle: String,
     #[arg(long)]
@@ -597,6 +612,10 @@ fn run_cli() -> Result<Option<i32>> {
         }
         Command::Log(args) => {
             command_log(args)?;
+            Ok(None)
+        }
+        Command::Dash(args) => {
+            command_dash(args)?;
             Ok(None)
         }
         Command::Events(args) => {
@@ -1500,6 +1519,24 @@ fn command_status(args: StatusArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn command_dash(args: DashArgs) -> Result<()> {
+    use agent_delegate::dash;
+    let store = RunStore::from_env()?;
+    let session = match (args.all, args.caller_session) {
+        (true, _) => None,
+        (false, Some(session)) => Some(session),
+        (false, None) => agent_delegate::events::capture_caller(None, None)
+            .0
+            .map(|caller| caller.session),
+    };
+    let scope = session.map_or(dash::Scope::All, dash::Scope::Caller);
+    if args.once {
+        print!("{}", dash::snapshot(&dash::rows(&store, &scope)));
+        return Ok(());
+    }
+    dash::run_interactive(&store, &scope)
 }
 
 fn command_cancel(args: CancelArgs) -> Result<()> {
