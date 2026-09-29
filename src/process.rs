@@ -1,9 +1,10 @@
 use anyhow::{bail, Context, Result};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::cu::{self, BoundaryError, Reservation};
+use crate::memory;
 use crate::store::{
     with_computer_use_context, without_computer_use_context, CancelCommand, CancelSignal,
     ComputerUseContext, ComputerUseLifecycle, ExitRecord, FirstArtifact, FirstArtifactKind,
@@ -30,6 +32,192 @@ const PLAYGROUND_OWNER_TOKEN_ENV: &str = "AGENT_DELEGATE_PLAYGROUND_OWNER";
 const PLAYGROUND_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const PLAYGROUND_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
 const PLAYGROUND_READINESS_POLL: Duration = Duration::from_millis(50);
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ScopeChild {
+    pid: u32,
+    cgroup: String,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ScopeStatus {
+    status: i32,
+    oom_kill: u64,
+}
+
+pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
+    use std::os::unix::process::CommandExt;
+    let paths = paths_for_directory(run_dir)?;
+    let meta = paths.read_meta()?;
+    let cgroup = fs::read_to_string("/proc/self/cgroup")?
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .context("scoped process has no unified cgroup")?
+        .to_owned();
+    let memory = meta
+        .memory
+        .as_ref()
+        .context("scoped run has no memory budget")?;
+    let path = Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'));
+    let actual = fs::read_to_string(path.join("memory.max"))?;
+    let swap = fs::read_to_string(path.join("memory.swap.max"))?;
+    let parent = fs::read_to_string(
+        path.parent()
+            .context("scope has no parent slice")?
+            .join("memory.max"),
+    )?;
+    if actual.trim() != memory.requested_bytes.to_string()
+        || swap.trim() != "0"
+        || parent.trim() != memory.total_bytes.to_string()
+    {
+        anyhow::bail!("scoped memory and swap limits do not match the requested budgets");
+    }
+    fs::write(paths.dir.join("scope-cgroup"), &cgroup)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !paths.dir.join("scope-ready").exists() {
+        if Instant::now() >= deadline {
+            bail!("supervisor did not attach memory event monitor");
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    let mut command = Command::new(&meta.program);
+    command
+        .args(&meta.argv)
+        .current_dir(&meta.cwd)
+        .process_group(0);
+    if meta.lifecycle.is_some() {
+        let helper_pid = std::process::id() as libc::pid_t;
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != helper_pid {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "scope helper disappeared",
+                    ));
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            fs::write(paths.dir.join("scope-error"), error.to_string())?;
+            return Err(error).with_context(|| format!("spawn backend {}", meta.program));
+        }
+    };
+    fs::write(
+        paths.dir.join("scope-child.json"),
+        serde_json::to_vec(&ScopeChild {
+            pid: child.id(),
+            cgroup: cgroup.clone(),
+        })?,
+    )?;
+    let status = exit_status_code(child.wait()?);
+    let oom_kill = fs::File::open(path.join("memory.events"))
+        .ok()
+        .and_then(|mut events| read_oom_kill(&mut events))
+        .unwrap_or(0);
+    fs::write(
+        paths.dir.join("scope-status"),
+        serde_json::to_vec(&ScopeStatus { status, oom_kill })?,
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !paths.dir.join("scope-release").exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(status)
+}
+
+struct MemoryMonitor {
+    stop: Arc<AtomicBool>,
+    count: Arc<AtomicU64>,
+    thread: Option<thread::JoinHandle<()>>,
+    unit: String,
+}
+
+impl MemoryMonitor {
+    fn start(cgroup: String, unit: String) -> Result<Self> {
+        let path = Path::new("/sys/fs/cgroup")
+            .join(cgroup.trim_start_matches('/'))
+            .join("memory.events");
+        let mut events =
+            fs::File::open(&path).with_context(|| format!("open {}", path.display()))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let count = Arc::new(AtomicU64::new(0));
+        let thread_stop = Arc::clone(&stop);
+        let thread_count = Arc::clone(&count);
+        let thread = thread::spawn(move || {
+            while !thread_stop.load(Ordering::Acquire) {
+                if let Some(value) = read_oom_kill(&mut events) {
+                    thread_count.fetch_max(value, Ordering::AcqRel);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            if let Some(value) = read_oom_kill(&mut events) {
+                thread_count.fetch_max(value, Ordering::AcqRel);
+            }
+        });
+        Ok(Self {
+            stop,
+            count,
+            thread: Some(thread),
+            unit,
+        })
+    }
+
+    fn finish(&mut self, paths: &RunPaths) -> Result<()> {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let count = self.count.load(Ordering::Acquire).max(
+            fs::read(paths.dir.join("scope-status"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<ScopeStatus>(&bytes).ok())
+                .map_or(0, |status| status.oom_kill),
+        );
+        paths.modify_meta(|meta| {
+            if let Some(memory) = meta.memory.as_mut() {
+                memory.oom_kill = count;
+            }
+        })?;
+        fs::write(paths.dir.join("scope-release"), b"release")?;
+        Ok(())
+    }
+}
+
+fn wait_for_scope_status(paths: &RunPaths, child: &mut std::process::Child) -> Result<()> {
+    let deadline = Instant::now() + CLEANUP_WAIT;
+    while !paths.dir.join("scope-status").exists() {
+        if child.try_wait()?.is_some() || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+fn scoped_status(paths: &RunPaths, wrapper: ExitStatus) -> ExitStatus {
+    fs::read(paths.dir.join("scope-status"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<ScopeStatus>(&bytes).ok())
+        .map(|value| value.status)
+        .filter(|status| (0..=255).contains(status))
+        .map(|status| ExitStatus::from_raw(status << 8))
+        .unwrap_or(wrapper)
+}
+
+fn read_oom_kill(events: &mut fs::File) -> Option<u64> {
+    events.seek(SeekFrom::Start(0)).ok()?;
+    let mut text = String::new();
+    events.read_to_string(&mut text).ok()?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("oom_kill ")?.parse().ok())
+}
 
 /// Values the calling harness sets for its own session and identity. A
 /// delegated backend child is its own harness session, so it receives none of
@@ -549,41 +737,25 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
         None
     };
 
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&paths.log)
-        .with_context(|| format!("open log {}", paths.log.display()))?;
-    let log_stderr = log.try_clone().context("duplicate log descriptor")?;
-
-    let mut command = Command::new(&initial_meta.program);
-    command
-        .args(&initial_meta.argv)
-        .current_dir(&initial_meta.cwd)
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_stderr));
-    if prompt.is_some() {
-        command.stdin(Stdio::piped());
-    } else {
-        command.stdin(Stdio::null());
-    }
-    scrub_caller_private_env(&mut command);
-    if let Some(lifecycle) = &initial_meta.lifecycle {
-        command.env(OWNER_TOKEN_ENV, &lifecycle.ownership_token);
-        if computer_use {
-            let session_id = lifecycle
-                .cu_session_id
-                .as_deref()
-                .context("computer-use run has no CU reservation session")?;
-            command.env(cu::SESSION_ENV, session_id);
-            if let Some(playground) = &lifecycle.playground {
-                if let Some(url) = &playground.url {
-                    command.env(cu::PLAYGROUND_ID_ENV, &playground.id);
-                    command.env(cu::PLAYGROUND_URL_ENV, url);
-                }
+    let scope_unit = initial_meta.memory.as_ref().and_then(|limit| {
+        match memory::prepare(limit, &paths.handle) {
+            Ok(unit) => Some(unit),
+            Err(reason) => {
+                let _ = paths.modify_meta(|meta| {
+                    if let Some(memory) = meta.memory.as_mut() {
+                        memory.unavailable_reason = Some(reason.clone());
+                    }
+                });
+                None
             }
         }
-    }
+    });
+    let mut command = backend_command(
+        paths,
+        &initial_meta,
+        prompt.is_some(),
+        scope_unit.as_deref(),
+    )?;
 
     let dispatch_started = Instant::now();
     let dispatched_at = Utc::now();
@@ -628,7 +800,74 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
         }
     };
 
-    let child_pid = child.id();
+    let mut monitor = None;
+    let child_pid = if let Some(unit) = scope_unit.as_deref() {
+        let announcement = paths.dir.join("scope-child.json");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let cgroup = loop {
+            if let Ok(cgroup) = fs::read_to_string(paths.dir.join("scope-cgroup")) {
+                break Some(cgroup);
+            }
+            if child.try_wait()?.is_some() || Instant::now() >= deadline {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        if let Some(cgroup) = cgroup {
+            monitor = Some(MemoryMonitor::start(cgroup, unit.to_owned())?);
+            fs::write(paths.dir.join("scope-ready"), b"ready")?;
+        }
+        let scoped = loop {
+            if let Ok(bytes) = fs::read(&announcement) {
+                if let Ok(scoped) = serde_json::from_slice::<ScopeChild>(&bytes) {
+                    break Some(scoped);
+                }
+            }
+            if let Ok(detail) = fs::read_to_string(paths.dir.join("scope-error")) {
+                let error = anyhow::anyhow!("spawn backend {}: {detail}", initial_meta.program);
+                finish_startup_failure(paths, &error)?;
+                println!("supervisor-error: failed-startup: {error:#}");
+                std::io::stdout().flush()?;
+                return Err(error);
+            }
+            if child.try_wait()?.is_some() || Instant::now() >= deadline {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        if let Some(scoped) = scoped {
+            paths.modify_meta(|meta| {
+                if let Some(memory) = meta.memory.as_mut() {
+                    memory.applied = true;
+                    memory.unit = Some(unit.to_owned());
+                    memory.cgroup = Some(scoped.cgroup.clone());
+                }
+            })?;
+            scoped.pid
+        } else {
+            if let Some(monitor) = monitor.as_mut() {
+                monitor.finish(paths)?;
+            }
+            memory::stop(unit);
+            let reason =
+                "memory scope startup unavailable; backend launched without a limit".to_owned();
+            paths.modify_meta(|meta| {
+                if let Some(memory) = meta.memory.as_mut() {
+                    memory.unavailable_reason = Some(reason.clone());
+                }
+            })?;
+            let _ = child.kill();
+            let _ = child.wait();
+            let mut direct = backend_command(paths, &initial_meta, prompt.is_some(), None)?;
+            install_new_session(&mut direct, computer_use)?;
+            child = direct
+                .spawn()
+                .context("spawn unbounded backend after scope failure")?;
+            child.id()
+        }
+    } else {
+        child.id()
+    };
     let child_start_time_ticks = process_start_time_ticks(child_pid);
     paths.modify_meta(|meta| {
         meta.child_pid = Some(child_pid);
@@ -647,6 +886,15 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
         match process_identity(child_pid) {
             Ok(identity) => Some(identity),
             Err(error) => {
+                if let Some(monitor) = monitor.as_mut() {
+                    wait_for_scope_status(paths, &mut child)?;
+                    if paths.dir.join("scope-status").exists() {
+                        monitor.finish(paths)?;
+                        let status = scoped_status(paths, child.wait()?);
+                        memory::stop(&monitor.unit);
+                        return finish_run(paths, status);
+                    }
+                }
                 match child
                     .try_wait()
                     .context("check backend after identity failure")?
@@ -735,6 +983,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             dispatch_started,
             initial_meta.first_output_timeout_secs,
             prompt_writer,
+            monitor.as_mut(),
         )
     } else {
         let stop = Arc::new(AtomicBool::new(false));
@@ -751,7 +1000,21 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             }
             tailer.finish(&tail_paths);
         });
+        if monitor.is_some() {
+            wait_for_scope_status(paths, &mut child)?;
+        }
+        if let Some(monitor) = monitor.as_mut() {
+            monitor.finish(paths)?;
+        }
         let status = child.wait().context("wait for backend child")?;
+        let status = if monitor.is_some() {
+            scoped_status(paths, status)
+        } else {
+            status
+        };
+        if let Some(monitor) = monitor.as_ref() {
+            memory::stop(&monitor.unit);
+        }
         let observed_at = Utc::now();
         stop.store(true, Ordering::Release);
         stream_stop.store(true, Ordering::Release);
@@ -767,6 +1030,60 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
         let _ = tail_thread.join();
         result
     }
+}
+
+fn backend_command(
+    paths: &RunPaths,
+    meta: &RunMeta,
+    piped_stdin: bool,
+    scope: Option<&str>,
+) -> Result<Command> {
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&paths.log)?;
+    let log_stderr = log.try_clone()?;
+    let mut command = if let Some(unit) = scope {
+        let mut command = Command::new("systemd-run");
+        let executable = std::env::current_exe()?;
+        memory::scope_command(
+            &mut command,
+            meta.memory
+                .as_ref()
+                .context("scope needs memory settings")?,
+            unit,
+            &executable,
+            &paths.dir,
+        );
+        command
+    } else {
+        let mut command = Command::new(&meta.program);
+        command.args(&meta.argv);
+        command
+    };
+    command
+        .current_dir(&meta.cwd)
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_stderr));
+    command.stdin(if piped_stdin {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    scrub_caller_private_env(&mut command);
+    if let Some(lifecycle) = &meta.lifecycle {
+        command.env(OWNER_TOKEN_ENV, &lifecycle.ownership_token);
+        if let Some(session) = &lifecycle.cu_session_id {
+            command.env(cu::SESSION_ENV, session);
+        }
+        if let Some(playground) = &lifecycle.playground {
+            if let Some(url) = &playground.url {
+                command.env(cu::PLAYGROUND_ID_ENV, &playground.id);
+                command.env(cu::PLAYGROUND_URL_ENV, url);
+            }
+        }
+    }
+    Ok(command)
 }
 
 fn bind_reservation(paths: &RunPaths, reservation: &Reservation) -> Result<()> {
@@ -1692,15 +2009,17 @@ fn finish_run_locked(
     if meta.lifecycle.is_some() {
         return finish_computer_use_round(paths, &meta, status, &log_output, &report_output);
     }
-    let reason = meta.stall_reason.clone().or_else(|| {
-        detect_backend_terminal_error(
-            &meta.backend,
-            exit_status_code(status),
-            &log_output,
-            &report_output,
-        )
-        .map(|error| format!("terminal backend error: {}", error.reason()))
-    });
+    let reason = memory_oom_reason(&meta, exit_status_code(status))
+        .or_else(|| meta.stall_reason.clone())
+        .or_else(|| {
+            detect_backend_terminal_error(
+                &meta.backend,
+                exit_status_code(status),
+                &log_output,
+                &report_output,
+            )
+            .map(|error| format!("terminal backend error: {}", error.reason()))
+        });
     let cancelled = meta
         .cancel_signal_sent
         .as_ref()
@@ -1711,7 +2030,10 @@ fn finish_run_locked(
             signal: status.signal(),
             status: exit_status_code(status),
             end_timestamp: Utc::now(),
-            reason: if let Some(signal) = cancelled {
+            reason: if let Some(memory_reason) = memory_oom_reason(&meta, exit_status_code(status))
+            {
+                Some(memory_reason)
+            } else if let Some(signal) = cancelled {
                 Some(format!(
                     "user-cancellation: command {} signalled backend",
                     signal.command_id
@@ -1720,7 +2042,7 @@ fn finish_run_locked(
                 reason
             },
         },
-        if cancelled.is_some() {
+        if cancelled.is_some() && memory_oom_reason(&meta, exit_status_code(status)).is_none() {
             "cancelled"
         } else {
             "exited"
@@ -1729,12 +2051,23 @@ fn finish_run_locked(
     Ok(())
 }
 
+fn memory_oom_reason(meta: &RunMeta, status: i32) -> Option<String> {
+    let memory = meta.memory.as_ref()?;
+    (status == 137 && memory.applied && memory.oom_kill > 0).then(|| {
+        format!(
+            "memory-limit: MemoryMax={} bytes; scope memory.events oom_kill={}; exit status 137",
+            memory.requested_bytes, memory.oom_kill
+        )
+    })
+}
+
 fn run_computer_use_round(
     paths: &RunPaths,
     child: &mut std::process::Child,
     dispatch_started: Instant,
     first_output_timeout_secs: u64,
     prompt_writer: Option<thread::JoinHandle<()>>,
+    mut monitor: Option<&mut MemoryMonitor>,
 ) -> Result<()> {
     let meta = paths.read_meta()?;
     let lifecycle = meta
@@ -1749,7 +2082,24 @@ fn run_computer_use_round(
         .unwrap_or_else(Instant::now);
 
     loop {
+        if monitor.is_some() && paths.dir.join("scope-status").exists() {
+            if let Some(monitor) = monitor.as_mut() {
+                monitor.finish(paths)?;
+            }
+            let status = scoped_status(paths, child.wait().context("wait for scoped backend")?);
+            if let Some(monitor) = monitor.as_ref() {
+                memory::stop(&monitor.unit);
+            }
+            if let Some(writer) = prompt_writer {
+                let _ = writer.join();
+            }
+            return finish_run(paths, status);
+        }
         if let Some(status) = child.try_wait().context("poll backend child")? {
+            if let Some(monitor) = monitor.as_mut() {
+                monitor.finish(paths)?;
+                memory::stop(&monitor.unit);
+            }
             if let Some(writer) = prompt_writer {
                 let _ = writer.join();
             }
@@ -1789,11 +2139,25 @@ fn run_computer_use_round(
                 }
                 return Ok(());
             }
+            if monitor.is_some() {
+                wait_for_scope_status(paths, child)?;
+            }
+            if let Some(monitor) = monitor.as_mut() {
+                monitor.finish(paths)?;
+            }
             let status = wait_for_child_after_stop(child, cleanup)?;
+            if let Some(monitor) = monitor.as_ref() {
+                memory::stop(&monitor.unit);
+            }
             if let Some(writer) = prompt_writer {
                 let _ = writer.join();
             }
             if let Some(status) = status {
+                let status = if monitor.is_some() {
+                    scoped_status(paths, status)
+                } else {
+                    status
+                };
                 return finish_run(paths, status);
             }
             return finish_without_child(
@@ -1823,9 +2187,13 @@ fn finish_computer_use_round(
         .lifecycle
         .as_ref()
         .context("computer-use run has no lifecycle record")?;
-    let reason = lifecycle
-        .termination_reason
-        .or_else(|| (status_code != 0).then_some(WorkerTerminationReason::ModelFailure));
+    let reason = if memory_oom_reason(meta, status_code).is_some() {
+        Some(WorkerTerminationReason::MemoryLimit)
+    } else {
+        lifecycle
+            .termination_reason
+            .or_else(|| (status_code != 0).then_some(WorkerTerminationReason::ModelFailure))
+    };
     let cleanup = match lifecycle.cleanup {
         WorkerCleanupState::Uncertain => WorkerCleanupState::Uncertain,
         _ => WorkerCleanupState::Complete,
@@ -1838,14 +2206,16 @@ fn finish_computer_use_round(
     );
     let terminal_error =
         detect_backend_terminal_error(&meta.backend, status_code, log_output, report_output);
-    let exit_reason = reason.map(|reason| {
-        computer_use_reason_text(
-            reason,
-            meta,
-            lifecycle,
-            status_code,
-            terminal_error.as_ref().map(|error| error.reason()),
-        )
+    let exit_reason = memory_oom_reason(meta, status_code).or_else(|| {
+        reason.map(|reason| {
+            computer_use_reason_text(
+                reason,
+                meta,
+                lifecycle,
+                status_code,
+                terminal_error.as_ref().map(|error| error.reason()),
+            )
+        })
     });
     let terminal_state = match reason {
         Some(WorkerTerminationReason::UserCancellation) => WorkerLifecycleState::Aborted,
@@ -2960,6 +3330,8 @@ fn computer_use_reason_text(
     terminal_error: Option<String>,
 ) -> String {
     let detail = match reason {
+        WorkerTerminationReason::MemoryLimit => memory_oom_reason(meta, status)
+            .unwrap_or_else(|| "scope memory limit reached".to_owned()),
         WorkerTerminationReason::FirstOutputTimeout => format!(
             "no backend artifact by {}",
             meta.first_output_deadline.to_rfc3339()
@@ -3226,6 +3598,7 @@ mod tests {
         let mut lifecycle = ComputerUseLifecycle::new(30, deadline, ownership_token.to_owned());
         lifecycle.process_group_id = Some(process_group_id);
         RunMeta {
+            memory: None,
             route: crate::Route {
                 validated: Validated,
                 selection_kind: crate::SelectionKind::Resolved,
@@ -3365,6 +3738,7 @@ mod tests {
         paths.write_brief("playground test\n").unwrap();
         paths
             .write_meta(&RunMeta {
+                memory: None,
                 route: route.clone(),
                 backend: "pi".to_owned(),
                 mode: RunMode::Run,
@@ -3453,6 +3827,7 @@ mod tests {
         child_paths.write_brief("warm follow-up\n").unwrap();
         child_paths
             .write_meta(&RunMeta {
+                memory: None,
                 route,
                 backend: "pi".to_owned(),
                 mode: RunMode::Resume,
