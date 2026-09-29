@@ -49,10 +49,6 @@ pub fn build_arc_dispatch_args(
     if let Some(change) = &options.change {
         args.extend(["--change".to_owned(), change.clone()]);
     }
-    args.extend([
-        "--model".to_owned(),
-        format!("{}#{}", route.model, route.effort),
-    ]);
     if let Some(on_behalf_of) = &options.on_behalf_of {
         args.extend(["--on-behalf-of".to_owned(), on_behalf_of.clone()]);
     }
@@ -287,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_args_record_resolved_route_and_optional_context() {
+    fn dispatch_args_leave_the_acting_model_to_the_caller() {
         let options = ArcOptions {
             change: Some("change-123".to_owned()),
             on_behalf_of: Some("lead".to_owned()),
@@ -303,8 +299,6 @@ mod tests {
                 "/repo",
                 "--change",
                 "change-123",
-                "--model",
-                "example-model-1#high",
                 "--on-behalf-of",
                 "lead",
                 "--note",
