@@ -236,3 +236,20 @@ fn bounded_output_leaves_the_rest_pending() {
     assert_eq!(seen, handles);
     assert_eq!(fixture.hook_stdout("T1"), "");
 }
+
+#[test]
+fn hook_skips_an_unreadable_log() {
+    let fixture = Fixture::new();
+    let healthy = fixture.finished_run("T1");
+    let broken = fixture.finished_run("T1");
+    let log = fixture.paths(&broken).events;
+    let mut text = fs::read_to_string(&log).unwrap();
+    text.push_str("{not json}\n");
+    fs::write(&log, text).unwrap();
+    let output = fixture.hook("{\"session_id\":\"T1\"}");
+    assert_eq!(
+        block_handles(&String::from_utf8(output.stdout).unwrap()),
+        vec![healthy]
+    );
+    assert!(String::from_utf8(output.stderr).unwrap().contains(&broken));
+}

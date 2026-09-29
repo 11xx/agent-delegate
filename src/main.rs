@@ -1973,13 +1973,19 @@ fn command_hook_codex() -> Result<()> {
     let store = RunStore::from_env()?;
     let mut finished = Vec::new();
     for paths in matching_event_runs(&store, Some(thread))? {
-        let Some(terminal) = agent_delegate::events::pending(&paths, CODEX_HOOK_CONSUMER)? else {
-            continue;
-        };
-        if agent_delegate::events::pending(&paths, agent_delegate::events::COLLECT_CONSUMER)?
-            .is_some()
-        {
-            finished.push((paths, terminal));
+        let pending = |consumer| agent_delegate::events::pending(&paths, consumer);
+        match (
+            pending(CODEX_HOOK_CONSUMER),
+            pending(agent_delegate::events::COLLECT_CONSUMER),
+        ) {
+            (Ok(Some(terminal)), Ok(Some(_))) => finished.push((paths, terminal)),
+            (Err(error), _) | (_, Err(error)) => {
+                eprintln!(
+                    "agent-delegate hook codex: skip {}: {error:#}",
+                    paths.handle
+                );
+            }
+            _ => {}
         }
     }
     finished.sort_by_key(|(_, terminal)| terminal.ts);
