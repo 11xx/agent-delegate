@@ -189,6 +189,9 @@ struct FollowArgs {
 struct LaunchOptions {
     #[arg(long)]
     steerable: bool,
+    /// Exact tool allowlist, comma-separated canonical names.
+    #[arg(long, value_name = "LIST", value_parser = agent_delegate::parse_tools)]
+    tools: Option<ToolList>,
     #[arg(long, requires = "caller_session")]
     caller_harness: Option<String>,
     #[arg(long, requires = "caller_harness")]
@@ -237,6 +240,9 @@ struct LaunchOptions {
 struct FollowOptions {
     #[arg(long)]
     steerable: bool,
+    /// Exact tool allowlist, comma-separated canonical names.
+    #[arg(long, value_name = "LIST", value_parser = agent_delegate::parse_tools)]
+    tools: Option<ToolList>,
     #[arg(long, requires = "caller_session")]
     caller_harness: Option<String>,
     #[arg(long, requires = "caller_harness")]
@@ -378,6 +384,9 @@ struct RerunArgs {
     profile: Option<String>,
     #[arg(long)]
     sandbox: Option<SandboxArg>,
+    /// Exact tool allowlist, comma-separated canonical names.
+    #[arg(long, value_name = "LIST", value_parser = agent_delegate::parse_tools)]
+    tools: Option<ToolList>,
 }
 
 #[derive(Debug, Args)]
@@ -540,6 +549,9 @@ struct WaitGuardianArgs {
     run_dir: PathBuf,
 }
 
+/// A validated `--tools` value; clap would read a bare `Vec` as repeated values.
+type ToolList = Vec<String>;
+
 #[derive(Debug, Clone)]
 struct LaunchPlan {
     caller: Option<agent_delegate::events::Caller>,
@@ -563,6 +575,7 @@ struct LaunchPlan {
     queue_parent: Option<String>,
     supersedes: Option<String>,
     steerable: bool,
+    tools: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -767,6 +780,7 @@ fn command_run(args: RunArgs) -> Result<()> {
         queue_parent: None,
         supersedes: None,
         steerable: args.options.steerable,
+        tools: args.options.tools.clone(),
     };
     start_plan(
         &store,
@@ -888,7 +902,9 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
         queue_parent: None,
         supersedes: None,
         steerable: false,
+        tools: args.tools.clone().or_else(|| original_meta.tools.clone()),
     };
+    check_tools(&plan)?;
 
     let stalled_exit = kill_stalled_run(&original_paths, &original_meta)?;
     maybe_record_arc_end(&original_paths, &stalled_exit);
@@ -1072,6 +1088,7 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         queue_parent,
         supersedes: args.options.supersedes.clone(),
         steerable: args.options.steerable,
+        tools: args.options.tools.clone().or_else(|| parent.tools.clone()),
     };
     start_plan(
         store,
@@ -1160,6 +1177,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         queue_parent: None,
         supersedes: None,
         steerable: args.options.steerable,
+        tools: args.options.tools.clone(),
     };
     start_plan(
         store,
@@ -1182,6 +1200,7 @@ fn start_plan(
     {
         bail!("live steering is unsupported for this backend or computer-use round");
     }
+    check_tools(&plan)?;
     let paths = store.create_run(Some(&plan.label), plan.backend.as_str())?;
     let brief = match plan.context.as_ref() {
         Some(context) => with_computer_use_context(&brief, context)?,
@@ -1299,6 +1318,7 @@ fn start_plan(
             end_recorded: false,
         }),
         lifecycle,
+        tools: plan.tools.clone(),
     };
     paths.write_brief(&brief)?;
     if let Some(context) = &plan.context {
@@ -1367,6 +1387,26 @@ fn start_plan(
     Ok(paths)
 }
 
+/// Refuse an exact tool allowlist the selected backend cannot honour.
+fn check_tools(plan: &LaunchPlan) -> Result<()> {
+    let Some(tools) = plan.tools.as_deref() else {
+        return Ok(());
+    };
+    if plan.round_timeout_secs.is_some() || is_computer_use_route(&plan.route) {
+        bail!("computer-use runs cannot restrict their tool set");
+    }
+    match plan.backend {
+        Backend::Pi => Ok(()),
+        Backend::Claude => agent_delegate::claude_tools(tools).map(|_| ()),
+        Backend::Codex | Backend::OpenCode => {
+            bail!(
+                "backend {} cannot restrict its tool set",
+                plan.backend.as_str()
+            )
+        }
+    }
+}
+
 fn build_invocation(
     plan: &LaunchPlan,
     report_path: Option<&Path>,
@@ -1410,6 +1450,7 @@ fn build_invocation(
                 mode,
                 brief,
                 plan.steerable,
+                plan.tools.as_deref(),
             )
         }
         Backend::Pi => {
@@ -1439,6 +1480,7 @@ fn build_invocation(
                 operation,
                 brief,
                 plan.steerable,
+                plan.tools.as_deref(),
             )
         }
         Backend::OpenCode => {
@@ -4130,6 +4172,7 @@ mod tests {
             report_path: None,
             arc: None,
             lifecycle: None,
+            tools: None,
         }
     }
 
@@ -4256,6 +4299,7 @@ mod tests {
             report_path: None,
             arc: None,
             lifecycle: None,
+            tools: None,
         };
         paths.write_meta(&meta).unwrap();
         fs::write(&paths.log, "started\n").unwrap();

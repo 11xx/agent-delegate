@@ -617,7 +617,7 @@ fn transition(
 }
 
 pub fn dispatch(paths: &RunPaths, meta: &RunMeta) -> Result<()> {
-    let data = json!({"route": meta.route, "backend": meta.backend, "mode": meta.mode, "parent_handle": meta.parent_handle, "rerouted_from": meta.rerouted_from, "label": meta.label, "repo": meta.repo, "caller": meta.caller, "caller_candidates": meta.caller_candidates, "arc_change": meta.arc.as_ref().and_then(|arc| arc.change.clone())});
+    let data = json!({"route": meta.route, "backend": meta.backend, "mode": meta.mode, "parent_handle": meta.parent_handle, "rerouted_from": meta.rerouted_from, "label": meta.label, "repo": meta.repo, "caller": meta.caller, "caller_candidates": meta.caller_candidates, "arc_change": meta.arc.as_ref().and_then(|arc| arc.change.clone()), "tools": meta.tools});
     transition(paths, Some(("dispatched", data)), true, None)?;
     Ok(())
 }
