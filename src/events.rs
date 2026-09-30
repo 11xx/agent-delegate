@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use crate::{ExitRecord, RunMeta, RunPaths};
 
-pub const EVENT_SCHEMA: &str = "agent-delegate-run-event/1";
-pub const STATE_SCHEMA: &str = "agent-delegate-run-state/1";
+pub const EVENT_SCHEMA: &str = "agent-delegate-run-event/2";
+pub const STATE_SCHEMA: &str = "agent-delegate-run-state/2";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static REPORTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -202,8 +202,10 @@ impl RunState {
             rerouted_to: None,
         };
         for event in events {
-            if event.schema != EVENT_SCHEMA
-                || event.handle != handle
+            if !matches!(
+                event.schema.as_str(),
+                EVENT_SCHEMA | "agent-delegate-run-event/1"
+            ) || event.handle != handle
                 || event.seq != state.last_seq + 1
                 || event.id != format!("{handle}#{}", event.seq)
                 || !event.data.is_object()
@@ -490,6 +492,21 @@ pub fn append(paths: &RunPaths, kind: &str, data: Value) -> Result<Option<RunEve
 fn exit_data(paths: &RunPaths, exit: &ExitRecord) -> Value {
     let meta = paths.read_meta().ok();
     let mut data = json!({"status": exit.status, "signal": exit.signal, "reason": exit.reason, "end_timestamp": exit.end_timestamp, "report_path": meta.as_ref().and_then(|meta| meta.report_path.as_ref())});
+    let pending = meta
+        .as_ref()
+        .filter(|meta| meta.backend == "claude")
+        .and_then(|meta| {
+            fs::read_to_string(&paths.log)
+                .ok()
+                .map(|log| crate::background::pending(&meta.backend, &log))
+        })
+        .unwrap_or_default();
+    data["warnings"] = if pending.is_empty() {
+        json!([])
+    } else {
+        json!(["background-work-pending"])
+    };
+    data["pending_background_work"] = json!(pending);
     if exit
         .reason
         .as_deref()
@@ -823,7 +840,18 @@ fn legacy(paths: &RunPaths) -> Result<Vec<RunEvent>> {
         synthesized: true,
     }];
     if let Some(exit) = paths.read_exit_unchecked()? {
-        events.push(RunEvent { schema: EVENT_SCHEMA.into(), handle: paths.handle.clone(), seq: 2, id: format!("{}#2", paths.handle), ts: exit.end_timestamp, attempt, kind: exit.kind.clone().unwrap_or_else(|| "exited".into()), caller: meta.caller, data: json!({"status": exit.status, "signal": exit.signal, "reason": exit.reason, "report_path": meta.report_path}), synthesized: true });
+        events.push(RunEvent {
+            schema: EVENT_SCHEMA.into(),
+            handle: paths.handle.clone(),
+            seq: 2,
+            id: format!("{}#2", paths.handle),
+            ts: exit.end_timestamp,
+            attempt,
+            kind: exit.kind.clone().unwrap_or_else(|| "exited".into()),
+            caller: meta.caller,
+            data: exit_data(paths, &exit),
+            synthesized: true,
+        });
     }
     Ok(events)
 }
