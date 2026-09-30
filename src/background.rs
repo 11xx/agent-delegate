@@ -44,6 +44,13 @@ pub(crate) fn pending(backend: &str, log: &str) -> Vec<PendingWork> {
                 .map(str::to_owned)
                 .or_else(|| tasks.get(task).cloned())
                 .unwrap_or_else(|| format!("task:{task}"));
+            if (record["subtype"] == "task_notification" && finished(&record["status"]))
+                || (record["subtype"] == "task_updated" && finished(&record["patch"]["status"]))
+            {
+                completed.insert(task.into());
+                work.retain(|id, pending| id != &key && pending.task_id.as_deref() != Some(task));
+                continue;
+            }
             match record["subtype"].as_str() {
                 Some("task_started") => {
                     tasks.insert(task.into(), key.clone());
@@ -57,26 +64,17 @@ pub(crate) fn pending(backend: &str, log: &str) -> Vec<PendingWork> {
                         );
                     }
                 }
-                Some("task_notification") if finished(&record["status"]) => {
-                    completed.insert(task.into());
-                    work.remove(&key);
-                }
-                Some("task_updated") => {
-                    if finished(&record["patch"]["status"]) {
-                        completed.insert(task.into());
-                        work.remove(&key);
-                    } else if record["patch"]["is_backgrounded"] == true
-                        && !completed.contains(task)
-                    {
-                        tasks.insert(task.into(), key.clone());
-                        let tool_use_id = call
-                            .map(str::to_owned)
-                            .or_else(|| (!key.starts_with("task:")).then(|| key.clone()));
-                        work.entry(key).or_insert(PendingWork {
-                            tool_use_id,
-                            task_id: Some(task.into()),
-                        });
-                    }
+                Some("task_updated")
+                    if record["patch"]["is_backgrounded"] == true && !completed.contains(task) =>
+                {
+                    tasks.insert(task.into(), key.clone());
+                    let tool_use_id = call
+                        .map(str::to_owned)
+                        .or_else(|| (!key.starts_with("task:")).then(|| key.clone()));
+                    work.entry(key).or_insert(PendingWork {
+                        tool_use_id,
+                        task_id: Some(task.into()),
+                    });
                 }
                 _ => {}
             }
@@ -250,5 +248,11 @@ mod tests {
         assert!(pending("claude", &format!("{START}\n{denied}")).is_empty());
         let done = r#"{"type":"system","subtype":"task_notification","task_id":"shell-1","tool_use_id":"bash-1","status":"completed"}"#;
         assert!(pending("claude", &format!("{START}\n{done}\n{LAUNCH}\n{START}")).is_empty());
+    }
+
+    #[test]
+    fn completion_matches_the_task_when_its_tool_use_id_changes() {
+        let done = r#"{"type":"system","subtype":"task_notification","task_id":"shell-1","tool_use_id":"resumed-call","status":"completed"}"#;
+        assert!(pending("claude", &format!("{START}\n{LAUNCH}\n{done}")).is_empty());
     }
 }
