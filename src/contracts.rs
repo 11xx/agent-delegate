@@ -25,7 +25,7 @@ oom_kill and exit status 137.
 
 events [--run HANDLE...] [--caller-session SESSION] [--after HANDLE#SEQ] [--cursor FILE]
        [--follow] [--until-terminal]
-prints JSON lines from agent-delegate-run-event/1. Each event has handle,
+prints JSON lines from agent-delegate-run-event/2. Each event has handle,
 monotonic seq, HANDLE#SEQ id, UTC ts, attempt, kind, caller and object data.
 Dispatch includes the route and its selection kind and route_version, backend,
 mode, parent, label, repo, caller and Arc change. Dispatch flags
@@ -37,6 +37,15 @@ cancelled, launch-failed and executor-lost. Exactly one terminal kind (exited,
 cancelled, launch-failed or executor-lost) may occur; only non-lifecycle kinds
 follow it. activity, stall-cleared, needs-input, notified, steer and
 follow-up are reserved, and readers accept unknown future kinds.
+Terminal data includes warnings and pending_background_work [{tool_use_id,
+task_id}], with null for IDs the stream does not supply. Claude's structural
+background launch and task lifecycle records produce background-work-pending
+until completion is observed. Background launch tool results and partial Read
+output do not establish completion. Prose is ignored; status and terminal kind
+are preserved. Human status prints the warning and IDs; JSON exposes them in
+state.exit. Codex human exec output and pi stock Bash supply no equivalent
+background-task lifecycle signal. Readers accept stored version 1 events;
+new events and folded state use version 2.
 first-output and activity have no guaranteed relative order; seq records
 append order.
 acknowledged {consumer, through_seq} records that a consumer took a run's
@@ -46,7 +55,7 @@ are never pending.
 
 Harness adapters read JSON: status HANDLE --json, wait --json, watch --json,
 list --caller-session SESSION, and list --summary [--consumer NAME] --json for
-running, ready and stalled counts. status --json (agent-delegate-status/2)
+running, ready and stalled counts. status --json (agent-delegate-status/3)
 carries backend_session_file {state, path, age_secs} beside the rendered
 signals; read the session path there, never from signal prose. ack --consumer NAME and events --pending
 --consumer NAME [--ack] consume each finished run once. To collect whichever
@@ -64,7 +73,7 @@ stall-cleared. Computer-use rounds are not tailed.
 exit-annotated carries a later exit record and updates the snapshot;
 rerouted names the replacement on the original run, while dispatched carries
 rerouted_from on the replacement. Both relationships fold into state.json.
-state.json uses agent-delegate-run-state/1 and folds events.jsonl. Missing
+state.json uses agent-delegate-run-state/2 and folds events.jsonl. Missing
 snapshots are rebuilt; incomplete final lines are ignored until a writer
 truncates them. An exit records its terminal kind, which a reader uses to
 backfill a missing event; older exit records without a kind use exited.

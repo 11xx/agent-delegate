@@ -191,7 +191,7 @@ fn status_json_reports_signals_and_folded_state() {
     let output = run(&fixture, &["status", &handle, "--json"]);
     assert!(output.status.success());
     let object = json_out(&output);
-    assert_eq!(object["schema"], "agent-delegate-status/2");
+    assert_eq!(object["schema"], "agent-delegate-status/3");
     assert!(object["backend_session_file"]["state"].is_string());
     assert_eq!(object["signals"]["handle"], handle.as_str());
     assert!(object["signals"]["exit"].is_string());
@@ -215,6 +215,71 @@ fn wait_json_prints_the_report_and_collects_once() {
     fixture.finish(&handle);
     assert_eq!(acknowledgements(&fixture, &handle, "collect"), 1);
     assert_eq!(summary(&fixture, "waiter")["ready"], 0);
+}
+
+#[test]
+fn claude_background_warning_reaches_terminal_events_and_status() {
+    let start = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"bash-pending","name":"Bash","input":{"run_in_background":true,"command":"sleep 10"}}]}});
+    let launch = json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"bash-pending","content":"redacted"}]},"tool_use_result":{"stdout":"","stderr":"","interrupted":false,"backgroundTaskId":"shell-pending"}});
+    let done = json!({"type":"system","subtype":"task_notification","task_id":"shell-pending","status":"completed"});
+    for (stream, flagged) in [
+        (format!("{start}"), true),
+        (format!("{start}\n{launch}"), true),
+        (format!("{start}\n{launch}\n{done}"), false),
+        (String::new(), false),
+    ] {
+        let fixture = Fixture::new();
+        fs::write(
+            fixture.bin.join("claude"),
+            format!("#!/bin/sh\ncat <<'STREAM'\n{stream}\nSTREAM\n"),
+        )
+        .unwrap();
+        let handle = fixture.launch(&[], None);
+        fixture.finish(&handle);
+        let output = run(&fixture, &["status", &handle, "--json"]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let status = json_out(&output);
+        assert_eq!(status["schema"], "agent-delegate-status/3");
+        assert_eq!(status["state"]["schema"], "agent-delegate-run-state/2");
+        assert_eq!(status["state"]["terminal"], "exited");
+        assert_eq!(status["state"]["exit"]["status"], 0);
+        assert_eq!(
+            status["state"]["exit"]["warnings"],
+            if flagged {
+                json!(["background-work-pending"])
+            } else {
+                json!([])
+            }
+        );
+        let human = run(&fixture, &["status", &handle]);
+        assert!(human.status.success());
+        assert_eq!(stdout(&human).contains("background-work-pending"), flagged);
+        if flagged {
+            assert!(stdout(&human).contains("bash-pending"));
+            assert_eq!(
+                status["state"]["exit"]["pending_background_work"][0]["tool_use_id"],
+                "bash-pending"
+            );
+        }
+        let output = run(&fixture, &["events", "--run", &handle]);
+        assert!(output.status.success());
+        let terminal: Value = stdout(&output)
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|event| event["kind"] == "exited")
+            .unwrap();
+        assert_eq!(terminal["schema"], "agent-delegate-run-event/2");
+        assert_eq!(terminal["data"], status["state"]["exit"]);
+        let mut old = fixture.events(&handle);
+        for event in &mut old {
+            event.schema = "agent-delegate-run-event/1".into();
+        }
+        assert!(events::RunState::fold(&handle, &old).is_ok());
+    }
 }
 
 #[test]

@@ -311,7 +311,7 @@ struct StatusArgs {
     #[arg(value_name = "HANDLE")]
     handle: Option<String>,
     /// Print the run's signals, its structured backend session file, and its
-    /// folded event state as one agent-delegate-status/2 JSON object.
+    /// folded event state as one agent-delegate-status/3 JSON object.
     #[arg(long, requires = "handle")]
     json: bool,
 }
@@ -1650,7 +1650,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
             &agent_delegate::events::read(&paths)?,
         )?;
         let object = serde_json::json!({
-            "schema": "agent-delegate-status/2",
+            "schema": "agent-delegate-status/3",
             "signals": signals,
             "backend_session_file": signals.backend_session,
             "state": state,
@@ -1682,6 +1682,21 @@ fn command_status(args: StatusArgs) -> Result<()> {
         match inspection {
             Ok(signals) => print!("{}", render_status(&signals)),
             Err(error) => println!("handle: {}\nstatus: unavailable ({error:#})", paths.handle),
+        }
+        if let Ok(state) = agent_delegate::events::read(&paths)
+            .and_then(|events| agent_delegate::events::RunState::fold(&paths.handle, &events))
+        {
+            if let Some(exit) = state.exit {
+                if exit["warnings"]
+                    .as_array()
+                    .is_some_and(|warnings| !warnings.is_empty())
+                {
+                    println!(
+                        "warnings: {}\npending background work: {}",
+                        exit["warnings"], exit["pending_background_work"]
+                    );
+                }
+            }
         }
     }
     Ok(())

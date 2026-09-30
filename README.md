@@ -327,7 +327,7 @@ launching a second resume.
 `agent-delegate events --run HANDLE --follow` prints only JSON lines. Select
 several runs with repeated `--run`, or select runs by exact
 `--caller-session SESSION`; with neither, all retained runs match. Each event
-uses `agent-delegate-run-event/1` and carries `schema`, `handle`, `seq`, `id`
+uses `agent-delegate-run-event/2` and carries `schema`, `handle`, `seq`, `id`
 (`HANDLE#SEQ`), UTC `ts`, CU `attempt` (1 otherwise), `kind`, `caller`, and an
 object `data`. Dispatch records the route including selection kind and
 `route_version`, backend, mode, parent, label, repo, caller, and Arc change.
@@ -396,7 +396,7 @@ run-scoped follow ends after all selected runs' terminal events are printed.
 Caller-scoped and unfiltered follows include newly dispatched runs and remain
 open; `--until-terminal` fixes their scope to the matching runs at startup and
 ends when those runs are terminal. `state.json` uses
-`agent-delegate-run-state/1` and folds the ordered log. An `exit` file stores
+`agent-delegate-run-state/2` and folds the ordered log. An `exit` file stores
 the terminal kind; a missing terminal event is backfilled with that kind.
 Older exit records without a kind backfill as `exited`. When status, reason or
 end timestamp in `exit` differs from the folded terminal record, the next
@@ -591,13 +591,34 @@ authority answered without this session. The status line identifies whether
 the backend reports, does not report, or has an unknown reporting expectation.
 
 `status HANDLE --json` prints one object with schema
-`agent-delegate-status/2`, the same observations under `signals`, the
+`agent-delegate-status/3`, the same observations under `signals`, the
 backend session file under `backend_session_file`, and the run's folded event
 state under `state`. `backend_session_file.state` is `found` with `path` and
 `age_secs` (seconds since its last write, or null when unreadable), `missing`
 with the `expected` path, `unavailable` with a `detail`, or `not-applicable`.
 Read the path from this object; the `signals` strings are rendered prose. A run without an event log folds its
 synthesized events. `--json` requires a handle; `list` is the plural form.
+
+Claude terminal events carry `warnings` and `pending_background_work`. A
+`background-work-pending` warning lists unresolved work as objects with
+`tool_use_id` and `task_id` (null when the stream provides no corresponding
+ID). Human status prints the warning and IDs; JSON status exposes them under
+`state.exit`, and `events` exposes them under terminal `data`. Empty arrays
+mean the stream supplied no pending-work signal. The warning preserves the
+numeric exit status and terminal kind.
+
+Detection uses the run's Claude stream-json: Bash, Agent and Task calls with
+`run_in_background: true`, structured background launch results, and system
+`task_started`/`task_updated` records. A structured finished tool result or a
+terminal `task_notification`/`task_updated` clears the matching work. Monitor
+results start a watch; reading a task output file with Read can return partial
+output and does not establish completion. Assistant text and shell output
+are not completion evidence. Ambient tasks and nested subagent records are
+excluded. Missing or unrecognized records limit what the warning can detect.
+Codex launches use human-readable exec output; pi's stock Bash stream has no
+background-task lifecycle. These backends emit no pending-work warning.
+Stored version 1 events remain readable; new events and folded state use
+version 2. Existing terminal events retain their recorded evidence.
 
 When an Arc-enabled run has exited, the first `status` observation records its
 Arc end outcome. The call is best effort and never changes the status command's
@@ -883,9 +904,9 @@ exit                   # written after the child exits
   `on_behalf_of`, `dispatch_event_id`, and `end_recorded` state. Computer-use
   lifecycle metadata also records any supervisor-owned playground identity,
   URL, readiness, lifetime, retention and cleanup state.
-- `events.jsonl` carries `agent-delegate-run-event/1` objects with per-run
+- `events.jsonl` carries `agent-delegate-run-event/2` objects with per-run
   sequence numbers starting at 1. `state.json` carries the
-  `agent-delegate-run-state/1` fold and is rebuilt from complete event lines
+  `agent-delegate-run-state/2` fold and is rebuilt from complete event lines
   when missing or behind. Terminal snapshots fill missing child PID, executor
   ID, first artifact and reroute target fields from `meta.json`. The transition
   writer truncates an incomplete final line before appending. Runs without an event file yield synthesized
