@@ -629,6 +629,9 @@ fn expected_codex_args(
         "-C".to_owned(),
         repo.to_string_lossy().into_owned(),
     ];
+    if sandbox != CodexSandbox::WorkspaceWrite {
+        args.push("--skip-git-repo-check".to_owned());
+    }
     if let Some(common_dir) = common_dir {
         args.extend([
             "--add-dir".to_owned(),
@@ -792,28 +795,34 @@ fn linked_worktree_codex_write_invocations_have_one_canonical_git_root() {
     );
     assert!(!invocation.args.iter().any(|arg| arg == "--add-dir"));
 
-    let plain = std::env::temp_dir().join(format!(
-        "agent-delegate-non-git-{}-{}",
+    // A bare repository has no work tree to protect, so the builder adds no
+    // root. A plain directory cannot serve here: the host test temp directory
+    // may itself sit inside the linked work tree that is running the test.
+    let bare = std::env::temp_dir().join(format!(
+        "agent-delegate-bare-{}-{}",
         std::process::id(),
         TEST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    fs::create_dir_all(&plain).unwrap();
+    fs::create_dir_all(&bare).unwrap();
+    let mut init_bare = Command::new("git");
+    init_bare.args(["init", "--bare", "--quiet"]).arg(&bare);
+    run_git(&mut init_bare);
     let invocation = build_codex_invocation(
         &route,
-        &plain,
+        &bare,
         CodexSandbox::WorkspaceWrite,
         CodexMode::Fresh,
         None,
-        "plain brief",
+        "bare brief",
     )
     .unwrap();
     assert_codex_invocation(
         &invocation,
-        expected_codex_args(&route, &plain, CodexSandbox::WorkspaceWrite, None, &[]),
-        "plain brief",
+        expected_codex_args(&route, &bare, CodexSandbox::WorkspaceWrite, None, &[]),
+        "bare brief",
     );
     assert!(!invocation.args.iter().any(|arg| arg == "--add-dir"));
-    fs::remove_dir_all(plain).unwrap();
+    fs::remove_dir_all(bare).unwrap();
 }
 
 #[test]
