@@ -246,6 +246,33 @@ fn kinds(events: &[RunEvent]) -> Vec<&str> {
     events.iter().map(|event| event.kind.as_str()).collect()
 }
 
+fn process_state(pid: u32) -> Option<char> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, fields) = stat.rsplit_once(')')?;
+    fields.split_whitespace().next()?.chars().next()
+}
+
+fn stop_process(pid: u32) {
+    assert_eq!(
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) },
+        0,
+        "could not stop waiter"
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while process_state(pid) != Some('T') {
+        assert!(Instant::now() < deadline, "waiter did not stop");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn resume_process(pid: u32) {
+    assert_eq!(
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) },
+        0,
+        "could not resume waiter"
+    );
+}
+
 fn hold_lock(path: &Path) -> Child {
     let mut child = Command::new("flock")
         .arg("-x")
@@ -1289,13 +1316,15 @@ fn wait_reports_each_stall_episode_without_sampling_the_clear() {
     spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
         .unwrap();
     fixture.await_events(&paths.handle, 2);
+    let since_anchor = Utc::now() - ChronoDuration::milliseconds(30_500);
+    let first_since = since_anchor.to_rfc3339();
     events::emit_best_effort(
         &paths,
         "stalled",
         json!({
             "signal": "unanswered-tool-call",
             "tool": "read",
-            "since": (Utc::now() - ChronoDuration::seconds(30)).to_rfc3339(),
+            "since": first_since.clone(),
             "age_secs": 30
         }),
     );
@@ -1316,6 +1345,9 @@ fn wait_reports_each_stall_episode_without_sampling_the_clear() {
     )));
     assert!(first_advisory.ends_with("; still waiting\n"));
 
+    stop_process(waiter.id());
+    let second_since = (since_anchor + ChronoDuration::milliseconds(1)).to_rfc3339();
+    assert_ne!(first_since, second_since);
     events::emit_best_effort(
         &paths,
         "stall-cleared",
@@ -1326,11 +1358,24 @@ fn wait_reports_each_stall_episode_without_sampling_the_clear() {
         "stalled",
         json!({
             "signal": "unanswered-tool-call",
-            "tool": "shell",
-            "since": (Utc::now() - ChronoDuration::seconds(20)).to_rfc3339(),
-            "age_secs": 20
+            "tool": "read",
+            "since": second_since.clone(),
+            "age_secs": 30
         }),
     );
+    let observed_at = Utc::now();
+    let first_age = (observed_at
+        - chrono::DateTime::parse_from_rfc3339(&first_since)
+            .unwrap()
+            .with_timezone(&Utc))
+    .num_seconds();
+    let second_age = (observed_at
+        - chrono::DateTime::parse_from_rfc3339(&second_since)
+            .unwrap()
+            .with_timezone(&Utc))
+    .num_seconds();
+    assert_eq!(first_age, second_age, "episode ages must match");
+    resume_process(waiter.id());
 
     let mut remaining_stderr = String::new();
     stderr.read_to_string(&mut remaining_stderr).unwrap();
@@ -1342,7 +1387,8 @@ fn wait_reports_each_stall_episode_without_sampling_the_clear() {
         .filter(|line| line.starts_with(&format!("tool-call stall for {};", paths.handle)))
         .collect();
     assert_eq!(advisories.len(), 2, "{all_stderr}");
-    assert!(advisories[1].contains("unanswered `shell` call"));
+    assert!(advisories[0].contains("unanswered `read` call"));
+    assert!(advisories[1].contains("unanswered `read` call"));
     assert!(advisories[1].ends_with("; still waiting"));
     fixture.finish(&paths.handle);
 }
