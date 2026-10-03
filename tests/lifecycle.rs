@@ -672,24 +672,9 @@ fn test_root() -> PathBuf {
     root
 }
 
-/// Run `probe` with Git's repository search bounded at `repo`'s parent.
-///
-/// The test tree lives inside the linked work tree that hosts the tests, so a
-/// directory that is not a repository would otherwise inherit that work tree.
-/// The ceiling only applies to paths under the parent, which this test owns.
-fn with_git_ceiling<T>(repo: &Path, probe: impl FnOnce() -> T) -> T {
-    let previous = std::env::var_os("GIT_CEILING_DIRECTORIES");
-    std::env::set_var(
-        "GIT_CEILING_DIRECTORIES",
-        repo.parent().expect("fixture path has a parent"),
-    );
-    let result = probe();
-    match previous {
-        Some(value) => std::env::set_var("GIT_CEILING_DIRECTORIES", value),
-        None => std::env::remove_var("GIT_CEILING_DIRECTORIES"),
-    }
-    result
-}
+/// The test name of the isolated builder probe, spawned by
+/// `linked_worktree_codex_write_invocations_have_one_canonical_git_root`.
+const NON_REPOSITORY_PROBE: &str = "non_repository_directory_gets_no_additional_root";
 
 #[test]
 fn linked_worktree_codex_write_invocations_have_one_canonical_git_root() {
@@ -843,24 +828,50 @@ fn linked_worktree_codex_write_invocations_have_one_canonical_git_root() {
     fs::remove_dir_all(bare).unwrap();
 
     // A directory Git cannot resolve at all exercises the probe's failed
-    // command. The test tree sits inside a linked work tree, so discovery is
-    // bounded at the fixture root for this call.
+    // command. The test tree sits inside the linked work tree that hosts the
+    // tests, so the assertion runs as an isolated child process and bounds
+    // discovery at the fixture root through that child's own environment.
     let non_repo = fixture.root.join("non-repo");
     fs::create_dir_all(&non_repo).unwrap();
-    let invocation = with_git_ceiling(&non_repo, || {
-        build_codex_invocation(
-            &route,
-            &non_repo,
-            CodexSandbox::WorkspaceWrite,
-            CodexMode::Fresh,
-            None,
-            "non-repo brief",
-        )
-    })
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", NON_REPOSITORY_PROBE, "--nocapture"])
+        .env("NON_REPO_DIR", &non_repo)
+        .env("GIT_CEILING_DIRECTORIES", &fixture.root)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "isolated non-repository probe failed:\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The isolated half of the non-repository builder probe.
+///
+/// The parent supplies `NON_REPO_DIR` and `GIT_CEILING_DIRECTORIES`, so Git
+/// stops at the fixture root instead of answering with the linked work tree
+/// that hosts the tests. Running in a child process keeps that environment
+/// change out of the parent and its siblings.
+#[test]
+#[ignore]
+fn non_repository_directory_gets_no_additional_root() {
+    let repo = PathBuf::from(
+        std::env::var_os("NON_REPO_DIR").expect("NON_REPO_DIR is set by the spawning test"),
+    );
+    let route = codex_route();
+    let invocation = build_codex_invocation(
+        &route,
+        &repo,
+        CodexSandbox::WorkspaceWrite,
+        CodexMode::Fresh,
+        None,
+        "non-repo brief",
+    )
     .unwrap();
     assert_codex_invocation(
         &invocation,
-        expected_codex_args(&route, &non_repo, CodexSandbox::WorkspaceWrite, None, &[]),
+        expected_codex_args(&route, &repo, CodexSandbox::WorkspaceWrite, None, &[]),
         "non-repo brief",
     );
     assert!(!invocation.args.iter().any(|arg| arg == "--add-dir"));
