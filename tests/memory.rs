@@ -3,7 +3,9 @@ use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,7 +38,8 @@ impl ScopeState {
     }
 }
 
-/// Read a scope's `ActiveState` with the query bounded by the test deadline.
+/// Read a scope's `ActiveState` with the whole query bounded by the test
+/// deadline, including pipe drains when the query leaves a descendant behind.
 /// A hung query is killed and reaped, and every failure names the unit, so a
 /// failed query can never read as confirmed inactivity.
 fn scope_state(unit: &str, deadline: Instant) -> Result<ScopeState, String> {
@@ -45,13 +48,15 @@ fn scope_state(unit: &str, deadline: Instant) -> Result<ScopeState, String> {
         .args(["--user", "show", "--property=ActiveState", "--value", &unit])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .map_err(|error| format!("query ActiveState of {unit}: {error}"))?;
+    let group = child.id() as libc::pid_t;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
+                kill_query_group(group);
                 let _ = child.wait();
                 return Err(format!(
                     "query ActiveState of {unit} did not finish before the test deadline"
@@ -59,22 +64,21 @@ fn scope_state(unit: &str, deadline: Instant) -> Result<ScopeState, String> {
             }
             Ok(None) => thread::sleep(Duration::from_millis(10)),
             Err(error) => {
-                let _ = child.kill();
+                kill_query_group(group);
                 let _ = child.wait();
                 return Err(format!("query ActiveState of {unit}: {error}"));
             }
         }
     };
-    let mut stdout = String::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        pipe.read_to_string(&mut stdout)
-            .map_err(|error| format!("read ActiveState of {unit}: {error}"))?;
-    }
+    let stdout = match child.stdout.take() {
+        Some(pipe) => drain_pipe(pipe, deadline, group, &unit, "stdout")?,
+        None => String::new(),
+    };
+    let stderr = match child.stderr.take() {
+        Some(pipe) => drain_pipe(pipe, deadline, group, &unit, "stderr")?,
+        None => String::new(),
+    };
     if !status.success() {
-        let mut stderr = String::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            let _ = pipe.read_to_string(&mut stderr);
-        }
         return Err(format!(
             "query ActiveState of {unit} failed with {status}: {}",
             stderr.trim()
@@ -87,6 +91,50 @@ fn scope_state(unit: &str, deadline: Instant) -> Result<ScopeState, String> {
         other => Err(format!(
             "query ActiveState of {unit}: unexpected state {other:?}"
         )),
+    }
+}
+
+/// Kill the query's process group. The query runs in its own group, so this
+/// reaps any descendant that inherited its output pipes.
+fn kill_query_group(group: libc::pid_t) {
+    unsafe { libc::kill(-group, libc::SIGKILL) };
+}
+
+fn drain_pipe(
+    mut pipe: impl Read + AsRawFd,
+    deadline: Instant,
+    group: libc::pid_t,
+    unit: &str,
+    name: &str,
+) -> Result<String, String> {
+    let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(format!(
+            "query ActiveState of {unit}: cannot poll its {name}"
+        ));
+    }
+    let mut text = String::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        match pipe.read(&mut buffer) {
+            Ok(0) => return Ok(text),
+            Ok(bytes) => text.push_str(&String::from_utf8_lossy(&buffer[..bytes])),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    // The query exited, but something still holds its output
+                    // open; its answer cannot be trusted.
+                    kill_query_group(group);
+                    return Err(format!(
+                        "query ActiveState of {unit} left a descendant holding its {name}"
+                    ));
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(format!("read {name} of {unit}: {error}")),
+        }
     }
 }
 
