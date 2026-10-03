@@ -8,7 +8,10 @@ as facts.
 
 ## Memory limits
 
-Every backend runs in a transient user systemd scope with `MemorySwapMax=0`.
+Every backend runs in a transient user systemd scope with `MemorySwapMax=0`
+and `OOMPolicy=continue`. The OOM policy keeps the scope helper alive after
+the kernel kills an over-limit child, so the run records the killed child's
+status rather than the scope teardown.
 The per-run `MemoryMax` defaults to 6 GiB, and the shared
 `agent-delegate.slice` has a 16 GiB `MemoryMax`. On a 31 GB workstation this
 leaves about half the memory outside delegated runs while allowing several

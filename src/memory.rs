@@ -127,6 +127,8 @@ pub fn prepare(limit: &MemoryLimit, handle: &str) -> std::result::Result<String,
         "MemoryMax=16777216",
         "-p",
         "MemorySwapMax=0",
+        "-p",
+        "OOMPolicy=continue",
         "--",
         "true",
     ]))
@@ -152,6 +154,11 @@ pub fn scope_command(
         &format!("MemoryMax={}", limit.requested_bytes),
         "-p",
         "MemorySwapMax=0",
+        // The default stop policy tears the scope down as soon as the kernel
+        // OOM-kills a child, which races the helper that reaps the child and
+        // records its status. continue keeps the helper alive to report 137.
+        "-p",
+        "OOMPolicy=continue",
         "--",
     ]);
     command
