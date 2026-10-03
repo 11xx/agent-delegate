@@ -19,6 +19,10 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 /// event itself; the bound only catches an event that never arrives.
 const EVENT_WAIT: Duration = Duration::from_secs(60);
 
+/// A scope query answers with a single state word; anything larger is a
+/// descendant's output, not an answer.
+const QUERY_PIPE_LIMIT: usize = 64 * 1024;
+
 fn wait_until(deadline: Instant, awaited: &str, mut arrived: impl FnMut() -> bool) {
     while !arrived() {
         assert!(Instant::now() < deadline, "{awaited} within {EVENT_WAIT:?}");
@@ -162,19 +166,32 @@ fn drain_pipe(
     }
     let mut text = String::new();
     let mut buffer = [0u8; 4096];
+    let mut held = false;
     loop {
+        if Instant::now() >= deadline {
+            kill_query_group(group);
+            return Err(if held {
+                format!("query ActiveState of {unit} left a descendant holding its {name}")
+            } else {
+                format!(
+                    "query ActiveState of {unit} kept writing to its {name} past the test deadline"
+                )
+            });
+        }
         match pipe.read(&mut buffer) {
             Ok(0) => return Ok(text),
-            Ok(bytes) => text.push_str(&String::from_utf8_lossy(&buffer[..bytes])),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    // The query exited, but something still holds its output
-                    // open; its answer cannot be trusted.
+            Ok(bytes) => {
+                held = false;
+                if text.len() + bytes > QUERY_PIPE_LIMIT {
                     kill_query_group(group);
                     return Err(format!(
-                        "query ActiveState of {unit} left a descendant holding its {name}"
+                        "query ActiveState of {unit} wrote more than {QUERY_PIPE_LIMIT} bytes to its {name}"
                     ));
                 }
+                text.push_str(&String::from_utf8_lossy(&buffer[..bytes]));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                held = true;
                 thread::sleep(Duration::from_millis(5));
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
