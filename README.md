@@ -716,11 +716,15 @@ The exit status separates the outcomes a poller must act on differently: the
 child's own status once the run finishes, `124` when `--timeout` expires while
 the run continues or a finished computer-use run's host cleanup is still
 pending, `125` when the run produced no first artifact by its
-deadline under `--on-stall report`, `126` for an unanswered tool call past the
-stall threshold, and `3` when a live completion watch for the
-current Codex session causes a typed refusal. The refusal's final stderr JSON
-object has schema `agent-delegate-wait-refusal/2`, because a child may itself
-exit 3. A stalled run may be rerouted; a run that outlasted a `--timeout` may only be waited on again. The first
+deadline under `--on-stall report`, and `3` when a live completion watch for
+the current Codex session causes a typed refusal. Under `--on-stall kill`, the
+first-artifact deadline returns the killed child's status. The refusal's final
+stderr JSON object has schema `agent-delegate-wait-refusal/2`, because a child
+may itself exit 3. A tool-call stall prints an advisory and does not end the
+wait. Once a first artifact exists, a run stalled for good can keep `wait`
+waiting indefinitely: coding runs have no supervisor round timeout, so a
+caller that needs a bound passes `--timeout`. A stalled run may be rerouted; a
+run that outlasted a `--timeout` may only be waited on again. The first
 `wait` observation of an Arc-enabled exit records the Arc end outcome.
 Arc maps a zero exit to `completed`, a detected usage-limit, authentication,
 or model-capacity failure to `stopped` with the error as its note, and another non-zero exit to
