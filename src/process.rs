@@ -72,7 +72,14 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
     {
         anyhow::bail!("scoped memory and swap limits do not match the requested budgets");
     }
-    fs::write(paths.dir.join("scope-cgroup"), &cgroup)?;
+    // Publish atomically: the supervisor may poll the file at any time, and
+    // an empty or partial read must never look like the scope's cgroup.
+    let cgroup_file = paths.dir.join("scope-cgroup");
+    let staging = paths
+        .dir
+        .join(format!(".scope-cgroup.tmp-{}", std::process::id()));
+    fs::write(&staging, &cgroup)?;
+    fs::rename(&staging, &cgroup_file)?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while !paths.dir.join("scope-ready").exists() {
         if Instant::now() >= deadline {
@@ -80,6 +87,8 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
         }
         thread::sleep(Duration::from_millis(2));
     }
+    let mut events = fs::File::open(path.join("memory.events")).ok();
+    let initial_oom = events.as_mut().and_then(read_oom_kill).unwrap_or(0);
     let mut command = Command::new(&meta.program);
     command
         .args(&meta.argv)
@@ -116,11 +125,32 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
             cgroup: cgroup.clone(),
         })?,
     )?;
-    let status = exit_status_code(child.wait()?);
-    let oom_kill = fs::File::open(path.join("memory.events"))
-        .ok()
-        .and_then(|mut events| read_oom_kill(&mut events))
-        .unwrap_or(0);
+    let (status, oom_kill) = match events.as_mut() {
+        Some(events) => loop {
+            if let Some(status) = child.try_wait()? {
+                let kills = read_oom_kill(events).unwrap_or(0);
+                if kills > initial_oom {
+                    // The kernel killed a process in this scope. A memory
+                    // limit is the run's cause of death even when the backend
+                    // itself exited first or was cancelled at the same time.
+                    break (137, kills);
+                }
+                break (exit_status_code(status), kills);
+            }
+            let kills = read_oom_kill(events).unwrap_or(0);
+            if kills > initial_oom {
+                // A killed descendant cannot leave the backend waiting on a
+                // live-looking scope. Signal before reaping: the process
+                // group id only stays ours while the leader is unreaped.
+                let group = child.id() as libc::pid_t;
+                unsafe { libc::kill(-group, libc::SIGKILL) };
+                let _ = child.wait();
+                break (137, kills);
+            }
+            thread::sleep(Duration::from_millis(5));
+        },
+        None => (exit_status_code(child.wait()?), 0),
+    };
     fs::write(
         paths.dir.join("scope-status"),
         serde_json::to_vec(&ScopeStatus { status, oom_kill })?,
@@ -806,7 +836,9 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(5);
         let cgroup = loop {
             if let Ok(cgroup) = fs::read_to_string(paths.dir.join("scope-cgroup")) {
-                break Some(cgroup);
+                if !cgroup.trim().is_empty() {
+                    break Some(cgroup);
+                }
             }
             if child.try_wait()?.is_some() || Instant::now() >= deadline {
                 break None;

@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+/// One generous bound for every event a test waits on. Each wait polls the
+/// event itself; the bound only catches an event that never arrives.
+const EVENT_WAIT: Duration = Duration::from_secs(60);
+
 struct Fixture {
     root: PathBuf,
     bin: PathBuf,
@@ -109,12 +113,14 @@ impl Fixture {
             .unwrap()
     }
 
-    fn await_exit(&self, handle: &str) {
+    fn await_exit(&self, handle: &str, deadline: Instant) {
         let paths = self.paths(handle);
-        let deadline = Instant::now() + Duration::from_secs(10);
         while paths.read_exit().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "run {handle} did not finish");
-            thread::sleep(Duration::from_millis(10));
+            assert!(
+                Instant::now() < deadline,
+                "run {handle} did not write its exit record within {EVENT_WAIT:?}"
+            );
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -142,19 +148,21 @@ fn label_of<'a>(output: &'a str, handle: &str) -> &'a str {
 
 #[test]
 fn once_labels_every_run_state_without_escapes() {
+    let deadline = Instant::now() + EVENT_WAIT;
     let fixture = Fixture::new();
     let gate = fixture.root.join("gate");
     let running = fixture.launch("s", Some(&gate));
     let cancelled = fixture.launch("s", Some(&gate));
     let collected = fixture.launch("s", None);
-    fixture.run(&["wait", &collected, "--timeout", "10"]);
+    fixture.await_exit(&collected, deadline);
+    fixture.run(&["wait", &collected, "--timeout", "60"]);
     let ready = fixture.launch("s", None);
-    fixture.await_exit(&ready);
+    fixture.await_exit(&ready, deadline);
     let malformed = fixture.launch("s", None);
-    fixture.await_exit(&malformed);
+    fixture.await_exit(&malformed, deadline);
     fs::write(fixture.paths(&malformed).events, "{malformed}\n").unwrap();
     fixture.run(&["cancel", &cancelled]);
-    fixture.await_exit(&cancelled);
+    fixture.await_exit(&cancelled, deadline);
     assert!(
         events::pending(&fixture.paths(&ready), events::COLLECT_CONSUMER)
             .unwrap()
@@ -163,7 +171,7 @@ fn once_labels_every_run_state_without_escapes() {
 
     let output = fixture.dash(&["--all"]);
     fs::write(&gate, "").unwrap();
-    fixture.await_exit(&running);
+    fixture.await_exit(&running, deadline);
 
     assert!(!output.contains('\x1b'), "{output}");
     assert_eq!(output.lines().count(), 5, "{output}");
@@ -184,11 +192,12 @@ fn once_labels_every_run_state_without_escapes() {
 
 #[test]
 fn caller_session_scopes_the_rows() {
+    let deadline = Instant::now() + EVENT_WAIT;
     let fixture = Fixture::new();
     let mine = fixture.launch("mine", None);
     let theirs = fixture.launch("theirs", None);
-    fixture.await_exit(&mine);
-    fixture.await_exit(&theirs);
+    fixture.await_exit(&mine, deadline);
+    fixture.await_exit(&theirs, deadline);
     let output = fixture.dash(&["--caller-session", "mine"]);
     assert!(output.contains(&mine), "{output}");
     assert!(!output.contains(&theirs), "{output}");

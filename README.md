@@ -8,7 +8,13 @@ as facts.
 
 ## Memory limits
 
-Every backend runs in a transient user systemd scope with `MemorySwapMax=0`.
+Every backend runs in a transient user systemd scope with `MemorySwapMax=0`
+and `OOMPolicy=continue`, so the scope helper survives when the kernel kills
+an over-limit process. When the scope's `memory.events` `oom_kill` count rises
+while the run is alive, the helper terminates the backend's process group:
+the run ends with exit status 137, a `memory-limit` terminal reason and the
+`oom_kill` count, whether the kernel killed the backend itself or a
+descendant that outlived the kill.
 The per-run `MemoryMax` defaults to 6 GiB, and the shared
 `agent-delegate.slice` has a 16 GiB `MemoryMax`. On a 31 GB workstation this
 leaves about half the memory outside delegated runs while allowing several
@@ -23,10 +29,9 @@ Optional defaults live in
 {"memory_max":"6G","memory_total":"16G"}
 ```
 
-The run record and dispatch event carry the selected cap. A scope OOM records
-its `memory.events` `oom_kill` count and exit status 137 in the terminal
-reason. Cancellation still targets the scoped backend's process group. When a
-user systemd manager or delegated memory controller is unavailable, the
+The run record and dispatch event carry the selected cap. Cancellation still
+targets the scoped backend's process group. When a user systemd manager or
+delegated memory controller is unavailable, the
 backend runs without a limit; the run record gives the reason and launch or
 first collection warns once on stderr.
 

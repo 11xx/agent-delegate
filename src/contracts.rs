@@ -14,14 +14,16 @@ Use this tool for bounded backend dispatches. The caller chooses the profile,
 backend and follow-up shape; the retained handle is the authority for one run.
 
 run, resume, fork and rerun accept --memory-max SIZE (bytes, K, M or G).
-Each backend runs in a user systemd scope with MemoryMax (default 6G) and
-MemorySwapMax=0. agent-delegate.slice bounds all runs together (default 16G).
+Each backend runs in a user systemd scope with MemoryMax (default 6G),
+MemorySwapMax=0 and OOMPolicy=continue. agent-delegate.slice bounds all runs
+together (default 16G).
 Defaults come from ${XDG_CONFIG_HOME:-$HOME/.config}/agent-delegate/config.json:
   {"memory_max":"6G","memory_total":"16G"}
 On a host without a user systemd manager or delegated memory controller,
 the backend runs unbounded. The run record names the reason, and launch or
-first collection warns once on stderr. A scope OOM records memory.events
-oom_kill and exit status 137.
+first collection warns once on stderr. A rising scope memory.events oom_kill
+count ends the run with exit status 137, the memory-limit reason and the
+count, whether the kernel killed the backend or a descendant.
 
 events [--run HANDLE...] [--caller-session SESSION] [--after HANDLE#SEQ] [--cursor FILE]
        [--follow] [--until-terminal]

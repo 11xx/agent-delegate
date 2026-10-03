@@ -2,14 +2,229 @@ use agent_delegate::RunStore;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// One generous bound for every event a test waits on. Each wait polls the
+/// event itself; the bound only catches an event that never arrives.
+const EVENT_WAIT: Duration = Duration::from_secs(60);
+
+/// A scope query answers with a single state word; anything larger is a
+/// descendant's output, not an answer.
+const QUERY_PIPE_LIMIT: usize = 64 * 1024;
+
+fn wait_until(deadline: Instant, awaited: &str, mut arrived: impl FnMut() -> bool) {
+    while !arrived() {
+        assert!(Instant::now() < deadline, "{awaited} within {EVENT_WAIT:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeState {
+    Active,
+    Deactivating,
+    Stopped,
+}
+
+impl ScopeState {
+    fn still_alive(self) -> bool {
+        matches!(self, Self::Active | Self::Deactivating)
+    }
+}
+
+/// Read a scope's `ActiveState` with the whole query bounded by the test
+/// deadline, including pipe drains when the query leaves a descendant behind.
+/// A hung query is killed and reaped, and every failure names the unit, so a
+/// failed query can never read as confirmed inactivity.
+fn scope_state(unit: &str, deadline: Instant) -> Result<ScopeState, String> {
+    let unit = format!("{unit}.scope");
+    let mut child = Command::new("systemctl")
+        .args(["--user", "show", "--property=ActiveState", "--value", &unit])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|error| format!("query ActiveState of {unit}: {error}"))?;
+    let group = child.id() as libc::pid_t;
+    let result = observe_query(&mut child, group, &unit, deadline);
+    // Reap only after every signal is sent. The unreaped leader reserves its
+    // process group id, so a kill can never reach a reused group.
+    let _ = child.wait();
+    result
+}
+
+fn observe_query(
+    child: &mut std::process::Child,
+    group: libc::pid_t,
+    unit: &str,
+    deadline: Instant,
+) -> Result<ScopeState, String> {
+    let status = loop {
+        match waitid_no_reap(child.id()) {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_query_group(group);
+                    return Err(format!(
+                        "query ActiveState of {unit} did not finish before the test deadline"
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                kill_query_group(group);
+                return Err(format!("query ActiveState of {unit}: {error}"));
+            }
+        }
+    };
+    let stdout = match child.stdout.take() {
+        Some(pipe) => drain_pipe(pipe, deadline, group, unit, "stdout")?,
+        None => String::new(),
+    };
+    let stderr = match child.stderr.take() {
+        Some(pipe) => drain_pipe(pipe, deadline, group, unit, "stderr")?,
+        None => String::new(),
+    };
+    if !status.success() {
+        return Err(format!(
+            "query ActiveState of {unit} failed with {status}: {}",
+            stderr.trim()
+        ));
+    }
+    match stdout.trim() {
+        "active" | "activating" | "reloading" => Ok(ScopeState::Active),
+        "deactivating" => Ok(ScopeState::Deactivating),
+        "inactive" | "failed" => Ok(ScopeState::Stopped),
+        other => Err(format!(
+            "query ActiveState of {unit}: unexpected state {other:?}"
+        )),
+    }
+}
+
+/// Observe the query leader's exit without reaping it. The unreaped leader
+/// keeps its process group id reserved while pipes are drained and signals
+/// are sent; [`scope_state`] reaps it afterwards.
+fn waitid_no_reap(pid: u32) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if result == 0 {
+            if unsafe { info.si_pid() } == 0 {
+                return Ok(None);
+            }
+            let raw = match info.si_code {
+                libc::CLD_EXITED => (unsafe { info.si_status() }) << 8,
+                _ => unsafe { info.si_status() },
+            };
+            return Ok(Some(std::process::ExitStatus::from_raw(raw)));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Kill the query's process group. The query runs in its own group, so this
+/// reaps any descendant that inherited its output pipes.
+fn kill_query_group(group: libc::pid_t) {
+    unsafe { libc::kill(-group, libc::SIGKILL) };
+}
+
+fn drain_pipe(
+    mut pipe: impl Read + AsRawFd,
+    deadline: Instant,
+    group: libc::pid_t,
+    unit: &str,
+    name: &str,
+) -> Result<String, String> {
+    let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(format!(
+            "query ActiveState of {unit}: cannot poll its {name}"
+        ));
+    }
+    let mut text = String::new();
+    let mut buffer = [0u8; 4096];
+    let mut held = false;
+    loop {
+        if Instant::now() >= deadline {
+            kill_query_group(group);
+            return Err(if held {
+                format!("query ActiveState of {unit} left a descendant holding its {name}")
+            } else {
+                format!(
+                    "query ActiveState of {unit} kept writing to its {name} past the test deadline"
+                )
+            });
+        }
+        match pipe.read(&mut buffer) {
+            Ok(0) => return Ok(text),
+            Ok(bytes) => {
+                held = false;
+                if text.len() + bytes > QUERY_PIPE_LIMIT {
+                    kill_query_group(group);
+                    return Err(format!(
+                        "query ActiveState of {unit} wrote more than {QUERY_PIPE_LIMIT} bytes to its {name}"
+                    ));
+                }
+                text.push_str(&String::from_utf8_lossy(&buffer[..bytes]));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                held = true;
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(format!("read {name} of {unit}: {error}")),
+        }
+    }
+}
+
+fn wait_scope_stopped(deadline: Instant, unit: &str) {
+    let awaited = format!("scope {unit}.scope stayed active");
+    loop {
+        match scope_state(unit, deadline) {
+            Ok(state) if !state.still_alive() => return,
+            Ok(_) => {}
+            Err(error) => panic!("{awaited}: {error}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{awaited} until the test deadline"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn descendant_alive(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    !stat
+        .split(')')
+        .nth(1)
+        .is_some_and(|tail| tail.trim_start().starts_with('Z'))
+}
 
 struct Fixture {
     root: PathBuf,
@@ -40,7 +255,7 @@ impl Fixture {
         ).unwrap();
         fs::write(
             bin.join("pi"),
-            "#!/usr/bin/env python3\nimport os, time\nmode=os.environ['MEMORY_FIXTURE_MODE']\nif mode=='oom':\n    chunks=[]\n    while True: chunks.append(bytearray(4*1024*1024))\nelif mode=='wait':\n    pid=os.fork()\n    if pid==0:\n        while True: time.sleep(1)\n    with open(os.environ['MEMORY_FIXTURE_CHILD'], 'w') as file: file.write(str(pid))\n    print('ready',flush=True)\n    while True: time.sleep(1)\nelse:\n    print('complete',flush=True)\n",
+            "#!/usr/bin/env python3\nimport os, signal, sys, time\nmode=os.environ['MEMORY_FIXTURE_MODE']\nif mode=='oom':\n    chunks=[]\n    while True: chunks.append(bytearray(4*1024*1024))\nelif mode=='descendant':\n    pid=os.fork()\n    if pid==0:\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    while True: time.sleep(1)\nelif mode=='descendant-exit':\n    pid=os.fork()\n    if pid==0:\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    cgroup='/sys/fs/cgroup'+open('/proc/self/cgroup').read().split('::',1)[1].strip()\n    events=os.open(cgroup+'/memory.events', os.O_RDONLY)\n    while True:\n        os.lseek(events, 0, 0)\n        if b'oom_kill 0' not in os.read(events, 256):\n            os._exit(0)\nelif mode=='descendant-cancel-exit':\n    go_r, go_w = os.pipe()\n    ready_r, ready_w = os.pipe()\n    pid=os.fork()\n    if pid==0:\n        os.close(go_w); os.close(ready_r)\n        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n        os.write(ready_w, b'r')\n        os.close(ready_w)\n        os.read(go_r, 1)\n        os.close(go_r)\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    os.close(go_r); os.close(ready_w)\n    os.read(ready_r, 1)\n    os.close(ready_r)\n    cancelled=[False]\n    def on_term(signum, frame):\n        cancelled[0]=True\n    signal.signal(signal.SIGTERM, on_term)\n    with open(os.environ['MEMORY_FIXTURE_CHILD'], 'w') as file: file.write(str(pid))\n    while not cancelled[0]:\n        time.sleep(0.005)\n    os.write(go_w, b'x')\n    os.close(go_w)\n    cgroup='/sys/fs/cgroup'+open('/proc/self/cgroup').read().split('::',1)[1].strip()\n    events=os.open(cgroup+'/memory.events', os.O_RDONLY)\n    while True:\n        os.lseek(events, 0, 0)\n        if b'oom_kill 0' not in os.read(events, 256):\n            os._exit(0)\nelif mode=='wait':\n    pid=os.fork()\n    if pid==0:\n        while True: time.sleep(1)\n    with open(os.environ['MEMORY_FIXTURE_CHILD'], 'w') as file: file.write(str(pid))\n    print('ready',flush=True)\n    while True: time.sleep(1)\nelse:\n    print('complete',flush=True)\n",
         ).unwrap();
         if fake_manager {
             fs::write(
@@ -110,16 +325,34 @@ impl Fixture {
             .unwrap()
     }
 
-    fn wait_exit(&self, handle: &str) -> Value {
+    fn wait_exit(&self, handle: &str, deadline: Instant) -> Value {
         let paths = self.paths(handle);
-        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(exit) = paths.read_exit().unwrap() {
                 return serde_json::to_value(exit).unwrap();
             }
-            assert!(Instant::now() < deadline, "run did not exit: {handle}");
+            assert!(
+                Instant::now() < deadline,
+                "run {handle} did not write its exit record within {EVENT_WAIT:?}"
+            );
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    fn wait_child_pid(&self, deadline: Instant) -> u32 {
+        let child_file = self.root.join("child.pid");
+        let mut child_pid = None;
+        wait_until(
+            deadline,
+            "capped backend did not report its child pid",
+            || {
+                child_pid = fs::read_to_string(&child_file)
+                    .ok()
+                    .and_then(|text| text.trim().parse().ok());
+                child_pid.is_some()
+            },
+        );
+        child_pid.unwrap()
     }
 }
 
@@ -133,6 +366,8 @@ fn scope_available() -> bool {
             "MemoryMax=32M",
             "-p",
             "MemorySwapMax=0",
+            "-p",
+            "OOMPolicy=continue",
             "--",
             "true",
         ])
@@ -146,11 +381,12 @@ fn scope_kills_over_limit_and_cancel_reaches_its_process_group() {
         eprintln!("skipping scope test: systemd-run --user with MemoryMax is unavailable");
         return;
     }
+    let deadline = Instant::now() + EVENT_WAIT;
     let fixture = Fixture::new(false);
     let (fast, _) = fixture.run("fast", Some("64M"));
-    assert_eq!(fixture.wait_exit(&fast)["status"], 0);
+    assert_eq!(fixture.wait_exit(&fast, deadline)["status"], 0);
     let (oom, _) = fixture.run("oom", Some("64M"));
-    let exit = fixture.wait_exit(&oom);
+    let exit = fixture.wait_exit(&oom, deadline);
     assert_eq!(exit["status"], 137);
     assert!(
         exit["reason"].as_str().unwrap().contains("memory-limit"),
@@ -163,25 +399,10 @@ fn scope_kills_over_limit_and_cancel_reaches_its_process_group() {
     assert!(memory.oom_kill > 0);
     assert_eq!(memory.requested_bytes, 64 * 1024 * 1024);
     let unit = memory.unit.unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", &format!("{unit}.scope")])
-        .status()
-        .unwrap()
-        .success()
-    {
-        assert!(Instant::now() < deadline, "scope still active after exit");
-        thread::sleep(Duration::from_millis(20));
-    }
+    wait_scope_stopped(deadline, &unit);
 
     let (waiting, _) = fixture.run("wait", Some("64M"));
-    let child_file = fixture.root.join("child.pid");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !child_file.exists() {
-        assert!(Instant::now() < deadline, "capped backend did not start");
-        thread::sleep(Duration::from_millis(20));
-    }
-    let child_pid: u32 = fs::read_to_string(&child_file).unwrap().parse().unwrap();
+    let child_pid = fixture.wait_child_pid(deadline);
     let output = fixture
         .command("wait")
         .args(["cancel", &waiting, "--json"])
@@ -192,7 +413,7 @@ fn scope_kills_over_limit_and_cancel_reaches_its_process_group() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let exit = fixture.wait_exit(&waiting);
+    let exit = fixture.wait_exit(&waiting, deadline);
     assert!(exit["reason"]
         .as_str()
         .unwrap()
@@ -200,36 +421,110 @@ fn scope_kills_over_limit_and_cancel_reaches_its_process_group() {
     let memory = fixture.paths(&waiting).read_meta().unwrap().memory.unwrap();
     assert!(memory.applied);
     let unit = memory.unit.unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", &format!("{unit}.scope")])
-        .status()
-        .unwrap()
-        .success()
-    {
-        assert!(Instant::now() < deadline, "cancelled scope still active");
-        thread::sleep(Duration::from_millis(20));
+    wait_scope_stopped(deadline, &unit);
+    wait_until(
+        deadline,
+        &format!("descendant {child_pid} survived cancellation"),
+        || !descendant_alive(child_pid),
+    );
+}
+
+#[test]
+fn scope_ends_run_when_only_a_descendant_is_oom_killed() {
+    if !scope_available() {
+        eprintln!("skipping scope test: systemd-run --user with MemoryMax is unavailable");
+        return;
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Path::new(&format!("/proc/{child_pid}/stat")).exists() {
-        let stat = fs::read_to_string(format!("/proc/{child_pid}/stat")).unwrap_or_default();
-        if stat
-            .split(')')
-            .nth(1)
-            .is_some_and(|tail| tail.trim_start().starts_with('Z'))
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "descendant survived cancellation"
-        );
-        thread::sleep(Duration::from_millis(20));
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(false);
+    let (descendant, _) = fixture.run("descendant", Some("64M"));
+    let exit = fixture.wait_exit(&descendant, deadline);
+    assert_eq!(exit["status"], 137, "{exit}");
+    assert!(
+        exit["reason"].as_str().unwrap().contains("memory-limit"),
+        "{exit}"
+    );
+    assert!(exit["reason"].as_str().unwrap().contains("oom_kill="));
+    let meta = fixture.paths(&descendant).read_meta().unwrap();
+    let memory = meta.memory.unwrap();
+    assert!(memory.applied);
+    assert!(memory.oom_kill > 0);
+    let unit = memory.unit.unwrap();
+    wait_scope_stopped(deadline, &unit);
+}
+
+#[test]
+fn scope_ends_run_when_descendant_oom_beats_a_successful_parent_exit() {
+    if !scope_available() {
+        eprintln!("skipping scope test: systemd-run --user with MemoryMax is unavailable");
+        return;
     }
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(false);
+    let (handle, _) = fixture.run("descendant-exit", Some("64M"));
+    let exit = fixture.wait_exit(&handle, deadline);
+    assert_eq!(exit["status"], 137, "{exit}");
+    assert!(
+        exit["reason"].as_str().unwrap().contains("memory-limit"),
+        "{exit}"
+    );
+    let memory = fixture.paths(&handle).read_meta().unwrap().memory.unwrap();
+    assert!(memory.applied);
+    assert!(memory.oom_kill > 0);
+    wait_scope_stopped(deadline, &memory.unit.unwrap());
+}
+
+#[test]
+fn scope_gives_descendant_oom_precedence_over_cancellation() {
+    if !scope_available() {
+        eprintln!("skipping scope test: systemd-run --user with MemoryMax is unavailable");
+        return;
+    }
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(false);
+    let (handle, _) = fixture.run("descendant-cancel-exit", Some("64M"));
+    fixture.wait_child_pid(deadline);
+    let output = fixture
+        .command("descendant-cancel-exit")
+        .args(["cancel", &handle, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let outcome: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let command_id = outcome["command_id"].as_str().unwrap().to_owned();
+    assert_ne!(outcome["outcome"], "rejected", "{outcome}");
+    let exit = fixture.wait_exit(&handle, deadline);
+    assert_eq!(exit["status"], 137, "{exit}");
+    let reason = exit["reason"].as_str().unwrap();
+    assert!(reason.contains("memory-limit"), "{exit}");
+    assert!(!reason.contains("user-cancellation"), "{exit}");
+    let meta = fixture.paths(&handle).read_meta().unwrap();
+    let signal = meta
+        .cancel_signal_sent
+        .as_ref()
+        .expect("cancellation signal was not retained");
+    assert_eq!(signal.command_id, command_id);
+    assert_eq!(
+        meta.cancel_signal_command_id.as_deref(),
+        Some(command_id.as_str())
+    );
+    assert!(meta
+        .cancel_commands
+        .iter()
+        .any(|command| command.command_id == command_id && command.outcome != "rejected"));
+    let memory = meta.memory.unwrap();
+    assert!(memory.applied);
+    assert!(memory.oom_kill > 0);
+    wait_scope_stopped(deadline, &memory.unit.unwrap());
 }
 
 #[test]
 fn unavailable_manager_runs_unbounded_and_records_why() {
+    let deadline = Instant::now() + EVENT_WAIT;
     let fixture = Fixture::new(true);
     let config = fixture.root.join("config/agent-delegate");
     fs::create_dir_all(&config).unwrap();
@@ -239,7 +534,7 @@ fn unavailable_manager_runs_unbounded_and_records_why() {
     )
     .unwrap();
     let (handle, stderr) = fixture.run("fast", None);
-    let exit = fixture.wait_exit(&handle);
+    let exit = fixture.wait_exit(&handle, deadline);
     assert_eq!(exit["status"], 0);
     assert_eq!(stderr.matches("running unbounded").count(), 1);
     let inspected = fixture
