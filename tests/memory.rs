@@ -22,11 +22,58 @@ fn wait_until(deadline: Instant, awaited: &str, mut arrived: impl FnMut() -> boo
     }
 }
 
-fn scope_active(unit: &str) -> bool {
-    Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", &format!("{unit}.scope")])
-        .status()
-        .is_ok_and(|status| status.success())
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeState {
+    Active,
+    Deactivating,
+    Stopped,
+}
+
+impl ScopeState {
+    fn still_alive(self) -> bool {
+        matches!(self, Self::Active | Self::Deactivating)
+    }
+}
+
+/// Read a scope's `ActiveState`. Every failure names the unit, so a failed
+/// query can never read as confirmed inactivity.
+fn scope_state(unit: &str) -> Result<ScopeState, String> {
+    let unit = format!("{unit}.scope");
+    let output = Command::new("systemctl")
+        .args(["--user", "show", "--property=ActiveState", "--value", &unit])
+        .output()
+        .map_err(|error| format!("query ActiveState of {unit}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "query ActiveState of {unit} failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    match String::from_utf8_lossy(&output.stdout).trim() {
+        "active" | "activating" | "reloading" => Ok(ScopeState::Active),
+        "deactivating" => Ok(ScopeState::Deactivating),
+        "inactive" | "failed" => Ok(ScopeState::Stopped),
+        other => Err(format!(
+            "query ActiveState of {unit}: unexpected state {other:?}"
+        )),
+    }
+}
+
+fn wait_scope_stopped(deadline: Instant, unit: &str) {
+    let awaited = format!("scope {unit}.scope stayed active");
+    loop {
+        match scope_state(unit) {
+            Ok(state) if !state.still_alive() => return,
+            Ok(_) => {}
+            Err(error) => panic!("{awaited}: {error}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{awaited} until the test deadline"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn descendant_alive(pid: u32) -> bool {
@@ -196,11 +243,7 @@ fn scope_kills_over_limit_and_cancel_reaches_its_process_group() {
     assert!(memory.oom_kill > 0);
     assert_eq!(memory.requested_bytes, 64 * 1024 * 1024);
     let unit = memory.unit.unwrap();
-    wait_until(
-        deadline,
-        &format!("scope {unit}.scope stayed active after its run exited"),
-        || !scope_active(&unit),
-    );
+    wait_scope_stopped(deadline, &unit);
 
     let (waiting, _) = fixture.run("wait", Some("64M"));
     let child_file = fixture.root.join("child.pid");
@@ -234,11 +277,7 @@ fn scope_kills_over_limit_and_cancel_reaches_its_process_group() {
     let memory = fixture.paths(&waiting).read_meta().unwrap().memory.unwrap();
     assert!(memory.applied);
     let unit = memory.unit.unwrap();
-    wait_until(
-        deadline,
-        &format!("cancelled scope {unit}.scope stayed active"),
-        || !scope_active(&unit),
-    );
+    wait_scope_stopped(deadline, &unit);
     wait_until(
         deadline,
         &format!("descendant {child_pid} survived cancellation"),
