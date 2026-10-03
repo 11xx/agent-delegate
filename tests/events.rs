@@ -7,7 +7,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -148,6 +148,69 @@ impl Fixture {
             .unwrap()
     }
 
+    fn arm_live_watch(&self, paths: &RunPaths, session_id: &str) -> Child {
+        let codex = self.bin.join("codex");
+        fs::write(&codex, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut watch = agent_delegate::CompletionWatch {
+            version: agent_delegate::COMPLETION_WATCH_VERSION,
+            handle: paths.handle.clone(),
+            notify_target: agent_delegate::NotificationTarget {
+                session_id: session_id.to_owned(),
+                harness: "codex".to_owned(),
+            },
+            state: agent_delegate::CompletionWatchState::Armed,
+            armed_at: Utc::now(),
+            watcher_pid: None,
+            watcher_boot_id: None,
+            watcher_start_time_ticks: None,
+            terminal_status: None,
+            terminal_end_timestamp: None,
+            queued_at: None,
+            error: None,
+            attempt: 1,
+            delivery_uncertain: false,
+        };
+        fs::write(&paths.completion_watch, serde_json::to_vec(&watch).unwrap()).unwrap();
+
+        let mut watcher = self
+            .command()
+            .args(["__watch", "--run-dir"])
+            .arg(&paths.dir)
+            .args(["--attempt", "1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let marker_path = paths.dir.join(".watch.ready");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let marker = loop {
+            if let Ok(contents) = fs::read_to_string(&marker_path) {
+                if let Ok(marker) = serde_json::from_str::<Value>(&contents) {
+                    if marker["state"] == "ready" {
+                        break marker;
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "watcher did not publish readiness"
+            );
+            assert!(
+                watcher.try_wait().unwrap().is_none(),
+                "watcher exited early"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        watch.watcher_pid = marker["watcher_pid"].as_u64().map(|pid| pid as u32);
+        watch.watcher_boot_id = marker["watcher_boot_id"].as_str().map(str::to_owned);
+        watch.watcher_start_time_ticks = marker["watcher_start_time_ticks"].as_u64();
+        assert_eq!(watch.watcher_pid, Some(watcher.id()));
+        fs::write(&paths.completion_watch, serde_json::to_vec(&watch).unwrap()).unwrap();
+        watcher
+    }
+
     fn manual_run(&self, script: &str, rerouted_from: Option<&str>) -> RunPaths {
         let source = self.launch(&[], None);
         self.finish(&source);
@@ -181,6 +244,70 @@ impl Drop for Fixture {
 
 fn kinds(events: &[RunEvent]) -> Vec<&str> {
     events.iter().map(|event| event.kind.as_str()).collect()
+}
+
+struct ChildGuard {
+    child: Child,
+    reaped: bool,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn take_stderr(&mut self) -> std::process::ChildStderr {
+        self.child.stderr.take().expect("waiter stderr is piped")
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait()?;
+        self.reaped = true;
+        Ok(status)
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn process_state(pid: u32) -> Option<char> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, fields) = stat.rsplit_once(')')?;
+    fields.split_whitespace().next()?.chars().next()
+}
+
+fn stop_process(pid: u32) {
+    assert_eq!(
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) },
+        0,
+        "could not stop waiter"
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while process_state(pid) != Some('T') {
+        assert!(Instant::now() < deadline, "waiter did not stop");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn resume_process(pid: u32) {
+    assert_eq!(
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) },
+        0,
+        "could not resume waiter"
+    );
 }
 
 fn hold_lock(path: &Path) -> Child {
@@ -1086,7 +1213,7 @@ fn reader_recovers_all_missing_active_meta_facts_once() {
 fn live_tool_call_stalls_once_then_clears_on_result() {
     let fixture = Fixture::new();
     let paths = fixture.manual_run(
-        "printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"grep\",\"id\":\"c1\",\"input\":{\"secret\":\"redacted\"}}]}}'; sleep 4; printf '%s\\n' '{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"c1\",\"content\":\"redacted\"}]}}'",
+        "printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"grep\",\"id\":\"c1\",\"input\":{\"secret\":\"redacted\"}}]}}'; sleep 5; printf '%s\\n' '{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"c1\",\"content\":\"redacted\"}]}}'",
         None,
     );
     paths.modify_meta(|meta| meta.stall_after_secs = 1).unwrap();
@@ -1103,19 +1230,26 @@ fn live_tool_call_stalls_once_then_clears_on_result() {
     }
     let wait = fixture
         .command()
-        .args(["wait", &paths.handle, "--on-stall", "report"])
+        .args(["wait", &paths.handle, "--timeout", "2", "--json"])
         .output()
         .unwrap();
-    assert_eq!(wait.status.code(), Some(126));
-    assert!(String::from_utf8_lossy(&wait.stderr).contains("unanswered `grep` call"));
-    let json_wait = fixture
-        .command()
-        .args(["wait", &paths.handle, "--json"])
-        .output()
-        .unwrap();
-    assert_eq!(json_wait.status.code(), Some(126));
-    let outcome: Value = serde_json::from_slice(&json_wait.stdout).unwrap();
-    assert_eq!(outcome["outcome"], "stall");
+    assert_eq!(wait.status.code(), Some(124));
+    let wait_stderr = String::from_utf8_lossy(&wait.stderr);
+    let advisories: Vec<_> = wait_stderr
+        .lines()
+        .filter(|line| line.starts_with(&format!("tool-call stall for {};", paths.handle)))
+        .collect();
+    assert_eq!(advisories.len(), 1, "{wait_stderr}");
+    assert!(advisories[0].contains("unanswered `grep` call"));
+    assert!(advisories[0].ends_with("; still waiting"));
+    let json_lines: Vec<Value> = wait
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect();
+    assert_eq!(json_lines.len(), 1);
+    assert_eq!(json_lines[0]["outcome"], "timeout");
     let status = fixture
         .command()
         .args(["status", &paths.handle])
@@ -1128,6 +1262,20 @@ fn live_tool_call_stalls_once_then_clears_on_result() {
         assert!(Instant::now() < exit_deadline);
         thread::sleep(Duration::from_millis(20));
     }
+    let terminal_wait = fixture
+        .command()
+        .args(["wait", &paths.handle, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(terminal_wait.status.code(), Some(0));
+    let terminal_lines: Vec<Value> = terminal_wait
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect();
+    assert_eq!(terminal_lines.len(), 1);
+    assert_eq!(terminal_lines[0]["status"], 0);
     fixture.finish(&paths.handle);
     let events = fixture.events(&paths.handle);
     assert_eq!(
@@ -1163,6 +1311,183 @@ fn live_tool_call_stalls_once_then_clears_on_result() {
     assert!(!fs::read_to_string(&paths.events)
         .unwrap()
         .contains("redacted"));
+}
+
+#[test]
+fn permanently_open_tool_call_waits_until_timeout() {
+    let fixture = Fixture::new();
+    let paths = fixture.manual_run(
+        "printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"read\",\"id\":\"open\"}]}}'; sleep 5",
+        None,
+    );
+    paths.modify_meta(|meta| meta.stall_after_secs = 1).unwrap();
+    spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fixture
+        .events(&paths.handle)
+        .iter()
+        .any(|event| event.kind == "stalled")
+    {
+        assert!(Instant::now() < deadline, "stalled event missing");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let wait = fixture
+        .command()
+        .args(["wait", &paths.handle, "--timeout", "1", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(wait.status.code(), Some(124));
+    let output: Value = serde_json::from_slice(&wait.stdout).unwrap();
+    assert_eq!(output["outcome"], "timeout");
+    assert!(String::from_utf8_lossy(&wait.stderr).contains("still waiting"));
+    assert!(paths.read_exit().unwrap().is_none());
+    fixture.finish(&paths.handle);
+}
+
+#[test]
+fn wait_reports_each_stall_episode_without_sampling_the_clear() {
+    let fixture = Fixture::new();
+    let paths = fixture.manual_run("sleep 5", None);
+    spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
+        .unwrap();
+    fixture.await_events(&paths.handle, 2);
+    let since_anchor = Utc::now() - ChronoDuration::milliseconds(30_500);
+    let first_since = since_anchor.to_rfc3339();
+    events::emit_best_effort(
+        &paths,
+        "stalled",
+        json!({
+            "signal": "unanswered-tool-call",
+            "tool": "read",
+            "since": first_since.clone(),
+            "age_secs": 30
+        }),
+    );
+
+    let mut waiter = ChildGuard::new(
+        fixture
+            .command()
+            .args(["wait", &paths.handle, "--timeout", "2"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stderr = BufReader::new(waiter.take_stderr());
+    let mut first_advisory = String::new();
+    stderr.read_line(&mut first_advisory).unwrap();
+    assert!(first_advisory.starts_with(&format!(
+        "tool-call stall for {}; unanswered `read` call,",
+        paths.handle
+    )));
+    assert!(first_advisory.ends_with("; still waiting\n"));
+
+    stop_process(waiter.id());
+    let second_since = (since_anchor + ChronoDuration::milliseconds(1)).to_rfc3339();
+    assert_ne!(first_since, second_since);
+    events::emit_best_effort(
+        &paths,
+        "stall-cleared",
+        json!({"signal": "unanswered-tool-call"}),
+    );
+    events::emit_best_effort(
+        &paths,
+        "stalled",
+        json!({
+            "signal": "unanswered-tool-call",
+            "tool": "read",
+            "since": second_since.clone(),
+            "age_secs": 30
+        }),
+    );
+    resume_process(waiter.id());
+
+    let mut remaining_stderr = String::new();
+    stderr.read_to_string(&mut remaining_stderr).unwrap();
+    let status = waiter.wait().unwrap();
+    assert_eq!(status.code(), Some(124));
+    let all_stderr = format!("{first_advisory}{remaining_stderr}");
+    let advisories: Vec<_> = all_stderr
+        .lines()
+        .filter(|line| line.starts_with(&format!("tool-call stall for {};", paths.handle)))
+        .collect();
+    assert_eq!(advisories.len(), 2, "{all_stderr}");
+    assert!(advisories[0].contains("unanswered `read` call"));
+    assert!(advisories[1].contains("unanswered `read` call"));
+    assert!(advisories[1].ends_with("; still waiting"));
+    fixture.finish(&paths.handle);
+}
+
+#[test]
+fn stalled_run_still_returns_typed_watch_refusal() {
+    let fixture = Fixture::new();
+    let paths = fixture.manual_run(
+        "printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"read\",\"id\":\"watch\"}]}}'; sleep 5",
+        None,
+    );
+    paths.modify_meta(|meta| meta.stall_after_secs = 1).unwrap();
+    spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let kinds: Vec<_> = fixture
+            .events(&paths.handle)
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        if kinds.contains(&"stalled".to_owned()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "stalled event missing");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut watcher = fixture.arm_live_watch(&paths, "watch-thread");
+
+    let wait = fixture
+        .command()
+        .env("CODEX_THREAD_ID", "watch-thread")
+        .args(["wait", &paths.handle, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(wait.status.code(), Some(3));
+    assert!(wait.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&wait.stderr);
+    assert!(stderr.contains("tool-call stall for"));
+    assert!(stderr.contains("; still waiting"));
+    let refusal: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    assert_eq!(refusal["schema"], "agent-delegate-wait-refusal/2");
+    assert_eq!(refusal["kind"], "completion-watch-active");
+    assert_eq!(refusal["handle"], paths.handle);
+
+    fixture.finish(&paths.handle);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while watcher.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "completion watcher did not finish"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn wait_returns_a_childs_own_status_126() {
+    let fixture = Fixture::new();
+    let paths = fixture.manual_run("exit 126", None);
+    spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
+        .unwrap();
+
+    let wait = fixture
+        .command()
+        .args(["wait", &paths.handle, "--timeout", "5", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(wait.status.code(), Some(126));
+    let output: Value = serde_json::from_slice(&wait.stdout).unwrap();
+    assert_eq!(output["status"], 126);
+    assert_eq!(output["terminal"], "exited");
 }
 
 #[test]

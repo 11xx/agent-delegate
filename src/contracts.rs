@@ -145,10 +145,16 @@ own backgrounding. Native discovery does not imply delivery support.
   pi: its bash tool cannot background a call, so wait through the subagent
     tool, whose supervised background job wakes the parent on completion.
 
-wait keeps its existing timeout and first-artifact stall semantics. After an
-ordinary run has produced its first artifact, wait refuses to block when a
-positively verified live watch has harness `codex` and its canonical session
-ID matches the current CODEX_THREAD_ID. End the
+Wait returns the child's status when terminal, 124 on `--timeout`, 125 when no
+first artifact appears under `--on-stall report`, or 3 for a typed watch
+refusal; `--on-stall kill` returns the killed child's status. A tool-call stall
+prints one advisory per episode and does not end the wait. Without `--timeout`,
+a coding run stalled for good after its first artifact can keep the wait
+indefinitely because coding runs have no supervisor round timeout, so callers
+that need a bound pass `--timeout`. After an ordinary run has produced its
+first artifact, wait refuses to block when a positively verified live watch
+has harness `codex` and its canonical session ID matches the current
+CODEX_THREAD_ID. End the
 supervising turn and await the notification. Deliberate blocking or recovery
 uses `wait <HANDLE> --allow-watched-wait --reason TEXT`; the reason is a
 diagnostic, not authorization. A missing, failed, stopped, dead, mismatched,
@@ -340,11 +346,15 @@ run lifecycle
   dispatcher waits and stops when its exit record appears. `wait` exits with
   the child's own status once the run finishes, 124 when `--timeout` expires,
   including while a finished computer-use run's host cleanup is pending, 125 when the run produced no first artifact by its deadline under
-  `--on-stall report`, 126 for an unanswered tool call past its stall
-  threshold without killing the child, and 3 when it refuses a live completion watch for the
-  current Codex session. The exit-3 refusal is typed by its final stderr JSON
-  object (`agent-delegate-wait-refusal/2`), because a child may itself exit 3;
-  neither deadline kills the child. `list` retains a
+  `--on-stall report`, and 3 when it refuses a live completion watch for the
+  current Codex session. Under `--on-stall kill`, the first-artifact deadline
+  returns the killed child's status. The exit-3 refusal is typed by its final
+  stderr JSON object (`agent-delegate-wait-refusal/2`), because a child may
+  itself exit 3. A tool-call stall prints an advisory and does not end the
+  wait. Once a first artifact exists, a run stalled for good can keep `wait`
+  waiting indefinitely: coding runs have no supervisor round timeout, so a
+  caller that needs a bound passes `--timeout`. The report outcome and
+  `--timeout` leave the child running. `list` retains a
   finished run with its exit status and end time for a window that defaults to
   24 hours and that `--since <duration>` sets, reports how many finished runs
   it hid, and lists everything under `--all`, so a poller can distinguish
