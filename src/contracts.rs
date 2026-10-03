@@ -225,18 +225,26 @@ codex
          [--add-dir <git-common-dir>] -m <model>
          -c model_reasoning_effort="<effort>" [-o <report>] -
   The sandbox defaults to danger-full-access, the unfenced user access the
-  other backends' write runs have, and adds --skip-git-repo-check so the task
-  directory need not be a Git repository. --sandbox read-only or
-  workspace-write narrows a run; computer-use accepts only full access. The
-  directory is supplied with -C and the brief is supplied on stdin through the final '-'.
+  other backends' write runs have. Full-access and read-only runs pass
+  --skip-git-repo-check, because Codex's trust check guards write access to the
+  task directory and neither sandbox can write to it. --sandbox read-only or
+  workspace-write narrows a run; computer-use accepts only full access. A
+  workspace-write run refuses a repository that is not inside a Git work tree
+  before launch. The directory is supplied with -C and the brief is supplied
+  on stdin through the final '-'.
   A workspace-write linked worktree receives exactly one canonical Git common
-  directory through --add-dir so Git refs, objects, locks, and Arc state remain
+  directory through --add-dir so Git objects, refs, and the Arc store remain
   writable. Read-only runs and ordinary repositories whose Git directory is
-  inside the workspace receive no additional root. Global flags must precede
-  resume or fork. Resume accepts an id or --last; fork accepts an id. The
-  same root decision applies to fresh, raw-session, and stored-handle
-  follow-ups. The effort value contains literal double quotes because it is a
-  TOML setting. The session id is printed in a 'session id:' header.
+  inside the workspace receive no additional root. Under workspace-write,
+  Codex keeps the Git metadata of every writable root read-only: a main
+  checkout's .git, and in a linked worktree both the .git pointer file and the
+  per-worktree Git directory that holds the index and HEAD. A workspace-write
+  executor therefore cannot stage or commit; the caller commits its changes.
+  Global flags must precede resume or fork. Resume accepts an id or --last;
+  fork accepts an id. The same root decision applies to fresh, raw-session,
+  and stored-handle follow-ups. The effort value contains literal double
+  quotes because it is a TOML setting. The session id is printed in a
+  'session id:' header.
 
 claude
   steer: supported with run --steerable (stream-json input)
@@ -415,7 +423,8 @@ rerouting
 preconditions
   Codex runs with full access unless `--sandbox read-only` or
   `workspace-write` narrows it, and a full-access run requires an explicit
-  `--repo`. Claude and Pi derive access from the profile when `--sandbox` is
+  `--repo`. A workspace-write run requires its repository inside a Git work
+  tree. Claude and Pi derive access from the profile when `--sandbox` is
   omitted; a write-capable run requires an explicit `--repo` because neither
   has an OS sandbox. OpenCode refuses
   unless `opencode2 auth list` contains `OpenCode Go`, and its lack of an OS
