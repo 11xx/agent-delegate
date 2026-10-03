@@ -235,11 +235,11 @@ codex
   A workspace-write linked worktree receives exactly one canonical Git common
   directory through --add-dir so Git objects, refs, and the Arc store remain
   writable. Read-only runs and ordinary repositories whose Git directory is
-  inside the workspace receive no additional root. Under workspace-write,
-  Codex keeps the Git metadata of every writable root read-only: a main
-  checkout's .git, and in a linked worktree both the .git pointer file and the
-  per-worktree Git directory that holds the index and HEAD. A workspace-write
-  executor therefore cannot stage or commit; the caller commits its changes.
+  inside the workspace receive no additional root. Codex keeps every writable
+  root's .git read-only, and for a linked worktree it also keeps the
+  per-worktree Git directory that the .git pointer resolves to, which holds
+  the index and HEAD. A workspace-write executor therefore cannot stage or
+  commit; the caller commits its changes.
   Global flags must precede resume or fork. Resume accepts an id or --last;
   fork accepts an id. The same root decision applies to fresh, raw-session,
   and stored-handle follow-ups. The effort value contains literal double
