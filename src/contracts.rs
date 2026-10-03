@@ -226,8 +226,9 @@ codex
          -c model_reasoning_effort="<effort>" [-o <report>] -
   The sandbox defaults to danger-full-access, the unfenced user access the
   other backends' write runs have. Full-access and read-only runs pass
-  --skip-git-repo-check, because Codex's trust check guards write access to the
-  task directory and neither sandbox can write to it. --sandbox read-only or
+  --skip-git-repo-check: full access is unfenced, so the trust check has no
+  boundary to guard, and a read-only run cannot write to the task directory,
+  so a repository boundary protects nothing. --sandbox read-only or
   workspace-write narrows a run; computer-use accepts only full access. A
   workspace-write run refuses a repository that is not inside a Git work tree
   before launch. The directory is supplied with -C and the brief is supplied
