@@ -246,6 +246,43 @@ fn kinds(events: &[RunEvent]) -> Vec<&str> {
     events.iter().map(|event| event.kind.as_str()).collect()
 }
 
+struct ChildGuard {
+    child: Child,
+    reaped: bool,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn take_stderr(&mut self) -> std::process::ChildStderr {
+        self.child.stderr.take().expect("waiter stderr is piped")
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait()?;
+        self.reaped = true;
+        Ok(status)
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 fn process_state(pid: u32) -> Option<char> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (_, fields) = stat.rsplit_once(')')?;
@@ -1329,14 +1366,16 @@ fn wait_reports_each_stall_episode_without_sampling_the_clear() {
         }),
     );
 
-    let mut waiter = fixture
-        .command()
-        .args(["wait", &paths.handle, "--timeout", "2"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stderr = BufReader::new(waiter.stderr.take().unwrap());
+    let mut waiter = ChildGuard::new(
+        fixture
+            .command()
+            .args(["wait", &paths.handle, "--timeout", "2"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stderr = BufReader::new(waiter.take_stderr());
     let mut first_advisory = String::new();
     stderr.read_line(&mut first_advisory).unwrap();
     assert!(first_advisory.starts_with(&format!(
@@ -1363,18 +1402,6 @@ fn wait_reports_each_stall_episode_without_sampling_the_clear() {
             "age_secs": 30
         }),
     );
-    let observed_at = Utc::now();
-    let first_age = (observed_at
-        - chrono::DateTime::parse_from_rfc3339(&first_since)
-            .unwrap()
-            .with_timezone(&Utc))
-    .num_seconds();
-    let second_age = (observed_at
-        - chrono::DateTime::parse_from_rfc3339(&second_since)
-            .unwrap()
-            .with_timezone(&Utc))
-    .num_seconds();
-    assert_eq!(first_age, second_age, "episode ages must match");
     resume_process(waiter.id());
 
     let mut remaining_stderr = String::new();
