@@ -6,6 +6,7 @@ use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -52,30 +53,43 @@ fn scope_state(unit: &str, deadline: Instant) -> Result<ScopeState, String> {
         .spawn()
         .map_err(|error| format!("query ActiveState of {unit}: {error}"))?;
     let group = child.id() as libc::pid_t;
+    let result = observe_query(&mut child, group, &unit, deadline);
+    // Reap only after every signal is sent. The unreaped leader reserves its
+    // process group id, so a kill can never reach a reused group.
+    let _ = child.wait();
+    result
+}
+
+fn observe_query(
+    child: &mut std::process::Child,
+    group: libc::pid_t,
+    unit: &str,
+    deadline: Instant,
+) -> Result<ScopeState, String> {
     let status = loop {
-        match child.try_wait() {
+        match waitid_no_reap(child.id()) {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() >= deadline => {
-                kill_query_group(group);
-                let _ = child.wait();
-                return Err(format!(
-                    "query ActiveState of {unit} did not finish before the test deadline"
-                ));
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_query_group(group);
+                    return Err(format!(
+                        "query ActiveState of {unit} did not finish before the test deadline"
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
             }
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
             Err(error) => {
                 kill_query_group(group);
-                let _ = child.wait();
                 return Err(format!("query ActiveState of {unit}: {error}"));
             }
         }
     };
     let stdout = match child.stdout.take() {
-        Some(pipe) => drain_pipe(pipe, deadline, group, &unit, "stdout")?,
+        Some(pipe) => drain_pipe(pipe, deadline, group, unit, "stdout")?,
         None => String::new(),
     };
     let stderr = match child.stderr.take() {
-        Some(pipe) => drain_pipe(pipe, deadline, group, &unit, "stderr")?,
+        Some(pipe) => drain_pipe(pipe, deadline, group, unit, "stderr")?,
         None => String::new(),
     };
     if !status.success() {
@@ -91,6 +105,37 @@ fn scope_state(unit: &str, deadline: Instant) -> Result<ScopeState, String> {
         other => Err(format!(
             "query ActiveState of {unit}: unexpected state {other:?}"
         )),
+    }
+}
+
+/// Observe the query leader's exit without reaping it. The unreaped leader
+/// keeps its process group id reserved while pipes are drained and signals
+/// are sent; [`scope_state`] reaps it afterwards.
+fn waitid_no_reap(pid: u32) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if result == 0 {
+            if unsafe { info.si_pid() } == 0 {
+                return Ok(None);
+            }
+            let raw = match info.si_code {
+                libc::CLD_EXITED => (unsafe { info.si_status() }) << 8,
+                _ => unsafe { info.si_status() },
+            };
+            return Ok(Some(std::process::ExitStatus::from_raw(raw)));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
 }
 
