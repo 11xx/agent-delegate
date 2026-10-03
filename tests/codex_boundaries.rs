@@ -454,9 +454,25 @@ fn stored_handle_resume_and_fork_refuse_outside_git() {
         &fixture.plain,
         "00000000-0000-4000-8000-000000000011",
     );
+    let before = fixture.store().list_paths().unwrap().len();
+    let parent = paths.read_meta().unwrap();
     for mode in ["resume", "fork"] {
         let output = fixture.follow_handle(mode, &paths.handle);
         assert_refused(&fixture, &output, &fixture.plain);
+        assert_eq!(
+            fixture.store().list_paths().unwrap().len(),
+            before,
+            "a refused {mode} allocates no run directory"
+        );
+        assert_eq!(
+            paths.read_meta().unwrap(),
+            parent,
+            "a refused {mode} leaves the parent record untouched"
+        );
+        assert!(
+            paths.read_exit().unwrap().is_none(),
+            "a refused {mode} writes no exit record"
+        );
     }
 }
 
@@ -467,6 +483,10 @@ fn raw_session_resume_and_fork_refuse_outside_git() {
     for mode in ["resume", "fork"] {
         let output = fixture.follow_raw(mode, session, &fixture.plain, "workspace-write");
         assert_refused(&fixture, &output, &fixture.plain);
+        assert!(
+            fixture.store().list_paths().unwrap().is_empty(),
+            "a refused {mode} allocates no run directory"
+        );
     }
 }
 
