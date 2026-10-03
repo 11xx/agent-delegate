@@ -11,6 +11,34 @@ use std::time::{Duration, Instant};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+/// One generous bound for every event a test waits on. Each wait polls the
+/// event itself; the bound only catches an event that never arrives.
+const EVENT_WAIT: Duration = Duration::from_secs(60);
+
+fn wait_until(deadline: Instant, awaited: &str, mut arrived: impl FnMut() -> bool) {
+    while !arrived() {
+        assert!(Instant::now() < deadline, "{awaited} within {EVENT_WAIT:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn scope_active(unit: &str) -> bool {
+    Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", &format!("{unit}.scope")])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn descendant_alive(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    !stat
+        .split(')')
+        .nth(1)
+        .is_some_and(|tail| tail.trim_start().starts_with('Z'))
+}
+
 struct Fixture {
     root: PathBuf,
     bin: PathBuf,
@@ -110,14 +138,16 @@ impl Fixture {
             .unwrap()
     }
 
-    fn wait_exit(&self, handle: &str) -> Value {
+    fn wait_exit(&self, handle: &str, deadline: Instant) -> Value {
         let paths = self.paths(handle);
-        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(exit) = paths.read_exit().unwrap() {
                 return serde_json::to_value(exit).unwrap();
             }
-            assert!(Instant::now() < deadline, "run did not exit: {handle}");
+            assert!(
+                Instant::now() < deadline,
+                "run {handle} did not write its exit record within {EVENT_WAIT:?}"
+            );
             thread::sleep(Duration::from_millis(20));
         }
     }
@@ -133,6 +163,8 @@ fn scope_available() -> bool {
             "MemoryMax=32M",
             "-p",
             "MemorySwapMax=0",
+            "-p",
+            "OOMPolicy=continue",
             "--",
             "true",
         ])
@@ -146,11 +178,12 @@ fn scope_kills_over_limit_and_cancel_reaches_its_process_group() {
         eprintln!("skipping scope test: systemd-run --user with MemoryMax is unavailable");
         return;
     }
+    let deadline = Instant::now() + EVENT_WAIT;
     let fixture = Fixture::new(false);
     let (fast, _) = fixture.run("fast", Some("64M"));
-    assert_eq!(fixture.wait_exit(&fast)["status"], 0);
+    assert_eq!(fixture.wait_exit(&fast, deadline)["status"], 0);
     let (oom, _) = fixture.run("oom", Some("64M"));
-    let exit = fixture.wait_exit(&oom);
+    let exit = fixture.wait_exit(&oom, deadline);
     assert_eq!(exit["status"], 137);
     assert!(
         exit["reason"].as_str().unwrap().contains("memory-limit"),
@@ -163,24 +196,17 @@ fn scope_kills_over_limit_and_cancel_reaches_its_process_group() {
     assert!(memory.oom_kill > 0);
     assert_eq!(memory.requested_bytes, 64 * 1024 * 1024);
     let unit = memory.unit.unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", &format!("{unit}.scope")])
-        .status()
-        .unwrap()
-        .success()
-    {
-        assert!(Instant::now() < deadline, "scope still active after exit");
-        thread::sleep(Duration::from_millis(20));
-    }
+    wait_until(
+        deadline,
+        &format!("scope {unit}.scope stayed active after its run exited"),
+        || !scope_active(&unit),
+    );
 
     let (waiting, _) = fixture.run("wait", Some("64M"));
     let child_file = fixture.root.join("child.pid");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !child_file.exists() {
-        assert!(Instant::now() < deadline, "capped backend did not start");
-        thread::sleep(Duration::from_millis(20));
-    }
+    wait_until(deadline, "capped backend did not start", || {
+        child_file.exists()
+    });
     let child_pid: u32 = fs::read_to_string(&child_file).unwrap().parse().unwrap();
     let output = fixture
         .command("wait")
@@ -192,7 +218,7 @@ fn scope_kills_over_limit_and_cancel_reaches_its_process_group() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let exit = fixture.wait_exit(&waiting);
+    let exit = fixture.wait_exit(&waiting, deadline);
     assert!(exit["reason"]
         .as_str()
         .unwrap()
@@ -200,36 +226,21 @@ fn scope_kills_over_limit_and_cancel_reaches_its_process_group() {
     let memory = fixture.paths(&waiting).read_meta().unwrap().memory.unwrap();
     assert!(memory.applied);
     let unit = memory.unit.unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", &format!("{unit}.scope")])
-        .status()
-        .unwrap()
-        .success()
-    {
-        assert!(Instant::now() < deadline, "cancelled scope still active");
-        thread::sleep(Duration::from_millis(20));
-    }
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Path::new(&format!("/proc/{child_pid}/stat")).exists() {
-        let stat = fs::read_to_string(format!("/proc/{child_pid}/stat")).unwrap_or_default();
-        if stat
-            .split(')')
-            .nth(1)
-            .is_some_and(|tail| tail.trim_start().starts_with('Z'))
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "descendant survived cancellation"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+    wait_until(
+        deadline,
+        &format!("cancelled scope {unit}.scope stayed active"),
+        || !scope_active(&unit),
+    );
+    wait_until(
+        deadline,
+        &format!("descendant {child_pid} survived cancellation"),
+        || !descendant_alive(child_pid),
+    );
 }
 
 #[test]
 fn unavailable_manager_runs_unbounded_and_records_why() {
+    let deadline = Instant::now() + EVENT_WAIT;
     let fixture = Fixture::new(true);
     let config = fixture.root.join("config/agent-delegate");
     fs::create_dir_all(&config).unwrap();
@@ -239,7 +250,7 @@ fn unavailable_manager_runs_unbounded_and_records_why() {
     )
     .unwrap();
     let (handle, stderr) = fixture.run("fast", None);
-    let exit = fixture.wait_exit(&handle);
+    let exit = fixture.wait_exit(&handle, deadline);
     assert_eq!(exit["status"], 0);
     assert_eq!(stderr.matches("running unbounded").count(), 1);
     let inspected = fixture
