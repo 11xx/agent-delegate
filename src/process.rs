@@ -72,7 +72,14 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
     {
         anyhow::bail!("scoped memory and swap limits do not match the requested budgets");
     }
-    fs::write(paths.dir.join("scope-cgroup"), &cgroup)?;
+    // Publish atomically: the supervisor may poll the file at any time, and
+    // an empty or partial read must never look like the scope's cgroup.
+    let cgroup_file = paths.dir.join("scope-cgroup");
+    let staging = paths
+        .dir
+        .join(format!(".scope-cgroup.tmp-{}", std::process::id()));
+    fs::write(&staging, &cgroup)?;
+    fs::rename(&staging, &cgroup_file)?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while !paths.dir.join("scope-ready").exists() {
         if Instant::now() >= deadline {
@@ -823,7 +830,9 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(5);
         let cgroup = loop {
             if let Ok(cgroup) = fs::read_to_string(paths.dir.join("scope-cgroup")) {
-                break Some(cgroup);
+                if !cgroup.trim().is_empty() {
+                    break Some(cgroup);
+                }
             }
             if child.try_wait()?.is_some() || Instant::now() >= deadline {
                 break None;
