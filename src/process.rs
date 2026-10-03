@@ -80,6 +80,8 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
         }
         thread::sleep(Duration::from_millis(2));
     }
+    let mut events = fs::File::open(path.join("memory.events")).ok();
+    let initial_oom = events.as_mut().and_then(read_oom_kill).unwrap_or(0);
     let mut command = Command::new(&meta.program);
     command
         .args(&meta.argv)
@@ -116,11 +118,26 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
             cgroup: cgroup.clone(),
         })?,
     )?;
-    let status = exit_status_code(child.wait()?);
-    let oom_kill = fs::File::open(path.join("memory.events"))
-        .ok()
-        .and_then(|mut events| read_oom_kill(&mut events))
-        .unwrap_or(0);
+    let (status, oom_kill) = match events.as_mut() {
+        Some(events) => loop {
+            if let Some(status) = child.try_wait()? {
+                break (exit_status_code(status), read_oom_kill(events).unwrap_or(0));
+            }
+            let kills = read_oom_kill(events).unwrap_or(0);
+            if kills > initial_oom {
+                // The kernel killed a process in this scope. End the run as a
+                // memory-limit termination even when the backend parent
+                // survived, so a killed descendant cannot leave it waiting on
+                // a live-looking scope.
+                let group = child.id() as libc::pid_t;
+                unsafe { libc::kill(-group, libc::SIGKILL) };
+                let _ = child.wait();
+                break (137, kills);
+            }
+            thread::sleep(Duration::from_millis(5));
+        },
+        None => (exit_status_code(child.wait()?), 0),
+    };
     fs::write(
         paths.dir.join("scope-status"),
         serde_json::to_vec(&ScopeStatus { status, oom_kill })?,

@@ -145,7 +145,7 @@ impl Fixture {
         ).unwrap();
         fs::write(
             bin.join("pi"),
-            "#!/usr/bin/env python3\nimport os, time\nmode=os.environ['MEMORY_FIXTURE_MODE']\nif mode=='oom':\n    chunks=[]\n    while True: chunks.append(bytearray(4*1024*1024))\nelif mode=='wait':\n    pid=os.fork()\n    if pid==0:\n        while True: time.sleep(1)\n    with open(os.environ['MEMORY_FIXTURE_CHILD'], 'w') as file: file.write(str(pid))\n    print('ready',flush=True)\n    while True: time.sleep(1)\nelse:\n    print('complete',flush=True)\n",
+            "#!/usr/bin/env python3\nimport os, time\nmode=os.environ['MEMORY_FIXTURE_MODE']\nif mode=='oom':\n    chunks=[]\n    while True: chunks.append(bytearray(4*1024*1024))\nelif mode=='descendant':\n    pid=os.fork()\n    if pid==0:\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    while True: time.sleep(1)\nelif mode=='wait':\n    pid=os.fork()\n    if pid==0:\n        while True: time.sleep(1)\n    with open(os.environ['MEMORY_FIXTURE_CHILD'], 'w') as file: file.write(str(pid))\n    print('ready',flush=True)\n    while True: time.sleep(1)\nelse:\n    print('complete',flush=True)\n",
         ).unwrap();
         if fake_manager {
             fs::write(
@@ -313,6 +313,30 @@ fn scope_kills_over_limit_and_cancel_reaches_its_process_group() {
         &format!("descendant {child_pid} survived cancellation"),
         || !descendant_alive(child_pid),
     );
+}
+
+#[test]
+fn scope_ends_run_when_only_a_descendant_is_oom_killed() {
+    if !scope_available() {
+        eprintln!("skipping scope test: systemd-run --user with MemoryMax is unavailable");
+        return;
+    }
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(false);
+    let (descendant, _) = fixture.run("descendant", Some("64M"));
+    let exit = fixture.wait_exit(&descendant, deadline);
+    assert_eq!(exit["status"], 137, "{exit}");
+    assert!(
+        exit["reason"].as_str().unwrap().contains("memory-limit"),
+        "{exit}"
+    );
+    assert!(exit["reason"].as_str().unwrap().contains("oom_kill="));
+    let meta = fixture.paths(&descendant).read_meta().unwrap();
+    let memory = meta.memory.unwrap();
+    assert!(memory.applied);
+    assert!(memory.oom_kill > 0);
+    let unit = memory.unit.unwrap();
+    wait_scope_stopped(deadline, &unit);
 }
 
 #[test]
