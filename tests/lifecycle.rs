@@ -629,6 +629,9 @@ fn expected_codex_args(
         "-C".to_owned(),
         repo.to_string_lossy().into_owned(),
     ];
+    if sandbox != CodexSandbox::WorkspaceWrite {
+        args.push("--skip-git-repo-check".to_owned());
+    }
     if let Some(common_dir) = common_dir {
         args.extend([
             "--add-dir".to_owned(),
@@ -668,6 +671,10 @@ fn test_root() -> PathBuf {
     fs::create_dir_all(&root).unwrap();
     root
 }
+
+/// The test name of the isolated builder probe, spawned by
+/// `linked_worktree_codex_write_invocations_have_one_canonical_git_root`.
+const NON_REPOSITORY_PROBE: &str = "non_repository_directory_gets_no_additional_root";
 
 #[test]
 fn linked_worktree_codex_write_invocations_have_one_canonical_git_root() {
@@ -792,28 +799,82 @@ fn linked_worktree_codex_write_invocations_have_one_canonical_git_root() {
     );
     assert!(!invocation.args.iter().any(|arg| arg == "--add-dir"));
 
-    let plain = std::env::temp_dir().join(format!(
-        "agent-delegate-non-git-{}-{}",
+    // A bare repository answers the probe without a work tree, so the builder
+    // adds no root.
+    let bare = std::env::temp_dir().join(format!(
+        "agent-delegate-bare-{}-{}",
         std::process::id(),
         TEST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    fs::create_dir_all(&plain).unwrap();
+    fs::create_dir_all(&bare).unwrap();
+    let mut init_bare = Command::new("git");
+    init_bare.args(["init", "--bare", "--quiet"]).arg(&bare);
+    run_git(&mut init_bare);
     let invocation = build_codex_invocation(
         &route,
-        &plain,
+        &bare,
         CodexSandbox::WorkspaceWrite,
         CodexMode::Fresh,
         None,
-        "plain brief",
+        "bare brief",
     )
     .unwrap();
     assert_codex_invocation(
         &invocation,
-        expected_codex_args(&route, &plain, CodexSandbox::WorkspaceWrite, None, &[]),
-        "plain brief",
+        expected_codex_args(&route, &bare, CodexSandbox::WorkspaceWrite, None, &[]),
+        "bare brief",
     );
     assert!(!invocation.args.iter().any(|arg| arg == "--add-dir"));
-    fs::remove_dir_all(plain).unwrap();
+    fs::remove_dir_all(bare).unwrap();
+
+    // A directory Git cannot resolve at all exercises the probe's failed
+    // command. The test tree sits inside the linked work tree that hosts the
+    // tests, so the assertion runs as an isolated child process and bounds
+    // discovery at the fixture root through that child's own environment.
+    let non_repo = fixture.root.join("non-repo");
+    fs::create_dir_all(&non_repo).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", NON_REPOSITORY_PROBE, "--nocapture"])
+        .env("NON_REPO_DIR", &non_repo)
+        .env("GIT_CEILING_DIRECTORIES", &fixture.root)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "isolated non-repository probe failed:\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The isolated half of the non-repository builder probe.
+///
+/// The parent supplies `NON_REPO_DIR` and `GIT_CEILING_DIRECTORIES`, so Git
+/// stops at the fixture root instead of answering with the linked work tree
+/// that hosts the tests. Running in a child process keeps that environment
+/// change out of the parent and its siblings.
+#[test]
+#[ignore]
+fn non_repository_directory_gets_no_additional_root() {
+    let repo = PathBuf::from(
+        std::env::var_os("NON_REPO_DIR").expect("NON_REPO_DIR is set by the spawning test"),
+    );
+    let route = codex_route();
+    let invocation = build_codex_invocation(
+        &route,
+        &repo,
+        CodexSandbox::WorkspaceWrite,
+        CodexMode::Fresh,
+        None,
+        "non-repo brief",
+    )
+    .unwrap();
+    assert_codex_invocation(
+        &invocation,
+        expected_codex_args(&route, &repo, CodexSandbox::WorkspaceWrite, None, &[]),
+        "non-repo brief",
+    );
+    assert!(!invocation.args.iter().any(|arg| arg == "--add-dir"));
 }
 
 #[test]

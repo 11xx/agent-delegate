@@ -747,6 +747,7 @@ fn command_run(args: RunArgs) -> Result<()> {
     check_preconditions(
         args.backend,
         sandbox,
+        &repo,
         repo_supplied,
         args.options.clean_room,
     )?;
@@ -853,7 +854,7 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     let sandbox = rerun_sandbox(args.sandbox, backend, profile, &original_meta)?;
     warn_sandbox_profile_mismatch(backend, profile, args.sandbox, sandbox);
     let clean_room = same_backend && recorded_clean_room(&original_meta);
-    check_preconditions(backend, sandbox, true, clean_room)?;
+    check_preconditions(backend, sandbox, &repo, true, clean_room)?;
     // A reroute re-resolves under the standing policy rather than inheriting
     // an opt-in the original run was given: an override is a decision about
     // one dispatch, not a property the handle carries forward. A directed
@@ -1010,7 +1011,13 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         .clone()
         .context("recorded run has no backend session id yet")?;
     let sandbox = recorded_sandbox(backend, &parent)?;
-    check_preconditions(backend, sandbox, true, recorded_clean_room(&parent))?;
+    check_preconditions(
+        backend,
+        sandbox,
+        &parent.repo,
+        true,
+        recorded_clean_room(&parent),
+    )?;
     let route = if direct_selection {
         let profile = parent
             .route
@@ -1141,7 +1148,13 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
     let repo = resolve_repo(args.options.repo.as_deref())?;
     let sandbox = sandbox_for_backend(backend, profile, args.options.sandbox)?;
     warn_sandbox_profile_mismatch(backend, profile, args.options.sandbox, sandbox);
-    check_preconditions(backend, sandbox, repo_supplied, args.options.clean_room)?;
+    check_preconditions(
+        backend,
+        sandbox,
+        &repo,
+        repo_supplied,
+        args.options.clean_room,
+    )?;
     let route = requested_follow_route(
         profile,
         backend,
@@ -1527,6 +1540,18 @@ fn build_invocation(
     }
 }
 
+/// Whether the recorded invocation is a Codex run fenced to the workspace.
+///
+/// Codex keeps the Git metadata of every writable root read-only under that
+/// fence, so the executor has no path to stage or commit.
+fn codex_workspace_write(meta: &RunMeta) -> bool {
+    meta.backend == Backend::Codex.as_str()
+        && meta
+            .argv
+            .windows(2)
+            .any(|pair| pair == ["-s", "workspace-write"])
+}
+
 fn print_started(
     paths: &RunPaths,
     meta: &RunMeta,
@@ -1598,6 +1623,11 @@ fn print_started(
     println!("wait:    agent-delegate wait {}", paths.handle);
     println!("check:   agent-delegate status {}", paths.handle);
     println!("cancel:  agent-delegate cancel {}", paths.handle);
+    if codex_workspace_write(meta) {
+        println!(
+            "note:    Codex keeps git metadata read-only; the executor cannot stage or commit, so commit its changes yourself."
+        );
+    }
     if let Some(lifecycle) = &meta.lifecycle {
         println!("round:   {}s from dispatch", lifecycle.round_timeout_secs);
         if let Some(playground) = &lifecycle.playground {
@@ -3696,6 +3726,7 @@ fn sandbox_profile_mismatch(
 fn check_preconditions(
     backend: Backend,
     sandbox: Option<CodexSandbox>,
+    repo: &Path,
     repo_supplied: bool,
     clean_room: bool,
 ) -> Result<()> {
@@ -3704,6 +3735,12 @@ fn check_preconditions(
             if sandbox == Some(CodexSandbox::DangerFullAccess) && !repo_supplied {
                 bail!(
                     "refused: a full-access codex run requires --repo; pass --sandbox read-only or workspace-write to narrow it instead"
+                )
+            }
+            if sandbox == Some(CodexSandbox::WorkspaceWrite) && !repo_is_git_work_tree(repo) {
+                bail!(
+                    "refused: codex --sandbox workspace-write needs --repo inside a git work tree; {} is not one. Pass a repository, or use --sandbox read-only.",
+                    repo.display()
                 )
             }
             if clean_room {
@@ -3738,6 +3775,20 @@ fn check_preconditions(
         }
     }
     Ok(())
+}
+
+fn repo_is_git_work_tree(repo: &Path) -> bool {
+    let Ok(output) = process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
 }
 
 fn check_opencode_auth() -> Result<()> {
@@ -4033,6 +4084,7 @@ mod tests {
         assert!(check_preconditions(
             Backend::Codex,
             Some(CodexSandbox::DangerFullAccess),
+            Path::new("/repo"),
             false,
             false
         )
@@ -4040,13 +4092,19 @@ mod tests {
         assert!(check_preconditions(
             Backend::Codex,
             Some(CodexSandbox::DangerFullAccess),
+            Path::new("/repo"),
             true,
             false
         )
         .is_ok());
-        assert!(
-            check_preconditions(Backend::Codex, Some(CodexSandbox::ReadOnly), false, false).is_ok()
-        );
+        assert!(check_preconditions(
+            Backend::Codex,
+            Some(CodexSandbox::ReadOnly),
+            Path::new("/repo"),
+            false,
+            false
+        )
+        .is_ok());
         assert!(sandbox_profile_mismatch(
             Backend::Codex,
             "review",
