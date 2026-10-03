@@ -204,10 +204,18 @@ fn scope_kills_over_limit_and_cancel_reaches_its_process_group() {
 
     let (waiting, _) = fixture.run("wait", Some("64M"));
     let child_file = fixture.root.join("child.pid");
-    wait_until(deadline, "capped backend did not start", || {
-        child_file.exists()
-    });
-    let child_pid: u32 = fs::read_to_string(&child_file).unwrap().parse().unwrap();
+    let mut child_pid = None;
+    wait_until(
+        deadline,
+        "capped backend did not report its child pid",
+        || {
+            child_pid = fs::read_to_string(&child_file)
+                .ok()
+                .and_then(|text| text.trim().parse().ok());
+            child_pid.is_some()
+        },
+    );
+    let child_pid: u32 = child_pid.unwrap();
     let output = fixture
         .command("wait")
         .args(["cancel", &waiting, "--json"])
