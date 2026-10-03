@@ -1536,6 +1536,18 @@ fn build_invocation(
     }
 }
 
+/// Whether the recorded invocation is a Codex run fenced to the workspace.
+///
+/// Codex keeps the Git metadata of every writable root read-only under that
+/// fence, so the executor has no path to stage or commit.
+fn codex_workspace_write(meta: &RunMeta) -> bool {
+    meta.backend == Backend::Codex.as_str()
+        && meta
+            .argv
+            .windows(2)
+            .any(|pair| pair == ["-s", "workspace-write"])
+}
+
 fn print_started(
     paths: &RunPaths,
     meta: &RunMeta,
@@ -1607,6 +1619,11 @@ fn print_started(
     println!("wait:    agent-delegate wait {}", paths.handle);
     println!("check:   agent-delegate status {}", paths.handle);
     println!("cancel:  agent-delegate cancel {}", paths.handle);
+    if codex_workspace_write(meta) {
+        println!(
+            "note:    Codex keeps git metadata read-only; the executor cannot stage or commit, so commit its changes yourself."
+        );
+    }
     if let Some(lifecycle) = &meta.lifecycle {
         println!("round:   {}s from dispatch", lifecycle.round_timeout_secs);
         if let Some(playground) = &lifecycle.playground {
