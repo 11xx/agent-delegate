@@ -2,9 +2,10 @@ use agent_delegate::RunStore;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,22 +36,51 @@ impl ScopeState {
     }
 }
 
-/// Read a scope's `ActiveState`. Every failure names the unit, so a failed
-/// query can never read as confirmed inactivity.
-fn scope_state(unit: &str) -> Result<ScopeState, String> {
+/// Read a scope's `ActiveState` with the query bounded by the test deadline.
+/// A hung query is killed and reaped, and every failure names the unit, so a
+/// failed query can never read as confirmed inactivity.
+fn scope_state(unit: &str, deadline: Instant) -> Result<ScopeState, String> {
     let unit = format!("{unit}.scope");
-    let output = Command::new("systemctl")
+    let mut child = Command::new("systemctl")
         .args(["--user", "show", "--property=ActiveState", "--value", &unit])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|error| format!("query ActiveState of {unit}: {error}"))?;
-    if !output.status.success() {
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "query ActiveState of {unit} did not finish before the test deadline"
+                ));
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("query ActiveState of {unit}: {error}"));
+            }
+        }
+    };
+    let mut stdout = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        pipe.read_to_string(&mut stdout)
+            .map_err(|error| format!("read ActiveState of {unit}: {error}"))?;
+    }
+    if !status.success() {
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
         return Err(format!(
-            "query ActiveState of {unit} failed with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+            "query ActiveState of {unit} failed with {status}: {}",
+            stderr.trim()
         ));
     }
-    match String::from_utf8_lossy(&output.stdout).trim() {
+    match stdout.trim() {
         "active" | "activating" | "reloading" => Ok(ScopeState::Active),
         "deactivating" => Ok(ScopeState::Deactivating),
         "inactive" | "failed" => Ok(ScopeState::Stopped),
@@ -63,7 +93,7 @@ fn scope_state(unit: &str) -> Result<ScopeState, String> {
 fn wait_scope_stopped(deadline: Instant, unit: &str) {
     let awaited = format!("scope {unit}.scope stayed active");
     loop {
-        match scope_state(unit) {
+        match scope_state(unit, deadline) {
             Ok(state) if !state.still_alive() => return,
             Ok(_) => {}
             Err(error) => panic!("{awaited}: {error}"),
