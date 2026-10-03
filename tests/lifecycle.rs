@@ -672,6 +672,25 @@ fn test_root() -> PathBuf {
     root
 }
 
+/// Run `probe` with Git's repository search bounded at `repo`'s parent.
+///
+/// The test tree lives inside the linked work tree that hosts the tests, so a
+/// directory that is not a repository would otherwise inherit that work tree.
+/// The ceiling only applies to paths under the parent, which this test owns.
+fn with_git_ceiling<T>(repo: &Path, probe: impl FnOnce() -> T) -> T {
+    let previous = std::env::var_os("GIT_CEILING_DIRECTORIES");
+    std::env::set_var(
+        "GIT_CEILING_DIRECTORIES",
+        repo.parent().expect("fixture path has a parent"),
+    );
+    let result = probe();
+    match previous {
+        Some(value) => std::env::set_var("GIT_CEILING_DIRECTORIES", value),
+        None => std::env::remove_var("GIT_CEILING_DIRECTORIES"),
+    }
+    result
+}
+
 #[test]
 fn linked_worktree_codex_write_invocations_have_one_canonical_git_root() {
     let fixture = GitFixture::new();
@@ -795,9 +814,8 @@ fn linked_worktree_codex_write_invocations_have_one_canonical_git_root() {
     );
     assert!(!invocation.args.iter().any(|arg| arg == "--add-dir"));
 
-    // A bare repository has no work tree to protect, so the builder adds no
-    // root. A plain directory cannot serve here: the host test temp directory
-    // may itself sit inside the linked work tree that is running the test.
+    // A bare repository answers the probe without a work tree, so the builder
+    // adds no root.
     let bare = std::env::temp_dir().join(format!(
         "agent-delegate-bare-{}-{}",
         std::process::id(),
@@ -823,6 +841,29 @@ fn linked_worktree_codex_write_invocations_have_one_canonical_git_root() {
     );
     assert!(!invocation.args.iter().any(|arg| arg == "--add-dir"));
     fs::remove_dir_all(bare).unwrap();
+
+    // A directory Git cannot resolve at all exercises the probe's failed
+    // command. The test tree sits inside a linked work tree, so discovery is
+    // bounded at the fixture root for this call.
+    let non_repo = fixture.root.join("non-repo");
+    fs::create_dir_all(&non_repo).unwrap();
+    let invocation = with_git_ceiling(&non_repo, || {
+        build_codex_invocation(
+            &route,
+            &non_repo,
+            CodexSandbox::WorkspaceWrite,
+            CodexMode::Fresh,
+            None,
+            "non-repo brief",
+        )
+    })
+    .unwrap();
+    assert_codex_invocation(
+        &invocation,
+        expected_codex_args(&route, &non_repo, CodexSandbox::WorkspaceWrite, None, &[]),
+        "non-repo brief",
+    );
+    assert!(!invocation.args.iter().any(|arg| arg == "--add-dir"));
 }
 
 #[test]
