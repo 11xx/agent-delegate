@@ -255,7 +255,7 @@ impl Fixture {
         ).unwrap();
         fs::write(
             bin.join("pi"),
-            "#!/usr/bin/env python3\nimport os, signal, sys, time\nmode=os.environ['MEMORY_FIXTURE_MODE']\nif mode=='oom':\n    chunks=[]\n    while True: chunks.append(bytearray(4*1024*1024))\nelif mode=='descendant':\n    pid=os.fork()\n    if pid==0:\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    while True: time.sleep(1)\nelif mode=='descendant-exit':\n    pid=os.fork()\n    if pid==0:\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    cgroup='/sys/fs/cgroup'+open('/proc/self/cgroup').read().split('::',1)[1].strip()\n    events=os.open(cgroup+'/memory.events', os.O_RDONLY)\n    while True:\n        os.lseek(events, 0, 0)\n        if b'oom_kill 0' not in os.read(events, 256):\n            os._exit(0)\nelif mode=='descendant-cancel-exit':\n    pid=os.fork()\n    if pid==0:\n        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    signal.signal(signal.SIGTERM, lambda signum, frame: None)\n    with open(os.environ['MEMORY_FIXTURE_CHILD'], 'w') as file: file.write(str(pid))\n    cgroup='/sys/fs/cgroup'+open('/proc/self/cgroup').read().split('::',1)[1].strip()\n    events=os.open(cgroup+'/memory.events', os.O_RDONLY)\n    while True:\n        os.lseek(events, 0, 0)\n        if b'oom_kill 0' not in os.read(events, 256):\n            os._exit(0)\nelif mode=='wait':\n    pid=os.fork()\n    if pid==0:\n        while True: time.sleep(1)\n    with open(os.environ['MEMORY_FIXTURE_CHILD'], 'w') as file: file.write(str(pid))\n    print('ready',flush=True)\n    while True: time.sleep(1)\nelse:\n    print('complete',flush=True)\n",
+            "#!/usr/bin/env python3\nimport os, signal, sys, time\nmode=os.environ['MEMORY_FIXTURE_MODE']\nif mode=='oom':\n    chunks=[]\n    while True: chunks.append(bytearray(4*1024*1024))\nelif mode=='descendant':\n    pid=os.fork()\n    if pid==0:\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    while True: time.sleep(1)\nelif mode=='descendant-exit':\n    pid=os.fork()\n    if pid==0:\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    cgroup='/sys/fs/cgroup'+open('/proc/self/cgroup').read().split('::',1)[1].strip()\n    events=os.open(cgroup+'/memory.events', os.O_RDONLY)\n    while True:\n        os.lseek(events, 0, 0)\n        if b'oom_kill 0' not in os.read(events, 256):\n            os._exit(0)\nelif mode=='descendant-cancel-exit':\n    go_r, go_w = os.pipe()\n    ready_r, ready_w = os.pipe()\n    pid=os.fork()\n    if pid==0:\n        os.close(go_w); os.close(ready_r)\n        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n        os.write(ready_w, b'r')\n        os.close(ready_w)\n        os.read(go_r, 1)\n        os.close(go_r)\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    os.close(go_r); os.close(ready_w)\n    os.read(ready_r, 1)\n    os.close(ready_r)\n    cancelled=[False]\n    def on_term(signum, frame):\n        cancelled[0]=True\n    signal.signal(signal.SIGTERM, on_term)\n    with open(os.environ['MEMORY_FIXTURE_CHILD'], 'w') as file: file.write(str(pid))\n    while not cancelled[0]:\n        time.sleep(0.005)\n    os.write(go_w, b'x')\n    os.close(go_w)\n    cgroup='/sys/fs/cgroup'+open('/proc/self/cgroup').read().split('::',1)[1].strip()\n    events=os.open(cgroup+'/memory.events', os.O_RDONLY)\n    while True:\n        os.lseek(events, 0, 0)\n        if b'oom_kill 0' not in os.read(events, 256):\n            os._exit(0)\nelif mode=='wait':\n    pid=os.fork()\n    if pid==0:\n        while True: time.sleep(1)\n    with open(os.environ['MEMORY_FIXTURE_CHILD'], 'w') as file: file.write(str(pid))\n    print('ready',flush=True)\n    while True: time.sleep(1)\nelse:\n    print('complete',flush=True)\n",
         ).unwrap();
         if fake_manager {
             fs::write(
@@ -494,12 +494,29 @@ fn scope_gives_descendant_oom_precedence_over_cancellation() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let outcome: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let command_id = outcome["command_id"].as_str().unwrap().to_owned();
+    assert_ne!(outcome["outcome"], "rejected", "{outcome}");
     let exit = fixture.wait_exit(&handle, deadline);
     assert_eq!(exit["status"], 137, "{exit}");
     let reason = exit["reason"].as_str().unwrap();
     assert!(reason.contains("memory-limit"), "{exit}");
     assert!(!reason.contains("user-cancellation"), "{exit}");
-    let memory = fixture.paths(&handle).read_meta().unwrap().memory.unwrap();
+    let meta = fixture.paths(&handle).read_meta().unwrap();
+    let signal = meta
+        .cancel_signal_sent
+        .as_ref()
+        .expect("cancellation signal was not retained");
+    assert_eq!(signal.command_id, command_id);
+    assert_eq!(
+        meta.cancel_signal_command_id.as_deref(),
+        Some(command_id.as_str())
+    );
+    assert!(meta
+        .cancel_commands
+        .iter()
+        .any(|command| command.command_id == command_id && command.outcome != "rejected"));
+    let memory = meta.memory.unwrap();
     assert!(memory.applied);
     assert!(memory.oom_kill > 0);
     wait_scope_stopped(deadline, &memory.unit.unwrap());
