@@ -145,7 +145,7 @@ impl Fixture {
         ).unwrap();
         fs::write(
             bin.join("pi"),
-            "#!/usr/bin/env python3\nimport os, time\nmode=os.environ['MEMORY_FIXTURE_MODE']\nif mode=='oom':\n    chunks=[]\n    while True: chunks.append(bytearray(4*1024*1024))\nelif mode=='descendant':\n    pid=os.fork()\n    if pid==0:\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    while True: time.sleep(1)\nelif mode=='wait':\n    pid=os.fork()\n    if pid==0:\n        while True: time.sleep(1)\n    with open(os.environ['MEMORY_FIXTURE_CHILD'], 'w') as file: file.write(str(pid))\n    print('ready',flush=True)\n    while True: time.sleep(1)\nelse:\n    print('complete',flush=True)\n",
+            "#!/usr/bin/env python3\nimport os, signal, sys, time\nmode=os.environ['MEMORY_FIXTURE_MODE']\nif mode=='oom':\n    chunks=[]\n    while True: chunks.append(bytearray(4*1024*1024))\nelif mode=='descendant':\n    pid=os.fork()\n    if pid==0:\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    while True: time.sleep(1)\nelif mode=='descendant-exit':\n    pid=os.fork()\n    if pid==0:\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    os.waitpid(pid, 0)\nelif mode=='descendant-cancel-exit':\n    pid=os.fork()\n    if pid==0:\n        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    def on_term(signum, frame):\n        os.waitpid(pid, 0)\n        sys.exit(0)\n    signal.signal(signal.SIGTERM, on_term)\n    with open(os.environ['MEMORY_FIXTURE_CHILD'], 'w') as file: file.write(str(pid))\n    while True: time.sleep(1)\nelif mode=='wait':\n    pid=os.fork()\n    if pid==0:\n        while True: time.sleep(1)\n    with open(os.environ['MEMORY_FIXTURE_CHILD'], 'w') as file: file.write(str(pid))\n    print('ready',flush=True)\n    while True: time.sleep(1)\nelse:\n    print('complete',flush=True)\n",
         ).unwrap();
         if fake_manager {
             fs::write(
@@ -228,6 +228,22 @@ impl Fixture {
             thread::sleep(Duration::from_millis(20));
         }
     }
+
+    fn wait_child_pid(&self, deadline: Instant) -> u32 {
+        let child_file = self.root.join("child.pid");
+        let mut child_pid = None;
+        wait_until(
+            deadline,
+            "capped backend did not report its child pid",
+            || {
+                child_pid = fs::read_to_string(&child_file)
+                    .ok()
+                    .and_then(|text| text.trim().parse().ok());
+                child_pid.is_some()
+            },
+        );
+        child_pid.unwrap()
+    }
 }
 
 fn scope_available() -> bool {
@@ -276,19 +292,7 @@ fn scope_kills_over_limit_and_cancel_reaches_its_process_group() {
     wait_scope_stopped(deadline, &unit);
 
     let (waiting, _) = fixture.run("wait", Some("64M"));
-    let child_file = fixture.root.join("child.pid");
-    let mut child_pid = None;
-    wait_until(
-        deadline,
-        "capped backend did not report its child pid",
-        || {
-            child_pid = fs::read_to_string(&child_file)
-                .ok()
-                .and_then(|text| text.trim().parse().ok());
-            child_pid.is_some()
-        },
-    );
-    let child_pid: u32 = child_pid.unwrap();
+    let child_pid = fixture.wait_child_pid(deadline);
     let output = fixture
         .command("wait")
         .args(["cancel", &waiting, "--json"])
@@ -337,6 +341,58 @@ fn scope_ends_run_when_only_a_descendant_is_oom_killed() {
     assert!(memory.oom_kill > 0);
     let unit = memory.unit.unwrap();
     wait_scope_stopped(deadline, &unit);
+}
+
+#[test]
+fn scope_ends_run_when_descendant_oom_beats_a_successful_parent_exit() {
+    if !scope_available() {
+        eprintln!("skipping scope test: systemd-run --user with MemoryMax is unavailable");
+        return;
+    }
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(false);
+    let (handle, _) = fixture.run("descendant-exit", Some("64M"));
+    let exit = fixture.wait_exit(&handle, deadline);
+    assert_eq!(exit["status"], 137, "{exit}");
+    assert!(
+        exit["reason"].as_str().unwrap().contains("memory-limit"),
+        "{exit}"
+    );
+    let memory = fixture.paths(&handle).read_meta().unwrap().memory.unwrap();
+    assert!(memory.applied);
+    assert!(memory.oom_kill > 0);
+    wait_scope_stopped(deadline, &memory.unit.unwrap());
+}
+
+#[test]
+fn scope_gives_descendant_oom_precedence_over_cancellation() {
+    if !scope_available() {
+        eprintln!("skipping scope test: systemd-run --user with MemoryMax is unavailable");
+        return;
+    }
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(false);
+    let (handle, _) = fixture.run("descendant-cancel-exit", Some("64M"));
+    fixture.wait_child_pid(deadline);
+    let output = fixture
+        .command("descendant-cancel-exit")
+        .args(["cancel", &handle, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let exit = fixture.wait_exit(&handle, deadline);
+    assert_eq!(exit["status"], 137, "{exit}");
+    let reason = exit["reason"].as_str().unwrap();
+    assert!(reason.contains("memory-limit"), "{exit}");
+    assert!(!reason.contains("user-cancellation"), "{exit}");
+    let memory = fixture.paths(&handle).read_meta().unwrap().memory.unwrap();
+    assert!(memory.applied);
+    assert!(memory.oom_kill > 0);
+    wait_scope_stopped(deadline, &memory.unit.unwrap());
 }
 
 #[test]
