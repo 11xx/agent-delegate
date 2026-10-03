@@ -68,11 +68,15 @@ enum Command {
     ///
     /// The exit status is the child's own status once the run finishes, 124
     /// when `--timeout` expires, 125 when no first artifact appears by the
-    /// first-output deadline under `--on-stall report`, 126 for an unanswered
-    /// tool call past its stall threshold, and 3 when a verified
+    /// first-output deadline under `--on-stall report`, and 3 when a verified
     /// live completion watch for this Codex session refuses redundant waiting.
-    /// The refusal is typed by its final stderr JSON object; a child may also
-    /// exit 3. Neither deadline kills the child.
+    /// Under `--on-stall kill`, the first-artifact deadline returns the killed
+    /// child's status. A tool-call stall prints an advisory and does not end
+    /// the wait. Once a first artifact exists, a run stalled for good can keep
+    /// `wait` waiting indefinitely because coding runs have no supervisor
+    /// round timeout; callers that need a bound pass `--timeout`. The refusal
+    /// is typed by its final stderr JSON object, and a child may also exit 3.
+    /// The report outcome and `--timeout` leave the child running.
     Wait(WaitArgs),
     /// Queue completion for a resolved native session (Codex delivery only).
     Watch(WatchArgs),
@@ -2109,6 +2113,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
         .unwrap_or(meta.first_output_deadline);
     let caller_thread = current_codex_thread();
     let mut last_watch_diagnostic = None;
+    let mut reported_stall_episodes = std::collections::BTreeSet::new();
 
     loop {
         if computer_use {
@@ -2180,17 +2185,18 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
             }
         }
         if !computer_use {
-            if let Some((tool, age)) = agent_delegate::activity::active_stall(&paths) {
+            if let Some((tool, age, since)) =
+                agent_delegate::activity::active_stall_with_identity(&paths)
+            {
                 if paths.read_exit()?.is_some() {
                     continue;
                 }
-                let evidence = format!("unanswered `{tool}` call, {age}s ago");
-                print_wait_outcome(&paths, args.json, "stall", Some(&evidence))?;
-                eprintln!(
-                    "tool-call stall for {}; {evidence}; the child was not killed",
-                    paths.handle
-                );
-                return Ok(Some(126));
+                if reported_stall_episodes.insert(since) {
+                    eprintln!(
+                        "tool-call stall for {}; unanswered `{tool}` call, {age}s ago; still waiting",
+                        paths.handle
+                    );
+                }
             }
         }
         if overall_timeout.is_some_and(|timeout| started_waiting.elapsed() >= timeout) {

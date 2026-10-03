@@ -466,6 +466,12 @@ fn codex_header_session_id(paths: &RunPaths) -> Option<String> {
 
 /// Return live unanswered-tool-call evidence from the folded event state.
 pub fn active_stall(paths: &RunPaths) -> Option<(String, u64)> {
+    let (tool, age, _) = active_stall_with_identity(paths)?;
+    Some((tool, age))
+}
+
+/// Return live unanswered-tool-call evidence and its retained episode identity.
+pub fn active_stall_with_identity(paths: &RunPaths) -> Option<(String, u64, String)> {
     let state: crate::events::RunState =
         serde_json::from_slice(&std::fs::read(&paths.state).ok()?).ok()?;
     if state.terminal.is_some() {
@@ -475,11 +481,16 @@ pub fn active_stall(paths: &RunPaths) -> Option<(String, u64)> {
     if stall["signal"] != "unanswered-tool-call" {
         return None;
     }
-    let since = DateTime::parse_from_rfc3339(stall["since"].as_str()?).ok()?;
+    let since_identity = stall["since"].as_str()?.to_owned();
+    let since = DateTime::parse_from_rfc3339(&since_identity).ok()?;
     let age = (Utc::now() - since.with_timezone(&Utc))
         .num_seconds()
         .max(0) as u64;
-    Some((stall["tool"].as_str().unwrap_or("tool").to_owned(), age))
+    Some((
+        stall["tool"].as_str().unwrap_or("tool").to_owned(),
+        age,
+        since_identity,
+    ))
 }
 
 #[cfg(test)]
