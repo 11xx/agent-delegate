@@ -299,9 +299,10 @@ pub fn build_codex_invocation(
         path_argument(repo),
     ];
 
-    // Codex's trust check guards its sandbox; a full-access run has none to
-    // guard, and its task directory need not be a Git repository.
-    if sandbox == CodexSandbox::DangerFullAccess {
+    // Codex's trust check guards write access to the task directory. Full
+    // access is unfenced user access and a read-only run cannot write there,
+    // so neither is fenced by the check and neither needs a Git repository.
+    if sandbox != CodexSandbox::WorkspaceWrite {
         args.push("--skip-git-repo-check".to_owned());
     }
 
@@ -849,21 +850,22 @@ mod tests {
     }
 
     #[test]
-    fn codex_full_access_works_outside_git_for_every_profile() {
-        for profile in ["implement", "plan", "computer-use"] {
-            let mut full = route("codex");
-            full.profile = profile.to_owned();
-            for mode in [
-                CodexMode::Fresh,
-                CodexMode::Resume {
-                    session: CodexSession::Id("session-1".to_owned()),
-                },
-            ] {
+    fn codex_skips_the_git_repo_check_outside_the_workspace_sandbox() {
+        for mode in [
+            CodexMode::Fresh,
+            CodexMode::Resume {
+                session: CodexSession::Id("session-1".to_owned()),
+            },
+            CodexMode::Fork {
+                session_id: "session-2".to_owned(),
+            },
+        ] {
+            for sandbox in [CodexSandbox::ReadOnly, CodexSandbox::DangerFullAccess] {
                 let invocation = build_codex_invocation(
-                    &full,
+                    &route("codex"),
                     Path::new("/task"),
-                    CodexSandbox::DangerFullAccess,
-                    mode,
+                    sandbox,
+                    mode.clone(),
                     None,
                     "test",
                 )
@@ -871,29 +873,27 @@ mod tests {
                 assert!(invocation
                     .args
                     .windows(2)
-                    .any(|p| p == ["-s", "danger-full-access"]));
+                    .any(|p| p == ["-s", sandbox.as_str()]));
                 assert!(invocation.args.iter().any(|p| p == "--skip-git-repo-check"));
             }
         }
-        for sandbox in [CodexSandbox::ReadOnly, CodexSandbox::WorkspaceWrite] {
-            let invocation = build_codex_invocation(
-                &route("codex"),
-                Path::new("/task"),
-                sandbox,
-                CodexMode::Fresh,
-                None,
-                "test",
-            )
-            .unwrap();
-            assert!(!invocation.args.iter().any(|p| p == "--skip-git-repo-check"));
-        }
+        let workspace = build_codex_invocation(
+            &route("codex"),
+            Path::new("/task"),
+            CodexSandbox::WorkspaceWrite,
+            CodexMode::Fresh,
+            None,
+            "test",
+        )
+        .unwrap();
+        assert!(!workspace.args.iter().any(|p| p == "--skip-git-repo-check"));
     }
 
     #[test]
     fn codex_fresh_emits_each_required_sandbox_and_reads_stdin() {
-        for (sandbox, expected) in [
-            (CodexSandbox::ReadOnly, "read-only"),
-            (CodexSandbox::WorkspaceWrite, "workspace-write"),
+        for (sandbox, expected, skip) in [
+            (CodexSandbox::ReadOnly, "read-only", true),
+            (CodexSandbox::WorkspaceWrite, "workspace-write", false),
         ] {
             let invocation = build_codex_invocation(
                 &route("codex"),
@@ -908,21 +908,18 @@ mod tests {
             assert_eq!(invocation.program, "codex");
             assert_eq!(invocation.cwd, None);
             assert_eq!(invocation.args[0..3], ["exec", "-s", expected]);
-            assert_eq!(
-                invocation.args,
-                [
-                    "exec",
-                    "-s",
-                    expected,
-                    "-C",
-                    "/repo",
-                    "-m",
-                    "example-model-1",
-                    "-c",
-                    "model_reasoning_effort=\"high\"",
-                    "-"
-                ]
-            );
+            let mut expected_args = vec!["exec", "-s", expected, "-C", "/repo"];
+            if skip {
+                expected_args.push("--skip-git-repo-check");
+            }
+            expected_args.extend([
+                "-m",
+                "example-model-1",
+                "-c",
+                "model_reasoning_effort=\"high\"",
+                "-",
+            ]);
+            assert_eq!(invocation.args, expected_args);
             assert_prompt(&invocation, "brief");
             assert_eq!(invocation.stdin, StdinSource::Prompt("brief".to_owned()));
         }
@@ -948,6 +945,7 @@ mod tests {
                 "read-only",
                 "-C",
                 "/repo",
+                "--skip-git-repo-check",
                 "-m",
                 "example-model-1",
                 "-c",
