@@ -141,6 +141,17 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        for gate in ["follow-gate", "attach-gate", "future-gate"] {
+            let _ = fs::write(self.root.join(gate), "");
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        if let Ok(paths) = RunStore::new(self.state.join("agent-delegate")).list_paths() {
+            for paths in paths {
+                while paths.read_exit().ok().flatten().is_none() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -545,4 +556,294 @@ fn summary_counts_despite_a_malformed_event_log() {
     );
     fs::write(&gate, "").unwrap();
     fixture.finish(&running);
+}
+
+fn await_text(path: &Path, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fs::read_to_string(path)
+        .unwrap_or_default()
+        .contains(needle)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "missing {needle} in {}",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn native_follow_progress_status_and_collection() {
+    let fixture = Fixture::new();
+    fs::write(fixture.bin.join("claude"), "#!/bin/sh\nwhile [ ! -e \"$EVENT_GATE\" ]; do sleep 0.02; done\nprintf '%s\\n' '{\"type\":\"result\",\"result\":\"private backend prose\"}'\nexit 7\n").unwrap();
+    let gate = fixture.root.join("follow-gate");
+    let handle = fixture.launch(
+        &[
+            "--label",
+            "impl",
+            "--caller-harness",
+            "claude",
+            "--caller-session",
+            "native",
+        ],
+        Some(&gate),
+    );
+    let output_path = fixture.root.join("follow-output");
+    let mut child = fixture
+        .command()
+        .args(["follow", &handle, "--consumer", "native-row"])
+        .stdout(fs::File::create(&output_path).unwrap())
+        .spawn()
+        .unwrap();
+    await_text(&output_path, "fixture-model#low");
+    let paths = fixture.paths(&handle);
+    events::append(&paths, "activity", json!({"type":"turn-start"})).unwrap();
+    for tool in ["exec", "exec", "read"] {
+        events::append(&paths, "activity", json!({"type":"tool-call", "tool":tool})).unwrap();
+    }
+    events::append(&paths, "stalled", json!({"signal":"fixture"})).unwrap();
+    events::append(&paths, "stall-cleared", json!({"signal":"fixture"})).unwrap();
+    events::append(&paths, "cancel-requested", json!({"command_id":"fixture"})).unwrap();
+    events::append(&paths, "rerouted", json!({"to":"replacement-fixture"})).unwrap();
+    events::append(&paths, "activity", json!({"type":"turn-end"})).unwrap();
+    fs::write(gate, "").unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(7));
+    let text = fs::read_to_string(output_path).unwrap();
+    for needle in [
+        "impl",
+        "claude",
+        "repo:",
+        "started",
+        "first output",
+        "turn 1 started",
+        "turn 1 ended",
+        "stalled",
+        "stall cleared",
+        "cancel requested",
+        "rerouted → replacement-fixture",
+        "3 calls (exec 2, read 1)",
+        "exited",
+        "status: 7",
+        "duration:",
+        "report:",
+        "warnings:",
+        "pending background work:",
+    ] {
+        assert!(text.contains(needle), "missing {needle}: {text}");
+    }
+    assert!(!text.contains("private backend prose"));
+    let output = fixture
+        .command()
+        .args([
+            "wait-any",
+            "--run",
+            &handle,
+            "--consumer",
+            "native-row",
+            "--timeout",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+}
+
+#[test]
+fn native_follow_terminal_json_is_immediate_and_versioned() {
+    let fixture = Fixture::new();
+    let handle = fixture.launch(&[], None);
+    fixture.finish(&handle);
+    let start = Instant::now();
+    let output = run(
+        &fixture,
+        &["follow", &handle, "--consumer", "json-row", "--json"],
+    );
+    assert!(output.status.success());
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["schema"], "agent-delegate-follow/1");
+    assert_eq!(rows[0]["kind"], "summary");
+    assert_eq!(rows[0]["terminal"], "exited");
+    assert!(events::pending(&fixture.paths(&handle), "json-row")
+        .unwrap()
+        .is_none());
+    let output = run(&fixture, &["follow", &handle]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("exited"));
+    assert!(!text.contains("started"));
+}
+
+#[test]
+fn native_attach_lists_only_live_unfollowed_session_runs() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("attach-gate");
+    let args = ["--caller-harness", "claude", "--caller-session", "mine"];
+    let live = fixture.launch(&args, Some(&gate));
+    let followed = fixture.launch(&args, Some(&gate));
+    let terminal = fixture.launch(&args, None);
+    fixture.finish(&terminal);
+    let other = fixture.launch(
+        &["--caller-harness", "claude", "--caller-session", "other"],
+        Some(&gate),
+    );
+    let output_path = fixture.root.join("claim-output");
+    let mut follower = fixture
+        .command()
+        .args(["follow", &followed, "--consumer", "rows"])
+        .stdout(fs::File::create(&output_path).unwrap())
+        .spawn()
+        .unwrap();
+    await_text(&output_path, "fixture-model#low");
+    let output = run(
+        &fixture,
+        &["attach", "--caller-session", "mine", "--consumer", "rows"],
+    );
+    assert!(output.status.success(), "{:?}", output);
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["handle"], live);
+    assert_eq!(rows[0]["schema"], "agent-delegate-attach/1");
+    assert_eq!(rows[0]["model"], "fixture-model");
+    assert_eq!(rows[0]["effort"], "low");
+    assert_eq!(rows[0]["backend"], "claude");
+    assert!(rows[0]["arc_change"].is_null());
+    assert_eq!(
+        rows[0]["argv"],
+        json!(["agent-delegate", "follow", live, "--consumer", "rows"])
+    );
+    assert!(rows[0]["title"]
+        .as_str()
+        .unwrap()
+        .contains("fixture-model#low"));
+    follower.kill().unwrap();
+    follower.wait().unwrap();
+    let output = run(
+        &fixture,
+        &["attach", "--caller-session", "mine", "--consumer", "rows"],
+    );
+    assert!(String::from_utf8(output.stdout)
+        .unwrap()
+        .contains(&followed));
+    fs::write(gate, "").unwrap();
+    for handle in [live, followed, other] {
+        fixture.finish(&handle);
+    }
+}
+
+#[test]
+fn native_attach_follow_emits_new_dispatch_once() {
+    let fixture = Fixture::new();
+    let output_path = fixture.root.join("attach-output");
+    let mut adapter = fixture
+        .command()
+        .args([
+            "attach",
+            "--caller-session",
+            "future",
+            "--consumer",
+            "rows",
+            "--follow",
+        ])
+        .stdout(fs::File::create(&output_path).unwrap())
+        .spawn()
+        .unwrap();
+    let gate = fixture.root.join("future-gate");
+    let handle = fixture.launch(
+        &["--caller-harness", "claude", "--caller-session", "future"],
+        Some(&gate),
+    );
+    await_text(&output_path, &handle);
+    events::append(
+        &fixture.paths(&handle),
+        "activity",
+        json!({"type":"turn-start"}),
+    )
+    .unwrap();
+    fs::write(gate, "").unwrap();
+    fixture.finish(&handle);
+    adapter.kill().unwrap();
+    adapter.wait().unwrap();
+    let text = fs::read_to_string(output_path).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+}
+
+#[test]
+fn native_adapter_help_and_guide_retire_dash() {
+    let fixture = Fixture::new();
+    for args in [&["--help"][..], &[][..]] {
+        let output = run(&fixture, args);
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("follow") && text.contains("attach"));
+        assert!(!text.contains("dash"), "{text}");
+    }
+}
+
+#[test]
+fn native_follow_live_json_timer_and_claim_exclusivity() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("follow-gate");
+    let handle = fixture.launch(&[], Some(&gate));
+    let output_path = fixture.root.join("live-json");
+    let mut follower = fixture
+        .command()
+        .args(["follow", &handle, "--consumer", "timer", "--json"])
+        .stdout(fs::File::create(&output_path).unwrap())
+        .spawn()
+        .unwrap();
+    await_text(&output_path, "header");
+    let rejected = run(&fixture, &["follow", &handle, "--consumer", "timer"]);
+    assert!(!rejected.status.success());
+    let paths = fixture.paths(&handle);
+    events::append(&paths, "activity", json!({"type":"turn-start"})).unwrap();
+    for _ in 0..41 {
+        events::append(
+            &paths,
+            "activity",
+            json!({"type":"tool-call","tool":"exec"}),
+        )
+        .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !fs::read_to_string(&output_path)
+        .unwrap()
+        .contains("\"kind\":\"tools\"")
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    events::append(
+        &paths,
+        "activity",
+        json!({"type":"tool-call","tool":"read"}),
+    )
+    .unwrap();
+    fs::write(gate, "").unwrap();
+    assert!(follower.wait().unwrap().success());
+    let text = fs::read_to_string(output_path).unwrap();
+    let rows: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(rows
+        .iter()
+        .all(|row| row["schema"] == "agent-delegate-follow/1"));
+    let tools: Vec<_> = rows.iter().filter(|row| row["kind"] == "tools").collect();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["turns"]["1"]["exec"], 41);
+    assert_eq!(rows.last().unwrap()["remaining_tool_calls"]["1"]["read"], 1);
+    let output = run(
+        &fixture,
+        &["follow", &handle, "--consumer", "timer", "--json"],
+    );
+    assert!(output.status.success());
 }

@@ -13,15 +13,17 @@ fn guide() -> String {
 }
 
 #[test]
-fn guide_names_a_wait_path_for_every_supervisor_and_the_follow_up_shapes() {
+fn guide_names_native_tasks_for_adapters_and_the_follow_up_shapes() {
     let guide = guide();
     for required in [
-        "Only Codex has a delivery adapter here",
-        "Codex: watch <HANDLE> --notify <SESSION-ID>",
+        "agent-delegate attach --caller-session SESSION --consumer NAME --follow",
+        "agent-delegate follow HANDLE --consumer NAME",
+        "agent-delegate watch <HANDLE> --notify <SESSION-ID>",
         "agent-tapes-discovery at arm time",
-        "unsupported harnesses and incomplete discovery fail before arming",
-        "Claude Code: run `agent-delegate wait <HANDLE>` as a backgrounded Bash call",
-        "pi: its bash tool cannot background a call, so wait through the subagent tool",
+        "incomplete discovery fail before arming",
+        "Claude Code runs follow as a backgrounded Bash call per run",
+        "Codex, pi and OpenCode adapters register the same process",
+        "consumer acknowledgement and liveness claim",
         "resume in place while the cache is warm",
         "fork when two directions must run from one prefix",
         "harness-status is the authority",

@@ -66,7 +66,21 @@ run finishes next:
       [--consumer NAME] [--timeout SECS] [--json]
 It blocks until a selected run is pending, acknowledges the earliest finished
 one, prints it, and exits with its status (124 on timeout).
-dash [--caller-session SESSION | --all] [--once] shows runs live for an operator.
+Harness adapters surface runs with native tasks:
+  agent-delegate attach --caller-session SESSION --consumer NAME [--follow]
+  agent-delegate follow HANDLE [--consumer NAME] [--json]
+attach emits agent-delegate-attach/1 JSON lines for live runs without a held
+follow claim for that consumer, once per handle per invocation. Each row has a
+native task title and exact follow argv. --follow watches new dispatches.
+follow emits compact event-log progress, coalescing tool calls at most once
+per 10 seconds. Its header carries label, model#effort, backend, Arc change
+and repo; the terminal summary carries status, duration, report, warnings
+and pending background work. It acknowledges the named consumer (default
+collect) and exits with the run status. An already terminal run prints only
+the summary. --json emits agent-delegate-follow/1 JSON lines. A per-run,
+per-consumer flock is held for the process lifetime; a stale file is not a
+live claim. Each adapter runs follow as its harness's native background task
+or extension task, with one agent-delegate process beneath that task.
 activity records turn starts and ends, tool calls and results, messages and
 coalesced usage with bounded metadata; raw content stays in backend files.
 The oldest unanswered tool call, paired with results by call_id, emits stalled
@@ -111,41 +125,32 @@ The completion-friendly order is:
 
   1. Start a run and keep its handle:
        agent-delegate run --profile <profile> --backend <backend> --brief <file>
-  2. Arm one notification for a native session:
-       agent-delegate watch <HANDLE> --notify <SESSION-ID>
-     The full ID or unambiguous prefix resolves through agent-tapes-discovery
-     at arm time. The watcher pins the canonical ID and harness without storing a
-     store path or transcript content, then listens for the
-     supervisor's atomically published exit record and queues one fixed
-     wake line for the thread, carrying no run details. Only Codex delivery is currently supported;
-     unsupported harnesses and incomplete discovery fail before arming.
-  3. Yield the supervising turn. Do not turn wait into a sleep-and-poll
-     recipe when the caller's execution tool yields and re-enters the model.
-  4. Receive the Codex event, then collect the run:
-       agent-delegate wait <HANDLE>
-       agent-delegate status <HANDLE>
+  2. Discover runs needing native tasks for the adapter's consumer:
+       agent-delegate attach --caller-session SESSION --consumer NAME --follow
+  3. Register each emitted argv as a native background or extension task:
+       agent-delegate follow HANDLE --consumer NAME
+  4. Yield the supervising turn. The native task exposes progress and its
+     terminal summary; follow acknowledges the result and exits with its status.
+     Inspect retained observations with agent-delegate status HANDLE.
 
-The verified wait path depends on the supervising harness. Only Codex has a
-delivery adapter here; Claude Code, pi, and OpenCode rely on their harness's
-own backgrounding. Native discovery does not imply delivery support.
+Claude Code runs follow as a backgrounded Bash call per run. Codex, pi and
+OpenCode adapters register the same process through their native task or
+extension mechanism. The task lifecycle belongs to the harness; follow owns
+the event stream, consumer acknowledgement and liveness claim. Native task
+registration does not launch another backend.
 
-  Codex: watch <HANDLE> --notify <SESSION-ID>, then yield the turn. The wake
-    is one fixed line. Results arrive as developer context from
-    `agent-delegate hook codex`, installed as a UserPromptSubmit hook in
-    ~/.codex/hooks.json:
-      {"hooks":[{"command":"agent-delegate hook codex","timeout":5,"type":"command"}]}
-    Without the hook, run the command the wake line names.
-    `wait-any --caller-session "$CODEX_THREAD_ID"` is for a lead with nothing
-    else to do; it is not the default, because a blocking wait inside Codex
-    re-enters the model to poll.
-  Claude Code: run `agent-delegate wait <HANDLE>` as a backgrounded Bash call
-    per run; the harness re-invokes the model when it exits. For several runs,
-    Monitor `agent-delegate events --follow --caller-session
-    "$CLAUDE_CODE_SESSION_ID" --cursor <file>`; the cursor makes a re-armed
-    monitor resume without loss or duplicates. The status line's `delegated`
-    group reads `list --summary`.
-  pi: its bash tool cannot background a call, so wait through the subagent
-    tool, whose supervised background job wakes the parent on completion.
+An optional Codex queue notification uses:
+  agent-delegate watch <HANDLE> --notify <SESSION-ID>
+The full ID or unambiguous prefix resolves through agent-tapes-discovery at
+arm time. The watcher pins the canonical ID and harness without storing a
+store path or transcript content, then listens for the supervisor's exit
+record. Queue delivery supports Codex only; unsupported harnesses and
+incomplete discovery fail before arming. The wake is one fixed line.
+Results arrive as developer context from `agent-delegate hook codex`,
+installed as a UserPromptSubmit hook in ~/.codex/hooks.json:
+  {"hooks":[{"command":"agent-delegate hook codex","timeout":5,"type":"command"}]}
+Without the hook, run the command the wake line names. A caller explicitly
+collecting a retained result can use agent-delegate wait <HANDLE>.
 
 Wait returns the child's status when terminal, 124 on `--timeout`, 125 when no
 first artifact appears under `--on-stall report`, or 3 for a typed watch

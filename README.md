@@ -35,11 +35,12 @@ delegated memory controller is unavailable, the
 backend runs without a limit; the run record gives the reason and launch or
 first collection warns once on stderr.
 
-With no arguments, the CLI prints the workflow guide. The completion-friendly
-sequence is start, arm one native-session notification, yield the supervising
-turn, receive the event, then collect with wait and status. Codex is currently
-the only supported delivery adapter. The guide is the point-of-use contract;
-it does not turn a yielding wait into a polling recipe.
+With no arguments, the CLI prints the workflow guide. Harness adapters use
+`attach --caller-session SESSION --consumer NAME --follow` to discover live
+runs and register each emitted `follow` argv as a native background or
+extension task. The task exposes compact progress and a terminal summary,
+acknowledges its consumer and exits with the run's status. The guide is the
+point-of-use contract for this workflow.
 
 ## Completion watch
 
@@ -425,7 +426,7 @@ run is then acknowledged, so repeated calls print each terminal event once.
 Acknowledge finished runs for a consumer:
 
 ```sh
-agent-delegate ack --consumer dashboard --caller-session SESSION --json
+agent-delegate ack --consumer native-tasks --caller-session SESSION --json
 ```
 
 Select runs with repeated `--run HANDLE` or with `--caller-session SESSION`.
@@ -810,43 +811,48 @@ agent-delegate list --summary --caller-session SESSION --json
 run. `--json` prints them in an `agent-delegate-summary/1` object; the plain
 output is one `N running · N ready · N stalled` line.
 
-### `dash`
+### `follow` and `attach`
+
+Harness adapters surface delegated runs as native background tasks or extension
+tasks. Each native task runs one `agent-delegate follow` process:
 
 ```sh
-agent-delegate dash [--caller-session SESSION | --all] [--once]
+agent-delegate attach --caller-session SESSION --consumer native-tasks --follow
+agent-delegate follow HANDLE --consumer native-tasks
 ```
 
-A terminal dashboard over delegated runs. By default it shows the runs of the
-caller session captured from the environment, as `run` records it; with no
-captured caller, or with `--all`, it shows every run `list` shows under its
-default window. Each row carries an indicator, the handle, `backend
-model#effort`, the age (since dispatch while running, since the terminal event
-once finished) and the latest activity:
+`attach` emits one `agent-delegate-attach/1` JSON object per live run of the
+caller session without a held follower claim for that consumer. Each row has
+`handle`, `label`, `model`, `effort`, `backend`, `arc_change`, a ready `title`,
+and the exact `argv` array for the follower. The title combines the label,
+`model#effort` and any Arc change. Without `--follow`, discovery exits after
+one snapshot. With it, discovery watches new dispatches until stopped. One
+invocation emits each handle at most once and uses its own event-log cursors;
+retained activity from past runs does not need replaying.
 
-| Indicator | Label | Meaning |
-| --- | --- | --- |
-| `▶` | `running` | not terminal |
-| `!` | `stalled` | the latest `stalled` has no later `stall-cleared` |
-| `✓` | `ready` | exited 0 and pending for `collect` |
-| `·` | `collected` | exited 0 and acknowledged by `collect` |
-| `✗` | `failed` | terminal with a non-zero status, not cancelled |
-| `⊘` | `cancelled` | cancelled |
-| `?` | `?` | the event log is unreadable |
+`follow HANDLE [--consumer NAME] [--json]` holds a per-run, per-consumer flock
+for its lifetime. A retained lock file alone is not a live claim. Two followers
+for the same run and consumer cannot hold the claim together; different
+consumers have independent claims. The consumer defaults to `collect`.
 
-Keys: `j`/`k` or arrows move; `Enter` toggles a detail pane with the last 15
-events and the first 40 report lines, where activity reads as `seq type tool`
-and other events show their data as JSON; `c` cancels after a `y/N`
-confirmation, showing `cancelling…` while the cancel's grace wait and
-escalation run without blocking the screen; `a` acknowledges for `collect`;
-`f` opens `$EDITOR` (default `vi`) on a follow-up brief and runs `resume` with
-it when saved non-empty; `r` re-reads every run; `q` or Ctrl-C quits, waiting
-for a cancel still in flight. The screen redraws on run-event changes and
-every second, re-reading only the runs whose files changed and new run
-directories. SIGTERM, SIGHUP or SIGINT from outside restores the terminal
-before the process ends by that signal; a signal already ignored, as under
-`nohup`, stays ignored. It needs a terminal on stdin and stdout; `--once`
-instead prints one plain-text
-snapshot with the text labels and no escapes, then exits 0.
+While the run is live, compact progress comes from retained events. A header
+shows label, model and effort, backend, Arc change and repository. Lifecycle
+lines show startup, first output, turn boundaries, stall episodes, rerouting
+and cancellation requests. Tool counts by name are coalesced into at most one
+line per ten seconds, with counts grouped by turn. The terminal summary shows
+terminal kind, exit status, duration, report path, Arc change, warnings and
+pending background work. Counts waiting behind the ten-second limit appear
+in the summary. Raw backend output is not printed.
+
+At termination, the follower acknowledges the consumer exactly as `wait-any`
+does and exits with the run's status. An already terminal run prints only its
+summary, acknowledges and exits immediately. `--json` emits versioned
+`agent-delegate-follow/1` objects, one per line, with `kind` equal to `header`,
+`lifecycle`, `tools` or `summary`. Summary fields include `terminal`, `status`,
+`signal`, `reason`, `duration_secs`, `report_path`, `arc_change`, `warnings`,
+`pending_background_work` and `remaining_tool_calls`. `tools` carries counts
+in `turns`, keyed by turn and then tool name. Stopping a follower releases its
+claim without cancelling the backend or acknowledging unfinished work.
 
 ### `log`
 

@@ -35,7 +35,8 @@ use agent_delegate::{
 #[command(
     name = "agent-delegate",
     version,
-    about = "Run bounded tasks through coding-agent CLI backends"
+    about = "Run bounded tasks through coding-agent CLI backends",
+    after_help = "Harness adapters use attach to discover runs and follow to surface each run as a native background task."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -84,8 +85,10 @@ enum Command {
     List(ListArgs),
     /// Show a delegated-task log.
     Log(LogArgs),
-    /// Watch delegated runs in a terminal dashboard.
-    Dash(DashArgs),
+    /// Surface one run as a native harness task with compact event progress.
+    Follow(NativeFollowArgs),
+    /// Discover live runs needing native harness tasks for a consumer.
+    Attach(AttachArgs),
     /// Print ordered run events as JSON lines.
     Events(EventsArgs),
     /// Acknowledge finished runs for a named consumer.
@@ -433,16 +436,28 @@ struct ListArgs {
 }
 
 #[derive(Debug, Args)]
-struct DashArgs {
-    /// Show only runs dispatched by this caller session.
-    #[arg(long, value_name = "SESSION", conflicts_with = "all")]
-    caller_session: Option<String>,
-    /// Show every caller's runs.
+struct NativeFollowArgs {
+    /// The retained run handle surfaced by the harness adapter.
+    handle: String,
+    /// Native task consumer; terminal results are acknowledged for this name.
+    #[arg(long, default_value = "collect")]
+    consumer: String,
+    /// Emit agent-delegate-follow/1 JSON lines instead of compact text.
     #[arg(long)]
-    all: bool,
-    /// Print one plain-text snapshot and exit.
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct AttachArgs {
+    /// Discover live runs dispatched by this caller session.
+    #[arg(long, value_name = "SESSION")]
+    caller_session: String,
+    /// Native task consumer whose live follower claims suppress rows.
+    #[arg(long, value_name = "NAME")]
+    consumer: String,
+    /// Keep emitting new native task rows until stopped, once per handle.
     #[arg(long)]
-    once: bool,
+    follow: bool,
 }
 
 #[derive(Debug, Args)]
@@ -695,8 +710,26 @@ fn run_cli() -> Result<Option<i32>> {
             command_log(args)?;
             Ok(None)
         }
-        Command::Dash(args) => {
-            command_dash(args)?;
+        Command::Follow(args) => {
+            let store = RunStore::from_env()?;
+            agent_delegate::follow::follow(
+                &store,
+                &args.handle,
+                &args.consumer,
+                args.json,
+                &mut io::stdout().lock(),
+            )
+            .map(Some)
+        }
+        Command::Attach(args) => {
+            let store = RunStore::from_env()?;
+            agent_delegate::follow::attach(
+                &store,
+                &args.caller_session,
+                &args.consumer,
+                args.follow,
+                &mut io::stdout().lock(),
+            )?;
             Ok(None)
         }
         Command::Events(args) => {
@@ -1734,24 +1767,6 @@ fn command_status(args: StatusArgs) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn command_dash(args: DashArgs) -> Result<()> {
-    use agent_delegate::dash;
-    let store = RunStore::from_env()?;
-    let session = match (args.all, args.caller_session) {
-        (true, _) => None,
-        (false, Some(session)) => Some(session),
-        (false, None) => agent_delegate::events::capture_caller(None, None)
-            .0
-            .map(|caller| caller.session),
-    };
-    let scope = session.map_or(dash::Scope::All, dash::Scope::Caller);
-    if args.once {
-        print!("{}", dash::snapshot(&dash::rows(&store, &scope)));
-        return Ok(());
-    }
-    dash::run_interactive(&store, &scope)
 }
 
 fn command_cancel(args: CancelArgs) -> Result<()> {

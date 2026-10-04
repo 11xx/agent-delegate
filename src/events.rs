@@ -777,12 +777,13 @@ impl EventMonitor {
                                     changes.new_runs.insert(handle.to_owned());
                                 }
                             }
-                        } else if matches!(
+                        } else if (matches!(
                             name,
                             b"events.jsonl" | b"exit" | b"state.json" | b"meta.json"
-                        ) && event.mask
-                            & (libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE)
-                            != 0
+                        ) || name.starts_with(b".follow-"))
+                            && event.mask
+                                & (libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE)
+                                != 0
                         {
                             changes.directories.insert(directory.clone());
                         }
