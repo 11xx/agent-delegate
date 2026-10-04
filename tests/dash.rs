@@ -1210,3 +1210,144 @@ fn hints_compact_to_the_width() {
     let frame = dash::render(&rows, &state, None, 30, 5, 0, Theme::PLAIN);
     assert_eq!(plain(&frame)[4], "j/k enter c a s f r q");
 }
+
+const HOSTILE: &str = "visible\x1b]0;owned\x07\x1b[2J\t\r\x08\u{009b}2J\x00end";
+
+fn assert_terminal_safe(text: &str) {
+    let mut rest = text;
+    while let Some(index) = rest.find('\x1b') {
+        assert!(rest[..index].chars().all(|ch| !ch.is_control()), "{text:?}");
+        rest = &rest[index..];
+        let allowed = [
+            "\x1b[0m", "\x1b[1m", "\x1b[2m", "\x1b[7m", "\x1b[31m", "\x1b[32m", "\x1b[33m",
+            "\x1b[34m", "\x1b[35m", "\x1b[36m",
+        ];
+        let style = allowed.iter().find(|style| rest.starts_with(**style));
+        assert!(style.is_some(), "run text emitted an escape: {text:?}");
+        rest = &rest[style.unwrap().len()..];
+    }
+    assert!(rest.chars().all(|ch| !ch.is_control()), "{text:?}");
+}
+
+#[test]
+fn regression_all_run_text_is_terminal_safe() {
+    let mut run = row("safe-1", Indicator::Running);
+    run.label = HOSTILE.into();
+    run.backend = HOSTILE.into();
+    run.model = HOSTILE.into();
+    run.effort = HOSTILE.into();
+    run.arc = Some(HOSTILE.into());
+    run.activity = HOSTILE.into();
+    let runs = vec![run.clone()];
+    let mut state = DashState::default();
+    for line in dash::render(&runs, &state, None, 500, 10, 0, Theme::COLOUR).lines {
+        assert_terminal_safe(&line);
+    }
+    assert_terminal_safe(&dash::plain_line(&run, Utc::now()));
+    let mut detail = detail(Indicator::Running);
+    detail.row = run;
+    detail.report = Some(HOSTILE.into());
+    if let ExchangeView::Loaded(exchange) = &mut detail.exchange {
+        exchange.notes.push(HOSTILE.into());
+        exchange.omitted.insert(HOSTILE.into(), 1);
+        for entry in &mut exchange.entries {
+            match &mut entry.body {
+                Body::Message(message) => message.text = HOSTILE.into(),
+                Body::Tool(tool) => {
+                    tool.name = HOSTILE.into();
+                    tool.input = HOSTILE.into();
+                    if let Some(result) = &mut tool.result {
+                        result.text = HOSTILE.into();
+                    }
+                }
+            }
+        }
+        for line in exchange::lines(exchange, 500) {
+            assert_terminal_safe(&line.text);
+        }
+        assert_terminal_safe(&exchange.latest(500).unwrap());
+    }
+    state.handle(Key::Enter, &runs);
+    for pane in [Pane::Exchange, Pane::Report] {
+        state.mode = Mode::Detail {
+            pane,
+            scroll: Scroll::At(0),
+        };
+        for line in dash::render(&runs, &state, Some(&detail), 500, 100, 0, Theme::COLOUR).lines {
+            assert_terminal_safe(&line);
+        }
+    }
+    for exchange in [
+        ExchangeView::Waiting(HOSTILE.into()),
+        ExchangeView::Failed(HOSTILE.into()),
+    ] {
+        detail.exchange = exchange;
+        state.mode = Mode::Detail {
+            pane: Pane::Exchange,
+            scroll: Scroll::Follow,
+        };
+        for line in dash::render(&runs, &state, Some(&detail), 500, 10, 0, Theme::COLOUR).lines {
+            assert_terminal_safe(&line);
+        }
+    }
+    state.notify(HOSTILE);
+    for line in dash::render(&runs, &state, Some(&detail), 500, 10, 0, Theme::COLOUR).lines {
+        assert_terminal_safe(&line);
+    }
+    state.notice = None;
+    state.progress.insert(HOSTILE.into());
+    state.confirm = Some(HOSTILE.into());
+    for line in dash::render(&runs, &state, Some(&detail), 500, 10, 0, Theme::COLOUR).lines {
+        assert_terminal_safe(&line);
+    }
+}
+
+#[test]
+fn regression_wide_and_combining_text_fits_tiny_frames() {
+    let mut detail = detail(Indicator::Running);
+    detail.row.label = "界界e\u{301}".repeat(30);
+    detail.report = Some("界界e\u{301}".repeat(30));
+    if let ExchangeView::Loaded(exchange) = &mut detail.exchange {
+        for entry in &mut exchange.entries {
+            if let Body::Message(message) = &mut entry.body {
+                message.text = "界界e\u{301}".repeat(30);
+            }
+        }
+    }
+    let runs = vec![detail.row.clone()];
+    let mut state = DashState::default();
+    for mode in [
+        Mode::List,
+        Mode::Detail {
+            pane: Pane::Exchange,
+            scroll: Scroll::At(0),
+        },
+        Mode::Detail {
+            pane: Pane::Report,
+            scroll: Scroll::At(0),
+        },
+    ] {
+        state.mode = mode;
+        for width in 0..=40 {
+            for line in plain(&dash::render(
+                &runs,
+                &state,
+                Some(&detail),
+                width,
+                30,
+                0,
+                Theme::COLOUR,
+            )) {
+                let cells: usize = line
+                    .chars()
+                    .map(|ch| match ch {
+                        '界' => 2,
+                        '\u{301}' => 0,
+                        _ => 1,
+                    })
+                    .sum();
+                assert!(cells <= width, "width {width}, {cells} cells: {line:?}");
+            }
+        }
+    }
+}

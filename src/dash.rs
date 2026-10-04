@@ -18,10 +18,11 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::control::ControlOutcome;
 use crate::events::{self, RunEvent, COLLECT_CONSUMER};
-use crate::exchange::{self, fit, Exchange, Limits, LineKind, Speaker, Stores};
+use crate::exchange::{self, cells, fit, Exchange, Limits, LineKind, Speaker, Stores};
 use crate::status::{locate_session_file, SessionFileObservation};
 use crate::{RunMeta, RunPaths, RunStore};
 
@@ -382,7 +383,7 @@ impl RowCache {
 
 /// One plain-text row: `label handle route arc elapsed activity`, no escapes.
 pub fn plain_line(row: &Row, now: DateTime<Utc>) -> String {
-    format!(
+    exchange::collapse(&format!(
         "{:<9} {} {} {} {} {}",
         row.indicator.label(),
         row.handle,
@@ -390,7 +391,7 @@ pub fn plain_line(row: &Row, now: DateTime<Utc>) -> String {
         row.arc.as_deref().unwrap_or("-"),
         row.elapsed(now),
         row.activity_text(now)
-    )
+    ))
 }
 
 /// The `--once` snapshot.
@@ -440,9 +441,10 @@ impl Theme {
     /// `text` under `attrs` (bold, dim, reverse) and, when colour is on,
     /// `colour`.
     fn paint(self, attrs: &str, colour: &str, text: &str) -> String {
+        let text = exchange::sanitize(text);
         let colour = if self.colour { colour } else { "" };
         if attrs.is_empty() && colour.is_empty() || text.is_empty() {
-            return text.to_owned();
+            return text;
         }
         format!("{attrs}{colour}{text}{RESET}")
     }
@@ -451,7 +453,7 @@ impl Theme {
 /// `text` cut or padded to exactly `width` columns.
 fn pad(text: &str, width: usize) -> String {
     let fitted = fit(text, width);
-    let count = fitted.chars().count();
+    let count = cells(&fitted);
     format!("{fitted}{}", " ".repeat(width - count))
 }
 
@@ -477,7 +479,10 @@ const SHORT_LABEL: usize = 12;
 impl Columns {
     pub fn fit(rows: &[Row], width: usize, now: DateTime<Utc>) -> Self {
         let widest = |texts: &mut dyn Iterator<Item = String>| {
-            texts.map(|text| text.chars().count()).max().unwrap_or(1)
+            texts
+                .map(|text| cells(&exchange::collapse(&text)))
+                .max()
+                .unwrap_or(1)
         };
         let label = widest(&mut rows.iter().map(|row| row.label.clone())).clamp(1, MAX_LABEL);
         let route = widest(&mut rows.iter().map(Row::route)).clamp(1, 30);
@@ -908,7 +913,7 @@ fn hint_line(hints: &[(&str, &str)], width: usize) -> String {
     };
     [named("  "), named(" ")]
         .into_iter()
-        .find(|line| line.chars().count() <= width)
+        .find(|line| cells(line) <= width)
         .unwrap_or_else(|| {
             hints
                 .iter()
@@ -952,7 +957,6 @@ fn render_at(
     theme: Theme,
     now: DateTime<Utc>,
 ) -> Frame {
-    let width = width.max(1);
     let mut frame = match state.mode {
         Mode::List => render_list(rows, state, width, height, tick, theme, now),
         Mode::Detail { pane, scroll } => render_detail(
@@ -968,6 +972,9 @@ fn render_at(
         frame
             .lines
             .push(theme.paint(attrs, colour, &fit(&state.footer(rows, width), width)));
+    }
+    for line in &mut frame.lines {
+        *line = fit_styled(line, width);
     }
     frame
 }
@@ -1069,10 +1076,7 @@ fn pane_lines(detail: Option<&Detail>, pane: Pane, width: usize, theme: Theme) -
             )],
         },
         Pane::Report => match &detail.report {
-            Some(report) => report
-                .lines()
-                .flat_map(|line| exchange::wrap(line, width))
-                .collect(),
+            Some(report) => exchange::wrap(report, width),
             None if detail.row.ended.is_none() => {
                 vec![theme.paint(DIM, "", "no report yet; the run is still going")]
             }
@@ -1162,29 +1166,35 @@ fn render_detail(
 /// any style the cut leaves open.
 fn fit_styled(line: &str, width: usize) -> String {
     let mut out = String::new();
+    let mut rest = line;
     let mut columns = 0;
     let mut styled = false;
-    let mut chars = line.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
+    while !rest.is_empty() {
+        if rest.starts_with("\x1b[") {
+            let Some(end) = rest.find('m') else {
+                break;
+            };
+            out.push_str(&rest[..=end]);
             styled = true;
-            out.push(ch);
-            for next in chars.by_ref() {
-                out.push(next);
-                if next.is_ascii_alphabetic() {
-                    break;
-                }
-            }
+            rest = &rest[end + 1..];
             continue;
         }
-        if columns == width {
-            if styled && !out.ends_with(RESET) {
-                out.push_str(RESET);
+        let end = rest.find('\x1b').unwrap_or(rest.len());
+        for grapheme in rest[..end].graphemes(true) {
+            let size = cells(grapheme);
+            if columns + size > width {
+                if styled {
+                    out.push_str(RESET);
+                }
+                return out;
             }
+            out.push_str(grapheme);
+            columns += size;
+        }
+        if end == 0 {
             break;
         }
-        out.push(ch);
-        columns += 1;
+        rest = &rest[end..];
     }
     out
 }

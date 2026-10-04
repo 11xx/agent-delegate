@@ -18,6 +18,8 @@ use agent_tapes_core::{ResolveError, Selection};
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Local, Utc};
 use serde_json::Value;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// How much of a session one read takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,17 +399,77 @@ fn plain_output(output: &str) -> String {
     output.to_owned()
 }
 
-/// Whitespace runs as single spaces, on one line.
-pub fn collapse(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Terminal-safe run text. Newlines are retained, tabs expand to four-cell
+/// stops, and control characters (including ESC and C1) become visible text.
+/// Surfaces apply their own terminal styling only after this boundary.
+pub fn sanitize(text: &str) -> String {
+    let mut out = String::new();
+    let mut column = 0;
+    for ch in text.chars() {
+        match ch {
+            '\n' => {
+                out.push(ch);
+                column = 0;
+            }
+            '\t' => {
+                let spaces = 4 - column % 4;
+                out.push_str(&" ".repeat(spaces));
+                column += spaces;
+            }
+            '\x00'..='\x1f' => {
+                out.push(char::from_u32(0x2400 + ch as u32).unwrap());
+                column += 1;
+            }
+            '\x7f' => {
+                out.push('␡');
+                column += 1;
+            }
+            _ if ch.is_control()
+                || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+            {
+                let visible = format!("\\u{{{:04x}}}", ch as u32);
+                column += visible.len();
+                out.push_str(&visible);
+            }
+            _ => {
+                out.push(ch);
+                column += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            }
+        }
+    }
+    out
 }
 
-/// `text` cut to `width` columns, ending in an ellipsis when it was longer.
+/// Terminal-safe whitespace runs as single spaces, on one line.
+pub fn collapse(text: &str) -> String {
+    sanitize(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Display cells occupied by plain text.
+pub fn cells(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
+}
+
+/// `text` cut to `width` cells at a grapheme boundary, with an ellipsis when
+/// it was longer. Run-controlled text is sanitized before measuring it.
 pub fn fit(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_owned();
+    let text = sanitize(text).replace('\n', " ");
+    if cells(&text) <= width {
+        return text;
     }
-    let mut kept: String = text.chars().take(width.saturating_sub(1)).collect();
+    let mut kept = String::new();
+    let mut used = 0;
+    for grapheme in text.graphemes(true) {
+        let size = cells(grapheme);
+        if used + size > width.saturating_sub(1) {
+            break;
+        }
+        kept.push_str(grapheme);
+        used += size;
+    }
     if width > 0 {
         kept.push('…');
     }
@@ -471,7 +533,7 @@ const INDENT: &str = "  ";
 /// speaker header and wrap under a two-column indent; tool actions take one
 /// line each; the read's bounds and omissions read as notes.
 pub fn lines(exchange: &Exchange, width: usize) -> Vec<Line> {
-    let width = width.max(8);
+    let indent = " ".repeat(width.min(INDENT.len()));
     let mut lines = Vec::new();
     let note = |lines: &mut Vec<Line>, text: String| {
         lines.push(Line {
@@ -513,10 +575,10 @@ pub fn lines(exchange: &Exchange, width: usize) -> Vec<Line> {
                     kind: LineKind::Speaker(message.speaker),
                     text: fit(&header, width),
                 });
-                for wrapped in wrap(&message.text, width - INDENT.len()) {
+                for wrapped in wrap(&message.text, width.saturating_sub(indent.len())) {
                     lines.push(Line {
                         kind: LineKind::Text,
-                        text: format!("{INDENT}{wrapped}"),
+                        text: format!("{indent}{wrapped}"),
                     });
                 }
                 if message.omitted_chars > 0 {
@@ -545,33 +607,29 @@ pub fn lines(exchange: &Exchange, width: usize) -> Vec<Line> {
 /// Word-wrap `text` to `width` columns, keeping its own line breaks and
 /// splitting a word longer than a line.
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
+    let text = sanitize(text);
+    if width == 0 {
+        return vec![String::new()];
+    }
     let mut lines = Vec::new();
-    for paragraph in text.lines() {
+    for paragraph in text.split('\n') {
         let mut line = String::new();
-        let mut columns = 0;
         for word in paragraph.split(' ') {
-            let mut word: Vec<char> = word.chars().collect();
-            loop {
-                let needed = word.len() + usize::from(columns > 0);
-                if columns + needed <= width {
-                    if columns > 0 {
-                        line.push(' ');
-                        columns += 1;
-                    }
-                    line.extend(word.iter());
-                    columns += word.len();
-                    break;
-                }
-                if columns > 0 {
+            if !line.is_empty() && cells(&line) + 1 + cells(word) > width {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            for grapheme in word.graphemes(true) {
+                let size = cells(grapheme);
+                if cells(&line) + size > width && !line.is_empty() {
                     lines.push(std::mem::take(&mut line));
-                    columns = 0;
-                    continue;
                 }
-                let head: String = word.drain(..width.min(word.len())).collect();
-                lines.push(head);
-                if word.is_empty() {
-                    break;
+                if size > width {
+                    line.push('�');
+                } else {
+                    line.push_str(grapheme);
                 }
             }
         }

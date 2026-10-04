@@ -845,7 +845,9 @@ now while it runs) and a short activity line: the latest tool call or message
 while the run is live, and how it ended and how long ago once it has. Columns
 align across rows; as the terminal narrows a long label gives way first, then
 the Arc change, the route and the activity drop in that order, so a narrow
-screen still names every run. The list is bounded by the screen: a dim `… N
+screen still names every run. Widths use terminal cells, including wide and
+combining characters. Run text renders as plain text: tabs expand to four-cell
+stops and terminal controls are shown visibly before dashboard styling. The list is bounded by the screen: a dim `… N
 more runs` line counts what it does not show, and the selection scrolls the
 window only as far as it must.
 
