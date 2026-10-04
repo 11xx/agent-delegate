@@ -80,12 +80,21 @@ first attach, without a held follow claim
 for that consumer, once per handle per invocation. The first attach records
 a persistent per-consumer watermark; earlier terminal results are excluded. Each row has a
 native task title and exact follow argv. --follow watches new dispatches.
-follow emits compact event-log progress, coalescing tool calls at most once
-per 10 seconds. Its header carries label, model#effort, backend, Arc change
+follow interleaves the run's assistant messages with compact lifecycle
+progress. The shared exchange reader applies captured spans or its legacy
+attribution and advances through complete records without reparsing session
+history on each update. Messages are sanitized, carry a time and role header,
+and retain at most 12 text lines or 2000 characters plus an elision marker.
+An unavailable exchange prints one notice; lifecycle progress continues.
+Tool calls are coalesced at most once per 10 seconds. Its header carries
+label, model#effort, backend, Arc change
 and repo; the terminal summary carries status, duration, report, warnings
 and pending background work. It acknowledges the named consumer (default
 collect) and exits with the run status. An already terminal run prints only
-the summary. --json emits agent-delegate-follow/1 JSON lines. A per-run,
+the summary. --json emits agent-delegate-follow/1 JSON lines; message rows
+carry kind=message, time, role and sanitized bounded text. The time is an
+RFC 3339 timestamp or null when unrecorded. Exchange absence has
+kind=exchange-unavailable. A per-run,
 per-consumer flock is held for the process lifetime; a stale file is not a
 live claim. Each adapter runs follow as its harness's native background task
 or extension task, with one agent-delegate process beneath that task.

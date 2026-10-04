@@ -979,13 +979,24 @@ and cancellation requests. Tool counts by name are coalesced into at most one
 line per ten seconds, with counts grouped by turn. The terminal summary shows
 terminal kind, exit status, duration, report path, Arc change, warnings and
 pending background work. Counts waiting behind the ten-second limit appear
-in the summary. Raw backend output is not printed.
+in the summary.
+
+Assistant messages from this run's shared exchange reader appear between
+lifecycle lines, with a short time and role header. Captured run boundaries
+and legacy attribution keep messages scoped to their handle. Every message
+is sanitized and limited to 12 text lines or 2000 characters, followed by
+`… [message elided]` when cut. Reads advance through complete records rather
+than reparsing session history on each update. An unavailable exchange prints
+`exchange unavailable` once; lifecycle progress continues.
 
 At termination, the follower acknowledges the consumer exactly as `wait-any`
 does and exits with the run's status. An already terminal run prints only its
 summary, acknowledges and exits immediately. `--json` emits versioned
 `agent-delegate-follow/1` objects, one per line, with `kind` equal to `header`,
-`lifecycle`, `tools` or `summary`. Summary fields include `terminal`, `status`,
+`lifecycle`, `message`, `exchange-unavailable`, `tools` or `summary`.
+Message fields are `time` (RFC 3339 or null when unrecorded), `role` and
+sanitized, bounded `text`; the same limits and elision marker apply.
+Summary fields include `terminal`, `status`,
 `signal`, `reason`, `duration_secs`, `report_path`, `arc_change`, `warnings`,
 `pending_background_work` and `remaining_tool_calls`. `tools` carries counts
 in `turns`, keyed by turn and then tool name. Stopping a follower releases its

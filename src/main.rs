@@ -87,9 +87,9 @@ enum Command {
     Log(LogArgs),
     /// Watch delegated runs in a terminal dashboard.
     Dash(DashArgs),
-    /// Surface one run as a native harness task with compact event progress.
+    /// Surface one run as a native task with progress and assistant messages.
     #[command(
-        after_help = "Harness adapters discover runs with attach and register follow as a native task. follow holds a consumer claim, prints the terminal summary, acknowledges the consumer and exits with the run status."
+        after_help = "Harness adapters discover runs with attach and register follow as a native task. While live, follow interleaves sanitized assistant messages from the run-scoped exchange with lifecycle progress. Each message has a time and role header and at most 12 text lines or 2000 characters, plus an elision marker. Exchange reads advance through complete records; an unavailable exchange produces one notice while lifecycle progress continues. Tool counts remain coalesced at most once per 10 seconds. --json emits agent-delegate-follow/1 lines, including message kind, time, role and bounded text. follow holds a consumer claim, prints the terminal summary, acknowledges the consumer and exits with the run status."
     )]
     Follow(NativeFollowArgs),
     /// Discover live and pending terminal runs needing native harness tasks.

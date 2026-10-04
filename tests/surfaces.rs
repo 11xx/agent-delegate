@@ -994,3 +994,330 @@ fn attach_recovered_terminal_uses_retained_completion_time() {
     .stdout
     .is_empty());
 }
+
+fn exchange_record(harness: &str, id: &str, text: &str) -> String {
+    let ts = chrono::Utc::now().to_rfc3339();
+    let value = if harness == "claude" {
+        json!({"type":"assistant", "sessionId":id, "uuid":ts, "timestamp":ts,
+            "cwd":"/fixtures/project", "message":{"role":"assistant", "content":[{"type":"text", "text":text}]}})
+    } else {
+        json!({"timestamp":ts,"type":"response_item","payload":{"type":"message", "role":"assistant",
+            "content":[{"type":"output_text", "text":text}]}})
+    };
+    format!("{value}\n")
+}
+
+#[test]
+fn native_follow_recorded_messages_are_ordered_sanitized_bounded_and_scoped() {
+    use std::io::Write;
+    for harness in ["claude", "codex"] {
+        for json_output in [false, true] {
+            let fixture = Fixture::new();
+            let gate = fixture.root.join("follow-gate");
+            let handle = fixture.launch(&[], Some(&gate));
+            let paths = fixture.paths(&handle);
+            let id = "00000000-0000-4000-8000-000000000001";
+            let home = fixture.root.join(harness);
+            let directory = if harness == "claude" {
+                home.join("projects/fixture")
+            } else {
+                home.join("sessions")
+            };
+            fs::create_dir_all(&directory).unwrap();
+            let recording = directory.join(if harness == "codex" {
+                format!("rollout-2026-01-01T10-00-00-{id}.jsonl")
+            } else {
+                format!("{id}.jsonl")
+            });
+            let header = if harness == "codex" {
+                format!(
+                    "{}\n",
+                    json!({"type":"session_meta", "timestamp":chrono::Utc::now().to_rfc3339(),
+                    "payload":{"id":id,"timestamp":chrono::Utc::now().to_rfc3339(),"cwd":"/fixtures/project"}})
+                )
+            } else {
+                String::new()
+            };
+            let prior = exchange_record(harness, id, "another handle's history");
+            fs::write(&recording, header + &prior).unwrap();
+            paths
+                .modify_meta(|meta| {
+                    meta.backend = harness.into();
+                    meta.session_id = Some(id.into());
+                })
+                .unwrap();
+            fs::write(paths.dir.join("exchange-boundary.json"), json!({
+                "schema":"agent-delegate-exchange-boundary/1", "backend":harness, "session_id":id,
+                "path":recording,"offset":fs::metadata(&recording).unwrap().len()
+            }).to_string()).unwrap();
+            let output_path = fixture.root.join("messages-output");
+            let mut command = fixture.command();
+            command
+                .env(
+                    if harness == "claude" {
+                        "CLAUDE_CONFIG_DIR"
+                    } else {
+                        "CODEX_HOME"
+                    },
+                    &home,
+                )
+                .args(["follow", &handle]);
+            if json_output {
+                command.arg("--json");
+            }
+            let mut child = command
+                .stdout(fs::File::create(&output_path).unwrap())
+                .spawn()
+                .unwrap();
+            await_text(&output_path, "fixture-model");
+            events::append(&paths, "activity", json!({"type":"turn-start"})).unwrap();
+            await_text(
+                &output_path,
+                if json_output {
+                    "turn-start"
+                } else {
+                    "turn 1 started"
+                },
+            );
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(&recording)
+                .unwrap();
+            file.write_all(exchange_record(harness, id, "intermediate\x1b[2J\r\x07").as_bytes())
+                .unwrap();
+            await_text(&output_path, "intermediate");
+            let long = format!(
+                "summary\n{}",
+                (0..100)
+                    .map(|i| format!("detail {i}\n"))
+                    .collect::<String>()
+            );
+            file.write_all(exchange_record(harness, id, &long).as_bytes())
+                .unwrap();
+            await_text(&output_path, "summary");
+            file.write_all(
+                exchange_record(
+                    harness,
+                    id,
+                    &format!("wide-message {} wide-end", "界".repeat(3000)),
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            await_text(&output_path, "wide-message");
+            // The sibling owns every byte from its captured start onward.
+            let sibling = fixture.launch(&[], Some(&gate));
+            let sibling_paths = fixture.paths(&sibling);
+            sibling_paths
+                .modify_meta(|meta| {
+                    meta.backend = harness.into();
+                    meta.session_id = Some(id.into());
+                })
+                .unwrap();
+            fs::write(sibling_paths.dir.join("exchange-boundary.json"), json!({
+                "schema":"agent-delegate-exchange-boundary/1", "backend":harness,"session_id":id,
+                "path":recording,"offset":fs::metadata(&recording).unwrap().len(),
+                "started_at":chrono::Utc::now()
+            }).to_string()).unwrap();
+            file.write_all(exchange_record(harness, id, "sibling-only message").as_bytes())
+                .unwrap();
+            let sibling_output = fixture.root.join("sibling-output");
+            let mut sibling_child = fixture
+                .command()
+                .env(
+                    if harness == "claude" {
+                        "CLAUDE_CONFIG_DIR"
+                    } else {
+                        "CODEX_HOME"
+                    },
+                    &home,
+                )
+                .args(["follow", &sibling])
+                .stdout(fs::File::create(&sibling_output).unwrap())
+                .spawn()
+                .unwrap();
+            await_text(&sibling_output, "sibling-only message");
+            events::append(&paths, "activity", json!({"type":"turn-end"})).unwrap();
+            await_text(
+                &output_path,
+                if json_output {
+                    "turn-end"
+                } else {
+                    "turn 1 ended"
+                },
+            );
+            fs::write(&gate, "").unwrap();
+            assert!(child.wait().unwrap().success());
+            assert!(sibling_child.wait().unwrap().success());
+            let sibling_text = fs::read_to_string(sibling_output).unwrap();
+            assert!(
+                !sibling_text.contains("intermediate")
+                    && !sibling_text.contains("detail 0")
+                    && !sibling_text.contains("another handle's history"),
+                "{sibling_text}"
+            );
+            let text = fs::read_to_string(&output_path).unwrap();
+            assert!(
+                !text.contains("another handle's history")
+                    && !text.contains("sibling-only message"),
+                "{text}"
+            );
+            assert!(!text.contains('\x1b') && !text.contains('\r') && !text.contains('\x07'));
+            assert!(
+                text.contains("␛[2J") && text.contains("␍") && text.contains("␇"),
+                "{text}"
+            );
+            assert!(
+                text.contains("…") && !text.contains("detail 99") && !text.contains("wide-end"),
+                "{text}"
+            );
+            assert!(
+                text.find(if json_output {
+                    "turn-start"
+                } else {
+                    "turn 1 started"
+                })
+                .unwrap()
+                    < text.find("intermediate").unwrap()
+            );
+            assert!(text.find("intermediate").unwrap() < text.find("summary").unwrap());
+            assert!(
+                text.find("summary").unwrap()
+                    < text
+                        .find(if json_output {
+                            "turn-end"
+                        } else {
+                            "turn 1 ended"
+                        })
+                        .unwrap()
+            );
+            if json_output {
+                let rows: Vec<Value> = text
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                let messages: Vec<_> = rows.iter().filter(|row| row["kind"] == "message").collect();
+                assert_eq!(messages.len(), 3);
+                for row in messages {
+                    assert_eq!(row["schema"], "agent-delegate-follow/1");
+                    assert_eq!(row["role"], "assistant");
+                    assert!(row["time"].is_string());
+                    assert!(row["text"].as_str().unwrap().lines().count() <= 13);
+                }
+            } else {
+                assert_eq!(text.matches("intermediate").count(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn native_follow_unavailable_exchange_notice_is_once() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("follow-gate");
+    let handle = fixture.launch(&[], Some(&gate));
+    let output_path = fixture.root.join("unavailable-output");
+    let mut child = fixture
+        .command()
+        .args(["follow", &handle])
+        .stdout(fs::File::create(&output_path).unwrap())
+        .spawn()
+        .unwrap();
+    await_text(&output_path, "exchange unavailable");
+    let paths = fixture.paths(&handle);
+    events::append(&paths, "stalled", json!({"signal":"fixture"})).unwrap();
+    await_text(&output_path, "stalled");
+    events::append(&paths, "stall-cleared", json!({"signal":"fixture"})).unwrap();
+    await_text(&output_path, "stall cleared");
+    fs::write(&gate, "").unwrap();
+    assert!(child.wait().unwrap().success());
+    let text = fs::read_to_string(&output_path).unwrap();
+    assert_eq!(text.matches("exchange unavailable").count(), 1);
+    assert!(text.contains("exited"));
+}
+
+#[test]
+fn follow_exchange_cursor_advances_only_through_complete_records() {
+    use agent_delegate::exchange::{Body, Limits, RunCursor, Stores};
+    use std::io::Write;
+    for legacy in [false, true] {
+        let fixture = Fixture::new();
+        let gate = fixture.root.join("follow-gate");
+        let handle = fixture.launch(&[], Some(&gate));
+        let paths = fixture.paths(&handle);
+        let root = fixture.root.join("recordings");
+        fs::create_dir_all(root.join("fixture")).unwrap();
+        let id = "session-cursor";
+        let recording = root.join(format!("fixture/{id}.jsonl"));
+        let first = exchange_record("claude", id, "first message");
+        fs::write(&recording, &first).unwrap();
+        paths
+            .modify_meta(|meta| meta.session_id = Some(id.into()))
+            .unwrap();
+        if legacy {
+            fs::remove_file(paths.dir.join("exchange-boundary.json")).unwrap();
+        } else {
+            fs::write(paths.dir.join("exchange-boundary.json"), json!({
+                "schema":"agent-delegate-exchange-boundary/1", "backend":"claude", "session_id":id,
+                "path":recording,"offset":0
+            }).to_string()).unwrap();
+        }
+        let stores = Stores::rooted("claude", &root).unwrap();
+        let mut cursor = RunCursor::default();
+        let initial = stores
+            .read_updates(&paths, Limits::default(), &mut cursor)
+            .unwrap();
+        assert!(initial.entries.iter().any(
+            |entry| matches!(&entry.body, Body::Message(message) if message.text == "first message")
+        ));
+        let second = exchange_record("claude", id, "second message");
+        let split = second.len() / 2;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&recording)
+            .unwrap()
+            .write_all(&second.as_bytes()[..split])
+            .unwrap();
+        assert!(stores
+            .read_updates(&paths, Limits::default(), &mut cursor)
+            .is_err());
+        // Consumed source bytes are never decoded again. This timestamp would
+        // terminate a fresh span scan before it reached the second message.
+        let poisoned = first.replace("\"timestamp\":\"2026", "\"timestamp\":\"9999");
+        assert_eq!(first.len(), poisoned.len());
+        fs::write(&recording, poisoned + &second[..split]).unwrap();
+        if !legacy {
+            let boundary_path = paths.dir.join("exchange-boundary.json");
+            let mut boundary: Value =
+                serde_json::from_slice(&fs::read(&boundary_path).unwrap()).unwrap();
+            boundary["ended_at"] = json!(chrono::Utc::now() + chrono::Duration::seconds(60));
+            fs::write(boundary_path, boundary.to_string()).unwrap();
+        }
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&recording)
+            .unwrap()
+            .write_all(&second.as_bytes()[split..])
+            .unwrap();
+        let next = stores
+            .read_updates(&paths, Limits::default(), &mut cursor)
+            .unwrap();
+        let messages: Vec<_> = next
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                if let Body::Message(message) = &entry.body {
+                    Some(&message.text)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(messages, [&"second message".to_string()]);
+        assert!(stores
+            .read_updates(&paths, Limits::default(), &mut cursor)
+            .is_err());
+        fs::write(&gate, "").unwrap();
+        fixture.finish(&handle);
+    }
+}

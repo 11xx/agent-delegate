@@ -8,6 +8,7 @@ use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 use crate::events::{self, EventMonitor, RunEvent};
+use crate::exchange::{self, Body, Entry, Limits, RunCursor, Speaker, Stores};
 use crate::{RunMeta, RunPaths, RunStore};
 
 pub const FOLLOW_SCHEMA: &str = "agent-delegate-follow/1";
@@ -207,6 +208,88 @@ impl Progress {
     }
 }
 
+const MESSAGE_LINES: usize = 12;
+const MESSAGE_CHARS: usize = 2000;
+
+#[derive(Default)]
+struct Messages {
+    cursor: RunCursor,
+    seen: BTreeSet<String>,
+    unavailable: bool,
+}
+
+impl Messages {
+    fn read(
+        &mut self,
+        stores: &Stores,
+        paths: &RunPaths,
+        out: &mut impl Write,
+        json_output: bool,
+    ) -> Result<Vec<Entry>> {
+        let limits = Limits {
+            tail: usize::MAX,
+            message_chars: MESSAGE_CHARS,
+        };
+        match stores.read_updates(paths, limits, &mut self.cursor) {
+            Ok(exchange) => Ok(exchange
+                .entries
+                .into_iter()
+                .filter(|entry| {
+                    matches!(&entry.body, Body::Message(message) if message.speaker == Speaker::Assistant)
+                        && self.seen.insert(entry.id.clone())
+                })
+                .collect()),
+            Err(error) => {
+                if !self.unavailable && (self.seen.is_empty() || !exchange::is_unrecorded(&error)) {
+                    emit(
+                        out,
+                        json_output,
+                        "exchange-unavailable",
+                        &paths.handle,
+                        json!({"text":"exchange unavailable"}),
+                        "exchange unavailable",
+                    )?;
+                    self.unavailable = true;
+                }
+                Ok(Vec::new())
+            }
+        }
+    }
+}
+
+fn message(out: &mut impl Write, json_output: bool, handle: &str, entry: &Entry) -> Result<()> {
+    let Body::Message(message) = &entry.body else {
+        return Ok(());
+    };
+    let safe = exchange::sanitize(&message.text);
+    let clipped: String = safe.chars().take(MESSAGE_CHARS).collect();
+    let mut lines = clipped.lines();
+    let mut text = lines
+        .by_ref()
+        .take(MESSAGE_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if lines.next().is_some() || safe.chars().count() > MESSAGE_CHARS || message.omitted_chars > 0 {
+        text.push_str("\n… [message elided]");
+    }
+    let time = entry.ts.map(|ts| ts.to_rfc3339());
+    emit(
+        out,
+        json_output,
+        "message",
+        handle,
+        json!({"time":time,"role":message.speaker.label(),"text":text}),
+        &format!(
+            "{} · {}\n{text}",
+            entry
+                .ts
+                .map(|ts| ts.format("%H:%M:%S").to_string())
+                .unwrap_or_else(|| "unknown time".into()),
+            message.speaker.label()
+        ),
+    )
+}
+
 fn summary(
     out: &mut impl Write,
     paths: &RunPaths,
@@ -295,6 +378,8 @@ pub fn follow(
         ),
     )?;
     let mut cursor = Cursor::default();
+    let stores = Stores::from_env();
+    let mut messages = Messages::default();
     let mut first_tools = None;
     loop {
         let _ = crate::reconcile_lost_executor(&paths);
@@ -316,8 +401,19 @@ pub fn follow(
                 cursor.seq = last.seq;
             }
         }
+        let entries = messages.read(&stores, &paths, out, json_output)?;
+        let mut entries = entries.into_iter().peekable();
         for event in batch {
+            while entries
+                .peek()
+                .is_some_and(|entry| entry.ts.is_none_or(|ts| ts <= event.ts))
+            {
+                message(out, json_output, handle, &entries.next().unwrap())?;
+            }
             if events::is_terminal(&event.kind) {
+                for entry in entries {
+                    message(out, json_output, handle, &entry)?;
+                }
                 progress.tools(out, json_output, handle)?;
                 let status = summary(out, &paths, &meta, &event, &progress, json_output)?;
                 events::acknowledge(&paths, consumer)?;
@@ -327,6 +423,9 @@ pub fn follow(
             if !progress.calls.is_empty() {
                 first_tools.get_or_insert_with(Instant::now);
             }
+        }
+        for entry in entries {
+            message(out, json_output, handle, &entry)?;
         }
         if first_tools.is_some_and(|first: Instant| first.elapsed() >= TOOL_INTERVAL) {
             progress.tools(out, json_output, handle)?;

@@ -39,6 +39,19 @@ impl Default for Limits {
     }
 }
 
+/// Position through complete records in one run's file-backed exchange.
+#[derive(Default)]
+pub struct RunCursor {
+    path: Option<PathBuf>,
+    offset: u64,
+    in_turn: bool,
+    found_turn: bool,
+    complete: bool,
+    inherited_found: bool,
+    legacy_start: Option<DateTime<Utc>>,
+    legacy_estimated: Option<bool>,
+}
+
 /// The session stores an exchange is read from.
 pub struct Stores {
     backends: Vec<Box<dyn Backend>>,
@@ -443,13 +456,88 @@ impl Stores {
     /// Read the handle's recorded span, or degrade to its exclusive session
     /// or an explicitly estimated time window before applying the tail.
     pub fn read_run(&self, paths: &crate::RunPaths, limits: Limits) -> Result<Exchange> {
+        self.read_run_from(paths, limits, None)
+    }
+
+    /// Decode newly completed records, retaining the same attribution as read_run.
+    /// Legacy sessions are read once before advancing by their file position.
+    pub fn read_updates(
+        &self,
+        paths: &crate::RunPaths,
+        limits: Limits,
+        cursor: &mut RunCursor,
+    ) -> Result<Exchange> {
+        self.read_run_from(paths, limits, Some(cursor))
+    }
+
+    fn read_run_from(
+        &self,
+        paths: &crate::RunPaths,
+        limits: Limits,
+        mut cursor: Option<&mut RunCursor>,
+    ) -> Result<Exchange> {
         use std::io::{BufRead, Read, Seek, SeekFrom, Write};
+        if cursor.as_ref().is_some_and(|cursor| cursor.complete) {
+            return Err(NoExchangeRecorded.into());
+        }
         let meta = paths.read_meta()?;
         let id = meta.session_id.as_deref().ok_or(NoExchangeRecorded)?;
         let boundary = match run_boundary(paths, &meta) {
             Ok(boundary) if boundary.unavailable.is_none() => boundary,
             Err(error) if error.downcast_ref::<ExecutorMismatch>().is_some() => return Err(error),
-            _ => return self.read_legacy_run(paths, &meta, limits),
+            _ => {
+                let Some(cursor) = cursor.as_deref_mut() else {
+                    return self.read_legacy_run(paths, &meta, limits);
+                };
+                let path = self
+                    .session_file(&meta.backend, id)
+                    .ok_or(NoExchangeRecorded)?;
+                if cursor.legacy_estimated.is_none() {
+                    // Capture the complete endpoint before decoding so concurrent
+                    // appends are read on the next update rather than skipped.
+                    let mut input = std::fs::File::open(&path)?;
+                    let length = input.metadata()?.len();
+                    input.seek(SeekFrom::Start(length.saturating_sub(RECORD_BYTES)))?;
+                    let mut tail = Vec::new();
+                    input.read_to_end(&mut tail)?;
+                    let end = tail
+                        .iter()
+                        .rposition(|byte| *byte == b'\n')
+                        .map_or(0, |last| {
+                            length.saturating_sub(tail.len() as u64) + last as u64 + 1
+                        });
+                    let mut estimated = false;
+                    let exchange =
+                        self.read_legacy_run_from(paths, &meta, limits, Some(&mut estimated));
+                    cursor.legacy_estimated = Some(estimated);
+                    cursor.legacy_start = crate::events::read(paths)
+                        .ok()
+                        .and_then(|events| {
+                            events.into_iter().find(|event| event.kind == "dispatched")
+                        })
+                        .map(|event| event.ts)
+                        .or(Some(meta.start_timestamp));
+                    cursor.path = Some(path);
+                    cursor.offset = end;
+                    return exchange;
+                }
+                RunBoundary {
+                    schema: BOUNDARY_SCHEMA.into(),
+                    backend: meta.backend.clone(),
+                    session_id: Some(id.into()),
+                    path: Some(path),
+                    offset: 0,
+                    after_record: None,
+                    record_mode: false,
+                    end_record: None,
+                    started_at: Some(meta.start_timestamp),
+                    unavailable: None,
+                    turn_id: None,
+                    end: None,
+                    end_path: None,
+                    ended_at: None,
+                }
+            }
         };
         let backend = self
             .backends
@@ -469,6 +557,7 @@ impl Stores {
             "run exchange boundary belongs to another session"
         );
         if boundary.record_mode {
+            anyhow::ensure!(cursor.is_none(), "exchange has no incremental file source");
             return self.read_record_span(
                 paths,
                 &meta,
@@ -491,13 +580,23 @@ impl Stores {
         let length = input.metadata()?.len();
         let relocated = boundary.path.as_ref().is_some_and(|old| old != &path);
         let mut start = if relocated { 0 } else { boundary.offset };
-        let inherited = if relocated {
+        if let Some(cursor) = cursor.as_ref().filter(|cursor| cursor.path.is_some()) {
+            anyhow::ensure!(
+                cursor.path.as_ref() == Some(&path),
+                "exchange recording changed while following"
+            );
+            start = start.max(cursor.offset);
+        }
+        let inherited = if relocated && cursor.as_ref().is_none_or(|cursor| !cursor.inherited_found)
+        {
             boundary.after_record.as_deref()
         } else {
             None
         };
         anyhow::ensure!(
-            !relocated || inherited.is_some(),
+            !relocated
+                || inherited.is_some()
+                || cursor.as_ref().is_some_and(|cursor| cursor.path.is_some()),
             "fork recording has no inherited record boundary"
         );
         let captured_end = boundary.end.filter(|_| {
@@ -557,8 +656,10 @@ impl Stores {
             }
         }
         let mut found_inherited = inherited.is_none();
-        let mut in_turn = boundary.turn_id.is_none();
-        let mut found_turn = in_turn;
+        let mut in_turn =
+            boundary.turn_id.is_none() || cursor.as_ref().is_some_and(|cursor| cursor.in_turn);
+        let mut found_turn = in_turn || cursor.as_ref().is_some_and(|cursor| cursor.found_turn);
+        let mut complete = false;
         input.seek(SeekFrom::Start(start))?;
         let mut reader = std::io::BufReader::new(input.take(end - start));
         let mut position = start;
@@ -577,10 +678,10 @@ impl Stores {
                 "exchange record exceeds its read bound"
             );
             let line_start = position;
-            position += size as u64;
             if line.last() != Some(&b'\n') {
                 break;
             }
+            position += size as u64;
             let Ok(value) = serde_json::from_slice::<Value>(&line) else {
                 continue;
             };
@@ -608,6 +709,7 @@ impl Stores {
                         }
                     } else if in_turn {
                         end = line_start;
+                        complete = true;
                         break;
                     }
                 }
@@ -622,6 +724,7 @@ impl Stores {
                     && payload["turn_id"].as_str() == Some(turn)
                 {
                     end = position;
+                    complete = true;
                     break;
                 }
             }
@@ -632,8 +735,18 @@ impl Stores {
                     .is_some_and(|ts| ts.with_timezone(&Utc) > ended)
             }) {
                 end = line_start;
+                complete = true;
                 break;
             }
+        }
+        end = end.min(position);
+        if let Some(cursor) = cursor.as_deref_mut() {
+            cursor.path = Some(path.clone());
+            cursor.offset = end;
+            cursor.in_turn = in_turn;
+            cursor.found_turn = found_turn;
+            cursor.inherited_found = found_inherited;
+            cursor.complete = complete || captured_end.is_some_and(|captured| end >= captured);
         }
         anyhow::ensure!(
             found_inherited,
@@ -700,6 +813,20 @@ impl Stores {
         }
         let mut exchange = Exchange::from_transcript(transcript, limits);
         exchange.model = None;
+        if cursor
+            .as_ref()
+            .is_some_and(|cursor| cursor.legacy_estimated == Some(true))
+        {
+            exchange.estimated = true;
+            exchange.entries.retain(|entry| {
+                entry.ts.is_some_and(|ts| {
+                    ts >= cursor
+                        .as_ref()
+                        .and_then(|cursor| cursor.legacy_start)
+                        .unwrap_or(meta.start_timestamp)
+                })
+            });
+        }
         if clipped {
             exchange
                 .notes
@@ -716,6 +843,16 @@ impl Stores {
         paths: &crate::RunPaths,
         meta: &crate::RunMeta,
         limits: Limits,
+    ) -> Result<Exchange> {
+        self.read_legacy_run_from(paths, meta, limits, None)
+    }
+
+    fn read_legacy_run_from(
+        &self,
+        paths: &crate::RunPaths,
+        meta: &crate::RunMeta,
+        limits: Limits,
+        estimated: Option<&mut bool>,
     ) -> Result<Exchange> {
         let id = meta.session_id.as_deref().ok_or(NoExchangeRecorded)?;
         let index = self
@@ -762,6 +899,9 @@ impl Stores {
                 shared = true;
                 break;
             }
+        }
+        if let Some(estimated) = estimated {
+            *estimated = shared;
         }
         if !shared {
             let exchange = self
