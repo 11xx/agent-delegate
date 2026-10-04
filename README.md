@@ -897,7 +897,8 @@ Keys:
 - `Enter` opens the selected run; `Esc`, `Backspace` or `Enter` return to the
   list with the selection kept.
 - `Tab` switches between the exchange and the report, keeping each pane's
-  scroll position and follow state.
+  scroll position and follow state. Prepared viewports are available for both
+  panes before navigation keys are processed.
 - `c` cancels after a `y/N` confirmation; declining restores the screen
   exactly. The selection, detail and confirmation stay tied to the run's
   handle across sorting and refreshes; a missing run is shown as unavailable.

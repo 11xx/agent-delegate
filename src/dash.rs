@@ -745,8 +745,16 @@ impl DashState {
         self.list_height = frame.list_height.max(1);
         self.pane_extent = (frame.pane.0, frame.pane.1.max(1));
         if let Mode::Detail { pane, scroll } = self.mode {
-            self.pane_extents[pane.index()] = self.pane_extent;
-            self.pane_positions[pane.index()] = frame.pane_positions.clone();
+            if let Some(positions) = &frame.detail_panes {
+                self.pane_positions = positions.clone();
+                self.pane_extents = [
+                    (positions[0].len(), self.pane_extent.1),
+                    (positions[1].len(), self.pane_extent.1),
+                ];
+            } else {
+                self.pane_extents[pane.index()] = self.pane_extent;
+                self.pane_positions[pane.index()] = frame.pane_positions.clone();
+            }
             if matches!(scroll, Scroll::At(_)) && !frame.pane_positions.is_empty() {
                 self.mode = Mode::Detail {
                     pane,
@@ -852,10 +860,17 @@ impl DashState {
                         Pane::Report => Pane::Exchange,
                     };
                     self.pane_extent = self.pane_extents[pane.index()];
-                    self.mode = Mode::Detail {
-                        pane,
-                        scroll: self.pane_scroll[pane.index()],
+                    let scroll = match (
+                        self.pane_scroll[pane.index()],
+                        &self.pane_anchors[pane.index()],
+                    ) {
+                        (Scroll::At(_), Some(anchor)) => Scroll::At(
+                            anchored_start(&self.pane_positions[pane.index()], anchor)
+                                .min(self.pane_extent.0.saturating_sub(self.pane_extent.1)),
+                        ),
+                        (scroll, _) => scroll,
                     };
+                    self.mode = Mode::Detail { pane, scroll };
                 }
                 Key::Char('j') | Key::Down => self.scroll_by(1, pane, scroll),
                 Key::Char('k') | Key::Up => self.scroll_by(-1, pane, scroll),
@@ -1038,6 +1053,8 @@ pub struct Frame {
     pub pane: (usize, usize),
     pub pane_positions: Arc<Vec<Position>>,
     pub pane_start: usize,
+    /// Both prepared panes are available before a batch can switch views.
+    pub detail_panes: Option<[Arc<Vec<Position>>; 2]>,
 }
 
 /// Draw the screen as exactly `height` lines, each at most `width` columns
@@ -1138,6 +1155,7 @@ fn render_list(
             pane: (0, 0),
             pane_positions: Arc::new(Vec::new()),
             pane_start: 0,
+            detail_panes: None,
         };
     }
     let list_height = if rows.len() > body {
@@ -1174,6 +1192,7 @@ fn render_list(
         pane: (0, 0),
         pane_positions: Arc::new(Vec::new()),
         pane_start: 0,
+        detail_panes: None,
     }
 }
 
@@ -1276,12 +1295,16 @@ struct DetailLayout {
 
 impl DetailLayout {
     fn new(detail: &Detail, width: usize, theme: Theme) -> Self {
+        Self::prepare(Some(detail), width, theme)
+    }
+
+    fn prepare(detail: Option<&Detail>, width: usize, theme: Theme) -> Self {
         Self {
             width,
             theme,
             panes: [
-                PaneLayout::new(pane_lines(Some(detail), Pane::Exchange, width, theme)),
-                PaneLayout::new(pane_lines(Some(detail), Pane::Report, width, theme)),
+                PaneLayout::new(pane_lines(detail, Pane::Exchange, width, theme)),
+                PaneLayout::new(pane_lines(detail, Pane::Report, width, theme)),
             ],
         }
     }
@@ -1329,6 +1352,7 @@ fn render_detail(
             pane: (0, 0),
             pane_positions: Arc::new(Vec::new()),
             pane_start: 0,
+            detail_panes: None,
         };
     };
     let detail = detail.filter(|detail| same_source(&detail.row, row));
@@ -1375,13 +1399,14 @@ fn render_detail(
     }
     let body = height.saturating_sub(lines.len() + 1);
     let uncached;
-    let content = match layout {
-        Some(layout) => &layout.panes[pane.index()],
+    let prepared = match layout {
+        Some(layout) => layout,
         None => {
-            uncached = PaneLayout::new(pane_lines(detail, pane, width, theme));
+            uncached = DetailLayout::prepare(detail, width, theme);
             &uncached
         }
     };
+    let content = &prepared.panes[pane.index()];
     let total = content.lines.len();
     let bottom = total.saturating_sub(body);
     let positions = content.positions.clone();
@@ -1399,6 +1424,10 @@ fn render_detail(
         pane: (total, body),
         pane_positions: positions,
         pane_start: start,
+        detail_panes: Some([
+            prepared.panes[0].positions.clone(),
+            prepared.panes[1].positions.clone(),
+        ]),
     }
 }
 

@@ -2674,3 +2674,58 @@ fn regression_empty_recorded_span_uses_the_common_absence_wording() {
     .iter()
     .any(|line| line == "report stays accessible"));
 }
+
+#[test]
+fn regression_first_report_visit_batched_keys_use_its_prepared_viewport() {
+    let mut detail = detail(Indicator::Running);
+    detail.report = Some(
+        (0..40)
+            .map(|index| format!("report line {index:02}\n"))
+            .collect(),
+    );
+    let rows = vec![detail.row.clone()];
+    let mut state = DashState::default();
+    state.handle(Key::Enter, &rows);
+    let frame = dash::render(&rows, &state, Some(&detail), 100, 12, 0, Theme::PLAIN);
+    state.fit(&frame);
+    for key in [Key::Tab, Key::Char('g'), Key::Down, Key::Down, Key::Down] {
+        state.handle(key, &rows);
+    }
+    let screen = plain(&dash::render(
+        &rows,
+        &state,
+        Some(&detail),
+        100,
+        12,
+        0,
+        Theme::PLAIN,
+    ));
+    assert_eq!(screen[2], "report line 03");
+}
+
+#[test]
+fn regression_first_report_visit_batches_navigation_in_the_loop() {
+    let fixture = Fixture::new();
+    let handle = fixture.launch("report-batch", None);
+    fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
+    let paths = fixture.paths(&handle);
+    fs::write(
+        &paths.report,
+        (0..40)
+            .map(|index| format!("report line {index:02}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let mut pty = Pty::start(&fixture);
+    pty.wait_text("enter open");
+    pty.send(b"\r");
+    pty.wait_text("no exchange recorded for this run yet");
+    pty.send(b"\tgjjj");
+    pty.wait_text("report line 03");
+    let last = pty.output.rsplit("\x1b[H").next().unwrap();
+    let body: Vec<_> = last.split("\r\n").collect();
+    assert!(body[2].contains("report line 03"), "{last:?}");
+    pty.send(b"q");
+    assert!(pty.exited_within(EVENT_WAIT));
+    pty.assert_restored();
+}
