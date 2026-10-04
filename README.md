@@ -36,7 +36,7 @@ backend runs without a limit; the run record gives the reason and launch or
 first collection warns once on stderr.
 
 With no arguments, the CLI prints the workflow guide. Harness adapters use
-`attach --caller-session SESSION --consumer NAME --follow` to discover live
+`attach --caller-session SESSION --consumer NAME --follow` to discover live and pending terminal
 runs and register each emitted `follow` argv as a native background or
 extension task. The task exposes compact progress and a terminal summary,
 acknowledges its consumer and exits with the run's status. The guide is the
@@ -868,8 +868,11 @@ agent-delegate attach --caller-session SESSION --consumer native-tasks --follow
 agent-delegate follow HANDLE --consumer native-tasks
 ```
 
-`attach` emits one `agent-delegate-attach/1` JSON object per live run of the
-caller session without a held follower claim for that consumer. Each row has
+`attach` emits one `agent-delegate-attach/1` JSON object per run of the caller
+session without a held follower claim for that consumer: live runs, plus
+unacknowledged terminal runs since that consumer's first attach. A persistent
+per-consumer watermark excludes earlier terminal results. Live runs are
+always eligible, including those dispatched before the first attach. Each row has
 `handle`, `label`, `model`, `effort`, `backend`, `arc_change`, a ready `title`,
 and the exact `argv` array for the follower. The title combines the label,
 `model#effort` and any Arc change. Without `--follow`, discovery exits after

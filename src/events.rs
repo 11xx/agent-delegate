@@ -857,6 +857,30 @@ fn legacy(paths: &RunPaths) -> Result<Vec<RunEvent>> {
     Ok(events)
 }
 
+/// Persist the consumer's first discovery boundary under an exclusive lock.
+pub(crate) fn attach_watermark(store: &crate::RunStore, consumer: &str) -> Result<DateTime<Utc>> {
+    let encoded: String = consumer
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let path = store.root().join(format!(".attach-{encoded}.json"));
+    let _lock = lock(&path.with_extension("lock"), None)?;
+    if path.exists() {
+        let value: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        if value["schema"] != "agent-delegate-attach-watermark/1" {
+            bail!("unsupported attach watermark");
+        }
+        return Ok(serde_json::from_value(value["timestamp"].clone())?);
+    }
+    let timestamp = Utc::now();
+    atomic_json(
+        &path,
+        &json!({"schema":"agent-delegate-attach-watermark/1", "timestamp":timestamp}),
+    )?;
+    Ok(timestamp)
+}
+
 /// The consumer `wait` acknowledges when it returns a terminal result.
 pub const COLLECT_CONSUMER: &str = "collect";
 

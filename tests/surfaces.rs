@@ -709,7 +709,7 @@ fn native_follow_terminal_json_is_immediate_and_versioned() {
 }
 
 #[test]
-fn native_attach_lists_only_live_unfollowed_session_runs() {
+fn native_attach_lists_live_unfollowed_runs_and_excludes_old_terminal_runs() {
     let fixture = Fixture::new();
     let gate = fixture.root.join("attach-gate");
     let args = ["--caller-harness", "claude", "--caller-session", "mine"];
@@ -875,4 +875,53 @@ fn native_follow_live_json_timer_and_claim_exclusivity() {
         &["follow", &handle, "--consumer", "timer", "--json"],
     );
     assert!(output.status.success());
+}
+
+#[test]
+fn native_attach_recovers_unacknowledged_terminal_runs_since_first_attach() {
+    let fixture = Fixture::new();
+    let args = ["--caller-harness", "claude", "--caller-session", "mine"];
+    let old = fixture.launch(&args, None);
+    fixture.finish(&old);
+    let attach_args = ["attach", "--caller-session", "mine", "--consumer", "rows"];
+    assert!(run(&fixture, &attach_args).stdout.is_empty());
+    let ended_before_discovery = fixture.launch(&args, None);
+    fixture.finish(&ended_before_discovery);
+    let gate = fixture.root.join("offline-gate");
+    let offline = fixture.launch(&args, Some(&gate));
+    fs::write(&gate, "").unwrap();
+    fixture.finish(&offline);
+    let acknowledged = fixture.launch(&args, None);
+    fixture.finish(&acknowledged);
+    events::acknowledge(&fixture.paths(&acknowledged), "rows").unwrap();
+    let output = run(&fixture, &attach_args);
+    assert!(output.status.success());
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    for handle in [&ended_before_discovery, &offline] {
+        assert_eq!(
+            rows.iter().filter(|row| row["handle"] == **handle).count(),
+            1
+        );
+        assert!(run(&fixture, &["follow", handle, "--consumer", "rows"])
+            .status
+            .success());
+    }
+    assert!(run(&fixture, &attach_args).stdout.is_empty());
+    assert!(run(
+        &fixture,
+        &[
+            "attach",
+            "--caller-session",
+            "mine",
+            "--consumer",
+            "new-consumer"
+        ]
+    )
+    .stdout
+    .is_empty());
 }

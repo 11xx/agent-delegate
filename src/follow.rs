@@ -338,7 +338,7 @@ pub fn follow(
     }
 }
 
-/// Discover each live, unfollowed run at most once in this invocation.
+/// Discover live runs and pending terminal results since the first attach.
 pub fn attach(
     store: &RunStore,
     session: &str,
@@ -347,23 +347,21 @@ pub fn attach(
     out: &mut impl Write,
 ) -> Result<()> {
     fs::create_dir_all(store.runs_dir())?;
+    let watermark = events::attach_watermark(store, consumer)?;
     let monitor = EventMonitor::new(&store.runs_dir())?;
     let mut candidates: BTreeMap<String, (RunPaths, Cursor, Option<RunEvent>)> = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut pending = store.list_paths()?;
     loop {
         for paths in pending.drain(..) {
-            if seen.contains(&paths.handle)
-                || candidates.contains_key(&paths.handle)
-                || paths.exit.exists()
-            {
+            if seen.contains(&paths.handle) || candidates.contains_key(&paths.handle) {
                 continue;
             }
             monitor.watch(&paths.dir)?;
             candidates.insert(paths.handle.clone(), (paths, Cursor::default(), None));
         }
         for (handle, (paths, cursor, dispatch)) in &mut candidates {
-            if seen.contains(handle) || paths.exit.exists() {
+            if seen.contains(handle) {
                 continue;
             }
             if dispatch.is_none() {
@@ -383,6 +381,14 @@ pub fn attach(
                 || is_followed(paths, consumer)?
             {
                 continue;
+            }
+            if paths.exit.exists() {
+                let Some(terminal) = events::pending(paths, consumer)? else {
+                    continue;
+                };
+                if terminal.ts < watermark {
+                    continue;
+                }
             }
             let data = &event.data;
             let label = data["label"].as_str().unwrap_or(handle);
@@ -406,9 +412,8 @@ pub fn attach(
             out.flush()?;
             seen.insert(handle.clone());
         }
-        candidates.retain(|handle, (paths, _, dispatch)| {
+        candidates.retain(|handle, (_, _, dispatch)| {
             !seen.contains(handle)
-                && !paths.exit.exists()
                 && dispatch.as_ref().is_none_or(|event| {
                     event
                         .caller

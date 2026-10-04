@@ -70,8 +70,10 @@ dash [--caller-session SESSION | --all] [--once] shows runs live for an operator
 Harness adapters surface runs with native tasks:
   agent-delegate attach --caller-session SESSION --consumer NAME [--follow]
   agent-delegate follow HANDLE [--consumer NAME] [--json]
-attach emits agent-delegate-attach/1 JSON lines for live runs without a held
-follow claim for that consumer, once per handle per invocation. Each row has a
+attach emits agent-delegate-attach/1 JSON lines for live runs and unacknowledged
+terminal runs since the consumer's first attach, without a held follow claim
+for that consumer, once per handle per invocation. The first attach records
+a persistent per-consumer watermark; earlier terminal results are excluded. Each row has a
 native task title and exact follow argv. --follow watches new dispatches.
 follow emits compact event-log progress, coalescing tool calls at most once
 per 10 seconds. Its header carries label, model#effort, backend, Arc change
