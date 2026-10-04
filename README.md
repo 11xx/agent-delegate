@@ -975,8 +975,13 @@ consumers have independent claims. The consumer defaults to `collect`.
 While the run is live, compact progress comes from retained events. A header
 shows label, model and effort, backend, Arc change and repository. Lifecycle
 lines show startup, first output, turn boundaries, stall episodes, rerouting
-and cancellation requests. Tool counts by name are coalesced into at most one
-line per ten seconds, with counts grouped by turn. The terminal summary shows
+and cancellation requests. Lifecycle lines use source timestamps when recorded;
+the event log is drained after each exchange read and before messages print.
+First output appears once, before the first assistant message or when output
+activity is observed. Tool counts by name are coalesced into at most one line
+per ten seconds, with counts grouped by turn. Counts flush before turn end
+when the interval permits; throttled counts for closed turns stay in the
+terminal summary. The terminal summary shows
 terminal kind, exit status, duration, report path, Arc change, warnings and
 pending background work. Counts waiting behind the ten-second limit appear
 in the summary.
@@ -988,8 +993,12 @@ located by `status` remain readable when the observer's configured store differs
 from the run's. Every message
 is sanitized and limited to 12 text lines or 2000 characters, followed by
 `… [message elided]` when cut. Reads advance through complete records rather
-than reparsing session history on each update. An unavailable exchange prints
-`exchange unavailable` once; lifecycle progress continues.
+than reparsing session history on each update. Legacy live sessions retain
+streaming through their exclusive or estimated attribution. A missing session
+or a recording waiting for its confirmed turn is pending and prints no failure
+notice. A failed exchange prints `exchange unavailable: REASON` once, with a
+sanitized, bounded reason; lifecycle progress continues. A run that terminates
+without recorded messages reports that absence.
 
 At termination, the follower acknowledges the consumer exactly as `wait-any`
 does and exits with the run's status. An already terminal run prints only its
@@ -998,6 +1007,9 @@ summary, acknowledges and exits immediately. `--json` emits versioned
 `lifecycle`, `message`, `exchange-unavailable`, `tools` or `summary`.
 Message fields are `time` (RFC 3339 or null when unrecorded), `role` and
 sanitized, bounded `text`; the same limits and elision marker apply.
+Lifecycle `timestamp` uses source time when present. First output derived from
+a message has `seq: null`; event-backed lifecycle rows retain their event
+sequence. Exchange failures carry `reason` and `text`.
 Summary fields include `terminal`, `status`,
 `signal`, `reason`, `duration_secs`, `report_path`, `arc_change`, `warnings`,
 `pending_background_work` and `remaining_tool_calls`. `tools` carries counts

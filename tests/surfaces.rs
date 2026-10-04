@@ -1213,27 +1213,74 @@ fn native_follow_recorded_messages_are_ordered_sanitized_bounded_and_scoped() {
 
 #[test]
 fn native_follow_unavailable_exchange_notice_is_once() {
-    let fixture = Fixture::new();
-    let gate = fixture.root.join("follow-gate");
-    let handle = fixture.launch(&[], Some(&gate));
-    let output_path = fixture.root.join("unavailable-output");
-    let mut child = fixture
-        .command()
-        .args(["follow", &handle])
-        .stdout(fs::File::create(&output_path).unwrap())
-        .spawn()
+    for json_output in [false, true] {
+        let fixture = Fixture::new();
+        let gate = fixture.root.join("follow-gate");
+        let handle = fixture.launch(&[], Some(&gate));
+        let (home, recording, id) = claude_follow_recording(&fixture, &handle);
+        fs::write(
+            &recording,
+            exchange_record("claude", id, "outside invalid span"),
+        )
         .unwrap();
-    await_text(&output_path, "exchange unavailable");
-    let paths = fixture.paths(&handle);
-    events::append(&paths, "stalled", json!({"signal":"fixture"})).unwrap();
-    await_text(&output_path, "stalled");
-    events::append(&paths, "stall-cleared", json!({"signal":"fixture"})).unwrap();
-    await_text(&output_path, "stall cleared");
-    fs::write(&gate, "").unwrap();
-    assert!(child.wait().unwrap().success());
-    let text = fs::read_to_string(&output_path).unwrap();
-    assert_eq!(text.matches("exchange unavailable").count(), 1);
-    assert!(text.contains("exited"));
+        let boundary_path = fixture.paths(&handle).dir.join("exchange-boundary.json");
+        let mut boundary: Value =
+            serde_json::from_slice(&fs::read(&boundary_path).unwrap()).unwrap();
+        boundary["offset"] = json!(fs::metadata(&recording).unwrap().len() + 1);
+        fs::write(boundary_path, boundary.to_string()).unwrap();
+        let output_path = fixture.root.join("unavailable-output");
+        let mut command = fixture.command();
+        command
+            .env("CLAUDE_CONFIG_DIR", home)
+            .args(["follow", &handle]);
+        if json_output {
+            command.arg("--json");
+        }
+        let mut child = command
+            .stdout(fs::File::create(&output_path).unwrap())
+            .spawn()
+            .unwrap();
+        await_text(&output_path, "exchange unavailable");
+        let paths = fixture.paths(&handle);
+        events::append(&paths, "stalled", json!({"signal":"fixture"})).unwrap();
+        await_text(&output_path, "stalled");
+        events::append(&paths, "stall-cleared", json!({"signal":"fixture"})).unwrap();
+        await_text(
+            &output_path,
+            if json_output {
+                "stall-cleared"
+            } else {
+                "stall cleared"
+            },
+        );
+        fs::write(&gate, "").unwrap();
+        assert!(child.wait().unwrap().success());
+        let text = fs::read_to_string(&output_path).unwrap();
+        assert_eq!(text.matches("exchange unavailable").count(), 1);
+        assert!(
+            text.contains(
+                "exchange unavailable: run recording was truncated or its boundary is invalid"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("exited"));
+        if json_output {
+            let rows: Vec<Value> = text
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let notices: Vec<_> = rows
+                .iter()
+                .filter(|row| row["kind"] == "exchange-unavailable")
+                .collect();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(
+                notices[0]["reason"],
+                "run recording was truncated or its boundary is invalid"
+            );
+            assert_eq!(notices[0]["schema"], "agent-delegate-follow/1");
+        }
+    }
 }
 
 #[test]
@@ -1452,4 +1499,314 @@ fn legacy_claude_dot_directory_uses_status_recording() {
     );
     fs::write(&gate, "").unwrap();
     fixture.finish(&handle);
+}
+
+#[test]
+fn legacy_live_app_server_exchange_keeps_growing() {
+    use agent_delegate::exchange::{Body, Limits, RunCursor, Stores};
+    use std::io::Write;
+    for shared in [false, true] {
+        let fixture = Fixture::new();
+        let gate = fixture.root.join("follow-gate");
+        let handle = fixture.launch(&[], Some(&gate));
+        let paths = fixture.paths(&handle);
+        let id = "00000000-0000-4000-8000-000000000005";
+        let home = fixture.root.join("codex-home");
+        let root = home.join("sessions");
+        fs::create_dir_all(&root).unwrap();
+        let recording = root.join(format!("rollout-2026-01-01T10-00-00-{id}.jsonl"));
+        let header = format!(
+            "{}\n",
+            json!({"type":"session_meta", "timestamp":chrono::Utc::now().to_rfc3339(),
+            "payload":{"id":id,"cwd":"/fixtures/project"}})
+        );
+        fs::write(
+            &recording,
+            header + &exchange_record("codex", id, "initial legacy message"),
+        )
+        .unwrap();
+        paths
+            .modify_meta(|meta| {
+                meta.backend = "codex".into();
+                meta.argv = vec!["app-server".into()];
+                meta.session_id = Some(id.into());
+            })
+            .unwrap();
+        fs::remove_file(paths.dir.join("exchange-boundary.json")).unwrap();
+        let peer = shared.then(|| fixture.launch(&[], Some(&gate)));
+        if let Some(peer) = &peer {
+            let peer_paths = fixture.paths(peer);
+            peer_paths
+                .modify_meta(|meta| {
+                    meta.backend = "codex".into();
+                    meta.session_id = Some(id.into());
+                })
+                .unwrap();
+            fs::remove_file(peer_paths.dir.join("exchange-boundary.json")).unwrap();
+        }
+        let stores = Stores::rooted("codex", &root).unwrap();
+        let mut cursor = RunCursor::default();
+        let initial = stores
+            .read_updates(&paths, Limits::default(), &mut cursor)
+            .unwrap();
+        assert_eq!(initial.estimated, shared);
+        for index in 0..5 {
+            let text = format!("legacy update {index}");
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&recording)
+                .unwrap()
+                .write_all(exchange_record("codex", id, &text).as_bytes())
+                .unwrap();
+            let update = stores
+                .read_updates(&paths, Limits::default(), &mut cursor)
+                .unwrap();
+            assert_eq!(update.estimated, shared);
+            let messages: Vec<_> = update
+                .entries
+                .into_iter()
+                .filter_map(|entry| {
+                    if let Body::Message(message) = entry.body {
+                        Some(message.text)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(messages, [text]);
+        }
+        let output_path = fixture.root.join("growing-legacy-output");
+        let mut child = fixture
+            .command()
+            .env("CODEX_HOME", &home)
+            .args(["follow", &handle])
+            .stdout(fs::File::create(&output_path).unwrap())
+            .spawn()
+            .unwrap();
+        await_text(&output_path, "legacy update 4");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&recording)
+            .unwrap()
+            .write_all(exchange_record("codex", id, "follow legacy after initial read").as_bytes())
+            .unwrap();
+        await_text(&output_path, "follow legacy after initial read");
+        assert!(!fs::read_to_string(&output_path)
+            .unwrap()
+            .contains("exchange unavailable"));
+        fs::write(&gate, "").unwrap();
+        assert!(child.wait().unwrap().success());
+        fixture.finish(&handle);
+        if let Some(peer) = peer {
+            fixture.finish(&peer);
+        }
+    }
+}
+
+fn claude_follow_recording(fixture: &Fixture, handle: &str) -> (PathBuf, PathBuf, &'static str) {
+    let id = "00000000-0000-4000-8000-000000000006";
+    let home = fixture.root.join("claude-config");
+    let project = home.join("projects/fixture");
+    fs::create_dir_all(&project).unwrap();
+    let recording = project.join(format!("{id}.jsonl"));
+    let paths = fixture.paths(handle);
+    paths
+        .modify_meta(|meta| meta.session_id = Some(id.into()))
+        .unwrap();
+    fs::write(
+        paths.dir.join("exchange-boundary.json"),
+        json!({
+            "schema":"agent-delegate-exchange-boundary/1","backend":"claude","session_id":id,
+            "path":recording,"offset":0
+        })
+        .to_string(),
+    )
+    .unwrap();
+    (home, recording, id)
+}
+
+#[test]
+fn native_follow_waits_for_a_recording_that_appears_after_startup() {
+    use std::io::Write;
+    for harness in ["claude", "codex"] {
+        let fixture = Fixture::new();
+        let gate = fixture.root.join("follow-gate");
+        let handle = fixture.launch(&[], Some(&gate));
+        let paths = fixture.paths(&handle);
+        let (mut home, mut recording, id) = claude_follow_recording(&fixture, &handle);
+        if harness == "codex" {
+            home = fixture.root.join("codex-home");
+            fs::create_dir_all(home.join("sessions")).unwrap();
+            recording = home.join(format!("sessions/rollout-2026-01-01T10-00-00-{id}.jsonl"));
+            paths
+                .modify_meta(|meta| {
+                    meta.backend = "codex".into();
+                    meta.argv = vec!["app-server".into()];
+                })
+                .unwrap();
+            fs::write(
+                paths.dir.join("exchange-boundary.json"),
+                json!({
+                    "schema":"agent-delegate-exchange-boundary/1","backend":"codex","session_id":id,
+                    "path":recording,"offset":0
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let output_path = fixture.root.join("delayed-recording-output");
+        let mut child = fixture
+            .command()
+            .env(
+                if harness == "claude" {
+                    "CLAUDE_CONFIG_DIR"
+                } else {
+                    "CODEX_HOME"
+                },
+                &home,
+            )
+            .args(["follow", &handle])
+            .stdout(fs::File::create(&output_path).unwrap())
+            .spawn()
+            .unwrap();
+        await_text(&output_path, "fixture-model");
+        events::append(&paths, "activity", json!({"type":"turn-start"})).unwrap();
+        await_text(&output_path, "turn 1 started");
+        thread::sleep(Duration::from_millis(200));
+        assert!(!fs::read_to_string(&output_path)
+            .unwrap()
+            .contains("exchange unavailable"));
+        if harness == "codex" {
+            fs::write(
+                &recording,
+                format!(
+                    "{}\n",
+                    json!({"type":"session_meta","timestamp":chrono::Utc::now(),
+                "payload":{"id":id,"cwd":"/fixtures/project"}})
+                ),
+            )
+            .unwrap();
+            events::append(&paths, "stalled", json!({"signal":"waiting-confirmation"})).unwrap();
+            await_text(&output_path, "stalled");
+            let boundary_path = paths.dir.join("exchange-boundary.json");
+            let mut boundary: Value =
+                serde_json::from_slice(&fs::read(&boundary_path).unwrap()).unwrap();
+            boundary["turn_id"] = json!("delayed-turn");
+            fs::write(boundary_path, boundary.to_string()).unwrap();
+            events::append(
+                &paths,
+                "stall-cleared",
+                json!({"signal":"waiting-native-start"}),
+            )
+            .unwrap();
+            await_text(&output_path, "stall cleared");
+            assert!(!fs::read_to_string(&output_path)
+                .unwrap()
+                .contains("exchange unavailable"));
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&recording)
+                .unwrap()
+                .write_all(
+                    format!(
+                        "{}\n{}",
+                        json!({"type":"event_msg", "timestamp":chrono::Utc::now(),
+                    "payload":{"type":"task_started","turn_id":"delayed-turn"}}),
+                        exchange_record(harness, id, "delayed first message")
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+        } else {
+            fs::write(
+                &recording,
+                exchange_record(harness, id, "delayed first message"),
+            )
+            .unwrap();
+        }
+        await_text(&output_path, "delayed first message");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&recording)
+            .unwrap()
+            .write_all(exchange_record(harness, id, "delayed second message").as_bytes())
+            .unwrap();
+        await_text(&output_path, "delayed second message");
+        fs::write(&gate, "").unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(!fs::read_to_string(&output_path)
+            .unwrap()
+            .contains("exchange unavailable"));
+    }
+}
+
+#[test]
+fn native_follow_merges_source_time_and_closes_tool_counts_before_turn_end() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("follow-gate");
+    let handle = fixture.launch(&[], Some(&gate));
+    let paths = fixture.paths(&handle);
+    let (home, recording, id) = claude_follow_recording(&fixture, &handle);
+    let time = paths.read_meta().unwrap().start_timestamp;
+    let ts = |millis| (time + chrono::Duration::milliseconds(millis)).to_rfc3339();
+    let record = |millis, text| {
+        let mut value: Value = serde_json::from_str(&exchange_record("claude", id, text)).unwrap();
+        value["timestamp"] = json!(ts(millis));
+        value["uuid"] = json!(ts(millis));
+        format!("{value}\n")
+    };
+    fs::write(
+        &recording,
+        record(20, "timeline intermediate") + &record(40, "timeline final"),
+    )
+    .unwrap();
+    // Source time precedes the append time of these retained events.
+    events::append(
+        &paths,
+        "activity",
+        json!({"type":"turn-start","source_ts":ts(10)}),
+    )
+    .unwrap();
+    events::append(
+        &paths,
+        "activity",
+        json!({"type":"tool-call","tool":"read","source_ts":ts(30)}),
+    )
+    .unwrap();
+    events::append(
+        &paths,
+        "activity",
+        json!({"type":"turn-end","source_ts":ts(40)}),
+    )
+    .unwrap();
+    events::append(&paths, "first-output", json!({"artifact_kind":"log-bytes"})).unwrap();
+    let output_path = fixture.root.join("timeline-output");
+    let mut child = fixture
+        .command()
+        .env("CLAUDE_CONFIG_DIR", home)
+        .args(["follow", &handle])
+        .stdout(fs::File::create(&output_path).unwrap())
+        .spawn()
+        .unwrap();
+    await_text(&output_path, "turn 1 ended");
+    fs::write(&gate, "").unwrap();
+    assert!(child.wait().unwrap().success());
+    let text = fs::read_to_string(output_path).unwrap();
+    let order = [
+        "turn 1 started",
+        "first output",
+        "timeline intermediate",
+        "timeline final",
+        "1 calls (read 1)",
+        "turn 1 ended",
+    ];
+    let positions: Vec<_> = order
+        .iter()
+        .map(|needle| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("missing {needle}: {text}"))
+        })
+        .collect();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
+    assert_eq!(text.matches("first output").count(), 1);
 }

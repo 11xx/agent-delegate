@@ -87,8 +87,15 @@ history on each update. Claude recording lookup falls back to the file status
 locates when the observer's configured store cannot locate the run's session.
 Messages are sanitized, carry a time and role header,
 and retain at most 12 text lines or 2000 characters plus an elision marker.
-An unavailable exchange prints one notice; lifecycle progress continues.
-Tool calls are coalesced at most once per 10 seconds. Its header carries
+Legacy live sessions keep streaming through exclusive or estimated attribution.
+Missing sessions and pending confirmed turns print no failure notice. A failed
+exchange prints one sanitized, bounded reason; lifecycle progress continues.
+Terminal absence is reported when no messages were recorded. Lifecycle lines
+use source timestamps when present, and the event log drains after exchange
+reads before messages print. First output appears once before the first
+assistant message or when output activity is observed.
+Tool calls are coalesced at most once per 10 seconds. Counts flush before
+turn end when permitted; throttled counts for closed turns stay in the summary. Its header carries
 label, model#effort, backend, Arc change
 and repo; the terminal summary carries status, duration, report, warnings
 and pending background work. It acknowledges the named consumer (default
@@ -96,7 +103,8 @@ collect) and exits with the run status. An already terminal run prints only
 the summary. --json emits agent-delegate-follow/1 JSON lines; message rows
 carry kind=message, time, role and sanitized bounded text. The time is an
 RFC 3339 timestamp or null when unrecorded. Exchange absence has
-kind=exchange-unavailable. A per-run,
+kind=exchange-unavailable with reason and text. Lifecycle timestamp uses source
+time when present; first output derived from a message has seq=null. A per-run,
 per-consumer flock is held for the process lifetime; a stale file is not a
 live claim. Each adapter runs follow as its harness's native background task
 or extension task, with one agent-delegate process beneath that task.

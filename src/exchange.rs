@@ -128,6 +128,20 @@ pub fn is_unrecorded(error: &anyhow::Error) -> bool {
 }
 
 #[derive(Debug)]
+struct PendingTurn(&'static str);
+impl std::fmt::Display for PendingTurn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for PendingTurn {}
+
+/// Absence or a native turn whose recording has not caught up yet.
+pub fn is_pending(error: &anyhow::Error) -> bool {
+    is_unrecorded(error) || error.downcast_ref::<PendingTurn>().is_some()
+}
+
+#[derive(Debug)]
 struct ExecutorMismatch;
 impl std::fmt::Display for ExecutorMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -517,7 +531,9 @@ impl Stores {
                 .is_none_or(|(backend, session)| backend == &meta.backend && session == id),
             "exchange session changed while following"
         );
-        let boundary = match run_boundary(paths, &meta) {
+        let recorded = run_boundary(paths, &meta);
+        let legacy = !matches!(&recorded, Ok(boundary) if boundary.unavailable.is_none());
+        let boundary = match recorded {
             Ok(boundary) if boundary.unavailable.is_none() => boundary,
             Err(error) if error.downcast_ref::<ExecutorMismatch>().is_some() => return Err(error),
             _ => {
@@ -635,7 +651,8 @@ impl Stores {
                 .locator
                 .clone(),
         );
-        let mut input = std::fs::File::open(&path).map_err(|_| NoExchangeRecorded)?;
+        let mut input = std::fs::File::open(&path)
+            .map_err(|error| anyhow!("open exchange recording {}: {error}", path.display()))?;
         let length = input.metadata()?.len();
         let relocated = boundary.path.as_ref().is_some_and(|old| old != &path);
         let mut start = if relocated { 0 } else { boundary.offset };
@@ -665,10 +682,9 @@ impl Stores {
                 .is_none_or(|end_path| end_path == &path)
         });
         let mut end = captured_end.unwrap_or(length).min(length);
-        anyhow::ensure!(
-            !crate::codex::is_app_server(&meta) || boundary.turn_id.is_some(),
-            "the Codex turn is not confirmed"
-        );
+        if crate::codex::is_app_server(&meta) && boundary.turn_id.is_none() && !legacy {
+            return Err(PendingTurn("the Codex turn is not confirmed").into());
+        }
         let ended_at = boundary
             .ended_at
             .or(paths.read_exit()?.map(|exit| exit.end_timestamp));
@@ -811,10 +827,9 @@ impl Stores {
             found_inherited,
             "fork's inherited record boundary is absent"
         );
-        anyhow::ensure!(
-            found_turn,
-            "the confirmed Codex turn has not been recorded yet"
-        );
+        if !found_turn {
+            return Err(PendingTurn("the confirmed Codex turn has not been recorded yet").into());
+        }
         // Materialize only bounded source bytes for the native tapes decoder.
         // Header records carry format metadata; message history is excluded.
         let mut input = std::fs::File::open(&path)?;

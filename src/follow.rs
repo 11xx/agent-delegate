@@ -124,6 +124,8 @@ struct Progress {
     turn: u64,
     calls: BTreeMap<u64, BTreeMap<String, u64>>,
     last_tools: Option<Instant>,
+    closed_turns: BTreeSet<u64>,
+    first_output: bool,
 }
 
 impl Progress {
@@ -135,8 +137,16 @@ impl Progress {
         {
             return Ok(());
         }
-        let text = self
+        let calls: BTreeMap<_, _> = self
             .calls
+            .iter()
+            .filter(|(turn, _)| !self.closed_turns.contains(turn))
+            .map(|(turn, tools)| (*turn, tools.clone()))
+            .collect();
+        if calls.is_empty() {
+            return Ok(());
+        }
+        let text = calls
             .iter()
             .map(|(turn, tools)| {
                 let counts = tools
@@ -156,11 +166,41 @@ impl Progress {
             json_output,
             "tools",
             handle,
-            json!({"turns": self.calls}),
+            json!({"turns": calls}),
             &text,
         )?;
-        self.calls.clear();
+        self.calls
+            .retain(|turn, _| self.closed_turns.contains(turn));
         self.last_tools = Some(Instant::now());
+        Ok(())
+    }
+
+    fn has_active_tools(&self) -> bool {
+        self.calls
+            .keys()
+            .any(|turn| !self.closed_turns.contains(turn))
+    }
+
+    fn first_output(
+        &mut self,
+        out: &mut impl Write,
+        json_output: bool,
+        handle: &str,
+        time: Option<chrono::DateTime<chrono::Utc>>,
+        seq: Option<u64>,
+    ) -> Result<()> {
+        if self.first_output {
+            return Ok(());
+        }
+        emit(
+            out,
+            json_output,
+            "lifecycle",
+            handle,
+            json!({"event":"first-output", "seq":seq, "timestamp":time, "turn":self.turn}),
+            "first output",
+        )?;
+        self.first_output = true;
         Ok(())
     }
 
@@ -170,6 +210,15 @@ impl Progress {
         } else {
             &event.kind
         };
+        if matches!(kind, "first-output" | "message") {
+            return self.first_output(
+                out,
+                json_output,
+                &event.handle,
+                Some(event_time(event)),
+                Some(event.seq),
+            );
+        }
         let text = match kind {
             "tool-call" => {
                 let tool = event.data["tool"].as_str().unwrap_or("unknown");
@@ -185,9 +234,12 @@ impl Progress {
                 self.turn += 1;
                 format!("turn {} started", self.turn)
             }
-            "turn-end" => format!("turn {} ended", self.turn),
+            "turn-end" => {
+                self.tools(out, json_output, &event.handle)?;
+                self.closed_turns.insert(self.turn);
+                format!("turn {} ended", self.turn)
+            }
             "started" => "started".into(),
-            "first-output" => "first output".into(),
             "stalled" => "stalled".into(),
             "stall-cleared" => "stall cleared".into(),
             "rerouted" => format!(
@@ -202,10 +254,23 @@ impl Progress {
             json_output,
             "lifecycle",
             &event.handle,
-            json!({"event": kind, "seq": event.seq, "timestamp": event.ts, "turn": self.turn}),
+            json!({"event": kind, "seq": event.seq, "timestamp": event_time(event), "turn": self.turn}),
             &text,
         )
     }
+}
+
+fn event_time(event: &RunEvent) -> chrono::DateTime<chrono::Utc> {
+    let source_time = event.data["source_ts"].as_str();
+    let terminal_time = if events::is_terminal(&event.kind) {
+        event.data["end_timestamp"].as_str()
+    } else {
+        None
+    };
+    source_time
+        .or(terminal_time)
+        .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+        .map_or(event.ts, |time| time.with_timezone(&chrono::Utc))
 }
 
 const MESSAGE_LINES: usize = 12;
@@ -240,14 +305,17 @@ impl Messages {
                 })
                 .collect()),
             Err(error) => {
-                if !self.unavailable && (self.seen.is_empty() || !exchange::is_unrecorded(&error)) {
+                let terminal_without_messages = paths.read_exit()?.is_some() && self.seen.is_empty();
+                if !self.unavailable && (!exchange::is_pending(&error) || terminal_without_messages) {
+                    let reason: String = exchange::collapse(&format!("{error:#}")).chars().take(240).collect();
+                    let text = format!("exchange unavailable: {reason}");
                     emit(
                         out,
                         json_output,
                         "exchange-unavailable",
                         &paths.handle,
-                        json!({"text":"exchange unavailable"}),
-                        "exchange unavailable",
+                        json!({"text":text,"reason":reason}),
+                        &text,
                     )?;
                     self.unavailable = true;
                 }
@@ -387,6 +455,8 @@ pub fn follow(
         if paths.exit.exists() {
             events::read(&paths)?;
         }
+        let mut entries = messages.read(&stores, &paths, out, json_output)?;
+        entries.sort_by_key(|entry| entry.ts);
         let mut batch = Vec::new();
         if paths.events.exists() {
             while let Some(event) = cursor.next(&paths)? {
@@ -401,17 +471,25 @@ pub fn follow(
                 cursor.seq = last.seq;
             }
         }
-        let entries = messages.read(&stores, &paths, out, json_output)?;
+        batch.sort_by_key(|event| (event_time(event), event.seq));
         let mut entries = entries.into_iter().peekable();
         for event in batch {
-            while entries
-                .peek()
-                .is_some_and(|entry| entry.ts.is_none_or(|ts| ts <= event.ts))
-            {
-                message(out, json_output, handle, &entries.next().unwrap())?;
+            let time = event_time(&event);
+            let closes_turn = events::is_terminal(&event.kind)
+                || event.kind == "turn-end"
+                || event.data["type"] == "turn-end";
+            while entries.peek().is_some_and(|entry| {
+                entry
+                    .ts
+                    .is_none_or(|ts| ts < time || (ts == time && closes_turn))
+            }) {
+                let entry = entries.next().unwrap();
+                progress.first_output(out, json_output, handle, entry.ts, None)?;
+                message(out, json_output, handle, &entry)?;
             }
             if events::is_terminal(&event.kind) {
                 for entry in entries {
+                    progress.first_output(out, json_output, handle, entry.ts, None)?;
                     message(out, json_output, handle, &entry)?;
                 }
                 progress.tools(out, json_output, handle)?;
@@ -420,16 +498,19 @@ pub fn follow(
                 return Ok(status);
             }
             progress.event(out, json_output, &event)?;
-            if !progress.calls.is_empty() {
+            if progress.has_active_tools() {
                 first_tools.get_or_insert_with(Instant::now);
+            } else {
+                first_tools = None;
             }
         }
         for entry in entries {
+            progress.first_output(out, json_output, handle, entry.ts, None)?;
             message(out, json_output, handle, &entry)?;
         }
         if first_tools.is_some_and(|first: Instant| first.elapsed() >= TOOL_INTERVAL) {
             progress.tools(out, json_output, handle)?;
-            if progress.calls.is_empty() {
+            if !progress.has_active_tools() {
                 first_tools = None;
             }
         }
@@ -566,5 +647,41 @@ mod tests {
         assert_eq!(row["schema"], FOLLOW_SCHEMA);
         assert_eq!(row["turns"]["3"]["read"], 1);
         assert!(progress.calls.is_empty());
+    }
+
+    #[test]
+    fn throttled_counts_for_closed_turns_stay_in_the_summary() {
+        let mut progress = Progress {
+            turn: 1,
+            last_tools: Some(Instant::now()),
+            ..Default::default()
+        };
+        progress
+            .calls
+            .insert(1, BTreeMap::from([("read".into(), 1)]));
+        let event: RunEvent = serde_json::from_value(json!({
+            "schema":events::EVENT_SCHEMA, "handle":"fixture", "seq":1,"id":"fixture#1",
+            "ts":chrono::Utc::now(),"attempt":1,"kind":"activity","caller":null,
+            "data":{"type":"turn-end"}
+        }))
+        .unwrap();
+        let mut output = Vec::new();
+        progress.event(&mut output, false, &event).unwrap();
+        assert!(!progress.has_active_tools());
+        progress.last_tools = Some(Instant::now() - TOOL_INTERVAL);
+        progress.tools(&mut output, false, "fixture").unwrap();
+        assert_eq!(String::from_utf8(output.clone()).unwrap(), "turn 1 ended\n");
+        assert_eq!(progress.calls[&1]["read"], 1);
+        progress
+            .calls
+            .insert(2, BTreeMap::from([("exec".into(), 2)]));
+        progress.tools(&mut output, true, "fixture").unwrap();
+        let row: Value =
+            serde_json::from_slice(output.split(|byte| *byte == b'\n').nth(1).unwrap()).unwrap();
+        assert_eq!(row["turns"], json!({"2":{"exec":2}}));
+        assert_eq!(
+            progress.calls,
+            BTreeMap::from([(1, BTreeMap::from([("read".into(), 1)]))])
+        );
     }
 }
