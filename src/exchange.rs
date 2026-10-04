@@ -50,6 +50,8 @@ pub struct RunCursor {
     inherited_found: bool,
     legacy_start: Option<DateTime<Utc>>,
     legacy_estimated: Option<bool>,
+    session: Option<agent_tapes_core::model::Session>,
+    requested: Option<(String, String)>,
 }
 
 /// The session stores an exchange is read from.
@@ -482,6 +484,13 @@ impl Stores {
         }
         let meta = paths.read_meta()?;
         let id = meta.session_id.as_deref().ok_or(NoExchangeRecorded)?;
+        anyhow::ensure!(
+            cursor
+                .as_ref()
+                .and_then(|cursor| cursor.requested.as_ref())
+                .is_none_or(|(backend, session)| backend == &meta.backend && session == id),
+            "exchange session changed while following"
+        );
         let boundary = match run_boundary(paths, &meta) {
             Ok(boundary) if boundary.unavailable.is_none() => boundary,
             Err(error) if error.downcast_ref::<ExecutorMismatch>().is_some() => return Err(error),
@@ -489,9 +498,29 @@ impl Stores {
                 let Some(cursor) = cursor.as_deref_mut() else {
                     return self.read_legacy_run(paths, &meta, limits);
                 };
-                let path = self
-                    .session_file(&meta.backend, id)
-                    .ok_or(NoExchangeRecorded)?;
+                let path = if cursor.legacy_estimated.is_some() {
+                    cursor.path.clone().ok_or(NoExchangeRecorded)?
+                } else {
+                    let backend = self
+                        .backends
+                        .iter()
+                        .find(|backend| backend.harness() == meta.backend)
+                        .ok_or(NoExchangeRecorded)?;
+                    let session = backend
+                        .locate(id)
+                        .map_err(|_| NoExchangeRecorded)?
+                        .ok_or(NoExchangeRecorded)?;
+                    let path = session
+                        .source
+                        .location
+                        .as_ref()
+                        .map(|location| PathBuf::from(&location.locator))
+                        .filter(|path| path.is_file())
+                        .ok_or(NoExchangeRecorded)?;
+                    cursor.session = Some(session);
+                    cursor.requested = Some((meta.backend.clone(), id.to_owned()));
+                    path
+                };
                 if cursor.legacy_estimated.is_none() {
                     // Capture the complete endpoint before decoding so concurrent
                     // appends are read on the next update rather than skipped.
@@ -544,10 +573,20 @@ impl Stores {
             .iter()
             .find(|backend| backend.harness() == meta.backend)
             .ok_or_else(|| anyhow!("no {} session store is available", meta.backend))?;
-        let mut session = backend
-            .locate(id)
-            .map_err(|_| NoExchangeRecorded)?
-            .ok_or(NoExchangeRecorded)?;
+        let mut session =
+            if let Some(cached) = cursor.as_ref().and_then(|cursor| cursor.session.as_ref()) {
+                cached.clone()
+            } else {
+                let session = backend
+                    .locate(id)
+                    .map_err(|_| NoExchangeRecorded)?
+                    .ok_or(NoExchangeRecorded)?;
+                if let Some(cursor) = cursor.as_deref_mut() {
+                    cursor.session = Some(session.clone());
+                    cursor.requested = Some((meta.backend.clone(), id.to_owned()));
+                }
+                session
+            };
         anyhow::ensure!(
             boundary
                 .session_id

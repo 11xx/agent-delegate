@@ -1240,29 +1240,49 @@ fn native_follow_unavailable_exchange_notice_is_once() {
 fn follow_exchange_cursor_advances_only_through_complete_records() {
     use agent_delegate::exchange::{Body, Limits, RunCursor, Stores};
     use std::io::Write;
-    for legacy in [false, true] {
+    for (harness, legacy) in [
+        ("claude", false),
+        ("claude", true),
+        ("codex", false),
+        ("codex", true),
+    ] {
         let fixture = Fixture::new();
         let gate = fixture.root.join("follow-gate");
         let handle = fixture.launch(&[], Some(&gate));
         let paths = fixture.paths(&handle);
         let root = fixture.root.join("recordings");
         fs::create_dir_all(root.join("fixture")).unwrap();
-        let id = "session-cursor";
-        let recording = root.join(format!("fixture/{id}.jsonl"));
-        let first = exchange_record("claude", id, "first message");
+        let id = "00000000-0000-4000-8000-000000000002";
+        let recording = root.join(if harness == "codex" {
+            format!("fixture/rollout-2026-01-01T10-00-00-{id}.jsonl")
+        } else {
+            format!("fixture/{id}.jsonl")
+        });
+        let header = if harness == "codex" {
+            format!(
+                "{}\n",
+                json!({"type":"session_meta", "timestamp":chrono::Utc::now().to_rfc3339(), "payload":{"id":id,"cwd":"/fixtures/project"}})
+            )
+        } else {
+            String::new()
+        };
+        let first = header + &exchange_record(harness, id, "first message");
         fs::write(&recording, &first).unwrap();
         paths
-            .modify_meta(|meta| meta.session_id = Some(id.into()))
+            .modify_meta(|meta| {
+                meta.backend = harness.into();
+                meta.session_id = Some(id.into());
+            })
             .unwrap();
         if legacy {
             fs::remove_file(paths.dir.join("exchange-boundary.json")).unwrap();
         } else {
             fs::write(paths.dir.join("exchange-boundary.json"), json!({
-                "schema":"agent-delegate-exchange-boundary/1", "backend":"claude", "session_id":id,
+                "schema":"agent-delegate-exchange-boundary/1", "backend":harness, "session_id":id,
                 "path":recording,"offset":0
             }).to_string()).unwrap();
         }
-        let stores = Stores::rooted("claude", &root).unwrap();
+        let stores = Stores::rooted(harness, &root).unwrap();
         let mut cursor = RunCursor::default();
         let initial = stores
             .read_updates(&paths, Limits::default(), &mut cursor)
@@ -1270,7 +1290,7 @@ fn follow_exchange_cursor_advances_only_through_complete_records() {
         assert!(initial.entries.iter().any(
             |entry| matches!(&entry.body, Body::Message(message) if message.text == "first message")
         ));
-        let second = exchange_record("claude", id, "second message");
+        let second = exchange_record(harness, id, "second message");
         let split = second.len() / 2;
         fs::OpenOptions::new()
             .append(true)
@@ -1285,6 +1305,13 @@ fn follow_exchange_cursor_advances_only_through_complete_records() {
         // terminate a fresh span scan before it reached the second message.
         let poisoned = first.replace("\"timestamp\":\"2026", "\"timestamp\":\"9999");
         assert_eq!(first.len(), poisoned.len());
+        // A cached native session avoids re-running metadata lookup over
+        // consumed bytes, including a header outside the incremental range.
+        let poisoned = if harness == "codex" {
+            poisoned.replace(id, "00000000-0000-4000-8000-000000000003")
+        } else {
+            poisoned
+        };
         fs::write(&recording, poisoned + &second[..split]).unwrap();
         if !legacy {
             let boundary_path = paths.dir.join("exchange-boundary.json");
