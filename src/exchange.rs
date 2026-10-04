@@ -8,7 +8,7 @@
 //! results. Rendering is plain text so any surface can show the same
 //! exchange.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use agent_tapes_core::backend::{self, Backend};
@@ -186,8 +186,20 @@ impl Exchange {
             notes,
         };
         let mut pending: HashMap<String, usize> = HashMap::new();
-        for turn in &turns {
-            exchange.admit(turn, limits, &mut pending);
+        let folded = if exchange.harness == "codex" {
+            command_wrappers(&turns)
+        } else {
+            BTreeSet::new()
+        };
+        for (index, turn) in turns.iter().enumerate() {
+            if !folded.contains(&index) {
+                exchange.admit(turn, limits, &mut pending);
+            }
+        }
+        if !folded.is_empty() {
+            exchange
+                .omitted
+                .insert("command wrapper".into(), folded.len());
         }
         exchange
     }
@@ -241,7 +253,7 @@ impl Exchange {
                     body: Body::Tool(ToolAction {
                         name,
                         input,
-                        result: None,
+                        result: inline_result(turn),
                     }),
                 });
             }
@@ -279,6 +291,89 @@ impl Exchange {
     }
 }
 
+fn inline_result(turn: &Turn) -> Option<ToolResult> {
+    let event = turn.tool.as_ref()?;
+    let complete = matches!(
+        event.subtype.as_str(),
+        "CommandExecution" | "commandExecution"
+    ) && matches!(
+        event.status.as_deref(),
+        Some("completed" | "failed" | "error")
+    );
+    if event.output.is_none() && !complete {
+        return None;
+    }
+    let value = serde_json::from_str::<Value>(&turn.text).ok();
+    let failed_exit = value
+        .as_ref()
+        .and_then(|value| value.get("exit_code").or_else(|| value.get("exitCode")))
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0);
+    Some(ToolResult {
+        text: event
+            .output
+            .as_ref()
+            .map_or_else(String::new, |output| plain_output(&output.preview)),
+        error: failed_exit || matches!(event.status.as_deref(), Some("failed" | "error")),
+    })
+}
+
+fn code_command_wrapper(event: &ToolEvent) -> bool {
+    event.kind == EventKind::ToolCall
+        && event
+            .name
+            .as_deref()
+            .is_some_and(|name| name == "exec" || name.ends_with(".exec"))
+        && event
+            .arguments
+            .as_ref()
+            .is_some_and(|args| args.preview.contains("tools.exec_command"))
+}
+
+/// Native command items carry execution and result evidence. An enclosing
+/// code-mode call and its receipt do not add another command execution.
+fn command_wrappers(turns: &[Turn]) -> BTreeSet<usize> {
+    let mut folded = BTreeSet::new();
+    for (index, turn) in turns.iter().enumerate() {
+        let Some(wrapper) = turn
+            .tool
+            .as_ref()
+            .filter(|event| code_command_wrapper(event))
+        else {
+            continue;
+        };
+        let end = turns
+            .iter()
+            .enumerate()
+            .skip(index + 1)
+            .find(|(_, turn)| {
+                turn.tool.as_ref().is_some_and(|event| {
+                    event.kind == EventKind::ToolResult
+                        && wrapper.call_id.is_some()
+                        && event.call_id == wrapper.call_id
+                })
+            })
+            .map(|(index, _)| index);
+        if turns[index + 1..end.unwrap_or(turns.len())]
+            .iter()
+            .any(|turn| {
+                turn.tool.as_ref().is_some_and(|event| {
+                    matches!(
+                        event.subtype.as_str(),
+                        "CommandExecution" | "commandExecution"
+                    )
+                })
+            })
+        {
+            folded.insert(index);
+            if let Some(end) = end {
+                folded.insert(end);
+            }
+        }
+    }
+    folded
+}
+
 fn entry_id(turn: &Turn) -> String {
     match &turn.record_ref {
         Some(record) => format!(
@@ -308,11 +403,46 @@ fn tool_from_event(event: &ToolEvent) -> ToolRecord {
     match event.kind {
         EventKind::ToolCall => ToolRecord::Call {
             id: event.call_id.clone(),
-            name: event.name.clone().unwrap_or_else(|| event.subtype.clone()),
+            name: if matches!(
+                event.subtype.as_str(),
+                "CommandExecution" | "commandExecution"
+            ) {
+                "command".into()
+            } else {
+                event.name.clone().unwrap_or_else(|| event.subtype.clone())
+            },
             input: event
                 .arguments
                 .as_ref()
-                .map_or_else(String::new, |arguments| summarize_input(&arguments.preview)),
+                .map_or_else(String::new, |arguments| {
+                    if code_command_wrapper(event) {
+                        let declarations: Vec<_> = event
+                            .invocations
+                            .iter()
+                            .filter_map(|invocation| {
+                                let program = invocation.program.as_ref()?;
+                                let mut words = vec![program.clone()];
+                                words.extend(invocation.subcommand.iter().cloned());
+                                words.extend(
+                                    invocation.arguments.iter().map(|arg| arg.text.clone()),
+                                );
+                                Some(words.join(" "))
+                            })
+                            .collect();
+                        if declarations.is_empty() {
+                            "code-mode exec".into()
+                        } else {
+                            format!("declared: {}", declarations.join("; "))
+                        }
+                    } else if matches!(
+                        event.subtype.as_str(),
+                        "CommandExecution" | "commandExecution"
+                    ) {
+                        command_input(&arguments.preview)
+                    } else {
+                        summarize_input(&arguments.preview)
+                    }
+                }),
         },
         EventKind::ToolResult => ToolRecord::Result {
             id: event.call_id.clone(),
@@ -325,6 +455,38 @@ fn tool_from_event(event: &ToolEvent) -> ToolRecord {
             },
         },
     }
+}
+
+fn command_input(text: &str) -> String {
+    let Ok(Value::Array(argv)) = serde_json::from_str(text) else {
+        return summarize_input(text);
+    };
+    let words: Option<Vec<_>> = argv.iter().map(Value::as_str).collect();
+    let Some(words) = words else {
+        return collapse(text);
+    };
+    if words.len() == 3
+        && matches!(words[1], "-c" | "-lc")
+        && matches!(
+            std::path::Path::new(words[0])
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some("sh" | "bash" | "zsh")
+        )
+    {
+        return collapse(words[2]);
+    }
+    words
+        .into_iter()
+        .map(|word| {
+            if word.chars().any(char::is_whitespace) {
+                serde_json::to_string(word).unwrap()
+            } else {
+                word.into()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A tool turn whose reader attached no event keeps the harness envelope as

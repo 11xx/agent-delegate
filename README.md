@@ -867,8 +867,9 @@ route and Arc change in a header, and holds two panes a `Tab` apart. The
 the backend session `status --json` names as `backend_session_file`: operator
 and assistant messages, including the intermediate and summary messages the
 agent writes while it works, and its tool calls paired with their results on
-one compact line each; reasoning, harness commands and notices are folded
-into a count. The exchange follows its end while the run is live and is
+one compact line each. Codex command rows use the native command and its
+result; code-mode wrappers and their receipts are folded into a count.
+Reasoning, harness commands and notices are also folded into a count. The exchange follows its end while the run is live and is
 read in a worker whenever the backend session file changes (every two seconds
 for a harness whose session leaves no file). Wrapping and layout also run in
 the worker. Input and redraws continue with the last prepared content while a

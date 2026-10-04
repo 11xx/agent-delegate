@@ -1955,3 +1955,58 @@ fn regression_tab_then_scroll_uses_the_destination_viewport() {
         }
     );
 }
+
+#[test]
+fn regression_codex_code_mode_shows_one_command_with_its_result() {
+    let recordings = Recordings::new();
+    let path = recordings.root.join(
+        "codex/2026/01/01/rollout-2026-01-01T10-00-00-00000000-0000-0000-0000-000000000001.jsonl",
+    );
+    let mut text = CODEX_SESSION.lines().next().unwrap().to_owned() + "\n";
+    for payload in [
+        serde_json::json!({"type":"custom_tool_call", "name":"exec", "call_id":"wrapper-1", "input":"text(await tools.exec_command({cmd: \"printf owned-command\"}));"}),
+        serde_json::json!({"type":"item_completed", "item":{"type":"CommandExecution", "id":"command-1", "command":["/bin/zsh", "-lc", "printf owned-command"], "status":"completed", "aggregated_output":"owned-command", "exit_code":0}}),
+        serde_json::json!({"type":"custom_tool_call_output", "call_id":"wrapper-1", "output":"wrapper receipt"}),
+    ] {
+        let kind = if payload["type"] == "item_completed" {
+            "event_msg"
+        } else {
+            "response_item"
+        };
+        text.push_str(&(serde_json::json!({"timestamp":"2026-01-01T10:00:04Z", "type":kind, "payload":payload}).to_string() + "\n"));
+    }
+    fs::write(path, text).unwrap();
+    let exchange = recordings.read("codex", "00000000-0000-0000-0000-000000000001");
+    let commands: Vec<_> = exchange.entries.iter().filter_map(tool).collect();
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    assert_eq!(commands[0].input, "printf owned-command");
+    assert_eq!(commands[0].name, "command");
+    assert!(!commands[0].input.contains("tools.exec_command"));
+    assert_eq!(commands[0].result.as_ref().unwrap().text, "owned-command");
+}
+
+#[test]
+fn regression_codex_wrapper_folds_multiple_commands_and_empty_results() {
+    let recordings = Recordings::new();
+    let path = recordings.root.join(
+        "codex/2026/01/01/rollout-2026-01-01T10-00-00-00000000-0000-0000-0000-000000000001.jsonl",
+    );
+    let mut text = CODEX_SESSION.lines().next().unwrap().to_owned() + "\n";
+    for payload in [
+        serde_json::json!({"type":"custom_tool_call","name":"exec","call_id":"wrapper","input":"text(await tools.exec_command({cmd:'sleep 1'})); text(await tools.exec_command({cmd:'false'}));"}),
+        serde_json::json!({"type":"item_completed","item":{"type":"CommandExecution","id":"command-1","command":["sh","-c","sleep 1"],"status":"completed","aggregated_output":null,"exit_code":0}}),
+        serde_json::json!({"type":"item_completed","item":{"type":"CommandExecution","id":"command-2","command":["sh","-c","false"],"status":"completed","aggregated_output":"failed","exit_code":7}}),
+        serde_json::json!({"type":"custom_tool_call_output","call_id":"wrapper","output":"wrapper receipt"}),
+    ] {
+        text.push_str(&(serde_json::json!({"timestamp":"2026-01-01T10:00:01Z","type":if payload["type"] == "item_completed" { "event_msg" } else { "response_item" },"payload":payload}).to_string()+"\n"));
+    }
+    fs::write(path, text).unwrap();
+    let exchange = recordings.read("codex", "00000000-0000-0000-0000-000000000001");
+    let commands: Vec<_> = exchange.entries.iter().filter_map(tool).collect();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0].input, "sleep 1");
+    assert_eq!(commands[0].result.as_ref().unwrap().text, "");
+    assert!(!commands[0].result.as_ref().unwrap().error);
+    assert_eq!(commands[1].input, "false");
+    assert!(commands[1].result.as_ref().unwrap().error);
+}
