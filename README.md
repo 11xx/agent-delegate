@@ -886,7 +886,8 @@ The tail limit applies inside that span. Without a readable boundary, an
 exclusive session is shown whole. A shared session uses the run's dispatch
 and terminal times (or the current time while live), and the detail header
 marks that exchange as estimated. If no usable recording is available, the
-pane says `no exchange recorded for this run yet`; `Tab` still opens the
+pane says `no exchange recorded for this run yet`; that wording also covers
+recorded spans awaiting their first message or tool. `Tab` still opens the
 report.
 
 Keys:

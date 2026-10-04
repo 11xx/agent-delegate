@@ -1199,6 +1199,9 @@ fn pane_lines(
     };
     match pane {
         Pane::Exchange => match &detail.exchange {
+            ExchangeView::Loaded(exchange) if exchange.entries.is_empty() => {
+                status(theme.paint(DIM, "", &fit(exchange::NO_EXCHANGE_RECORDED, width)))
+            }
             ExchangeView::Loaded(exchange) => exchange::lines(exchange, width)
                 .into_iter()
                 .map(|line| {

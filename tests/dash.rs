@@ -2613,3 +2613,64 @@ fn regression_legacy_live_shared_exchange_uses_now_as_its_end() {
     assert!(paths.read_exit().unwrap().is_none());
     drop(release);
 }
+
+#[test]
+fn regression_empty_recorded_span_uses_the_common_absence_wording() {
+    let fixture = Fixture::new();
+    let handle = fixture.launch("empty-span", None);
+    fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
+    let paths = fixture.paths(&handle);
+    let recordings = Recordings::new();
+    let stores = Stores::rooted("claude", recordings.root.join("claude")).unwrap();
+    paths
+        .modify_meta(|meta| {
+            meta.mode = agent_delegate::RunMode::Resume;
+            meta.session_id = Some("session-claude".into());
+        })
+        .unwrap();
+    stores.record_start(&paths).unwrap();
+    let result = stores.read_run(&paths, Limits::default());
+    assert!(
+        result.is_err(),
+        "empty captured span was returned as content: {result:?}"
+    );
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "no exchange recorded for this run yet"
+    );
+    let mut detail = detail(Indicator::Running);
+    if let ExchangeView::Loaded(exchange) = &mut detail.exchange {
+        exchange.entries.clear();
+        exchange.notes.clear();
+        exchange.omitted.clear();
+        exchange.earlier = 0;
+    }
+    detail.report = Some("report stays accessible".into());
+    let rows = vec![detail.row.clone()];
+    let mut state = DashState::default();
+    state.handle(Key::Enter, &rows);
+    let screen = plain(&dash::render(
+        &rows,
+        &state,
+        Some(&detail),
+        100,
+        12,
+        0,
+        Theme::PLAIN,
+    ));
+    assert!(screen
+        .iter()
+        .any(|line| line == "no exchange recorded for this run yet"));
+    state.handle(Key::Tab, &rows);
+    assert!(plain(&dash::render(
+        &rows,
+        &state,
+        Some(&detail),
+        100,
+        12,
+        0,
+        Theme::PLAIN
+    ))
+    .iter()
+    .any(|line| line == "report stays accessible"));
+}

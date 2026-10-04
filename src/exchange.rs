@@ -705,6 +705,9 @@ impl Stores {
                 .notes
                 .push("earlier bytes of this run's recording are not shown".into());
         }
+        if exchange.entries.is_empty() {
+            return Err(NoExchangeRecorded.into());
+        }
         Ok(exchange)
     }
 
@@ -919,6 +922,9 @@ impl Stores {
         let mut pending = HashMap::new();
         for turn in turns {
             exchange.admit(&turn, limits, &mut pending);
+        }
+        if exchange.entries.is_empty() {
+            return Err(NoExchangeRecorded.into());
         }
         Ok(exchange)
     }
