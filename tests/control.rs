@@ -97,10 +97,10 @@ for line in sys.stdin:
     if method == 'initialize': result = {}
     elif method in ['thread/start', 'thread/resume', 'thread/fork']:
         sid = {'thread/start':'00000000-0000-4000-8000-000000000002', 'thread/resume':'00000000-0000-4000-8000-000000000003', 'thread/fork':'00000000-0000-4000-8000-000000000004'}[method]
-        if method == 'thread/fork':
+        if method in ['thread/fork', 'thread/resume']:
             time.sleep(.4)
         rollout = os.path.join(directory, 'rollout-fixture-' + sid + '.jsonl')
-        if method == 'thread/fork':
+        if method in ['thread/fork', 'thread/resume']:
             with open(rollout, 'w') as f: f.write(json.dumps({'type':'event_msg','payload':{'type':'task_started'},'timestamp':'2020-01-01T00:00:00Z'}) + '\n')
         result = {'thread':{'id':sid}}
     elif method == 'turn/start':
@@ -660,6 +660,88 @@ fn codex_drains_shutdown_notifications_after_turn_completion() {
             _ => "accepted",
         };
         assert_eq!(controls["steer"][0]["outcome"], expected);
+    }
+}
+
+#[test]
+fn codex_fork_activity_uses_own_thread_and_excludes_inherited_history() {
+    for (operation, own_id) in [
+        ("fork", "00000000-0000-4000-8000-000000000004"),
+        ("resume", "00000000-0000-4000-8000-000000000003"),
+    ] {
+        let fixture = Fixture::new("codex");
+        let parent = fixture.run("codex", true);
+        let store = RunStore::new(fixture.state.join("agent-delegate"));
+        let parent_paths = store.paths(&parent).unwrap();
+        fixture.wait_for(|| {
+            fs::read_to_string(parent_paths.dir.join("controls.json"))
+                .is_ok_and(|s| s.contains("turn-1"))
+        });
+        fixture.control(&[
+            "steer",
+            &parent,
+            "--message",
+            "finish",
+            "--command-id",
+            "parent",
+        ]);
+        fixture.wait_for(|| parent_paths.read_exit().unwrap().is_some());
+        let output = fixture
+            .command()
+            .args([operation, &parent, "--brief"])
+            .arg(&fixture.brief)
+            .arg("--steerable")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        let handle = text
+            .lines()
+            .find_map(|line| line.strip_prefix("handle: "))
+            .unwrap();
+        let paths = store.paths(handle).unwrap();
+        fixture.wait_for(|| {
+            fs::read_to_string(paths.dir.join("controls.json")).is_ok_and(|s| s.contains("turn-1"))
+        });
+        fixture.control(&[
+            "steer",
+            handle,
+            "--message",
+            "finish fork",
+            "--command-id",
+            "fork",
+        ]);
+        fixture.wait_for(|| paths.read_exit().unwrap().is_some());
+        assert_eq!(
+            paths.read_meta().unwrap().session_id.as_deref(),
+            Some(own_id)
+        );
+        let all = events::read(&paths).unwrap();
+        let starts: Vec<_> = all
+            .iter()
+            .filter(|e| e.kind == "activity" && e.data["type"] == "turn-start")
+            .collect();
+        let identities: Vec<_> = all
+            .iter()
+            .filter(|e| e.kind == "executor-identified")
+            .collect();
+        assert_eq!(identities.len(), 1);
+        assert_eq!(identities[0].data["session_id"], own_id);
+        assert_eq!(starts.len(), 1, "{starts:?}");
+        let source =
+            chrono::DateTime::parse_from_rfc3339(starts[0].data["source_ts"].as_str().unwrap())
+                .unwrap();
+        assert!(
+            source >= paths.read_meta().unwrap().start_timestamp,
+            "fork streamed inherited activity"
+        );
+        assert!(all
+            .iter()
+            .any(|e| e.kind == "activity" && e.data["type"] == "turn-end"));
     }
 }
 

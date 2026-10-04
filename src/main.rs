@@ -1426,7 +1426,9 @@ fn start_plan(
     }
     paths.write_meta(&meta)?;
     agent_delegate::events::dispatch(&paths, &meta)?;
-    if let Some(session_id) = &meta.session_id {
+    if let Some(session_id) = meta.session_id.as_ref().filter(|_| {
+        !(meta.backend == "codex" && meta.argv.first().is_some_and(|arg| arg == "app-server"))
+    }) {
         agent_delegate::events::emit_best_effort(
             &paths,
             "executor-identified",

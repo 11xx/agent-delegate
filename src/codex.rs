@@ -251,9 +251,6 @@ fn drive(
     let mut state = TurnState::default();
     let mut startup_deadline = Some(Instant::now() + Duration::from_secs(30));
     loop {
-        if stop.load(Ordering::Acquire) {
-            bail!("Codex app-server stopped before turn completion");
-        }
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(record) => {
                 let record = record?;
@@ -283,6 +280,11 @@ fn drive(
                                 .context("thread response has no id")?;
                             state.thread_id = Some(id.into());
                             paths.modify_meta(|m| m.session_id = Some(id.into()))?;
+                            crate::events::append(
+                                paths,
+                                "executor-identified",
+                                json!({"session_id":id}),
+                            )?;
                             let mut log = OpenOptions::new()
                                 .append(true)
                                 .create(true)
@@ -330,7 +332,11 @@ fn drive(
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 bail!("app-server output closed before turn completion")
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if stop.load(Ordering::Acquire) {
+                    bail!("Codex app-server stopped before turn completion");
+                }
+            }
         }
         if startup_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             bail!("app-server initialization timed out");

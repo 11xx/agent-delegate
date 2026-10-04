@@ -244,7 +244,8 @@ codex
   and the turn recorded at send time, including replies after turn completion.
   Shutdown drains replies before rejecting requests without a receipt.
   Final agent messages supply the report,
-  native rollout files supply session and activity evidence, and the process
+  native rollout files supply activity only after the returned thread identity
+  is established; records preceding the run are inherited history. The process
   stays under the run's memory and cancellation supervision.
   Runs without --steerable use codex exec.
   tools: unsupported

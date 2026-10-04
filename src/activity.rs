@@ -255,6 +255,7 @@ pub struct Tailer {
     stalled: Option<u64>,
     stall_after: u64,
     stopping: Option<Arc<AtomicBool>>,
+    start_timestamp: Option<DateTime<Utc>>,
 }
 
 impl Tailer {
@@ -273,6 +274,7 @@ impl Tailer {
             stalled: None,
             stall_after,
             stopping: None,
+            start_timestamp: None,
         }
     }
 
@@ -284,6 +286,23 @@ impl Tailer {
     /// absent so a store that never receives it costs a lookup every few
     /// seconds rather than every poll.
     fn source(&mut self, paths: &RunPaths) -> Option<PathBuf> {
+        if let Some(meta) = paths
+            .read_meta()
+            .ok()
+            .filter(|meta| meta.backend == "codex")
+        {
+            self.start_timestamp = Some(meta.start_timestamp);
+            if crate::codex::is_app_server(&meta) && self.session_id.is_none() {
+                self.session_id = crate::events::read(paths)
+                    .ok()?
+                    .iter()
+                    .rev()
+                    .find(|event| event.kind == "executor-identified")
+                    .and_then(|event| event.data["session_id"].as_str().map(str::to_owned));
+                self.session_id.as_ref()?;
+                self.next_discovery = Instant::now();
+            }
+        }
         if let Some(path) = &self.path {
             if path.is_file() {
                 return Some(path.clone());
@@ -357,6 +376,16 @@ impl Tailer {
             }
             if let Ok(line) = std::str::from_utf8(&line) {
                 for activity in normalize(&self.backend, line) {
+                    if self.backend == "codex"
+                        && self.start_timestamp.is_some_and(|start| {
+                            activity.data["source_ts"]
+                                .as_str()
+                                .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                                .is_some_and(|ts| ts < start)
+                        })
+                    {
+                        continue;
+                    }
                     self.record(paths, activity);
                 }
             }

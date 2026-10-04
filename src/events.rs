@@ -454,7 +454,10 @@ fn missing_meta_events(
             events.push(("started".into(), json!({"child_pid": pid, "child_start_time_ticks": meta.child_start_time_ticks, "process_group": meta.lifecycle.as_ref().and_then(|lifecycle| lifecycle.process_group_id).or(Some(pid as i32)), "supervisor_pid": meta.supervisor_pid, "recovered": true}), false));
         }
     }
-    if state.executor_id.is_none() && requested_kind != Some("executor-identified") {
+    if state.executor_id.is_none()
+        && requested_kind != Some("executor-identified")
+        && !crate::codex::is_app_server(meta)
+    {
         if let Some(session_id) = &meta.session_id {
             events.push((
                 "executor-identified".into(),
