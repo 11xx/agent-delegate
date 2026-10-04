@@ -736,7 +736,7 @@ pub fn build_pi_invocation_with_steering(
         }
     }
 
-    // Keep extensions loaded for harness-status reporting, but prevent an
+    // Keep extensions loaded for agent-status reporting, but prevent an
     // executor from delegating onward. A brief can say it, but a brief is not
     // a mechanism.
     args.extend(["--exclude-tools".to_owned(), "subagent".to_owned()]);

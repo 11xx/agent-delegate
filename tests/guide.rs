@@ -26,7 +26,7 @@ fn guide_names_native_tasks_for_adapters_and_the_follow_up_shapes() {
         "consumer acknowledgement and liveness claim",
         "resume in place while the cache is warm",
         "fork when two directions must run from one prefix",
-        "harness-status is the authority",
+        "agent-status is the authority",
         "Claude, Codex, and Pi report their non-interactive runs",
     ] {
         assert!(guide.contains(required), "guide is missing {required:?}");

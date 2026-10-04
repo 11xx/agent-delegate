@@ -35,7 +35,7 @@ impl std::fmt::Display for RegistryMatch {
     }
 }
 
-/// The result of querying the external harness-status registry.
+/// The result of querying the external agent-status registry.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum HarnessObservation {
     Working {
@@ -392,7 +392,7 @@ impl std::fmt::Display for FirstArtifactKind {
         let label = match self {
             Self::LogBytes => "log bytes",
             Self::BackendSessionFile => "backend session file",
-            Self::RegistryEntry => "harness-status registry entry",
+            Self::RegistryEntry => "agent-status registry entry",
         };
         formatter.write_str(label)
     }
@@ -517,7 +517,7 @@ fn remember_first_artifact(
 
 fn query_harness_status(meta: &RunMeta) -> HarnessObservation {
     let started = Instant::now();
-    let mut child = match Command::new("harness-status")
+    let mut child = match Command::new("agent-status")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -584,7 +584,7 @@ fn query_harness_status(meta: &RunMeta) -> HarnessObservation {
     }
 }
 
-/// Parse one fabricated or live `harness-status` JSON snapshot without
+/// Parse one fabricated or live `agent-status` JSON snapshot without
 /// consulting the command or any external process.
 pub fn parse_harness_status(
     raw_json: &str,

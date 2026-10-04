@@ -214,7 +214,7 @@ when two directions must run from one prefix, or write a fresh self-contained
 brief once it has gone cold. A cold resume re-sends the whole history at full
 input price; warmth is inactivity, with an hour the horizon to plan against.
 
-harness-status is the authority on session liveness; tapes reads its
+agent-status is the authority on session liveness; tapes reads its
 transcript. Never infer liveness from a process listing: an idling
 network-bound harness burns no CPU, and a live process proves nothing about
 progress. Registry absence is evidence only for a harness known to report;
@@ -228,7 +228,7 @@ pub fn backend_contracts() -> String {
     with_tool_names(
         r#"agent-delegate owns backend invocation mechanics only. The caller selects a
 task profile and whether to start, resume, or fork; agent-routing owns route
-policy, harness-status owns registry observations, and tapes owns transcript
+policy, agent-status owns registry observations, and tapes owns transcript
 recovery.
 
 codex
@@ -293,7 +293,7 @@ claude
   with its turn, so commands run in the foreground and a turn never ends on
   background work. Stream-json supplies the native
   session id for retained follow-ups. Claude reports its native session to
-  harness-status.
+  agent-status.
 
 pi
   steer: supported with run --steerable (RPC input)
@@ -340,12 +340,12 @@ cross-cutting
   because their non-interactive output has no separate retained error channel.
   CPU time and process state are not liveness signals because healthy
   network-bound runs can idle;
-  the first artifact is any log bytes, backend session file, or harness-status
+  the first artifact is any log bytes, backend session file, or agent-status
   registry entry matched by exact session ID; a cwd match is not one. Logs
   and scratch belong under $HOME, never /tmp, which is a shared 16 GiB tmpfs.
 
 registry reporting
-  Claude, Codex, and Pi report their non-interactive runs to harness-status.
+  Claude, Codex, and Pi report their non-interactive runs to agent-status.
   Other backends have an unknown reporting expectation, so absence from the
   registry is evidence of a missing run only for those three backends.
 
@@ -424,7 +424,7 @@ completion watch
   completion racing the arm are both observable, and it publishes that
   subscription before watch reports an armed contract. A watcher that cannot
   subscribe is a failed arm, not a silent one. It reads no log, prompt or
-  harness-status data and never polls model state.
+  agent-status data and never polls model state.
   The Codex capability check is codex queue --help; absence of both
   --thread and --message is an explicit unsupported result. Both Codex calls
   run under a deadline, so a hung CLI is reported rather than waited on. A

@@ -97,10 +97,10 @@ impl Fixture {
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_PI_LOG\"\nprintf 'fixture run complete\\n'\n",
         )
         .unwrap();
-        // First artifact detection consults harness-status; keeping it failing
+        // First artifact detection consults agent-status; keeping it failing
         // makes stored runs hermetic rather than dependent on the host registry.
-        fs::write(bin.join("harness-status"), "#!/bin/sh\nexit 1\n").unwrap();
-        for name in ["agent-routing", "codex", "pi", "harness-status"] {
+        fs::write(bin.join("agent-status"), "#!/bin/sh\nexit 1\n").unwrap();
+        for name in ["agent-routing", "codex", "pi", "agent-status"] {
             fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
         }
 
