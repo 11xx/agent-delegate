@@ -253,7 +253,7 @@ fn read_oom_kill(events: &mut fs::File) -> Option<u64> {
 /// delegated backend child is its own harness session, so it receives none of
 /// them. Only the backend child is scrubbed; the supervisor keeps the caller's
 /// full environment.
-const CALLER_PRIVATE_ENV: [&str; 20] = [
+const CALLER_PRIVATE_ENV: [&str; 22] = [
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_SESSION_ID",
     "CLAUDE_CODE_MESSAGING_SOCKET",
@@ -274,6 +274,8 @@ const CALLER_PRIVATE_ENV: [&str; 20] = [
     "ARC_ACTOR",
     "ARC_ROLE",
     "ARC_ON_BEHALF_OF",
+    "ARC_SESSION_LINK",
+    "CLAUDE_CODE_BRIDGE_SESSION_ID",
 ];
 
 /// Clear the caller's private variables from a backend child's

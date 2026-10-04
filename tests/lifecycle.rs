@@ -5175,7 +5175,7 @@ fn watch_refuses_a_codex_cli_without_queue_capability() {
 }
 
 /// Caller-private variables a launch must not pass to a delegated child.
-const CALLER_PRIVATE_ENV: [&str; 20] = [
+const CALLER_PRIVATE_ENV: [&str; 22] = [
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_SESSION_ID",
     "CLAUDE_CODE_MESSAGING_SOCKET",
@@ -5196,6 +5196,8 @@ const CALLER_PRIVATE_ENV: [&str; 20] = [
     "ARC_ACTOR",
     "ARC_ROLE",
     "ARC_ON_BEHALF_OF",
+    "ARC_SESSION_LINK",
+    "CLAUDE_CODE_BRIDGE_SESSION_ID",
 ];
 
 /// A launch fixture whose fake `pi` records the harness session variables it
@@ -5333,6 +5335,11 @@ fn a_backend_child_does_not_inherit_the_callers_private_environment() {
         .env("ARC_ACTOR", "sentinel-arc-actor")
         .env("ARC_ROLE", "sentinel-arc-role")
         .env("ARC_ON_BEHALF_OF", "sentinel-arc-on-behalf-of")
+        .env("ARC_SESSION_LINK", "sentinel-arc-session-link")
+        .env(
+            "CLAUDE_CODE_BRIDGE_SESSION_ID",
+            "sentinel-claude-code-bridge-session-id",
+        )
         .env("DELEGATE_CHILD_CONTROL", "inherited")
         .arg("run")
         .args(["--profile", "implement", "--backend", "pi"])
