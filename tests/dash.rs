@@ -1021,6 +1021,24 @@ fn steer_is_offered_only_where_it_can_reach() {
 }
 
 #[test]
+fn side_keys_open_and_return_like_enter_and_back() {
+    let rows = rows();
+    let mut state = DashState::default();
+    assert_eq!(dash::parse_keys(b"\x1b[C"), vec![Key::Right]);
+    assert_eq!(dash::parse_keys(b"\x1b[D"), vec![Key::Left]);
+    for (open, back) in [(Key::Char('l'), Key::Char('h')), (Key::Right, Key::Left)] {
+        state.handle(open, &rows);
+        assert!(
+            matches!(state.mode, Mode::Detail { .. }),
+            "{open:?} opens the run"
+        );
+        state.handle(back, &rows);
+        assert_eq!(state.mode, Mode::List, "{back:?} returns to the list");
+    }
+    assert_eq!(state.selected, 0, "the selection is kept");
+}
+
+#[test]
 fn detail_keys_scroll_switch_panes_and_return_to_the_list() {
     let rows = rows();
     let mut state = DashState::default();

@@ -834,6 +834,8 @@ impl Default for DashState {
 pub enum Key {
     Up,
     Down,
+    Left,
+    Right,
     PageUp,
     PageDown,
     Enter,
@@ -980,7 +982,7 @@ impl DashState {
                 Key::PageUp => self.select(self.selected.saturating_sub(self.list_height), rows),
                 Key::Char('g') => self.select(0, rows),
                 Key::Char('G') => self.select(usize::MAX, rows),
-                Key::Enter => {
+                Key::Enter | Key::Char('l') | Key::Right => {
                     if let Some(row) = current {
                         self.detail_handle = Some(row.handle.clone());
                         self.pane_scroll = [Scroll::Follow; 2];
@@ -997,7 +999,9 @@ impl DashState {
                 other => return self.run_key(other, current),
             },
             Mode::Detail { pane, scroll } => match key {
-                Key::Esc | Key::Backspace | Key::Enter => self.mode = Mode::List,
+                Key::Esc | Key::Backspace | Key::Enter | Key::Char('h') | Key::Left => {
+                    self.mode = Mode::List
+                }
                 Key::Tab => {
                     self.pane_scroll[pane.index()] = scroll;
                     self.pane_extents[pane.index()] = self.pane_extent;
@@ -1690,6 +1694,8 @@ impl InputDecoder {
             keys.extend(match (final_byte, &self.pending[start..end]) {
                 (b'A', _) => Some(Key::Up),
                 (b'B', _) => Some(Key::Down),
+                (b'C', _) => Some(Key::Right),
+                (b'D', _) => Some(Key::Left),
                 (b'~', b"5") => Some(Key::PageUp),
                 (b'~', b"6") => Some(Key::PageDown),
                 _ => None,
@@ -3062,7 +3068,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            parse_keys(b"\x1b[Cx\x1bOA\x1bq"),
+            parse_keys(b"\x1b[Zx\x1bOA\x1bq"),
             vec![Key::Char('x'), Key::Up, Key::Esc, Key::Char('q')],
             "unknown sequences drop whole; a lone escape before a key is Esc"
         );

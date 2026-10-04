@@ -894,8 +894,9 @@ Keys:
 
 - `j`/`k` or the arrows move; `PageUp`/`PageDown`, `g` and `G` jump. In the
   detail view the same keys scroll the pane.
-- `Enter` opens the selected run; `Esc`, `Backspace` or `Enter` return to the
-  list with the selection kept.
+- `Enter`, `l` or the right arrow opens the selected run; `Esc`,
+  `Backspace`, `Enter`, `h` or the left arrow return to the list with the
+  selection kept.
 - `Tab` switches between the exchange and the report, keeping each pane's
   scroll position and follow state. Prepared viewports are available for both
   panes before navigation keys are processed.
