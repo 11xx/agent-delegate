@@ -1071,15 +1071,12 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             memory::stop(&monitor.unit);
         }
         let observed_at = Utc::now();
-        stop.store(true, Ordering::Release);
         stream_stop.store(true, Ordering::Release);
-        let drain_deadline = Instant::now() + Duration::from_millis(150);
-        while !tail_thread.is_finished() && Instant::now() < drain_deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
         if let Some(writer) = prompt_writer {
             let _ = writer.join();
         }
+        stop.store(true, Ordering::Release);
+        let _ = tail_thread.join();
 
         let status =
             if codex_app_server && protocol_failed.load(Ordering::Acquire) && status.success() {
@@ -1087,9 +1084,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             } else {
                 status
             };
-        let result = finish_run_observed(paths, status, observed_at);
-        let _ = tail_thread.join();
-        result
+        finish_run_observed(paths, status, observed_at)
     }
 }
 

@@ -662,3 +662,38 @@ fn codex_drains_shutdown_notifications_after_turn_completion() {
         assert_eq!(controls["steer"][0]["outcome"], expected);
     }
 }
+
+#[test]
+fn terminal_publication_follows_complete_activity_drain() {
+    let fixture = Fixture::new("codex");
+    fs::write(fixture.root.join("scenario"), "activity-drain").unwrap();
+    let handle = fixture.run("codex", true);
+    let paths = RunStore::new(fixture.state.join("agent-delegate"))
+        .paths(&handle)
+        .unwrap();
+    fixture.wait_for(|| {
+        fs::read_to_string(paths.dir.join("controls.json")).is_ok_and(|s| s.contains("turn-1"))
+    });
+    fixture.control(&[
+        "steer",
+        &handle,
+        "--message",
+        "finish",
+        "--command-id",
+        "drain",
+    ]);
+    fixture.wait_for(|| paths.read_exit().unwrap().is_some());
+    let all = events::read(&paths).unwrap();
+    let terminal = all.iter().find(|e| events::is_terminal(&e.kind)).unwrap();
+    let end = all
+        .iter()
+        .find(|e| e.kind == "activity" && e.data["type"] == "turn-end")
+        .expect("terminal must include final activity");
+    assert!(end.seq < terminal.seq);
+    assert_eq!(
+        all.iter()
+            .filter(|e| e.kind == "activity" && e.data["type"] == "turn-start")
+            .count(),
+        601
+    );
+}
