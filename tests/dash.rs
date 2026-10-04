@@ -43,7 +43,13 @@ impl Fixture {
     fn new() -> Self {
         let root = scratch("dash-tests");
         let bin = root.join("bin");
-        let state = root.join("state");
+        let output = Command::new("mktemp")
+            .arg("-d")
+            .arg(root.join("state-XXXXXX"))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let state = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
         let repo = root.join("repo");
         for dir in [&bin, &state, &repo] {
             fs::create_dir_all(dir).unwrap();
@@ -1105,7 +1111,7 @@ fn cancel_asks_first_and_declining_restores_the_state_exactly() {
 }
 
 #[test]
-fn notices_and_progress_are_transient_and_give_the_hints_back() {
+fn notices_expire_while_pending_actions_keep_progress() {
     let rows = rows();
     let mut state = DashState::default();
     let hints = state.footer(&rows, 120);
@@ -1147,21 +1153,6 @@ fn notices_and_progress_are_transient_and_give_the_hints_back() {
         state.footer(&rows, 120),
         "steer implement-1: applied  ·  cancelling review-2…"
     );
-    // Completion cleanup is exercised through the interactive loop separately.
-    let mut state = DashState::default();
-
-    state.handle(Key::Enter, &rows);
-    let detail_hints = state.footer(&rows, 120);
-    state.notify("collected review-2");
-    state.handle(Key::Esc, &rows);
-    assert_eq!(state.mode, Mode::List);
-    assert_eq!(
-        state.footer(&rows, 120),
-        hints,
-        "leaving a mode leaves no notice behind"
-    );
-    state.handle(Key::Enter, &rows);
-    assert_eq!(state.footer(&rows, 120), detail_hints);
 }
 
 #[test]
@@ -1233,6 +1224,7 @@ fn assert_terminal_safe(text: &str) {
 #[test]
 fn regression_all_run_text_is_terminal_safe() {
     let mut run = row("safe-1", Indicator::Running);
+    run.handle = HOSTILE.into();
     run.label = HOSTILE.into();
     run.backend = HOSTILE.into();
     run.model = HOSTILE.into();
@@ -1297,6 +1289,9 @@ fn regression_all_run_text_is_terminal_safe() {
     }
     state.notice = None;
     state.progress.insert("safe-1".into(), HOSTILE.into());
+    for line in dash::render(&runs, &state, Some(&detail), 500, 10, 0, Theme::COLOUR).lines {
+        assert_terminal_safe(&line);
+    }
     state.confirm = Some(HOSTILE.into());
     for line in dash::render(&runs, &state, Some(&detail), 500, 10, 0, Theme::COLOUR).lines {
         assert_terminal_safe(&line);
@@ -1505,4 +1500,435 @@ fn regression_confirmation_disappearance_never_retargets() {
     assert!(state.footer(&runs, 120).contains("implement-1 unavailable"));
     state.handle(Key::Esc, &runs);
     assert!(state.footer(&runs, 120).contains("implement-1 unavailable"));
+}
+
+struct Pty {
+    child: std::process::Child,
+    master: fs::File,
+    slave: fs::File,
+    original: libc::termios,
+    output: String,
+}
+
+impl Pty {
+    fn start(fixture: &Fixture) -> Self {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::process::CommandExt;
+        let mut master = -1;
+        let mut slave = -1;
+        let size = libc::winsize {
+            ws_row: 12,
+            ws_col: 120,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &size,
+                )
+            },
+            0
+        );
+        let master = unsafe { fs::File::from_raw_fd(master) };
+        let slave = unsafe { fs::File::from_raw_fd(slave) };
+        let mut original = std::mem::MaybeUninit::uninit();
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), original.as_mut_ptr()) },
+            0
+        );
+        let mut command = fixture.command();
+        command
+            .args(["dash", "--all"])
+            .env("TERM", "xterm")
+            .env("HOME", &fixture.root)
+            .env("CODEX_HOME", fixture.root.join("codex"))
+            .env("CLAUDE_CONFIG_DIR", fixture.root.join("claude"))
+            .env("EDITOR", fixture.bin.join("editor"))
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave.try_clone().unwrap());
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        assert_ne!(
+            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
+            -1
+        );
+        Self {
+            child,
+            master,
+            slave,
+            original: unsafe { original.assume_init() },
+            output: String::new(),
+        }
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        use std::io::Write;
+        self.output.clear();
+        self.master.write_all(bytes).unwrap();
+    }
+
+    fn read(&mut self) {
+        use std::io::Read;
+        let mut buffer = [0; 8192];
+        loop {
+            match self.master.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(size) => self
+                    .output
+                    .push_str(&String::from_utf8_lossy(&buffer[..size])),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.raw_os_error() == Some(libc::EIO) =>
+                {
+                    break
+                }
+                Err(error) => panic!("PTY read: {error}"),
+            }
+        }
+    }
+
+    fn wait_text(&mut self, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.read();
+            if self.output.contains(text) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no {text:?} in {:?}",
+                self.output
+            );
+            assert!(
+                self.child.try_wait().unwrap().is_none(),
+                "dash exited: {:?}",
+                self.output
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn exited_within(&mut self, duration: Duration) -> bool {
+        let deadline = Instant::now() + duration;
+        loop {
+            self.read();
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success(), "{status}: {:?}", self.output);
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn assert_restored(&mut self) {
+        use std::os::fd::AsRawFd;
+        self.read();
+        let mut restored = std::mem::MaybeUninit::uninit();
+        assert_eq!(
+            unsafe { libc::tcgetattr(self.slave.as_raw_fd(), restored.as_mut_ptr()) },
+            0
+        );
+        let restored = unsafe { restored.assume_init() };
+        assert_eq!(restored.c_lflag, self.original.c_lflag);
+        assert_eq!(restored.c_iflag, self.original.c_iflag);
+        assert_eq!(restored.c_oflag, self.original.c_oflag);
+        assert_eq!(restored.c_cc, self.original.c_cc);
+        assert!(
+            self.output.contains("\x1b[?25h") && self.output.contains("\x1b[?1049l"),
+            "{:?}",
+            self.output
+        );
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn regression_detail_io_keeps_quit_responsive() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let fixture = Fixture::new();
+    let handle = fixture.launch("s", None);
+    fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
+    let paths = fixture.paths(&handle);
+    fs::remove_file(&paths.report).unwrap();
+    let path = std::ffi::CString::new(paths.report.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let mut pty = Pty::start(&fixture);
+    pty.wait_text("enter open");
+    pty.send(b"\r");
+    let deadline = Instant::now() + EVENT_WAIT;
+    let writer = loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&paths.report)
+        {
+            Ok(writer) => break writer,
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("FIFO writer: {error}"),
+        }
+    };
+    pty.send(b"q");
+    let responsive = pty.exited_within(Duration::from_secs(1));
+    drop(writer);
+    if !responsive {
+        assert!(pty.exited_within(EVENT_WAIT));
+    }
+    pty.assert_restored();
+    assert!(
+        responsive,
+        "detail IO blocked quit until the recording/report read finished"
+    );
+}
+
+#[test]
+fn regression_real_completion_clears_progress_through_loop() {
+    let fixture = Fixture::new();
+    let handle = fixture.launch("s", None);
+    fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
+    let mut pty = Pty::start(&fixture);
+    pty.wait_text("enter open");
+    pty.send(b"cy");
+    pty.wait_text(&format!("cancel {handle}:"));
+    pty.send(b"x");
+    pty.wait_text("enter open");
+    let last = pty.output.rsplit("\x1b[H").next().unwrap();
+    assert!(!last.contains("cancelling"), "{last:?}");
+    pty.send(b"q");
+    assert!(pty.exited_within(EVENT_WAIT));
+    pty.assert_restored();
+}
+fn window_detail(recordings: &Recordings, start: usize, end: usize) -> Detail {
+    let path = recordings
+        .root
+        .join("claude/-fixtures-project/session-claude.jsonl");
+    let text = (0..end).map(|index| serde_json::json!({"type":"assistant", "sessionId":"session-claude", "uuid":format!("message-{index}"), "timestamp":"2026-01-01T10:00:00Z", "message":{"role":"assistant", "content":[{"type":"text", "text":format!("message {index:04} with a second wrapped line of text")}]}}).to_string() + "\n").collect::<String>();
+    fs::write(path, text).unwrap();
+    let mut exchange = recordings.read("claude", "session-claude");
+    exchange.entries.retain(|entry| {
+        message(entry).is_none_or(|(_, text)| text[8..12].parse::<usize>().unwrap() >= start)
+    });
+    Detail {
+        row: row("implement-1", Indicator::Running),
+        exchange: ExchangeView::Loaded(exchange),
+        report: None,
+    }
+}
+
+#[test]
+fn regression_held_exchange_survives_rolling_window() {
+    let runs = rows();
+    let mut state = DashState::default();
+    state.handle(Key::Enter, &runs);
+    let recordings = Recordings::new();
+    let detail = window_detail(&recordings, 10, 210);
+    let frame = dash::render(&runs, &state, Some(&detail), 35, 10, 0, Theme::PLAIN);
+    state.fit(&frame);
+    state.handle(Key::Char('g'), &runs);
+    let target = match &detail.exchange {
+        ExchangeView::Loaded(exchange) => {
+            exchange::lines(exchange, 35)
+                .iter()
+                .position(|line| line.text.contains("message 0015"))
+                .unwrap()
+                + 1
+        }
+        _ => unreachable!(),
+    };
+    for _ in 0..target {
+        state.handle(Key::Down, &runs);
+    }
+    let frame = dash::render(&runs, &state, Some(&detail), 35, 10, 0, Theme::PLAIN);
+    state.fit(&frame);
+    let held = plain(&frame)[2..9].to_vec();
+    let grown = window_detail(&recordings, 13, 213);
+    let changed = dash::render(&runs, &state, Some(&grown), 35, 10, 0, Theme::PLAIN);
+    assert_eq!(plain(&changed)[2..9], held);
+}
+
+#[test]
+fn regression_held_offset_survives_resize_hidden_pane_and_eviction() {
+    let recordings = Recordings::new();
+    let detail = window_detail(&recordings, 10, 210);
+    let runs = vec![detail.row.clone()];
+    let mut state = DashState::default();
+    state.handle(Key::Enter, &runs);
+    state.fit(&dash::render(
+        &runs,
+        &state,
+        Some(&detail),
+        35,
+        10,
+        0,
+        Theme::PLAIN,
+    ));
+    state.handle(Key::Char('g'), &runs);
+    let target = match &detail.exchange {
+        ExchangeView::Loaded(exchange) => {
+            exchange::lines(exchange, 35)
+                .iter()
+                .position(|line| line.text.contains("message 0015"))
+                .unwrap()
+                + 1
+        }
+        _ => unreachable!(),
+    };
+    for _ in 0..target {
+        state.handle(Key::Down, &runs);
+    }
+    state.fit(&dash::render(
+        &runs,
+        &state,
+        Some(&detail),
+        35,
+        10,
+        0,
+        Theme::PLAIN,
+    ));
+    let anchor = state.pane_anchors[0].clone().unwrap();
+    assert!(anchor.offset > 0);
+    state.handle(Key::Tab, &runs);
+    let grown = window_detail(&recordings, 13, 213);
+    state.fit(&dash::render(
+        &runs,
+        &state,
+        Some(&grown),
+        20,
+        10,
+        0,
+        Theme::PLAIN,
+    ));
+    state.handle(Key::Tab, &runs);
+    let resized = dash::render(&runs, &state, Some(&grown), 20, 10, 0, Theme::PLAIN);
+    let position = &resized.pane_positions[resized.pane_start];
+    assert_eq!(position.entry, anchor.entry);
+    assert_eq!(position.part, anchor.part);
+    assert!(position.offset <= anchor.offset);
+    assert!(resized.pane_positions[resized.pane_start + 1].offset > anchor.offset);
+    state.fit(&resized);
+    assert_eq!(state.pane_anchors[0].as_ref(), Some(&anchor));
+    let restored_width = dash::render(&runs, &state, Some(&grown), 35, 10, 0, Theme::PLAIN);
+    assert_eq!(
+        &restored_width.pane_positions[restored_width.pane_start],
+        &anchor
+    );
+    let evicted = window_detail(&recordings, 20, 220);
+    let oldest = dash::render(&runs, &state, Some(&evicted), 20, 10, 0, Theme::PLAIN);
+    assert_eq!(oldest.pane_start, 0);
+    assert_eq!(
+        state.mode,
+        Mode::Detail {
+            pane: Pane::Exchange,
+            scroll: Scroll::At(resized.pane_start)
+        }
+    );
+}
+
+#[test]
+fn regression_confirmation_quit_restores_terminal_in_pty() {
+    let fixture = Fixture::new();
+    let handle = fixture.launch("s", None);
+    fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
+    for key in [b"q".as_slice(), b"\x03".as_slice()] {
+        let mut pty = Pty::start(&fixture);
+        pty.wait_text("enter open");
+        pty.send(b"c");
+        pty.wait_text(&format!("cancel {handle}?"));
+        pty.send(key);
+        assert!(pty.exited_within(Duration::from_secs(2)));
+        pty.assert_restored();
+    }
+}
+
+struct ReleaseGate(PathBuf, Option<agent_delegate::RunPaths>);
+impl Drop for ReleaseGate {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.0, "");
+        if let Some(paths) = &self.1 {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while paths.read_exit().ok().flatten().is_none() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+#[test]
+fn regression_busy_run_never_opens_a_second_editor() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("gate");
+    let mut release = ReleaseGate(gate.clone(), None);
+    let handle = fixture.launch_with("s", Some(&gate), &["--steerable"]);
+    release.1 = Some(fixture.paths(&handle));
+    let calls = fixture.root.join("editor-calls");
+    let editor = fixture.bin.join("editor");
+    fs::write(
+        &editor,
+        format!(
+            r#"#!/bin/sh
+printf 'call\n' >> '{}'
+python3 -c 'import sys; open(sys.argv[1], "w").write("x" * 60000)' "$1"
+"#,
+            calls.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut pty = Pty::start(&fixture);
+    pty.wait_text("s steer");
+    pty.send(b"s");
+    pty.wait_text(&format!("steer {handle}…"));
+    let control_path = fixture.paths(&handle).dir.join("controls.json");
+    let deadline = Instant::now() + EVENT_WAIT;
+    let mut controls = loop {
+        let controls = fs::read(&control_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        if let Some(controls) =
+            controls.filter(|controls| controls["steer"][0]["outcome"] == "in-flight")
+        {
+            break controls;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    };
+    for key in [b"s".as_slice(), b"f".as_slice()] {
+        pty.send(key);
+        pty.wait_text(&format!("action pending for {handle}"));
+    }
+    assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 1);
+    assert_eq!(controls["steer"].as_array().unwrap().len(), 1);
+    controls["steer"][0]["outcome"] = "applied".into();
+    fs::write(control_path, serde_json::to_vec(&controls).unwrap()).unwrap();
+    pty.send(b"x");
+    pty.wait_text(&format!("steer {handle}: applied"));
+    pty.send(b"q");
+    assert!(pty.exited_within(EVENT_WAIT));
+    pty.assert_restored();
+    drop(release);
+    fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
 }

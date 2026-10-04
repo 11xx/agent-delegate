@@ -14,15 +14,14 @@ use std::collections::btree_map::{BTreeMap, Entry as MapEntry};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::OnceLock;
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::control::ControlOutcome;
 use crate::events::{self, RunEvent, COLLECT_CONSUMER};
-use crate::exchange::{self, cells, fit, Exchange, Limits, LineKind, Speaker, Stores};
-use crate::status::{locate_session_file, SessionFileObservation};
+use crate::exchange::{self, cells, fit, Exchange, Limits, LineKind, Position, Speaker, Stores};
 use crate::{RunMeta, RunPaths, RunStore};
 
 /// Finished runs stay listed this long after their terminal event, matching
@@ -658,6 +657,8 @@ pub struct DashState {
     pub detail_handle: Option<String>,
     /// Each pane retains its own held position or follow state.
     pub pane_scroll: [Scroll; 2],
+    pub pane_anchors: [Option<Position>; 2],
+    pub pane_positions: [Arc<Vec<Position>>; 2],
     /// The first list row on screen.
     pub first: usize,
     pub mode: Mode,
@@ -679,6 +680,8 @@ impl Default for DashState {
             selected_handle: None,
             detail_handle: None,
             pane_scroll: [Scroll::Follow; 2],
+            pane_anchors: [None, None],
+            pane_positions: [Arc::new(Vec::new()), Arc::new(Vec::new())],
             first: 0,
             mode: Mode::List,
             confirm: None,
@@ -738,6 +741,29 @@ impl DashState {
     pub fn fit(&mut self, frame: &Frame) {
         self.list_height = frame.list_height.max(1);
         self.pane_extent = (frame.pane.0, frame.pane.1.max(1));
+        if let Mode::Detail { pane, scroll } = self.mode {
+            self.pane_positions[pane.index()] = frame.pane_positions.clone();
+            if matches!(scroll, Scroll::At(_)) && !frame.pane_positions.is_empty() {
+                self.mode = Mode::Detail {
+                    pane,
+                    scroll: Scroll::At(frame.pane_start),
+                };
+                let anchor = &mut self.pane_anchors[pane.index()];
+                let present = anchor.as_ref().is_some_and(|anchor| {
+                    frame
+                        .pane_positions
+                        .iter()
+                        .any(|position| position.entry == anchor.entry)
+                });
+                let content = frame
+                    .pane_positions
+                    .iter()
+                    .any(|position| position.entry != "status");
+                if anchor.is_none() || (!present && content) {
+                    *anchor = frame.pane_positions.get(frame.pane_start).cloned();
+                }
+            }
+        }
     }
 
     /// Reconcile identities with refreshed rows without choosing another run.
@@ -800,6 +826,8 @@ impl DashState {
                     if let Some(row) = current {
                         self.detail_handle = Some(row.handle.clone());
                         self.pane_scroll = [Scroll::Follow; 2];
+                        self.pane_anchors = [None, None];
+                        self.pane_positions = [Arc::new(Vec::new()), Arc::new(Vec::new())];
                         self.mode = Mode::Detail {
                             pane: Pane::Exchange,
                             scroll: Scroll::Follow,
@@ -825,18 +853,8 @@ impl DashState {
                 Key::Char('k') | Key::Up => self.scroll_by(-1, pane, scroll),
                 Key::PageDown => self.scroll_by(self.pane_extent.1 as isize, pane, scroll),
                 Key::PageUp => self.scroll_by(-(self.pane_extent.1 as isize), pane, scroll),
-                Key::Char('g') => {
-                    self.mode = Mode::Detail {
-                        pane,
-                        scroll: Scroll::At(0),
-                    }
-                }
-                Key::Char('G') => {
-                    self.mode = Mode::Detail {
-                        pane,
-                        scroll: Scroll::Follow,
-                    }
-                }
+                Key::Char('g') => self.hold(pane, Scroll::At(0)),
+                Key::Char('G') => self.hold(pane, Scroll::Follow),
                 other => return self.run_key(other, current),
             },
         }
@@ -896,14 +914,22 @@ impl DashState {
             Scroll::At(line) => line.min(bottom),
         };
         let line = current.saturating_add_signed(delta).min(bottom);
-        self.mode = Mode::Detail {
+        self.hold(
             pane,
-            scroll: if line == bottom {
+            if line == bottom {
                 Scroll::Follow
             } else {
                 Scroll::At(line)
             },
+        );
+    }
+
+    fn hold(&mut self, pane: Pane, scroll: Scroll) {
+        self.pane_anchors[pane.index()] = match scroll {
+            Scroll::Follow => None,
+            Scroll::At(line) => self.pane_positions[pane.index()].get(line).cloned(),
         };
+        self.mode = Mode::Detail { pane, scroll };
     }
 
     /// How the footer is styled: a question stands out, outcomes read
@@ -1002,6 +1028,8 @@ pub struct Frame {
     pub list_height: usize,
     /// Lines the detail pane holds and the lines it had room for.
     pub pane: (usize, usize),
+    pub pane_positions: Arc<Vec<Position>>,
+    pub pane_start: usize,
 }
 
 /// Draw the screen as exactly `height` lines, each at most `width` columns
@@ -1029,10 +1057,25 @@ fn render_at(
     theme: Theme,
     now: DateTime<Utc>,
 ) -> Frame {
+    render_cached_at(rows, state, detail, None, width, height, tick, theme, now)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cached_at(
+    rows: &[Row],
+    state: &DashState,
+    detail: Option<&Detail>,
+    layout: Option<&DetailLayout>,
+    width: usize,
+    height: usize,
+    tick: usize,
+    theme: Theme,
+    now: DateTime<Utc>,
+) -> Frame {
     let mut frame = match state.mode {
         Mode::List => render_list(rows, state, width, height, tick, theme, now),
         Mode::Detail { pane, scroll } => render_detail(
-            rows, state, detail, pane, scroll, width, height, tick, theme, now,
+            rows, state, detail, layout, pane, scroll, width, height, tick, theme, now,
         ),
     };
     frame.lines.truncate(height.saturating_sub(1));
@@ -1085,6 +1128,8 @@ fn render_list(
             lines,
             list_height: body,
             pane: (0, 0),
+            pane_positions: Arc::new(Vec::new()),
+            pane_start: 0,
         };
     }
     let list_height = if rows.len() > body {
@@ -1119,13 +1164,30 @@ fn render_list(
         lines,
         list_height,
         pane: (0, 0),
+        pane_positions: Arc::new(Vec::new()),
+        pane_start: 0,
     }
 }
 
-/// The detail body: the exchange or the report as styled lines.
-fn pane_lines(detail: Option<&Detail>, pane: Pane, width: usize, theme: Theme) -> Vec<String> {
+/// The detail body, with source positions kept beside dashboard-owned styles.
+fn pane_lines(
+    detail: Option<&Detail>,
+    pane: Pane,
+    width: usize,
+    theme: Theme,
+) -> Vec<(String, Position)> {
+    let status = |text: String| {
+        vec![(
+            text,
+            Position {
+                entry: "status".into(),
+                part: 0,
+                offset: 0,
+            },
+        )]
+    };
     let Some(detail) = detail else {
-        return vec![theme.paint(DIM, "", "loading…")];
+        return status(theme.paint(DIM, "", "loading…"));
     };
     match pane {
         Pane::Exchange => match &detail.exchange {
@@ -1141,26 +1203,90 @@ fn pane_lines(detail: Option<&Detail>, pane: Pane, width: usize, theme: Theme) -
                         LineKind::ToolError => ("", RED),
                         LineKind::Note => (DIM, BLUE),
                     };
-                    theme.paint(attrs, colour, &line.text)
+                    (theme.paint(attrs, colour, &line.text), line.position)
                 })
                 .collect(),
             ExchangeView::Waiting(reason) => {
-                vec![theme.paint(DIM, "", &fit(&format!("waiting: {reason}"), width))]
+                status(theme.paint(DIM, "", &fit(&format!("waiting: {reason}"), width)))
             }
-            ExchangeView::Failed(error) => vec![theme.paint(
+            ExchangeView::Failed(error) => status(theme.paint(
                 "",
                 RED,
                 &fit(&format!("exchange unavailable: {error}"), width),
-            )],
+            )),
         },
         Pane::Report => match &detail.report {
-            Some(report) => exchange::wrap(report, width),
+            Some(report) => exchange::wrap_positions(report, width)
+                .into_iter()
+                .map(|(text, offset)| {
+                    (
+                        text,
+                        Position {
+                            entry: "report".into(),
+                            part: 0,
+                            offset,
+                        },
+                    )
+                })
+                .collect(),
             None if detail.row.ended.is_none() => {
-                vec![theme.paint(DIM, "", "no report yet; the run is still going")]
+                status(theme.paint(DIM, "", "no report yet; the run is still going"))
             }
-            None => vec![theme.paint(DIM, "", "no report")],
+            None => status(theme.paint(DIM, "", "no report")),
         },
     }
+}
+
+struct PaneLayout {
+    lines: Vec<String>,
+    positions: Arc<Vec<Position>>,
+}
+
+impl PaneLayout {
+    fn new(lines: Vec<(String, Position)>) -> Self {
+        let (lines, positions) = lines.into_iter().unzip();
+        Self {
+            lines,
+            positions: Arc::new(positions),
+        }
+    }
+}
+
+struct DetailLayout {
+    width: usize,
+    theme: Theme,
+    panes: [PaneLayout; 2],
+}
+
+impl DetailLayout {
+    fn new(detail: &Detail, width: usize, theme: Theme) -> Self {
+        Self {
+            width,
+            theme,
+            panes: [
+                PaneLayout::new(pane_lines(Some(detail), Pane::Exchange, width, theme)),
+                PaneLayout::new(pane_lines(Some(detail), Pane::Report, width, theme)),
+            ],
+        }
+    }
+}
+
+fn anchored_start(positions: &[Position], anchor: &Position) -> usize {
+    let same_part =
+        |position: &Position| position.entry == anchor.entry && position.part == anchor.part;
+    positions
+        .iter()
+        .enumerate()
+        .filter(|(_, position)| same_part(position) && position.offset <= anchor.offset)
+        .map(|(index, _)| index)
+        .next_back()
+        .or_else(|| positions.iter().position(same_part))
+        .or_else(|| {
+            positions
+                .iter()
+                .position(|position| position.entry == anchor.entry)
+        })
+        .unwrap_or(0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1168,6 +1294,7 @@ fn render_detail(
     rows: &[Row],
     state: &DashState,
     detail: Option<&Detail>,
+    layout: Option<&DetailLayout>,
     pane: Pane,
     scroll: Scroll,
     width: usize,
@@ -1184,9 +1311,11 @@ fn render_detail(
             lines,
             list_height: 0,
             pane: (0, 0),
+            pane_positions: Arc::new(Vec::new()),
+            pane_start: 0,
         };
     };
-    let detail = detail.filter(|detail| detail.row.handle == row.handle);
+    let detail = detail.filter(|detail| same_source(&detail.row, row));
     let row = detail.map_or(row, |detail| &detail.row);
     let status = match row.ended {
         Some(ended) => format!(
@@ -1225,18 +1354,31 @@ fn render_detail(
         ));
     }
     let body = height.saturating_sub(lines.len() + 1);
-    let pane_lines = pane_lines(detail, pane, width, theme);
-    let total = pane_lines.len();
+    let uncached;
+    let content = match layout {
+        Some(layout) => &layout.panes[pane.index()],
+        None => {
+            uncached = PaneLayout::new(pane_lines(detail, pane, width, theme));
+            &uncached
+        }
+    };
+    let total = content.lines.len();
     let bottom = total.saturating_sub(body);
+    let positions = content.positions.clone();
     let start = match scroll {
         Scroll::Follow => bottom,
-        Scroll::At(line) => line.min(bottom),
+        Scroll::At(line) => state.pane_anchors[pane.index()]
+            .as_ref()
+            .map_or(line, |anchor| anchored_start(&positions, anchor))
+            .min(bottom),
     };
-    lines.extend(pane_lines.into_iter().skip(start).take(body));
+    lines.extend(content.lines.iter().skip(start).take(body).cloned());
     Frame {
         lines,
         list_height: 0,
         pane: (total, body),
+        pane_positions: positions,
+        pane_start: start,
     }
 }
 
@@ -1718,101 +1860,249 @@ fn exchange_view(stores: &Stores, row: &Row) -> ExchangeView {
     }
 }
 
-/// The selected run's detail, re-read when its session file or report
-/// changes, or on a schedule for a live run whose session leaves no file.
-struct DetailCache {
-    handle: String,
-    loaded: Option<Detail>,
-    /// The backend session file, once found; a store is searched for it
-    /// only until then.
-    session_file: Option<PathBuf>,
-    session: Stamp,
-    report: Stamp,
-    checked: Instant,
-    read_at: Instant,
-}
-
 const DETAIL_CHECK: Duration = Duration::from_millis(500);
 const DETAIL_REREAD: Duration = Duration::from_secs(2);
 
-impl DetailCache {
+fn same_source(a: &Row, b: &Row) -> bool {
+    a.handle == b.handle && a.backend == b.backend && a.session == b.session
+}
+
+/// Worker-owned file observations and parsed content for one run.
+struct DetailReader {
+    loaded: Option<Detail>,
+    session_file: Option<PathBuf>,
+    report_file: Option<PathBuf>,
+    session: Stamp,
+    report: Stamp,
+    read_at: Instant,
+    revision: u64,
+    layout_revision: u64,
+    layout: Option<Arc<DetailLayout>>,
+}
+
+impl DetailReader {
     fn new() -> Self {
         Self {
-            handle: String::new(),
             loaded: None,
             session_file: None,
+            report_file: None,
             session: None,
             report: None,
-            checked: Instant::now() - DETAIL_CHECK,
-            read_at: Instant::now(),
+            read_at: Instant::now() - DETAIL_REREAD,
+            revision: 0,
+            layout_revision: 0,
+            layout: None,
         }
-    }
-
-    fn clear(&mut self) {
-        self.handle.clear();
-        self.loaded = None;
-        self.session_file = None;
     }
 
     fn get(&mut self, store: &RunStore, stores: &Stores, row: &Row, now: Instant) -> &Detail {
-        let same_run = self.handle == row.handle;
-        let changed_row = self.loaded.as_ref().is_none_or(|detail| detail.row != *row);
-        if !same_run || changed_row || now.duration_since(self.checked) >= DETAIL_CHECK {
-            self.refresh(store, stores, row, now, same_run && !changed_row);
-        }
-        self.loaded.as_ref().expect("refresh loads a detail")
-    }
-
-    /// Re-read the run's exchange and report when their files changed, or
-    /// unconditionally unless `settled` says the loaded detail is this row's.
-    fn refresh(
-        &mut self,
-        store: &RunStore,
-        stores: &Stores,
-        row: &Row,
-        now: Instant,
-        settled: bool,
-    ) {
-        self.checked = now;
+        let settled = self
+            .loaded
+            .as_ref()
+            .is_some_and(|detail| same_source(&detail.row, row));
         if !settled {
             self.session_file = None;
         }
+        if self.session_file.as_deref().and_then(stamp).is_none() {
+            self.session_file = row
+                .session
+                .as_deref()
+                .and_then(|session| stores.session_file(&row.backend, session));
+        }
+        let session = self.session_file.as_deref().and_then(stamp);
         let paths = store.paths(&row.handle).ok();
         let meta = paths.as_ref().and_then(|paths| paths.read_meta().ok());
-        if self.session_file.is_none() {
-            self.session_file = meta
-                .as_ref()
-                .and_then(|meta| match locate_session_file(meta) {
-                    SessionFileObservation::Found { path, .. } => Some(path),
-                    _ => None,
-                });
-        }
-        let session_file = self.session_file.clone();
-        let session = session_file.as_deref().and_then(stamp);
-        let report = paths
+        let report_file = paths
             .as_ref()
-            .map(|paths| report_path(paths, meta.as_ref()))
-            .as_deref()
-            .and_then(stamp);
-        let fileless_live = session_file.is_none() && row.ended.is_none();
-        let stale = !settled
+            .map(|paths| report_path(paths, meta.as_ref()));
+        let report = report_file.as_deref().and_then(stamp);
+        let exchange_changed = !settled
             || session != self.session
-            || report != self.report
-            || (fileless_live && now.duration_since(self.read_at) >= DETAIL_REREAD);
-        if !stale {
-            return;
-        }
-        self.handle = row.handle.clone();
-        self.session = session;
-        self.report = report;
-        self.read_at = now;
-        self.loaded = Some(Detail {
-            row: row.clone(),
-            exchange: exchange_view(stores, row),
-            report: paths
+            || (self.session_file.is_none()
+                && row.ended.is_none()
+                && now.duration_since(self.read_at) >= DETAIL_REREAD);
+        let report_changed = !settled || report_file != self.report_file || report != self.report;
+        if exchange_changed
+            || report_changed
+            || self
+                .loaded
                 .as_ref()
-                .and_then(|paths| read_report(&report_path(paths, meta.as_ref()))),
+                .is_none_or(|detail| detail.row.ended != row.ended)
+        {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        if exchange_changed {
+            let exchange = exchange_view(stores, row);
+            self.session = session;
+            self.read_at = now;
+            match &mut self.loaded {
+                Some(detail) => detail.exchange = exchange,
+                None => {
+                    self.loaded = Some(Detail {
+                        row: row.clone(),
+                        exchange,
+                        report: None,
+                    })
+                }
+            }
+        }
+        let detail = self.loaded.as_mut().expect("initial read loads a detail");
+        if report_changed {
+            detail.report = report_file.as_deref().and_then(read_report);
+            self.report = report;
+            self.report_file = report_file;
+        }
+        detail.row = row.clone();
+        detail
+    }
+
+    fn layout(&mut self, width: usize, theme: Theme) -> Arc<DetailLayout> {
+        if self.layout_revision != self.revision
+            || self
+                .layout
+                .as_ref()
+                .is_none_or(|layout| layout.width != width || layout.theme != theme)
+        {
+            self.layout = Some(Arc::new(DetailLayout::new(
+                self.loaded.as_ref().expect("detail was read"),
+                width,
+                theme,
+            )));
+            self.layout_revision = self.revision;
+        }
+        self.layout.as_ref().unwrap().clone()
+    }
+}
+
+struct DetailRequest {
+    row: Row,
+    width: usize,
+    theme: Theme,
+}
+struct LoadedDetail {
+    detail: Detail,
+    layout: Arc<DetailLayout>,
+}
+
+/// A bounded worker queue keeps all discovery, file IO and parsing off the
+/// input thread. The last parsed detail stays visible while a read is pending.
+struct DetailCache {
+    request: mpsc::SyncSender<DetailRequest>,
+    result: mpsc::Receiver<LoadedDetail>,
+    loaded: Option<LoadedDetail>,
+    pending: bool,
+    checked: Instant,
+}
+
+impl DetailCache {
+    fn new(store: RunStore) -> Self {
+        Self::with_reader(move || {
+            let stores = Stores::from_env();
+            let mut readers = BTreeMap::<String, DetailReader>::new();
+            move |request: DetailRequest| {
+                for (handle, reader) in &mut readers {
+                    if handle != &request.row.handle {
+                        reader.layout = None;
+                    }
+                }
+                let reader = readers
+                    .entry(request.row.handle.clone())
+                    .or_insert_with(DetailReader::new);
+                let detail = reader
+                    .get(&store, &stores, &request.row, Instant::now())
+                    .clone();
+                LoadedDetail {
+                    detail,
+                    layout: reader.layout(request.width, request.theme),
+                }
+            }
+        })
+    }
+
+    fn with_reader<F, R>(init: F) -> Self
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: FnMut(DetailRequest) -> LoadedDetail + 'static,
+    {
+        let (request, requests) = mpsc::sync_channel::<DetailRequest>(1);
+        let (results, result) = mpsc::channel();
+        thread::spawn(move || {
+            let mut read = init();
+            while let Ok(request) = requests.recv() {
+                if results.send(read(request)).is_err() {
+                    break;
+                }
+            }
         });
+        Self {
+            request,
+            result,
+            loaded: None,
+            pending: false,
+            checked: Instant::now() - DETAIL_CHECK,
+        }
+    }
+
+    fn get(
+        &mut self,
+        row: &Row,
+        width: usize,
+        theme: Theme,
+        now: Instant,
+    ) -> Option<&LoadedDetail> {
+        loop {
+            match self.result.try_recv() {
+                Ok(detail) => {
+                    self.pending = false;
+                    if same_source(&detail.detail.row, row) {
+                        self.loaded = Some(detail);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending = false;
+                    break;
+                }
+            }
+        }
+        let loaded = self
+            .loaded
+            .as_ref()
+            .filter(|loaded| same_source(&loaded.detail.row, row));
+        let changed = loaded.is_none_or(|loaded| {
+            loaded.detail.row != *row
+                || loaded.layout.width != width
+                || loaded.layout.theme != theme
+        });
+        if !self.pending && (changed || now.duration_since(self.checked) >= DETAIL_CHECK) {
+            self.pending = self
+                .request
+                .try_send(DetailRequest {
+                    row: row.clone(),
+                    width,
+                    theme,
+                })
+                .is_ok();
+            self.checked = now;
+            if !self.pending {
+                let detail = Detail {
+                    row: row.clone(),
+                    exchange: ExchangeView::Failed("detail reader stopped".into()),
+                    report: None,
+                };
+                self.loaded = Some(LoadedDetail {
+                    layout: Arc::new(DetailLayout::new(&detail, width, theme)),
+                    detail,
+                });
+            }
+        }
+        self.loaded
+            .as_mut()
+            .filter(|loaded| same_source(&loaded.detail.row, row))
+            .map(|loaded| {
+                loaded.detail.row = row.clone();
+                &*loaded
+            })
     }
 }
 
@@ -1884,11 +2174,10 @@ fn dash_loop(
     jobs: &mut Jobs,
 ) -> Result<Option<libc::c_int>> {
     let theme = Theme::from_env();
-    let stores = Stores::from_env();
     let mut state = DashState::default();
     let mut cache = RowCache::load(store, scope);
     let mut rows = cache.rows();
-    let mut detail = DetailCache::new();
+    let mut detail = DetailCache::new(store.clone());
     let mut tick = 0usize;
     let mut input = InputDecoder::default();
     loop {
@@ -1900,17 +2189,22 @@ fn dash_loop(
         }
         state.expire(Instant::now());
         state.reconcile(&rows);
-        let current = match (state.mode, state.current(&rows)) {
-            (Mode::Detail { .. }, Some(row)) => {
-                Some(detail.get(store, &stores, row, Instant::now()))
-            }
-            _ => {
-                detail.clear();
-                None
-            }
-        };
         let (width, height) = terminal_size();
-        let frame = render(&rows, &state, current, width, height, tick, theme);
+        let current = match (state.mode, state.current(&rows)) {
+            (Mode::Detail { .. }, Some(row)) => detail.get(row, width, theme, Instant::now()),
+            _ => None,
+        };
+        let frame = render_cached_at(
+            &rows,
+            &state,
+            current.map(|loaded| &loaded.detail),
+            current.map(|loaded| &*loaded.layout),
+            width,
+            height,
+            tick,
+            theme,
+            Utc::now(),
+        );
         state.fit(&frame);
         draw(&frame.lines)?;
         tick = tick.wrapping_add(1);
@@ -1931,7 +2225,12 @@ fn dash_loop(
                 revents: 0,
             },
         ];
-        let timeout = input.timeout(Instant::now(), poll_timeout(&rows, jobs));
+        let cadence = if detail.pending {
+            poll_timeout(&rows, jobs).min(50)
+        } else {
+            poll_timeout(&rows, jobs)
+        };
+        let timeout = input.timeout(Instant::now(), cadence);
         let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 3, timeout) };
         if ready == -1 {
             let error = std::io::Error::last_os_error();
@@ -1964,6 +2263,8 @@ fn dash_loop(
                 }
             }
         }
+        rows = cache.rows();
+        state.reconcile(&rows);
         let mut keys = input.expire(Instant::now());
         if descriptors[0].revents != 0 {
             let mut buffer = [0u8; 64];
@@ -1984,8 +2285,11 @@ fn dash_loop(
                     jobs.start(description, &handle, move || cancel(&store, &run));
                 }
                 Some(Action::Ack(handle)) => {
-                    state.notify(acknowledge(store, &handle));
-                    cache.update(store, scope, &handle);
+                    let description = format!("collect {handle}");
+                    state.progress.insert(handle.clone(), description.clone());
+                    let store = store.clone();
+                    let run = handle.clone();
+                    jobs.start(description, &handle, move || acknowledge(&store, &run));
                 }
                 Some(Action::Steer(handle)) => {
                     start_input(store, jobs, &mut state, &handle, "steer", steer)
@@ -2234,13 +2538,17 @@ mod tests {
             .join(format!("target/dash-cancel-tests-{}", std::process::id()));
         let store = RunStore::new(&root);
         let mut jobs = Jobs::default();
-        for _ in 0..2 {
+        for description in ["cancelling missing-run", "queue missing-run"] {
             let store = store.clone();
-            jobs.start("cancelling missing-run".into(), "missing-run", move || {
+            jobs.start(description.into(), "missing-run", move || {
                 cancel(&store, "missing-run")
             });
         }
-        assert_eq!(jobs.running.len(), 1, "one job per description");
+        assert_eq!(
+            jobs.running.len(),
+            1,
+            "one action per run across operation kinds"
+        );
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let finished = loop {
@@ -2300,5 +2608,227 @@ mod tests {
             vec![Key::Char('x'), Key::Up, Key::Esc, Key::Char('q')],
             "unknown sequences drop whole; a lone escape before a key is Esc"
         );
+    }
+
+    #[test]
+    fn slow_exchange_worker_keeps_last_frame_and_input_responsive() {
+        let (started, receive_started) = mpsc::channel();
+        let (release, receive_release) = mpsc::channel();
+        let mut cache = DetailCache::with_reader(move || {
+            let mut count = 0;
+            move |request: DetailRequest| {
+                if count == 1 {
+                    started.send(()).unwrap();
+                    receive_release.recv().unwrap();
+                }
+                let detail = Detail {
+                    row: request.row,
+                    exchange: ExchangeView::Waiting(format!("frame {count}")),
+                    report: None,
+                };
+                count += 1;
+                LoadedDetail {
+                    layout: Arc::new(DetailLayout::new(&detail, request.width, request.theme)),
+                    detail,
+                }
+            }
+        });
+        let mut row = sample("worker-run", Indicator::Running);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if cache.get(&row, 80, Theme::PLAIN, Instant::now()).is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        row.activity = "new activity".into();
+        cache.get(&row, 80, Theme::PLAIN, Instant::now());
+        receive_started
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let detail = cache.get(&row, 80, Theme::PLAIN, Instant::now()).unwrap();
+        assert_eq!(
+            detail.detail.exchange,
+            ExchangeView::Waiting("frame 0".into())
+        );
+        let rows = vec![row];
+        let mut state = DashState::default();
+        state.handle(Key::Enter, &rows);
+        let frame = render(&rows, &state, Some(&detail.detail), 80, 10, 0, Theme::PLAIN);
+        assert!(frame.lines.iter().any(|line| line.contains("frame 0")));
+        assert_eq!(state.handle(Key::CtrlC, &rows), Some(Action::Quit));
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn detail_reader_reuses_unchanged_exchange_for_activity_and_report_changes() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/dash-reader-tests-{}", std::process::id()));
+        let project = root.join("recordings/project");
+        std::fs::create_dir_all(&project).unwrap();
+        let recording = project.join("cached-session.jsonl");
+        let record = r#"{"type":"assistant","sessionId":"cached-session","uuid":"one","timestamp":"2026-01-01T10:00:00Z","cwd":"/fixtures/project","message":{"role":"assistant","content":[{"type":"text","text":"cached content"}]}}"#;
+        std::fs::write(&recording, format!("{record}\n")).unwrap();
+        let stores = Stores::rooted("claude", root.join("recordings")).unwrap();
+        let store = RunStore::new(root.join("state"));
+        let paths = store.create_run(Some("cached"), "claude").unwrap();
+        let mut row = sample(&paths.handle, Indicator::Running);
+        row.session = Some("cached-session".into());
+        let mut reader = DetailReader::new();
+        let now = Instant::now();
+        reader.get(&store, &stores, &row, now);
+        let ExchangeView::Loaded(exchange) = &mut reader.loaded.as_mut().unwrap().exchange else {
+            panic!("fixture not loaded");
+        };
+        exchange.notes.push("cached witness".into());
+        row.activity = "new event".into();
+        std::fs::write(&paths.report, "report update").unwrap();
+        let detail = reader.get(&store, &stores, &row, now + DETAIL_REREAD);
+        let ExchangeView::Loaded(exchange) = &detail.exchange else {
+            panic!("cached exchange lost");
+        };
+        assert!(
+            exchange.notes.contains(&"cached witness".into()),
+            "unchanged recording was parsed again"
+        );
+        assert_eq!(detail.report.as_deref(), Some("report update"));
+        assert_eq!(detail.row.activity, "new event");
+        std::fs::write(
+            &recording,
+            format!(
+                "{record}\n{}\n",
+                record
+                    .replace("cached content", "appended content")
+                    .replace("\"one\"", "\"two\"")
+            ),
+        )
+        .unwrap();
+        let detail = reader.get(&store, &stores, &row, now + DETAIL_REREAD * 2);
+        let ExchangeView::Loaded(exchange) = &detail.exchange else {
+            panic!("refresh failed");
+        };
+        assert!(!exchange.notes.contains(&"cached witness".into()));
+        assert!(exchange.entries.iter().any(|entry| matches!(&entry.body, exchange::Body::Message(message) if message.text == "appended content")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prepared_layout_reuses_coordinates_for_narrow_redraws() {
+        let row = sample("prepared-run", Indicator::Running);
+        let entries = (0..200)
+            .map(|index| exchange::Entry {
+                id: format!("entry-{index}"),
+                ts: None,
+                body: exchange::Body::Message(exchange::Message {
+                    speaker: Speaker::Assistant,
+                    text: "x".repeat(2000),
+                    omitted_chars: 0,
+                }),
+            })
+            .collect();
+        let detail = Detail {
+            row: row.clone(),
+            exchange: ExchangeView::Loaded(Exchange {
+                harness: "claude".into(),
+                session: "prepared".into(),
+                model: None,
+                entries,
+                earlier: 0,
+                omitted: BTreeMap::new(),
+                notes: Vec::new(),
+            }),
+            report: None,
+        };
+        let layout = DetailLayout::new(&detail, 5, Theme::PLAIN);
+        let rows = vec![row];
+        let mut state = DashState::default();
+        state.handle(Key::Enter, &rows);
+        let now = Utc::now();
+        let frame = render_cached_at(
+            &rows,
+            &state,
+            Some(&detail),
+            Some(&layout),
+            5,
+            10,
+            0,
+            Theme::PLAIN,
+            now,
+        );
+        assert!(frame.pane.0 > 100_000);
+        assert!(Arc::ptr_eq(
+            &frame.pane_positions,
+            &layout.panes[0].positions
+        ));
+        state.fit(&frame);
+        assert!(Arc::ptr_eq(
+            &state.pane_positions[0],
+            &layout.panes[0].positions
+        ));
+        assert_eq!(
+            frame,
+            render_at(&rows, &state, Some(&detail), 5, 10, 0, Theme::PLAIN, now)
+        );
+        assert_eq!(state.handle(Key::Char('q'), &rows), Some(Action::Quit));
+    }
+
+    #[test]
+    fn detail_cache_keeps_active_frame_when_a_retired_request_finishes() {
+        let (started, receive_started) = mpsc::channel();
+        let (release, receive_release) = mpsc::channel();
+        let mut cache = DetailCache::with_reader(move || {
+            move |request: DetailRequest| {
+                if request.row.handle == "retired" {
+                    started.send(()).unwrap();
+                    receive_release.recv().unwrap();
+                }
+                let detail = Detail {
+                    row: request.row,
+                    exchange: ExchangeView::Waiting("cached".into()),
+                    report: None,
+                };
+                LoadedDetail {
+                    layout: Arc::new(DetailLayout::new(&detail, request.width, request.theme)),
+                    detail,
+                }
+            }
+        });
+        let active = sample("active", Indicator::Running);
+        let retired = sample("retired", Indicator::Running);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cache
+            .get(&active, 80, Theme::PLAIN, Instant::now())
+            .is_none()
+        {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(cache
+            .get(&retired, 80, Theme::PLAIN, Instant::now())
+            .is_none());
+        receive_started
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(cache
+            .get(&active, 80, Theme::PLAIN, Instant::now())
+            .is_some());
+        release.send(()).unwrap();
+        loop {
+            assert_eq!(
+                cache
+                    .get(&active, 80, Theme::PLAIN, Instant::now())
+                    .unwrap()
+                    .detail
+                    .row
+                    .handle,
+                "active"
+            );
+            if !cache.pending {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
     }
 }

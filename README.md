@@ -869,10 +869,13 @@ and assistant messages, including the intermediate and summary messages the
 agent writes while it works, and its tool calls paired with their results on
 one compact line each; reasoning, harness commands and notices are folded
 into a count. The exchange follows its end while the run is live and is
-re-read whenever the backend session file changes (every two seconds for a
-harness whose session leaves no file); scrolling up holds the position until
-`G` resumes following. The **report** pane shows the run's report once it has
-written one.
+read in a worker whenever the backend session file changes (every two seconds
+for a harness whose session leaves no file). Wrapping and layout also run in
+the worker. Input and redraws continue with the last prepared content while a
+read or resize is pending; activity and report updates
+reuse an unchanged recording. Scrolling up holds an entry and its text offset
+until that entry leaves the bounded window; `G` resumes following. The
+**report** pane shows the run's report once it has written one.
 
 Keys:
 

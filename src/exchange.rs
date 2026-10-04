@@ -66,6 +66,17 @@ impl Stores {
         })
     }
 
+    /// The selected recording's file, resolved by the same store as reads.
+    pub fn session_file(&self, harness: &str, session: &str) -> Option<PathBuf> {
+        let backend = self
+            .backends
+            .iter()
+            .find(|backend| backend.harness() == harness)?;
+        let session = backend.locate(session).ok()??;
+        let path = PathBuf::from(session.source.location?.locator);
+        path.is_file().then_some(path)
+    }
+
     /// Read the exchange of `session` as recorded by `harness`.
     pub fn read(&self, harness: &str, session: &str, limits: Limits) -> Result<Exchange> {
         let index = self
@@ -106,6 +117,8 @@ pub struct Exchange {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
+    /// Stable source record and normalized part, independent of the tail window.
+    pub id: String,
     pub ts: Option<DateTime<Utc>>,
     pub body: Body,
 }
@@ -202,6 +215,7 @@ impl Exchange {
         let total = text.chars().count();
         let kept: String = text.chars().take(limits.message_chars).collect();
         self.entries.push(Entry {
+            id: entry_id(turn),
             ts: turn.ts,
             body: Body::Message(Message {
                 speaker,
@@ -222,6 +236,7 @@ impl Exchange {
                     pending.insert(id, self.entries.len());
                 }
                 self.entries.push(Entry {
+                    id: entry_id(turn),
                     ts: turn.ts,
                     body: Body::Tool(ToolAction {
                         name,
@@ -238,6 +253,7 @@ impl Exchange {
                         ..
                     }) => action.result = Some(result),
                     _ => self.entries.push(Entry {
+                        id: entry_id(turn),
                         ts: turn.ts,
                         body: Body::Tool(ToolAction {
                             name: "result".into(),
@@ -260,6 +276,19 @@ impl Exchange {
             ),
             Body::Tool(action) => fit(&tool_line(action), width),
         })
+    }
+}
+
+fn entry_id(turn: &Turn) -> String {
+    match &turn.record_ref {
+        Some(record) => format!(
+            "{}:{:?}:{:?}:{}",
+            record.domain,
+            record.span.as_ref().map(|span| span.start),
+            record.native_id,
+            record.part_index
+        ),
+        None => format!("turn:{}", turn.ordinal),
     }
 }
 
@@ -403,37 +432,36 @@ fn plain_output(output: &str) -> String {
 /// stops, and control characters (including ESC and C1) become visible text.
 /// Surfaces apply their own terminal styling only after this boundary.
 pub fn sanitize(text: &str) -> String {
-    let mut out = String::new();
-    let mut column = 0;
+    let mut safe = String::new();
     for ch in text.chars() {
         match ch {
-            '\n' => {
-                out.push(ch);
+            '\n' | '\t' => safe.push(ch),
+            '\x00'..='\x1f' => safe.push(char::from_u32(0x2400 + ch as u32).unwrap()),
+            '\x7f' => safe.push('␡'),
+            _ if ch.is_control()
+                || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+            {
+                safe.push_str(&format!("\\u{{{:04x}}}", ch as u32));
+            }
+            _ => safe.push(ch),
+        }
+    }
+    let mut out = String::new();
+    let mut column = 0;
+    for grapheme in safe.graphemes(true) {
+        match grapheme {
+            "\n" => {
+                out.push('\n');
                 column = 0;
             }
-            '\t' => {
+            "\t" => {
                 let spaces = 4 - column % 4;
                 out.push_str(&" ".repeat(spaces));
                 column += spaces;
             }
-            '\x00'..='\x1f' => {
-                out.push(char::from_u32(0x2400 + ch as u32).unwrap());
-                column += 1;
-            }
-            '\x7f' => {
-                out.push('␡');
-                column += 1;
-            }
-            _ if ch.is_control()
-                || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
-            {
-                let visible = format!("\\u{{{:04x}}}", ch as u32);
-                column += visible.len();
-                out.push_str(&visible);
-            }
             _ => {
-                out.push(ch);
-                column += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                out.push_str(grapheme);
+                column += cells(grapheme);
             }
         }
     }
@@ -525,6 +553,16 @@ pub enum LineKind {
 pub struct Line {
     pub kind: LineKind,
     pub text: String,
+    pub position: Position,
+}
+
+/// A content coordinate: the entry, its rendered part and a byte offset in
+/// sanitized text. It is stable across appends and width changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Position {
+    pub entry: String,
+    pub part: usize,
+    pub offset: usize,
 }
 
 const INDENT: &str = "  ";
@@ -535,34 +573,48 @@ const INDENT: &str = "  ";
 pub fn lines(exchange: &Exchange, width: usize) -> Vec<Line> {
     let indent = " ".repeat(width.min(INDENT.len()));
     let mut lines = Vec::new();
-    let note = |lines: &mut Vec<Line>, text: String| {
+    let mut push = |kind, text: String, entry: &str, part, offset| {
         lines.push(Line {
-            kind: LineKind::Note,
-            text: fit(&text, width),
-        })
+            kind,
+            text,
+            position: Position {
+                entry: entry.into(),
+                part,
+                offset,
+            },
+        });
     };
     if exchange.earlier > 0 {
-        note(
-            &mut lines,
-            format!("… {} earlier turns not shown", exchange.earlier),
+        push(
+            LineKind::Note,
+            fit(
+                &format!("… {} earlier turns not shown", exchange.earlier),
+                width,
+            ),
+            "earlier",
+            0,
+            0,
         );
     }
     if !exchange.omitted.is_empty() {
-        let kinds: Vec<String> = exchange
+        let kinds: Vec<_> = exchange
             .omitted
             .iter()
             .map(|(kind, count)| format!("{count} {kind}"))
             .collect();
-        note(&mut lines, format!("({} turns folded)", kinds.join(", ")));
+        push(
+            LineKind::Note,
+            fit(&format!("({} turns folded)", kinds.join(", ")), width),
+            "omitted",
+            0,
+            0,
+        );
     }
     for (index, entry) in exchange.entries.iter().enumerate() {
         match &entry.body {
             Body::Message(message) => {
-                if index > 0 {
-                    lines.push(Line {
-                        kind: LineKind::Blank,
-                        text: String::new(),
-                    });
+                if index > 0 || exchange.earlier > 0 {
+                    push(LineKind::Blank, String::new(), &entry.id, 0, 0);
                 }
                 let mut header = message.speaker.label().to_owned();
                 if let Some(ts) = entry.ts {
@@ -571,35 +623,61 @@ pub fn lines(exchange: &Exchange, width: usize) -> Vec<Line> {
                         ts.with_timezone(&Local).format("%H:%M:%S")
                     ));
                 }
-                lines.push(Line {
-                    kind: LineKind::Speaker(message.speaker),
-                    text: fit(&header, width),
-                });
-                for wrapped in wrap(&message.text, width.saturating_sub(indent.len())) {
-                    lines.push(Line {
-                        kind: LineKind::Text,
-                        text: format!("{indent}{wrapped}"),
-                    });
+                push(
+                    LineKind::Speaker(message.speaker),
+                    fit(&header, width),
+                    &entry.id,
+                    1,
+                    0,
+                );
+                for (wrapped, offset) in
+                    wrap_positions(&message.text, width.saturating_sub(indent.len()))
+                {
+                    push(
+                        LineKind::Text,
+                        format!("{indent}{wrapped}"),
+                        &entry.id,
+                        2,
+                        offset,
+                    );
                 }
                 if message.omitted_chars > 0 {
-                    note(
-                        &mut lines,
-                        format!("{INDENT}(+{} characters)", message.omitted_chars),
+                    push(
+                        LineKind::Note,
+                        fit(
+                            &format!("{INDENT}(+{} characters)", message.omitted_chars),
+                            width,
+                        ),
+                        &entry.id,
+                        3,
+                        0,
                     );
                 }
             }
-            Body::Tool(action) => lines.push(Line {
-                kind: match &action.result {
+            Body::Tool(action) => {
+                let kind = match &action.result {
                     None => LineKind::ToolPending,
                     Some(result) if result.error => LineKind::ToolError,
                     Some(_) => LineKind::Tool,
-                },
-                text: fit(&format!("{INDENT}{}", tool_line(action)), width),
-            }),
+                };
+                push(
+                    kind,
+                    fit(&format!("{INDENT}{}", tool_line(action)), width),
+                    &entry.id,
+                    1,
+                    0,
+                );
+            }
         }
     }
-    for text in &exchange.notes {
-        note(&mut lines, format!("note: {}", collapse(text)));
+    for (index, note) in exchange.notes.iter().enumerate() {
+        push(
+            LineKind::Note,
+            fit(&format!("note: {}", collapse(note)), width),
+            &format!("note:{index}"),
+            0,
+            0,
+        );
     }
     lines
 }
@@ -607,36 +685,60 @@ pub fn lines(exchange: &Exchange, width: usize) -> Vec<Line> {
 /// Word-wrap `text` to `width` columns, keeping its own line breaks and
 /// splitting a word longer than a line.
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    wrap_positions(text, width)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect()
+}
+
+/// Wrapped lines paired with their start byte in sanitized text.
+pub fn wrap_positions(text: &str, width: usize) -> Vec<(String, usize)> {
     let text = sanitize(text);
     if width == 0 {
-        return vec![String::new()];
+        return vec![(String::new(), 0)];
     }
     let mut lines = Vec::new();
+    let mut base = 0;
     for paragraph in text.split('\n') {
-        let mut line = String::new();
-        for word in paragraph.split(' ') {
-            if !line.is_empty() && cells(&line) + 1 + cells(word) > width {
-                lines.push(std::mem::take(&mut line));
-            }
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            for grapheme in word.graphemes(true) {
-                let size = cells(grapheme);
-                if cells(&line) + size > width && !line.is_empty() {
-                    lines.push(std::mem::take(&mut line));
-                }
-                if size > width {
-                    line.push('�');
-                } else {
-                    line.push_str(grapheme);
-                }
-            }
+        let graphemes: Vec<_> = paragraph.grapheme_indices(true).collect();
+        if graphemes.is_empty() {
+            lines.push((String::new(), base));
         }
-        lines.push(line);
-    }
-    if lines.is_empty() {
-        lines.push(String::new());
+        let mut start = 0;
+        while start < graphemes.len() {
+            let mut end = start;
+            let mut used = 0;
+            while end < graphemes.len() && used + cells(graphemes[end].1) <= width {
+                used += cells(graphemes[end].1);
+                end += 1;
+            }
+            if end == start {
+                lines.push(("�".into(), base + graphemes[start].0));
+                start += 1;
+                continue;
+            }
+            let mut next = end;
+            if end < graphemes.len() && graphemes[end].1 != " " {
+                if let Some(space) = (start..end).rfind(|index| graphemes[*index].1 == " ") {
+                    if graphemes[start..space].iter().any(|(_, text)| *text != " ") {
+                        end = space;
+                        next = space + 1;
+                    }
+                }
+            }
+            let stop = graphemes
+                .get(end)
+                .map_or(paragraph.len(), |(offset, _)| *offset);
+            lines.push((
+                paragraph[graphemes[start].0..stop].trim_end().to_owned(),
+                base + graphemes[start].0,
+            ));
+            while next < graphemes.len() && graphemes[next].1 == " " {
+                next += 1;
+            }
+            start = next;
+        }
+        base += paragraph.len() + 1;
     }
     lines
 }
@@ -713,5 +815,17 @@ mod tests {
             result: None,
         };
         assert_eq!(tool_line(&pending), "⚙ Read src/main.rs …");
+    }
+
+    #[test]
+    fn sanitizer_expands_tabs_by_grapheme_cells_and_exposes_controls() {
+        assert_eq!(sanitize("界\tx"), "界  x");
+        assert_eq!(sanitize("e\u{301}\tx"), "e\u{301}   x");
+        assert_eq!(sanitize("👩‍💻\tx"), "👩‍💻  x");
+        assert_eq!(
+            sanitize("a\r\x1b[2J\x07\u{009b}2J\n\tx"),
+            "a␍␛[2J␇\\u{009b}2J\n    x"
+        );
+        assert_eq!(sanitize(&sanitize("x\t\x1b")), sanitize("x\t\x1b"));
     }
 }
