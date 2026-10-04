@@ -1320,7 +1320,8 @@ fn start_plan(
     let start_timestamp = Utc::now();
     let session_id = match (&plan.backend, &plan.operation) {
         (Backend::Pi, OperationPlan::Fresh) => fresh_session_id,
-        (Backend::Claude, OperationPlan::Fork { .. }) => None,
+        (Backend::Codex, _) if plan.steerable => None,
+        (Backend::Codex | Backend::Claude, OperationPlan::Fork { .. }) => None,
         (_, OperationPlan::Resume { session_id }) | (_, OperationPlan::Fork { session_id }) => {
             Some(session_id.clone())
         }
@@ -1424,11 +1425,16 @@ fn start_plan(
     if let Some(context) = &plan.context {
         paths.write_context(context)?;
     }
+    if plan.backend == Backend::Codex && plan.steerable {
+        if let OperationPlan::Resume { session_id } | OperationPlan::Fork { session_id } =
+            &plan.operation
+        {
+            paths.write_codex_thread_request(session_id)?;
+        }
+    }
     paths.write_meta(&meta)?;
     agent_delegate::events::dispatch(&paths, &meta)?;
-    if let Some(session_id) = meta.session_id.as_ref().filter(|_| {
-        !(meta.backend == "codex" && meta.argv.first().is_some_and(|arg| arg == "app-server"))
-    }) {
+    if let Some(session_id) = &meta.session_id {
         agent_delegate::events::emit_best_effort(
             &paths,
             "executor-identified",

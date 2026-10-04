@@ -312,7 +312,9 @@ turns. Its thread retains the selected model, effort, cwd, sandbox and
 `approvalPolicy=never`; native rollout files provide session and activity
 evidence, the final agent message supplies the report, and memory limits and
 cancellation apply to the app-server process. Runs without `--steerable` use
-`codex exec`.
+`codex exec`. Requested context is retained separately from the executor
+identity confirmed by the thread response. An unconfirmed app-server run
+has no executor session, native session file or harness registry match.
 
 A command ID deduplicates retries. `accepted` means the input was handed to
 the backend, with a server receipt for Codex; it does not prove consumption. Codex

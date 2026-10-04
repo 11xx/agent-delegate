@@ -2045,7 +2045,7 @@ fn finish_run_locked(
         remember_log_artifact(paths)?;
     }
     let meta = paths.modify_meta(|meta| {
-        if meta.session_id.is_none() {
+        if meta.session_id.is_none() && !crate::codex::is_app_server(meta) {
             meta.session_id = extract_backend_session_id(&meta.backend, &log_output);
         }
     })?;

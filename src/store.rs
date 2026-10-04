@@ -1438,6 +1438,35 @@ impl RunPaths {
         }
     }
 
+    /// Retain the requested Codex context separately from executor identity.
+    pub fn write_codex_thread_request(&self, session_id: &str) -> Result<()> {
+        write_json_atomic(
+            &self.dir.join("codex-thread-request.json"),
+            &serde_json::json!({
+                "schema":"agent-delegate-codex-thread-request/1", "session_id":session_id
+            }),
+        )
+    }
+
+    pub(crate) fn read_codex_thread_request(&self) -> Result<Option<String>> {
+        let path = self.dir.join("codex-thread-request.json");
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if value["schema"] != "agent-delegate-codex-thread-request/1" {
+            bail!("unsupported Codex thread request");
+        }
+        Ok(Some(
+            value["session_id"]
+                .as_str()
+                .context("Codex thread request has no session id")?
+                .into(),
+        ))
+    }
+
     pub fn read_meta(&self) -> Result<RunMeta> {
         let bytes =
             fs::read(&self.meta).with_context(|| format!("read {}", self.meta.display()))?;

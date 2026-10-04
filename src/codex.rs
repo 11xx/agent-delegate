@@ -29,7 +29,7 @@ fn input(text: &str) -> Value {
     json!([{"type":"text","text":text,"text_elements":[]}])
 }
 
-fn thread_request(meta: &RunMeta) -> Result<Value> {
+fn thread_request(meta: &RunMeta, requested_thread: Option<&str>) -> Result<Value> {
     let sandbox = crate::codex_sandbox(&meta.argv)
         .context("app-server invocation has no sandbox mode")?
         .as_str();
@@ -41,10 +41,8 @@ fn thread_request(meta: &RunMeta) -> Result<Value> {
             "thread/start"
         }
         RunMode::Resume | RunMode::Fork => {
-            params["threadId"] = json!(meta
-                .session_id
-                .as_ref()
-                .context("follow-up has no thread id")?);
+            params["threadId"] =
+                json!(requested_thread.context("follow-up has no requested thread id")?);
             params["excludeTurns"] = json!(true);
             if meta.mode == RunMode::Fork {
                 params["ephemeral"] = json!(false);
@@ -238,6 +236,7 @@ fn drive(
     pending: &mut BTreeMap<String, SentSteer>,
 ) -> Result<()> {
     let meta = paths.read_meta()?;
+    let requested_thread = paths.read_codex_thread_request()?;
     send(
         stdin,
         &request(
@@ -272,7 +271,7 @@ fn drive(
                     match id {
                         1 => {
                             send(stdin, &json!({"method":"initialized"}))?;
-                            send(stdin, &thread_request(&meta)?)?;
+                            send(stdin, &thread_request(&meta, requested_thread.as_deref())?)?;
                         }
                         2 => {
                             let id = record["result"]["thread"]["id"]
@@ -459,7 +458,7 @@ mod request_tests {
     #[test]
     fn thread_requests_pin_settings_and_follow_up_identity() {
         let mut meta = meta();
-        let start = thread_request(&meta).unwrap();
+        let start = thread_request(&meta, Some("thread-1")).unwrap();
         assert_eq!(
             start,
             json!({"id":2,"method":"thread/start","params":{
@@ -471,13 +470,15 @@ mod request_tests {
             (RunMode::Fork, "thread/fork"),
         ] {
             meta.mode = mode;
-            assert!(thread_request(&meta).is_err());
-            meta.session_id = Some("thread-1".into());
-            let request = thread_request(&meta).unwrap();
+            assert!(thread_request(&meta, None).is_err());
+            assert!(meta.session_id.is_none());
+            let request = thread_request(&meta, Some("thread-1")).unwrap();
             assert_eq!(request["method"], method);
             assert_eq!(request["params"]["threadId"], "thread-1");
             assert_eq!(request["params"]["excludeTurns"], true);
             assert_eq!(request["params"]["sandbox"], "read-only");
+            meta.session_id = Some("unconfirmed-parent".into());
+            assert!(thread_request(&meta, None).is_err());
             meta.session_id = None;
         }
     }

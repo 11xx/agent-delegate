@@ -76,7 +76,7 @@ print(json.dumps({'type':'response','id':second['id'],'command':'steer','success
 print(json.dumps({'type':'agent_settled'}), flush=True)
 "#;
         let codex = r#"#!/usr/bin/env python3
-import json, os, sys, time, datetime
+import json, os, sys, time, datetime, threading, shutil
 with open(os.environ['FAKE_LAUNCH_LOG'], 'a') as f: f.write(json.dumps(sys.argv[1:]) + '\n')
 if 'app-server' not in sys.argv:
     while not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
@@ -88,45 +88,66 @@ directory = os.path.join(os.environ['CODEX_HOME'], 'sessions', '2026', '01', '01
 os.makedirs(directory, exist_ok=True)
 rollout = os.path.join(directory, 'rollout-fixture-00000000-0000-4000-8000-000000000002.jsonl')
 def native(kind, payload):
-    with open(rollout, 'a') as f: f.write(json.dumps({'type':kind,'payload':payload,'timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat()}) + '\n')
+    timestamp = '2020-01-01T00:00:00Z' if scenario == 'active-parent' and sid != '00000000-0000-4000-8000-000000000002' else datetime.datetime.now(datetime.timezone.utc).isoformat()
+    with open(rollout, 'a') as f: f.write(json.dumps({'type':kind,'payload':payload,'timestamp':timestamp}) + '\n')
+def parent_activity():
+    while not os.path.exists(os.environ['FAKE_GATE']):
+        native('response_item', {'type':'function_call','name':'parent_probe','call_id':'parent-call'})
+        time.sleep(.01)
 for line in sys.stdin:
     r = json.loads(line)
     with open(os.environ['FAKE_INPUT_LOG'], 'a') as f: f.write(json.dumps(r) + '\n')
     method = r['method']
     if method == 'initialized': continue
-    if method == 'initialize': result = {}
+    if method == 'initialize':
+        if scenario == 'init-fail':
+            emit({'id':r['id'],'error':{'code':-32600,'message':'initialization failed'}})
+            sys.exit(0)
+        if scenario == 'unconfirmed-header':
+            print('session id: 00000000-0000-4000-8000-000000000002', flush=True)
+            sys.exit(0)
+        result = {}
     elif method in ['thread/start', 'thread/resume', 'thread/fork']:
+        if method == 'thread/fork' and scenario == 'fork-fail':
+            emit({'id':r['id'],'error':{'code':-32600,'message':'fork failed'}})
+            sys.exit(0)
         sid = {'thread/start':'00000000-0000-4000-8000-000000000002', 'thread/resume':'00000000-0000-4000-8000-000000000003', 'thread/fork':'00000000-0000-4000-8000-000000000004'}[method]
         if method in ['thread/fork', 'thread/resume']:
             time.sleep(.4)
         rollout = os.path.join(directory, 'rollout-fixture-' + sid + '.jsonl')
         if method in ['thread/fork', 'thread/resume']:
             with open(rollout, 'w') as f: f.write(json.dumps({'type':'event_msg','payload':{'type':'task_started'},'timestamp':'2020-01-01T00:00:00Z'}) + '\n')
+        if method == 'thread/fork' and scenario == 'active-parent':
+            parent_rollout = os.path.join(directory, 'rollout-fixture-' + r['params']['threadId'] + '.jsonl')
+            shutil.copyfile(parent_rollout, rollout)
+        tid = 'turn-1' if sid.endswith('002') else 'turn-' + sid[-1]
         result = {'thread':{'id':sid}}
     elif method == 'turn/start':
         if scenario == 'idle':
             while not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
         if scenario == 'disconnect': sys.exit(0)
-        native('event_msg', {'type':'task_started'})
-        result = {'turn':{'id':'turn-1','status':'inProgress'}}
+        native('event_msg', {'type':'task_started','turn_id':tid})
+        if scenario == 'active-parent' and sid.endswith('002'):
+            threading.Thread(target=parent_activity, daemon=True).start()
+        result = {'turn':{'id':tid,'status':'inProgress'}}
         emit({'method':'turn/started','params':{'threadId':sid,'turn':result['turn']}})
     elif method == 'turn/steer':
-        assert r['params']['expectedTurnId'] == 'turn-1'
+        assert r['params']['expectedTurnId'] == tid
         if scenario == 'reject':
             emit({'id':r['id'],'error':{'code':-32600,'message':'turn is not active'}})
             continue
-        if scenario not in ['trailing', 'trailing-reject', 'trailing-applied', 'trailing-missing', 'trailing-wrong-turn']: emit({'id':r['id'],'result':{'turnId':'turn-1'}})
+        if scenario not in ['trailing', 'trailing-reject', 'trailing-applied', 'trailing-missing', 'trailing-wrong-turn']: emit({'id':r['id'],'result':{'turnId':tid}})
         if scenario == 'applied':
-            emit({'method':'item/completed','params':{'threadId':r['params']['threadId'],'turnId':'turn-1','item':{'type':'userMessage','clientId':r['params']['clientUserMessageId'],'content':r['params']['input']}}})
+            emit({'method':'item/completed','params':{'threadId':r['params']['threadId'],'turnId':tid,'item':{'type':'userMessage','clientId':r['params']['clientUserMessageId'],'content':r['params']['input']}}})
         if scenario == 'activity-drain':
-            for n in range(600): native('event_msg', {'type':'task_started'})
-        native('event_msg', {'type':'task_complete'})
-        emit({'method':'item/completed','params':{'threadId':r['params']['threadId'],'turnId':'turn-1','item':{'type':'agentMessage','id':'message-1','text':'steered report','phase':'final_answer'}}})
-        emit({'method':'turn/completed','params':{'threadId':r['params']['threadId'],'turn':{'id':'turn-1','status':'failed' if scenario == 'failed' else 'completed','error':{'message':'fixture failed'} if scenario == 'failed' else None}}})
+            for n in range(600): native('event_msg', {'type':'task_started','turn_id':tid})
+        native('event_msg', {'type':'task_complete','turn_id':tid})
+        emit({'method':'item/completed','params':{'threadId':r['params']['threadId'],'turnId':tid,'item':{'type':'agentMessage','id':'message-1','text':'steered report','phase':'final_answer'}}})
+        emit({'method':'turn/completed','params':{'threadId':r['params']['threadId'],'turn':{'id':tid,'status':'failed' if scenario == 'failed' else 'completed','error':{'message':'fixture failed'} if scenario == 'failed' else None}}})
         if scenario in ['trailing', 'trailing-reject', 'trailing-applied', 'trailing-missing', 'trailing-wrong-turn']:
             if scenario == 'trailing-reject': emit({'id':r['id'],'error':{'code':-32600,'message':'late rejection'}})
-            elif scenario != 'trailing-missing': emit({'id':r['id'],'result':{'turnId':'turn-0' if scenario == 'trailing-wrong-turn' else 'turn-1'}})
-            if scenario == 'trailing-applied': emit({'method':'item/completed','params':{'threadId':sid,'turnId':'turn-1','item':{'type':'userMessage','clientId':r['params']['clientUserMessageId']}}})
+            elif scenario != 'trailing-missing': emit({'id':r['id'],'result':{'turnId':'turn-0' if scenario == 'trailing-wrong-turn' else tid}})
+            if scenario == 'trailing-applied': emit({'method':'item/completed','params':{'threadId':sid,'turnId':tid,'item':{'type':'userMessage','clientId':r['params']['clientUserMessageId']}}})
             for n in range(512): emit({'method':'thread/status/changed','params':{'threadId':r['params']['threadId'],'status':{'type':'idle'},'sequence':n}})
             emit({'method':'thread/status/changed','params':{'shutdownMarker':'drained'}})
         continue
@@ -665,9 +686,9 @@ fn codex_drains_shutdown_notifications_after_turn_completion() {
 
 #[test]
 fn codex_fork_activity_uses_own_thread_and_excludes_inherited_history() {
-    for (operation, own_id) in [
-        ("fork", "00000000-0000-4000-8000-000000000004"),
-        ("resume", "00000000-0000-4000-8000-000000000003"),
+    for (operation, own_id, own_turn) in [
+        ("fork", "00000000-0000-4000-8000-000000000004", "turn-4"),
+        ("resume", "00000000-0000-4000-8000-000000000003", "turn-3"),
     ] {
         let fixture = Fixture::new("codex");
         let parent = fixture.run("codex", true);
@@ -705,7 +726,7 @@ fn codex_fork_activity_uses_own_thread_and_excludes_inherited_history() {
             .unwrap();
         let paths = store.paths(handle).unwrap();
         fixture.wait_for(|| {
-            fs::read_to_string(paths.dir.join("controls.json")).is_ok_and(|s| s.contains("turn-1"))
+            fs::read_to_string(paths.dir.join("controls.json")).is_ok_and(|s| s.contains(own_turn))
         });
         fixture.control(&[
             "steer",
@@ -778,4 +799,71 @@ fn terminal_publication_follows_complete_activity_drain() {
             .count(),
         601
     );
+}
+
+#[test]
+fn codex_unconfirmed_forks_never_identify_the_requested_parent() {
+    for scenario in ["init-fail", "fork-fail", "unconfirmed-header"] {
+        let fixture = Fixture::new("codex");
+        let parent = fixture.run("codex", true);
+        let store = RunStore::new(fixture.state.join("agent-delegate"));
+        let parent_paths = store.paths(&parent).unwrap();
+        fixture.wait_for(|| {
+            fs::read_to_string(parent_paths.dir.join("controls.json"))
+                .is_ok_and(|s| s.contains("turn-1"))
+        });
+        let registry = serde_json::json!({"threads":[{"id":"00000000-0000-4000-8000-000000000002","harness":"codex","state":"running","cwd":parent_paths.read_meta().unwrap().cwd}]});
+        fs::write(
+            fixture.bin.join("agent-status"),
+            format!("#!/bin/sh\ncat <<'REGISTRY'\n{registry}\nREGISTRY\n"),
+        )
+        .unwrap();
+        fs::set_permissions(
+            fixture.bin.join("agent-status"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fs::write(fixture.root.join("scenario"), scenario).unwrap();
+        let output = fixture
+            .command()
+            .args(["fork", &parent, "--brief"])
+            .arg(&fixture.brief)
+            .arg("--steerable")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let handle = text
+            .lines()
+            .find_map(|line| line.strip_prefix("handle: "))
+            .unwrap();
+        let paths = store.paths(handle).unwrap();
+        fixture.wait_for(|| paths.read_exit().unwrap().is_some());
+        let status = fixture.control(&["status", handle]);
+        fixture.control(&[
+            "steer",
+            &parent,
+            "--message",
+            "finish",
+            "--command-id",
+            "parent",
+        ]);
+        fixture.wait_for(|| parent_paths.read_exit().unwrap().is_some());
+        assert!(
+            paths.read_meta().unwrap().session_id.is_none(),
+            "{scenario}: parent retained as executor"
+        );
+        let state: Value = serde_json::from_slice(&fs::read(&paths.state).unwrap()).unwrap();
+        assert!(state["executor_id"].is_null(), "{scenario}: {state}");
+        assert!(status["state"]["executor_id"].is_null());
+        assert_eq!(status["backend_session_file"]["state"], "unavailable");
+        assert!(!status["signals"]["harness_status"]
+            .as_str()
+            .unwrap()
+            .contains("running"));
+        assert!(!events::read(&paths)
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "executor-identified"));
+    }
 }

@@ -239,7 +239,10 @@ codex
   Steerable runs own a dedicated codex app-server process. The client
   initializes it, starts or resumes the persistent thread with the recorded
   model, effort, cwd, sandbox and approvalPolicy=never, then starts the brief
-  as a turn. Steering requires that turn's expectedTurnId; a request without
+  as a turn. Requested context is retained separately from the executor
+  identity confirmed by the thread response. An unconfirmed run has no
+  executor session, native session file or harness registry match.
+  Steering requires that turn's expectedTurnId; a request without
   a live turn is rejected. accepted records the server's receipt; applied
   records the matching user item. Replies are correlated with the request ID
   and the turn recorded at send time, including replies after turn completion.

@@ -104,7 +104,10 @@ pub struct StatusSignals {
 pub fn inspect_status(store: &RunStore, handle: &str) -> Result<StatusSignals> {
     let paths = store.paths(handle)?;
     let mut meta = paths.read_meta()?;
-    if meta.session_id.is_none() && matches!(meta.backend.as_str(), "claude" | "codex") {
+    if meta.session_id.is_none()
+        && !crate::codex::is_app_server(&meta)
+        && matches!(meta.backend.as_str(), "claude" | "codex")
+    {
         if let Ok(log) = fs::read(&paths.log) {
             let log = String::from_utf8_lossy(&log);
             let session_id = match meta.backend.as_str() {
@@ -478,7 +481,7 @@ pub fn observe_first_artifact(store: &RunStore, handle: &str) -> Result<Option<F
     if let Some(artifact) = meta.first_artifact.clone() {
         return Ok(Some(artifact));
     }
-    if meta.session_id.is_none() && meta.backend == "codex" {
+    if meta.session_id.is_none() && meta.backend == "codex" && !crate::codex::is_app_server(&meta) {
         if let Ok(log) = fs::read(&paths.log) {
             let log = String::from_utf8_lossy(&log);
             if let Some(session_id) = extract_codex_session_id(&log) {
@@ -516,6 +519,10 @@ fn remember_first_artifact(
 }
 
 fn query_harness_status(meta: &RunMeta) -> HarnessObservation {
+    let exact_identity = crate::codex::is_app_server(meta) || meta.mode == crate::RunMode::Fork;
+    if exact_identity && meta.session_id.is_none() {
+        return HarnessObservation::NotRegistered;
+    }
     let started = Instant::now();
     let mut child = match Command::new("agent-status")
         .stdin(Stdio::null())
@@ -558,11 +565,12 @@ fn query_harness_status(meta: &RunMeta) -> HarnessObservation {
                     };
                 }
                 let output = String::from_utf8_lossy(&output.stdout);
-                return parse_harness_status_for_backend(
+                return parse_harness_status_for_backend_with_cwd(
                     &output,
                     &meta.backend,
                     meta.session_id.as_deref(),
                     &meta.cwd,
+                    !exact_identity,
                 );
             }
             Ok(None) if started.elapsed() >= HARNESS_STATUS_TIMEOUT => {
@@ -600,6 +608,16 @@ fn parse_harness_status_for_backend(
     session_id: Option<&str>,
     cwd: &Path,
 ) -> HarnessObservation {
+    parse_harness_status_for_backend_with_cwd(raw_json, backend, session_id, cwd, true)
+}
+
+fn parse_harness_status_for_backend_with_cwd(
+    raw_json: &str,
+    backend: &str,
+    session_id: Option<&str>,
+    cwd: &Path,
+    allow_cwd: bool,
+) -> HarnessObservation {
     let snapshot = match serde_json::from_str::<HarnessStatusSnapshot>(raw_json) {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -618,11 +636,9 @@ fn parse_harness_status_for_backend(
             return harness_state(thread.state.clone(), RegistryMatch::SessionId);
         }
     }
-    if let Some(thread) = snapshot
-        .threads
-        .iter()
-        .find(|thread| Path::new(&thread.cwd) == cwd && backend_matches(thread, backend))
-    {
+    if let Some(thread) = snapshot.threads.iter().find(|thread| {
+        allow_cwd && Path::new(&thread.cwd) == cwd && backend_matches(thread, backend)
+    }) {
         return harness_state(thread.state.clone(), RegistryMatch::Cwd);
     }
     HarnessObservation::NotRegistered
