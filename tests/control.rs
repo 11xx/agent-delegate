@@ -76,10 +76,48 @@ print(json.dumps({'type':'response','id':second['id'],'command':'steer','success
 print(json.dumps({'type':'agent_settled'}), flush=True)
 "#;
         let codex = r#"#!/usr/bin/env python3
-import os, time
-with open(os.environ['FAKE_LAUNCH_LOG'], 'a') as f: f.write('codex\n')
-while not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
-print('session id: 00000000-0000-4000-8000-000000000002', flush=True)
+import json, os, sys, time, datetime
+with open(os.environ['FAKE_LAUNCH_LOG'], 'a') as f: f.write(json.dumps(sys.argv[1:]) + '\n')
+if 'app-server' not in sys.argv:
+    while not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
+    print('session id: 00000000-0000-4000-8000-000000000002', flush=True)
+    sys.exit(0)
+def emit(v): print(json.dumps(v), flush=True)
+scenario = open(os.environ['FAKE_SCENARIO']).read() if os.path.exists(os.environ['FAKE_SCENARIO']) else ''
+directory = os.path.join(os.environ['CODEX_HOME'], 'sessions', '2026', '01', '01')
+os.makedirs(directory, exist_ok=True)
+rollout = os.path.join(directory, 'rollout-fixture-00000000-0000-4000-8000-000000000002.jsonl')
+def native(kind, payload):
+    with open(rollout, 'a') as f: f.write(json.dumps({'type':kind,'payload':payload,'timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat()}) + '\n')
+for line in sys.stdin:
+    r = json.loads(line)
+    with open(os.environ['FAKE_INPUT_LOG'], 'a') as f: f.write(json.dumps(r) + '\n')
+    method = r['method']
+    if method == 'initialized': continue
+    if method == 'initialize': result = {}
+    elif method in ['thread/start', 'thread/resume', 'thread/fork']:
+        result = {'thread':{'id':'00000000-0000-4000-8000-000000000002'}}
+    elif method == 'turn/start':
+        if scenario == 'idle':
+            while not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
+        if scenario == 'disconnect': sys.exit(0)
+        native('event_msg', {'type':'task_started'})
+        result = {'turn':{'id':'turn-1','status':'inProgress'}}
+        emit({'method':'turn/started','params':{'threadId':'00000000-0000-4000-8000-000000000002','turn':result['turn']}})
+    elif method == 'turn/steer':
+        assert r['params']['expectedTurnId'] == 'turn-1'
+        if scenario == 'reject':
+            emit({'id':r['id'],'error':{'code':-32600,'message':'turn is not active'}})
+            continue
+        emit({'id':r['id'],'result':{'turnId':'turn-1'}})
+        if scenario == 'applied':
+            emit({'method':'item/completed','params':{'threadId':r['params']['threadId'],'turnId':'turn-1','item':{'type':'userMessage','clientId':r['params']['clientUserMessageId'],'content':r['params']['input']}}})
+        native('event_msg', {'type':'task_complete'})
+        emit({'method':'item/completed','params':{'threadId':r['params']['threadId'],'turnId':'turn-1','item':{'type':'agentMessage','id':'message-1','text':'steered report','phase':'final_answer'}}})
+        emit({'method':'turn/completed','params':{'threadId':r['params']['threadId'],'turn':{'id':'turn-1','status':'failed' if scenario == 'failed' else 'completed','error':{'message':'fixture failed'} if scenario == 'failed' else None}}})
+        continue
+    else: raise Exception(method)
+    emit({'id':r['id'],'result':result})
 "#;
         fs::write(bin.join("claude"), claude).unwrap();
         fs::write(bin.join("pi"), pi).unwrap();
@@ -106,6 +144,8 @@ print('session id: 00000000-0000-4000-8000-000000000002', flush=True)
             .env("XDG_STATE_HOME", &self.state)
             .env("HOME", &self.root)
             .env("FAKE_GATE", &self.gate)
+            .env("FAKE_SCENARIO", self.root.join("scenario"))
+            .env("CODEX_HOME", self.root.join(".codex"))
             .env("FAKE_LAUNCH_LOG", self.root.join("launch.jsonl"))
             .env("FAKE_INPUT_LOG", self.root.join("input.jsonl"));
         for name in [
@@ -200,6 +240,16 @@ fn terminal_steer_rejects_and_names_resume() {
 fn unsupported_backend_rejects_without_delivery() {
     let fixture = Fixture::new("codex");
     let handle = fixture.run("codex", false);
+    assert_eq!(
+        agent_delegate::control::steer_support(
+            &RunStore::new(fixture.state.join("agent-delegate"))
+                .paths(&handle)
+                .unwrap()
+                .read_meta()
+                .unwrap()
+        ),
+        None
+    );
     let outcome = fixture.control(&[
         "steer",
         &handle,
@@ -350,4 +400,209 @@ fn terminal_follow_up_resumes_now_and_deduplicates() {
         fs::read_to_string(fixture.root.join("launch.jsonl"))
             .is_ok_and(|text| text.lines().count() == 2)
     });
+}
+
+#[test]
+fn fake_codex_app_server_delivers_mid_turn_and_retains_report() {
+    let fixture = Fixture::new("codex");
+    let handle = fixture.run("codex", true);
+    fixture.wait_for(|| {
+        fs::read_to_string(fixture.root.join("input.jsonl")).is_ok_and(|s| s.contains("turn/start"))
+            && fs::read_to_string(
+                fixture
+                    .state
+                    .join("agent-delegate")
+                    .join("runs")
+                    .join(&handle)
+                    .join("controls.json"),
+            )
+            .is_ok_and(|s| s.contains("turn-1"))
+    });
+    let first = fixture.control(&[
+        "steer",
+        &handle,
+        "--message",
+        "correct premise",
+        "--command-id",
+        "codex-steer",
+    ]);
+    assert_eq!(first["outcome"], "accepted");
+    let again = fixture.control(&[
+        "steer",
+        &handle,
+        "--message",
+        "correct premise",
+        "--command-id",
+        "codex-steer",
+    ]);
+    assert_eq!(again["outcome"], "accepted");
+    let paths = RunStore::new(fixture.state.join("agent-delegate"))
+        .paths(&handle)
+        .unwrap();
+    fixture.wait_for(|| paths.read_exit().unwrap().is_some());
+    assert_eq!(paths.read_exit().unwrap().unwrap().status, 0);
+    assert_eq!(fs::read_to_string(&paths.report).unwrap(), "steered report");
+    assert_eq!(
+        paths.read_meta().unwrap().session_id.as_deref(),
+        Some("00000000-0000-4000-8000-000000000002")
+    );
+    assert_eq!(
+        agent_delegate::control::steer_support(&paths.read_meta().unwrap()),
+        Some("codex")
+    );
+    fixture.wait_for(|| {
+        events::read(&paths)
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "activity" && e.data["type"] == "turn-end")
+    });
+    assert!(fixture
+        .root
+        .join(
+            ".codex/sessions/2026/01/01/rollout-fixture-00000000-0000-4000-8000-000000000002.jsonl"
+        )
+        .exists());
+    let input = fs::read_to_string(fixture.root.join("input.jsonl")).unwrap();
+    assert_eq!(input.matches("correct premise").count(), 1);
+    let messages: Vec<Value> = input
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let start = messages
+        .iter()
+        .find(|m| m["method"] == "thread/start")
+        .unwrap();
+    assert_eq!(start["params"]["model"], "fixture-model");
+    assert_eq!(start["params"]["approvalPolicy"], "never");
+    let terminal = fixture.control(&[
+        "steer",
+        &handle,
+        "--message",
+        "too late",
+        "--command-id",
+        "late",
+    ]);
+    assert_eq!(terminal["outcome"], "rejected");
+    assert!(events::read(&paths)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "steer" && e.data["outcome"] == "accepted"));
+}
+
+#[test]
+fn codex_rejects_without_a_live_turn_and_cancellation_stops_server() {
+    let fixture = Fixture::new("codex");
+    fs::write(fixture.root.join("scenario"), "idle").unwrap();
+    let handle = fixture.run("codex", true);
+    fixture.wait_for(|| {
+        fs::read_to_string(fixture.root.join("input.jsonl")).is_ok_and(|s| s.contains("turn/start"))
+    });
+    let outcome = fixture.control(&[
+        "steer",
+        &handle,
+        "--message",
+        "early",
+        "--command-id",
+        "early",
+    ]);
+    assert_eq!(outcome["outcome"], "rejected");
+    assert!(outcome["detail"]
+        .as_str()
+        .unwrap()
+        .contains("no live Codex turn"));
+    let cancelled = fixture
+        .command()
+        .args(["cancel", &handle, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        cancelled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cancelled.stderr)
+    );
+    let paths = RunStore::new(fixture.state.join("agent-delegate"))
+        .paths(&handle)
+        .unwrap();
+    fixture.wait_for(|| paths.read_exit().unwrap().is_some());
+    assert_ne!(paths.read_exit().unwrap().unwrap().status, 0);
+    assert!(!agent_delegate::is_process_alive(
+        paths.read_meta().unwrap().child_pid.unwrap()
+    ));
+}
+
+#[test]
+fn codex_failed_turn_and_protocol_disconnect_have_failed_exits() {
+    for scenario in ["failed", "disconnect"] {
+        let fixture = Fixture::new("codex");
+        fs::write(fixture.root.join("scenario"), scenario).unwrap();
+        let handle = fixture.run("codex", true);
+        let paths = RunStore::new(fixture.state.join("agent-delegate"))
+            .paths(&handle)
+            .unwrap();
+        if scenario == "failed" {
+            fixture.wait_for(|| {
+                fs::read_to_string(paths.dir.join("controls.json"))
+                    .is_ok_and(|s| s.contains("turn-1"))
+            });
+            assert_eq!(
+                fixture.control(&[
+                    "steer",
+                    &handle,
+                    "--message",
+                    "correct",
+                    "--command-id",
+                    "failed"
+                ])["outcome"],
+                "accepted"
+            );
+        }
+        fixture.wait_for(|| paths.read_exit().unwrap().is_some());
+        assert_eq!(paths.read_exit().unwrap().unwrap().status, 1);
+    }
+}
+
+#[test]
+fn codex_records_server_rejection_and_consumption_receipts() {
+    for scenario in ["reject", "applied"] {
+        let fixture = Fixture::new("codex");
+        fs::write(fixture.root.join("scenario"), scenario).unwrap();
+        let handle = fixture.run("codex", true);
+        let paths = RunStore::new(fixture.state.join("agent-delegate"))
+            .paths(&handle)
+            .unwrap();
+        fixture.wait_for(|| {
+            fs::read_to_string(paths.dir.join("controls.json")).is_ok_and(|s| s.contains("turn-1"))
+        });
+        let outcome = fixture.control(&[
+            "steer",
+            &handle,
+            "--message",
+            "correction",
+            "--command-id",
+            "receipt",
+        ]);
+        if scenario == "reject" {
+            assert_eq!(outcome["outcome"], "rejected");
+            assert!(outcome["detail"]
+                .as_str()
+                .unwrap()
+                .contains("turn is not active"));
+            assert!(fixture
+                .command()
+                .args(["cancel", &handle])
+                .output()
+                .unwrap()
+                .status
+                .success());
+        } else {
+            assert!(outcome["outcome"] == "accepted" || outcome["outcome"] == "applied");
+            fixture.wait_for(|| {
+                events::read(&paths)
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.kind == "steer" && e.data["outcome"] == "applied")
+            });
+        }
+        fixture.wait_for(|| paths.read_exit().unwrap().is_some());
+    }
 }

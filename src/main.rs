@@ -13,9 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use agent_delegate::memory::{self, MemoryLimit};
 use agent_delegate::{
     arc_outcome, arm_completion_watch, backend_contracts, build_claude_invocation_with_steering,
-    build_codex_invocation, build_opencode_invocation, build_pi_invocation_with_steering,
-    close_computer_use_playground, computer_use_contract, deadline_from,
-    default_first_output_timeout, hand_off_playground, host_cleanup_pending,
+    build_codex_invocation, build_codex_steerable_invocation, build_opencode_invocation,
+    build_pi_invocation_with_steering, close_computer_use_playground, computer_use_contract,
+    deadline_from, default_first_output_timeout, hand_off_playground, host_cleanup_pending,
     inspect_completion_watch, inspect_status, is_process_alive, kill_child, observe_first_artifact,
     profile_is_write_shaped, reconcile_orphaned_computer_use_run, record_dispatch, record_end,
     record_supervisor_failure, render_completion_watch, render_status, resolve_route,
@@ -59,7 +59,7 @@ enum Command {
     Status(StatusArgs),
     /// Cancel a delegated run by its retained handle.
     Cancel(CancelArgs),
-    /// Deliver a message into a running steerable run.
+    /// Steer a live Codex, Claude, or Pi run started with --steerable.
     Steer(SteerArgs),
     /// Resume when a run ends, or resume a terminal run now.
     FollowUp(FollowUpControlArgs),
@@ -213,6 +213,7 @@ struct LaunchOptions {
     /// Limit this run's memory (bytes, K, M, or G; default 6G).
     #[arg(long, value_name = "SIZE")]
     memory_max: Option<String>,
+    /// Enable live input: Codex app-server, Claude stream-json, or Pi RPC.
     #[arg(long)]
     steerable: bool,
     #[arg(long, value_name = "LIST", value_parser = agent_delegate::parse_tools, help = agent_delegate::tools_help())]
@@ -266,6 +267,7 @@ struct FollowOptions {
     /// Limit this run's memory (bytes, K, M, or G; default 6G).
     #[arg(long, value_name = "SIZE")]
     memory_max: Option<String>,
+    /// Enable live input: Codex app-server, Claude stream-json, or Pi RPC.
     #[arg(long)]
     steerable: bool,
     #[arg(long, value_name = "LIST", value_parser = agent_delegate::parse_tools, help = agent_delegate::tools_help())]
@@ -1292,7 +1294,7 @@ fn start_plan(
     brief_source: String,
 ) -> Result<RunPaths> {
     if plan.steerable
-        && (!matches!(plan.backend, Backend::Claude | Backend::Pi)
+        && (!matches!(plan.backend, Backend::Claude | Backend::Pi | Backend::Codex)
             || plan.round_timeout_secs.is_some())
     {
         bail!("live steering is unsupported for this backend or computer-use round");
@@ -1526,7 +1528,11 @@ fn build_invocation(
                     session_id: session_id.clone(),
                 },
             };
-            build_codex_invocation(&plan.route, &plan.repo, sandbox, mode, report_path, brief)
+            if plan.steerable {
+                build_codex_steerable_invocation(&plan.route, &plan.repo, sandbox, mode, brief)
+            } else {
+                build_codex_invocation(&plan.route, &plan.repo, sandbox, mode, report_path, brief)
+            }
         }
         Backend::Claude => {
             let sandbox = plan
@@ -1604,10 +1610,7 @@ fn build_invocation(
 /// fence, so the executor has no path to stage or commit.
 fn codex_workspace_write(meta: &RunMeta) -> bool {
     meta.backend == Backend::Codex.as_str()
-        && meta
-            .argv
-            .windows(2)
-            .any(|pair| pair == ["-s", "workspace-write"])
+        && agent_delegate::codex_sandbox(&meta.argv) == Some(CodexSandbox::WorkspaceWrite)
 }
 
 fn print_started(
@@ -3969,6 +3972,11 @@ fn pi_options(
 /// unfenced user access, which maps to the same workspace-write fence as
 /// Claude's bypassPermissions; OpenCode records none.
 fn recorded_sandbox(backend: Backend, meta: &RunMeta) -> Result<Option<CodexSandbox>> {
+    if backend == Backend::Codex {
+        return agent_delegate::codex_sandbox(&meta.argv)
+            .context("recorded codex run has no valid access mode")
+            .map(Some);
+    }
     let (flag, read_only, write, label) = match backend {
         Backend::Claude => ("--permission-mode", "plan", "bypassPermissions", "claude"),
         Backend::Codex => ("-s", "read-only", "workspace-write", "codex"),

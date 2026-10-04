@@ -985,12 +985,35 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
         || initial_meta.backend == "pi"
             && initial_meta.argv.windows(2).any(|a| a == ["--mode", "rpc"]);
     let stream_stop = Arc::new(AtomicBool::new(false));
+    let codex_app_server = crate::codex::is_app_server(&initial_meta);
+    let protocol_failed = Arc::new(AtomicBool::new(false));
+    let protocol_stdout = if codex_app_server {
+        Some(child.stdout.take().context("capture app-server stdout")?)
+    } else {
+        None
+    };
     let prompt_writer = prompt.map(|prompt| {
         let mut stdin = child
             .stdin
             .take()
             .expect("stdin was configured as piped for a prompt");
-        if streamed {
+        if let Some(stdout) = protocol_stdout {
+            let writer_paths = paths.clone();
+            let stop = Arc::clone(&stream_stop);
+            let failed = Arc::clone(&protocol_failed);
+            thread::spawn(move || {
+                if let Err(error) = crate::codex::supervise(&writer_paths, stdin, stdout, stop) {
+                    failed.store(true, Ordering::Release);
+                    if let Ok(mut log) = OpenOptions::new()
+                        .append(true)
+                        .create(true)
+                        .open(&writer_paths.log)
+                    {
+                        let _ = writeln!(log, "ERROR: Codex app-server: {error:#}");
+                    }
+                }
+            })
+        } else if streamed {
             let writer_paths = paths.clone();
             let backend = initial_meta.backend.clone();
             let stop = Arc::clone(&stream_stop);
@@ -1058,6 +1081,12 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             let _ = writer.join();
         }
 
+        let status =
+            if codex_app_server && protocol_failed.load(Ordering::Acquire) && status.success() {
+                ExitStatus::from_raw(1 << 8)
+            } else {
+                status
+            };
         let result = finish_run_observed(paths, status, observed_at);
         let _ = tail_thread.join();
         result
@@ -1095,7 +1124,11 @@ fn backend_command(
     };
     command
         .current_dir(&meta.cwd)
-        .stdout(Stdio::from(log))
+        .stdout(if crate::codex::is_app_server(meta) {
+            Stdio::piped()
+        } else {
+            Stdio::from(log)
+        })
         .stderr(Stdio::from(log_stderr));
     command.stdin(if piped_stdin {
         Stdio::piped()

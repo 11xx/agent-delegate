@@ -53,6 +53,8 @@ struct Controls {
     queued_follow_up: Option<String>,
     #[serde(default)]
     input_closed: bool,
+    #[serde(default)]
+    codex_live_turn: Option<crate::codex::LiveTurn>,
 }
 
 fn control_path(paths: &RunPaths) -> PathBuf {
@@ -157,7 +159,7 @@ fn event(paths: &RunPaths, kind: &str, command: &ControlCommand) {
     emit_best_effort(paths, kind, data);
 }
 
-fn steer_support(meta: &RunMeta) -> Option<&'static str> {
+pub fn steer_support(meta: &RunMeta) -> Option<&'static str> {
     if meta.lifecycle.is_some() {
         return None;
     }
@@ -170,6 +172,7 @@ fn steer_support(meta: &RunMeta) -> Option<&'static str> {
         {
             Some("claude")
         }
+        "codex" if crate::codex::is_app_server(meta) => Some("codex"),
         "pi" if meta.argv.windows(2).any(|a| a == ["--mode", "rpc"]) => Some("pi"),
         _ => None,
     }
@@ -205,6 +208,8 @@ pub fn request_steer(paths: &RunPaths, command_id: &str, text: &str) -> Result<C
                 "live steering is unsupported for {} or this run was not started --steerable",
                 meta.backend
             ))
+        } else if crate::codex::is_app_server(&meta) && controls.codex_live_turn.is_none() {
+            Some("no live Codex turn; use resume".to_owned())
         } else {
             None
         };
@@ -278,6 +283,91 @@ fn update_steer(
         let event_command = command.clone();
         write_controls(paths, &controls)?;
         event(paths, "steer", &event_command);
+        Ok(())
+    })
+}
+
+pub(crate) fn set_codex_live_turn(
+    paths: &RunPaths,
+    turn: Option<crate::codex::LiveTurn>,
+) -> Result<()> {
+    paths.with_cancel_lock(|| {
+        let mut controls = read_controls(paths)?;
+        if controls.codex_live_turn != turn {
+            controls.codex_live_turn = turn;
+            write_controls(paths, &controls)?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn pending_codex_steers(paths: &RunPaths) -> Result<Vec<(String, String)>> {
+    Ok(read_controls(paths)?
+        .steer
+        .into_iter()
+        .filter(|c| c.outcome == "in-flight")
+        .filter_map(|c| c.text.map(|text| (c.command_id, text)))
+        .collect())
+}
+
+pub(crate) fn complete_codex_steer(
+    paths: &RunPaths,
+    id: &str,
+    outcome: &str,
+    detail: String,
+) -> Result<()> {
+    if read_controls(paths)?
+        .steer
+        .iter()
+        .any(|c| c.command_id == id && c.outcome == "applied")
+    {
+        return Ok(());
+    }
+    update_steer(
+        paths,
+        id,
+        outcome,
+        Some(detail),
+        (outcome == "accepted").then(chrono::Utc::now),
+    )
+}
+
+pub(crate) fn confirm_codex_steer(paths: &RunPaths, id: &str) -> Result<()> {
+    if read_controls(paths)?
+        .steer
+        .iter()
+        .any(|c| c.command_id == id && matches!(c.outcome.as_str(), "accepted" | "in-flight"))
+    {
+        update_steer(
+            paths,
+            id,
+            "applied",
+            Some("app-server recorded the steering user item".into()),
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn close_codex_input(paths: &RunPaths) -> Result<()> {
+    paths.with_cancel_lock(|| {
+        let mut controls = read_controls(paths)?;
+        controls.codex_live_turn = None;
+        controls.input_closed = true;
+        let mut rejected = Vec::new();
+        for command in controls
+            .steer
+            .iter_mut()
+            .filter(|c| c.outcome == "in-flight")
+        {
+            command.outcome = "rejected".into();
+            command.detail = Some("app-server input closed before a steering receipt".into());
+            rejected.push(command.clone());
+        }
+        write_controls(paths, &controls)?;
+        for command in rejected {
+            event(paths, "steer", &command);
+        }
         Ok(())
     })
 }

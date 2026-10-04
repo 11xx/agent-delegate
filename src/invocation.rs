@@ -345,6 +345,65 @@ pub fn build_codex_invocation(
     Invocation::from_stdin_prompt("codex", args, None, prompt)
 }
 
+/// Read the sandbox declared by an exec or app-server invocation.
+pub fn codex_sandbox(argv: &[String]) -> Option<CodexSandbox> {
+    argv.windows(2).find_map(|pair| {
+        let value = if pair[0] == "-s" {
+            pair[1].as_str()
+        } else if pair[0] == "-c" {
+            pair[1].strip_prefix("sandbox_mode=")?.trim_matches('"')
+        } else {
+            return None;
+        };
+        match value {
+            "read-only" => Some(CodexSandbox::ReadOnly),
+            "workspace-write" => Some(CodexSandbox::WorkspaceWrite),
+            "danger-full-access" => Some(CodexSandbox::DangerFullAccess),
+            _ => None,
+        }
+    })
+}
+
+/// Construct a Codex stdio app-server with the same sandbox roots as exec.
+pub fn build_codex_steerable_invocation(
+    route: &Route,
+    repo: &Path,
+    sandbox: CodexSandbox,
+    mode: CodexMode,
+    prompt: impl Into<String>,
+) -> Result<Invocation> {
+    let prompt = prompt.into();
+    let exec = build_codex_invocation(route, repo, sandbox, mode, None, prompt.clone())?;
+    let mut args = vec![
+        "app-server".into(),
+        "-c".into(),
+        format!("sandbox_mode=\"{}\"", sandbox.as_str()),
+        "-c".into(),
+        "approval_policy=\"never\"".into(),
+        "-c".into(),
+        format!("model_reasoning_effort=\"{}\"", route.effort),
+    ];
+    if let Some(root) = exec
+        .args
+        .windows(2)
+        .find_map(|p| (p[0] == "--add-dir").then_some(&p[1]))
+    {
+        args.extend([
+            "-c".into(),
+            format!(
+                "sandbox_workspace_write.writable_roots=[{}]",
+                serde_json::to_string(root)?
+            ),
+        ]);
+    }
+    Ok(Invocation {
+        program: "codex".into(),
+        args,
+        cwd: Some(repo.to_path_buf()),
+        stdin: StdinSource::StreamPrompt(prompt),
+    })
+}
+
 /// Extract a Codex session UUID from its human-readable header output.
 pub fn extract_codex_session_id(output: &str) -> Option<String> {
     output.lines().find_map(|line| {
@@ -1014,6 +1073,35 @@ mod tests {
             .windows(2)
             .any(|pair| pair == ["fork", "session-456"]));
         assert_prompt(&fork, "fork brief");
+    }
+
+    #[test]
+    fn codex_app_server_keeps_access_effort_and_prompt_channel() {
+        for sandbox in [
+            CodexSandbox::ReadOnly,
+            CodexSandbox::WorkspaceWrite,
+            CodexSandbox::DangerFullAccess,
+        ] {
+            let invocation = build_codex_steerable_invocation(
+                &route("codex"),
+                Path::new("/workspace"),
+                sandbox,
+                CodexMode::Fresh,
+                "brief",
+            )
+            .unwrap();
+            assert_eq!(invocation.args[0], "app-server");
+            assert_eq!(codex_sandbox(&invocation.args), Some(sandbox));
+            assert_eq!(invocation.cwd.as_deref(), Some(Path::new("/workspace")));
+            assert!(invocation
+                .args
+                .windows(2)
+                .any(|p| p == ["-c", "approval_policy=\"never\""]));
+            assert!(invocation.args.windows(2).any(|p| p[0] == "-c"
+                && p[1] == format!("model_reasoning_effort=\"{}\"", route("codex").effort)));
+            invocation.validate_prompt_channel("brief").unwrap();
+            assert!(!invocation.args.iter().any(|a| a == "brief" || a == "exec"));
+        }
     }
 
     #[test]

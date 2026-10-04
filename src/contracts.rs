@@ -113,8 +113,8 @@ PID. cancel-requested carries command_id, requester and reason. cancelled
 carries command_id and confirmed_by with its exit fields. executor-lost
 carries the recorded supervisor and child identities as evidence.
 steer HANDLE (--message TEXT | --brief FILE) [--command-id ID] [--json]
-delivers to a running --steerable Claude or Pi run. A terminal run rejects it
-and names resume. follow-up HANDLE --brief FILE [--command-id ID] [--json]
+delivers to a running --steerable Codex, Claude or Pi run. A terminal run
+rejects it and names resume. follow-up HANDLE --brief FILE [--command-id ID] [--json]
 queues one resume while a run is active, replacing an earlier queued brief;
 on a terminal run it launches the resume immediately. Both commands dedupe
 by command id and record their outcomes as run events.
@@ -232,7 +232,16 @@ policy, harness-status owns registry observations, and tapes owns transcript
 recovery.
 
 codex
-  steer: unsupported (codex queue is consumed after the exec turn ends)
+  steer: supported with run --steerable (app-server stdio turn/steer)
+  Steerable runs own a dedicated codex app-server process. The client
+  initializes it, starts or resumes the persistent thread with the recorded
+  model, effort, cwd, sandbox and approvalPolicy=never, then starts the brief
+  as a turn. Steering requires that turn's expectedTurnId; a request without
+  a live turn is rejected. accepted records the server's receipt; applied
+  records the matching user item. Final agent messages supply the report,
+  native rollout files supply session and activity evidence, and the process
+  stays under the run's memory and cancellation supervision.
+  Runs without --steerable use codex exec.
   tools: unsupported
   follow-up: supported (supervised resume after exit)
   Fresh: codex exec -s <sandbox> -C <repo>
