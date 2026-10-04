@@ -349,6 +349,16 @@ pub(crate) fn confirm_codex_steer(paths: &RunPaths, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Close admission while retaining in-flight requests for reply resolution.
+pub(crate) fn seal_codex_input(paths: &RunPaths) -> Result<()> {
+    paths.with_cancel_lock(|| {
+        let mut controls = read_controls(paths)?;
+        controls.codex_live_turn = None;
+        controls.input_closed = true;
+        write_controls(paths, &controls)
+    })
+}
+
 pub(crate) fn close_codex_input(paths: &RunPaths) -> Result<()> {
     paths.with_cancel_lock(|| {
         let mut controls = read_controls(paths)?;

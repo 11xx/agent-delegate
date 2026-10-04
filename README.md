@@ -315,7 +315,11 @@ cancellation apply to the app-server process. Runs without `--steerable` use
 `codex exec`.
 
 A command ID deduplicates retries. `accepted` means the input was handed to
-the backend, with a server receipt for Codex; it does not prove consumption.
+the backend, with a server receipt for Codex; it does not prove consumption. Codex
+receipts are correlated with the request ID and the turn recorded when sent,
+including replies after turn completion. Shutdown drains replies before
+rejecting requests without a receipt. Matching user-item records establish
+`applied`, including items observed during shutdown.
 `applied` requires a matching user turn in the backend session file or a
 matching Codex user-item notification. A terminal run returns `rejected`
 with a reminder to use `resume`. OpenCode and computer-use rounds reject

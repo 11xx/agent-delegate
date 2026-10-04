@@ -240,7 +240,10 @@ codex
   model, effort, cwd, sandbox and approvalPolicy=never, then starts the brief
   as a turn. Steering requires that turn's expectedTurnId; a request without
   a live turn is rejected. accepted records the server's receipt; applied
-  records the matching user item. Final agent messages supply the report,
+  records the matching user item. Replies are correlated with the request ID
+  and the turn recorded at send time, including replies after turn completion.
+  Shutdown drains replies before rejecting requests without a receipt.
+  Final agent messages supply the report,
   native rollout files supply session and activity evidence, and the process
   stays under the run's memory and cancellation supervision.
   Runs without --steerable use codex exec.

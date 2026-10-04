@@ -141,6 +141,53 @@ fn send(stdin: &mut impl Write, value: &Value) -> Result<()> {
     stdin.flush().context("flush app-server request")
 }
 
+struct SentSteer {
+    turn: LiveTurn,
+    sent: Instant,
+    received: bool,
+}
+
+fn resolve_steer(
+    paths: &RunPaths,
+    record: &Value,
+    sent: &mut BTreeMap<String, SentSteer>,
+) -> Result<()> {
+    if let Some(id) = record["id"]
+        .as_str()
+        .and_then(|id| id.strip_prefix("steer:"))
+    {
+        if let Some(request) = sent.get_mut(id).filter(|request| !request.received) {
+            request.received = true;
+            let (outcome, detail) = if let Some(error) = record.get("error") {
+                ("rejected", format!("app-server rejected steering: {error}"))
+            } else if record["result"]["turnId"].as_str() == Some(&request.turn.turn_id) {
+                (
+                    "accepted",
+                    "app-server accepted input for the requested turn; consumption unverified"
+                        .into(),
+                )
+            } else {
+                (
+                    "rejected",
+                    "app-server response did not identify the requested turn".into(),
+                )
+            };
+            crate::control::complete_codex_steer(paths, id, outcome, detail)?;
+        }
+    }
+    if record["method"] == "item/completed" && record["params"]["item"]["type"] == "userMessage" {
+        if let Some(id) = record["params"]["item"]["clientId"].as_str() {
+            if sent.get(id).is_some_and(|request| {
+                record["params"]["threadId"].as_str() == Some(&request.turn.thread_id)
+                    && record["params"]["turnId"].as_str() == Some(&request.turn.turn_id)
+            }) {
+                crate::control::confirm_codex_steer(paths, id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn supervise(
     paths: &RunPaths,
     mut stdin: ChildStdin,
@@ -165,19 +212,30 @@ pub(crate) fn supervise(
             let _ = tx.send(record);
         }
     });
-    let result = drive(paths, &mut stdin, rx, &stop);
-    let closed = crate::control::close_codex_input(paths);
+    let mut sent = BTreeMap::new();
+    let result = drive(paths, &mut stdin, &rx, &stop, &mut sent);
+    let sealed = crate::control::seal_codex_input(paths);
     drop(stdin);
+    let mut drained = Ok(());
+    for record in rx {
+        let resolved = record.and_then(|record| resolve_steer(paths, &record, &mut sent));
+        if drained.is_ok() {
+            drained = resolved;
+        }
+    }
     let _ = reader.join();
+    let closed = crate::control::close_codex_input(paths);
+    sealed?;
     closed?;
-    result
+    result.and(drained)
 }
 
 fn drive(
     paths: &RunPaths,
     stdin: &mut impl Write,
-    rx: mpsc::Receiver<Result<Value>>,
+    rx: &mpsc::Receiver<Result<Value>>,
     stop: &AtomicBool,
+    pending: &mut BTreeMap<String, SentSteer>,
 ) -> Result<()> {
     let meta = paths.read_meta()?;
     send(
@@ -191,7 +249,6 @@ fn drive(
         ),
     )?;
     let mut state = TurnState::default();
-    let mut pending = BTreeMap::<String, Instant>::new();
     let mut startup_deadline = Some(Instant::now() + Duration::from_secs(30));
     loop {
         if stop.load(Ordering::Acquire) {
@@ -210,23 +267,8 @@ fn drive(
                     )?;
                     bail!("unexpected app-server request: {}", record["method"]);
                 }
-                if let Some(id) = record["id"].as_str().and_then(|s| s.strip_prefix("steer:")) {
-                    if pending.remove(id).is_some() {
-                        let (outcome, detail) = if let Some(error) = record.get("error") {
-                            ("rejected", format!("app-server rejected steering: {error}"))
-                        } else if record["result"]["turnId"].as_str()
-                            == state.live.as_ref().map(|t| t.turn_id.as_str())
-                        {
-                            ("accepted", "app-server accepted input for the active turn; consumption unverified".into())
-                        } else {
-                            (
-                                "rejected",
-                                "app-server response did not identify the active turn".into(),
-                            )
-                        };
-                        crate::control::complete_codex_steer(paths, id, outcome, detail)?;
-                    }
-                } else if let Some(id) = record["id"].as_u64() {
+                resolve_steer(paths, &record, pending)?;
+                if let Some(id) = record["id"].as_u64() {
                     if let Some(error) = record.get("error") {
                         bail!("app-server request {id} failed: {error}");
                     }
@@ -274,16 +316,6 @@ fn drive(
                         _ => {}
                     }
                 }
-                if record["method"] == "item/completed"
-                    && record["params"]["item"]["type"] == "userMessage"
-                    && record["params"]["threadId"].as_str() == state.thread_id.as_deref()
-                    && record["params"]["turnId"].as_str()
-                        == state.live.as_ref().map(|turn| turn.turn_id.as_str())
-                {
-                    if let Some(id) = record["params"]["item"]["clientId"].as_str() {
-                        crate::control::confirm_codex_steer(paths, id)?;
-                    }
-                }
                 let finished = state.observe(&record);
                 if state.live != previous_live {
                     crate::control::set_codex_live_turn(paths, state.live.clone())?;
@@ -310,7 +342,14 @@ fn drive(
             match steer_request(state.live.as_ref(), &id, &text) {
                 Ok(request) => {
                     send(stdin, &request)?;
-                    pending.insert(id, Instant::now());
+                    pending.insert(
+                        id,
+                        SentSteer {
+                            turn: state.live.clone().context("steer has no live turn")?,
+                            sent: Instant::now(),
+                            received: false,
+                        },
+                    );
                 }
                 Err(error) => {
                     crate::control::complete_codex_steer(paths, &id, "rejected", error.to_string())?
@@ -319,7 +358,7 @@ fn drive(
         }
         if pending
             .values()
-            .any(|sent| sent.elapsed() >= Duration::from_secs(30))
+            .any(|request| !request.received && request.sent.elapsed() >= Duration::from_secs(30))
         {
             bail!("app-server steering receipt timed out");
         }

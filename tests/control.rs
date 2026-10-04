@@ -96,26 +96,37 @@ for line in sys.stdin:
     if method == 'initialized': continue
     if method == 'initialize': result = {}
     elif method in ['thread/start', 'thread/resume', 'thread/fork']:
-        result = {'thread':{'id':'00000000-0000-4000-8000-000000000002'}}
+        sid = {'thread/start':'00000000-0000-4000-8000-000000000002', 'thread/resume':'00000000-0000-4000-8000-000000000003', 'thread/fork':'00000000-0000-4000-8000-000000000004'}[method]
+        if method == 'thread/fork':
+            time.sleep(.4)
+        rollout = os.path.join(directory, 'rollout-fixture-' + sid + '.jsonl')
+        if method == 'thread/fork':
+            with open(rollout, 'w') as f: f.write(json.dumps({'type':'event_msg','payload':{'type':'task_started'},'timestamp':'2020-01-01T00:00:00Z'}) + '\n')
+        result = {'thread':{'id':sid}}
     elif method == 'turn/start':
         if scenario == 'idle':
             while not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
         if scenario == 'disconnect': sys.exit(0)
         native('event_msg', {'type':'task_started'})
         result = {'turn':{'id':'turn-1','status':'inProgress'}}
-        emit({'method':'turn/started','params':{'threadId':'00000000-0000-4000-8000-000000000002','turn':result['turn']}})
+        emit({'method':'turn/started','params':{'threadId':sid,'turn':result['turn']}})
     elif method == 'turn/steer':
         assert r['params']['expectedTurnId'] == 'turn-1'
         if scenario == 'reject':
             emit({'id':r['id'],'error':{'code':-32600,'message':'turn is not active'}})
             continue
-        emit({'id':r['id'],'result':{'turnId':'turn-1'}})
+        if scenario not in ['trailing', 'trailing-reject', 'trailing-applied', 'trailing-missing', 'trailing-wrong-turn']: emit({'id':r['id'],'result':{'turnId':'turn-1'}})
         if scenario == 'applied':
             emit({'method':'item/completed','params':{'threadId':r['params']['threadId'],'turnId':'turn-1','item':{'type':'userMessage','clientId':r['params']['clientUserMessageId'],'content':r['params']['input']}}})
+        if scenario == 'activity-drain':
+            for n in range(600): native('event_msg', {'type':'task_started'})
         native('event_msg', {'type':'task_complete'})
         emit({'method':'item/completed','params':{'threadId':r['params']['threadId'],'turnId':'turn-1','item':{'type':'agentMessage','id':'message-1','text':'steered report','phase':'final_answer'}}})
         emit({'method':'turn/completed','params':{'threadId':r['params']['threadId'],'turn':{'id':'turn-1','status':'failed' if scenario == 'failed' else 'completed','error':{'message':'fixture failed'} if scenario == 'failed' else None}}})
-        if scenario == 'trailing':
+        if scenario in ['trailing', 'trailing-reject', 'trailing-applied', 'trailing-missing', 'trailing-wrong-turn']:
+            if scenario == 'trailing-reject': emit({'id':r['id'],'error':{'code':-32600,'message':'late rejection'}})
+            elif scenario != 'trailing-missing': emit({'id':r['id'],'result':{'turnId':'turn-0' if scenario == 'trailing-wrong-turn' else 'turn-1'}})
+            if scenario == 'trailing-applied': emit({'method':'item/completed','params':{'threadId':sid,'turnId':'turn-1','item':{'type':'userMessage','clientId':r['params']['clientUserMessageId']}}})
             for n in range(512): emit({'method':'thread/status/changed','params':{'threadId':r['params']['threadId'],'status':{'type':'idle'},'sequence':n}})
             emit({'method':'thread/status/changed','params':{'shutdownMarker':'drained'}})
         continue
@@ -612,29 +623,42 @@ fn codex_records_server_rejection_and_consumption_receipts() {
 
 #[test]
 fn codex_drains_shutdown_notifications_after_turn_completion() {
-    let fixture = Fixture::new("codex");
-    fs::write(fixture.root.join("scenario"), "trailing").unwrap();
-    let handle = fixture.run("codex", true);
-    let paths = RunStore::new(fixture.state.join("agent-delegate"))
-        .paths(&handle)
-        .unwrap();
-    fixture.wait_for(|| {
-        fs::read_to_string(paths.dir.join("controls.json")).is_ok_and(|s| s.contains("turn-1"))
-    });
-    assert_eq!(
+    for scenario in [
+        "trailing",
+        "trailing-reject",
+        "trailing-applied",
+        "trailing-missing",
+        "trailing-wrong-turn",
+    ] {
+        let fixture = Fixture::new("codex");
+        fs::write(fixture.root.join("scenario"), scenario).unwrap();
+        let handle = fixture.run("codex", true);
+        let paths = RunStore::new(fixture.state.join("agent-delegate"))
+            .paths(&handle)
+            .unwrap();
+        fixture.wait_for(|| {
+            fs::read_to_string(paths.dir.join("controls.json")).is_ok_and(|s| s.contains("turn-1"))
+        });
         fixture.control(&[
             "steer",
             &handle,
             "--message",
             "correct",
             "--command-id",
-            "trailing"
-        ])["outcome"],
-        "accepted"
-    );
-    fixture.wait_for(|| paths.read_exit().unwrap().is_some());
-    assert_eq!(paths.read_exit().unwrap().unwrap().status, 0);
-    assert!(fs::read_to_string(&paths.log)
-        .unwrap()
-        .contains("shutdownMarker"));
+            "trailing",
+        ]);
+        fixture.wait_for(|| paths.read_exit().unwrap().is_some());
+        assert_eq!(paths.read_exit().unwrap().unwrap().status, 0);
+        assert!(fs::read_to_string(&paths.log)
+            .unwrap()
+            .contains("shutdownMarker"));
+        let controls: Value =
+            serde_json::from_slice(&fs::read(paths.dir.join("controls.json")).unwrap()).unwrap();
+        let expected = match scenario {
+            "trailing-reject" | "trailing-missing" | "trailing-wrong-turn" => "rejected",
+            "trailing-applied" => "applied",
+            _ => "accepted",
+        };
+        assert_eq!(controls["steer"][0]["outcome"], expected);
+    }
 }
