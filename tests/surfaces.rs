@@ -925,3 +925,72 @@ fn native_attach_recovers_unacknowledged_terminal_runs_since_first_attach() {
     .stdout
     .is_empty());
 }
+
+#[test]
+fn attach_recovered_terminal_uses_retained_completion_time() {
+    let fixture = Fixture::new();
+    let args = ["--caller-harness", "claude", "--caller-session", "mine"];
+    let old = fixture.launch(&args, None);
+    fixture.finish(&old);
+    let paths = fixture.paths(&old);
+    let all = events::read(&paths).unwrap();
+    let retained: String = all
+        .iter()
+        .take_while(|event| !events::is_terminal(&event.kind))
+        .map(|event| format!("{}\n", serde_json::to_string(event).unwrap()))
+        .collect();
+    fs::write(&paths.events, retained).unwrap();
+    assert!(run(
+        &fixture,
+        &[
+            "attach",
+            "--caller-session",
+            "mine",
+            "--consumer",
+            "recovered"
+        ]
+    )
+    .stdout
+    .is_empty());
+    assert!(events::pending(&paths, "recovered").unwrap().is_some());
+    let recent = fixture.launch(&args, None);
+    fixture.finish(&recent);
+    let recent_paths = fixture.paths(&recent);
+    let all = events::read(&recent_paths).unwrap();
+    let retained: String = all
+        .iter()
+        .take_while(|event| !events::is_terminal(&event.kind))
+        .map(|event| format!("{}\n", serde_json::to_string(event).unwrap()))
+        .collect();
+    fs::write(&recent_paths.events, retained).unwrap();
+    let output = run(
+        &fixture,
+        &[
+            "attach",
+            "--caller-session",
+            "mine",
+            "--consumer",
+            "recovered",
+        ],
+    );
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["handle"], recent);
+    events::acknowledge(&recent_paths, "recovered").unwrap();
+    assert!(run(
+        &fixture,
+        &[
+            "attach",
+            "--caller-session",
+            "mine",
+            "--consumer",
+            "recovered"
+        ]
+    )
+    .stdout
+    .is_empty());
+}

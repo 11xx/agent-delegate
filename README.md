@@ -874,7 +874,8 @@ agent-delegate follow HANDLE --consumer native-tasks
 
 `attach` emits one `agent-delegate-attach/1` JSON object per run of the caller
 session without a held follower claim for that consumer: live runs, plus
-unacknowledged terminal runs since that consumer's first attach. A persistent
+unacknowledged terminal runs whose retained completion time is at or after
+that consumer's first attach. A persistent
 per-consumer watermark excludes earlier terminal results. Live runs are
 always eligible, including those dispatched before the first attach. Each row has
 `handle`, `label`, `model`, `effort`, `backend`, `arc_change`, a ready `title`,

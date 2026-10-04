@@ -383,10 +383,13 @@ pub fn attach(
                 continue;
             }
             if paths.exit.exists() {
-                let Some(terminal) = events::pending(paths, consumer)? else {
+                let Some(_) = events::pending(paths, consumer)? else {
                     continue;
                 };
-                if terminal.ts < watermark {
+                let Some(exit) = paths.read_exit()? else {
+                    continue;
+                };
+                if exit.end_timestamp < watermark {
                     continue;
                 }
             }
