@@ -86,8 +86,14 @@ enum Command {
     /// Show a delegated-task log.
     Log(LogArgs),
     /// Surface one run as a native harness task with compact event progress.
+    #[command(
+        after_help = "Harness adapters discover runs with attach and register follow as a native task. follow holds a consumer claim, prints the terminal summary, acknowledges the consumer and exits with the run status."
+    )]
     Follow(NativeFollowArgs),
     /// Discover live runs needing native harness tasks for a consumer.
+    #[command(
+        after_help = "Harness adapters discover runs with attach and register each follow argv as a native task. agent-delegate-attach/1 JSON lines select live runs without a follower claim for this consumer, once per handle."
+    )]
     Attach(AttachArgs),
     /// Print ordered run events as JSON lines.
     Events(EventsArgs),

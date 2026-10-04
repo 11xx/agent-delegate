@@ -652,8 +652,26 @@ fn native_follow_progress_status_and_collection() {
 #[test]
 fn native_follow_terminal_json_is_immediate_and_versioned() {
     let fixture = Fixture::new();
+    let background = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"pending-call","name":"Bash","input":{"run_in_background":true,"command":"sleep 10"}}]}});
+    fs::write(
+        fixture.bin.join("claude"),
+        format!("#!/bin/sh\ncat <<'STREAM'\n{background}\nSTREAM\n"),
+    )
+    .unwrap();
     let handle = fixture.launch(&[], None);
     fixture.finish(&handle);
+    let paths = fixture.paths(&handle);
+    paths
+        .modify_meta(|meta| {
+            meta.report_path = Some(paths.report.clone());
+            meta.arc = Some(agent_delegate::ArcMeta {
+                change: Some("fixture-change".into()),
+                on_behalf_of: None,
+                dispatch_event_id: None,
+                end_recorded: true,
+            });
+        })
+        .unwrap();
     let start = Instant::now();
     let output = run(
         &fixture,
@@ -670,6 +688,17 @@ fn native_follow_terminal_json_is_immediate_and_versioned() {
     assert_eq!(rows[0]["schema"], "agent-delegate-follow/1");
     assert_eq!(rows[0]["kind"], "summary");
     assert_eq!(rows[0]["terminal"], "exited");
+    assert_eq!(rows[0]["arc_change"], "fixture-change");
+    assert_eq!(
+        rows[0]["report_path"],
+        paths.report.to_string_lossy().as_ref()
+    );
+    assert_eq!(rows[0]["warnings"], json!(["background-work-pending"]));
+    assert_eq!(
+        rows[0]["pending_background_work"][0]["tool_use_id"],
+        "pending-call"
+    );
+    assert!(rows[0]["duration_secs"].as_f64().unwrap() >= 0.0);
     assert!(events::pending(&fixture.paths(&handle), "json-row")
         .unwrap()
         .is_none());
