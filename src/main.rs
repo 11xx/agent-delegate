@@ -92,9 +92,9 @@ enum Command {
         after_help = "Harness adapters discover runs with attach and register follow as a native task. follow holds a consumer claim, prints the terminal summary, acknowledges the consumer and exits with the run status."
     )]
     Follow(NativeFollowArgs),
-    /// Discover live runs needing native harness tasks for a consumer.
+    /// Discover live and pending terminal runs needing native harness tasks.
     #[command(
-        after_help = "Harness adapters discover runs with attach and register each follow argv as a native task. agent-delegate-attach/1 JSON lines select live runs without a follower claim for this consumer, once per handle."
+        after_help = "Harness adapters discover runs with attach and register each follow argv as a native task. agent-delegate-attach/1 JSON lines select live runs and unacknowledged terminal runs since the consumer's first attach, without a follower claim for this consumer, once per handle."
     )]
     Attach(AttachArgs),
     /// Print ordered run events as JSON lines.
@@ -472,7 +472,7 @@ struct NativeFollowArgs {
 
 #[derive(Debug, Args)]
 struct AttachArgs {
-    /// Discover live runs dispatched by this caller session.
+    /// Discover eligible runs dispatched by this caller session.
     #[arg(long, value_name = "SESSION")]
     caller_session: String,
     /// Native task consumer whose live follower claims suppress rows.
