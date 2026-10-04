@@ -909,7 +909,9 @@ Keys:
   delivers what was written with `steer` into the running run. The key is
   offered where the control layer supports the invocation, the supervisor
   is alive and the input channel is open: Claude or Pi started `--steerable`,
-  or a Codex app-server run with a live turn. Elsewhere it says why not.
+  or a Codex app-server run with a live turn. Control-file changes refresh
+  the hint, and reachability is checked again before the editor opens.
+  Elsewhere it says why not.
 - `f` queues a follow-up: the same editor, delivered with `follow-up`, which
   resumes from the brief when the run ends, or at once for a run that has
   ended. Leaving the editor with nothing written sends nothing.
@@ -920,6 +922,8 @@ The footer is a one-line key hint for the current mode. Outcomes and errors
 take its place only briefly: they expire after a few seconds or on the next
 key, and an action in flight shows as `…` until it finishes. Each run accepts one
 action at a time; another action shows a notice before opening an editor.
+Action checks read current run state at submission; delivery also checks the
+state under its owner's rules.
 
 Colour comes from the terminal's own 16-colour palette; `NO_COLOR`, or
 `TERM=dumb`, keeps only bold, dim and reverse. The screen redraws on

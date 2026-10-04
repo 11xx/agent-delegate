@@ -2341,7 +2341,41 @@ fn dash_loop(
             keys.extend(input.feed(&buffer[..size], Instant::now()));
         }
         for key in keys {
-            match state.handle(key, &rows) {
+            if matches!(key, Key::Char('s' | 'f' | 'c' | 'a' | 'y')) {
+                let handle = state
+                    .confirm
+                    .clone()
+                    .or_else(|| state.current(&rows).map(|row| row.handle.clone()));
+                if let Some(handle) = handle {
+                    cache.update(store, scope, &handle);
+                    rows = cache.rows();
+                }
+            }
+            if matches!(state.mode, Mode::Detail { .. }) {
+                if let Some(row) = state.current(&rows) {
+                    if let Some(loaded) = detail.get(row, width, theme, Instant::now()) {
+                        let prepared = render_cached_at(
+                            &rows,
+                            &state,
+                            Some(&loaded.detail),
+                            Some(&loaded.layout),
+                            width,
+                            height,
+                            tick,
+                            theme,
+                            Utc::now(),
+                        );
+                        state.fit(&prepared);
+                    }
+                }
+            }
+            let action = state.handle(key, &rows);
+            if let Some(action) = &action {
+                if !action_ready(store, &mut state, action) {
+                    continue;
+                }
+            }
+            match action {
                 Some(Action::Quit) => return Ok(None),
                 Some(Action::Cancel(handle)) => {
                     let description = format!("cancelling {handle}");
@@ -2371,6 +2405,50 @@ fn dash_loop(
     }
 }
 
+fn action_unavailable(store: &RunStore, action: &Action) -> Result<Option<String>> {
+    let (handle, kind) = match action {
+        Action::Cancel(handle) => (handle, "cancel"),
+        Action::Ack(handle) => (handle, "collect"),
+        Action::Steer(handle) => (handle, "steer"),
+        Action::Queue(handle) => (handle, "queue"),
+        Action::Quit | Action::Refresh => return Ok(None),
+    };
+    let paths = store.paths(handle)?;
+    let meta = paths.read_meta()?;
+    match kind {
+        "steer" => crate::control::steer_unavailable(&paths),
+        "cancel" if paths.read_exit()?.is_some() => Ok(Some("run is already terminal".into())),
+        "collect" if events::pending(&paths, COLLECT_CONSUMER)?.is_none() => {
+            Ok(Some("run is not ready for collect".into()))
+        }
+        "queue" if paths.read_exit()?.is_some() && meta.session_id.is_none() => Ok(Some(
+            "the executor has no confirmed session to resume".into(),
+        )),
+        _ => Ok(None),
+    }
+}
+
+fn action_ready(store: &RunStore, state: &mut DashState, action: &Action) -> bool {
+    match action_unavailable(store, action) {
+        Ok(None) => true,
+        result => {
+            let reason = match result {
+                Ok(Some(reason)) => reason,
+                Err(error) => format!("{error:#}"),
+                _ => unreachable!(),
+            };
+            let kind = match action {
+                Action::Cancel(_) => "cancel",
+                Action::Ack(_) => "collect",
+                Action::Queue(_) => "queue",
+                _ => "steer",
+            };
+            state.notify(format!("{kind} unavailable: {reason}"));
+            false
+        }
+    }
+}
+
 /// Compose a message in the editor and deliver it off the UI thread. Leaving
 /// the editor with nothing written sends nothing and says so.
 fn start_input(
@@ -2381,8 +2459,29 @@ fn start_input(
     kind: &'static str,
     deliver: fn(&RunStore, &str, &str) -> String,
 ) {
+    start_input_with(store, jobs, state, handle, kind, deliver, compose)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_input_with(
+    store: &RunStore,
+    jobs: &mut Jobs,
+    state: &mut DashState,
+    handle: &str,
+    kind: &'static str,
+    deliver: fn(&RunStore, &str, &str) -> String,
+    compose: impl FnOnce(&RunStore, &str, &str) -> Result<Option<String>>,
+) {
     if jobs.running.contains_key(handle) || state.progress.contains_key(handle) {
         state.notify(format!("action pending for {handle}"));
+        return;
+    }
+    let action = if kind == "steer" {
+        Action::Steer(handle.into())
+    } else {
+        Action::Queue(handle.into())
+    };
+    if !action_ready(store, state, &action) {
         return;
     }
     match compose(store, handle, kind) {
@@ -2906,5 +3005,132 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn editor_rechecks_closed_channels_after_a_cached_ready_decision() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/dash-action-preflight-{}",
+            std::process::id()
+        ));
+        let store = RunStore::new(&root);
+        let paths = store.create_run(Some("preflight"), "claude").unwrap();
+        for backend in ["claude", "codex"] {
+            std::fs::write(&paths.meta, serde_json::json!({
+                "route":{"backend":backend,"provider":"fixture","model":"fixture-model","effort":"low","profile":"implement","route_version":"fixture","stability":"stable"},
+                "backend":backend,"mode":"run","program":backend,"argv":if backend == "codex" { vec!["app-server"] } else { vec!["--input-format", "stream-json"] },
+                "cwd":"/fixtures/project","brief_path":paths.brief,"brief_source":"fixture","label":"preflight",
+                "session_id":"fixture-session","supervisor_pid":std::process::id(),"start_timestamp":Utc::now(),"first_output_deadline":Utc::now()
+            }).to_string()).unwrap();
+            let controls = paths.dir.join("controls.json");
+            std::fs::write(
+                &controls,
+                r#"{"codex_live_turn":{"thread_id":"fixture","turn_id":"live"}}"#,
+            )
+            .unwrap();
+            let cached = row(&paths);
+            assert_eq!(cached.steer, SteerSupport::Ready);
+            let mut state = DashState::default();
+            assert_eq!(
+                state.handle(Key::Char('s'), std::slice::from_ref(&cached)),
+                Some(Action::Steer(paths.handle.clone()))
+            );
+            std::fs::write(
+                &controls,
+                if backend == "claude" {
+                    r#"{"input_closed":true}"#
+                } else {
+                    r#"{"codex_live_turn":null}"#
+                },
+            )
+            .unwrap();
+            let mut jobs = Jobs::default();
+            let mut opened = false;
+            start_input_with(
+                &store,
+                &mut jobs,
+                &mut state,
+                &paths.handle,
+                "steer",
+                steer,
+                |_, _, _| {
+                    opened = true;
+                    Ok(None)
+                },
+            );
+            assert!(!opened, "{backend}: editor opened from stale readiness");
+            let reason = &state.notice.as_ref().unwrap().text;
+            assert!(
+                reason.contains(if backend == "claude" {
+                    "input closed"
+                } else {
+                    "no live Codex turn"
+                }),
+                "{reason}"
+            );
+            assert!(jobs.is_empty());
+            assert!(state.progress.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn action_checks_read_current_terminal_and_collection_state() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/dash-action-state-{}", std::process::id()));
+        let store = RunStore::new(&root);
+        let paths = store.create_run(Some("action-state"), "claude").unwrap();
+        std::fs::write(&paths.meta, serde_json::json!({
+            "route":{"backend":"claude","provider":"fixture","model":"fixture-model","effort":"low","profile":"implement","route_version":"fixture","stability":"stable"},
+            "backend":"claude","mode":"run","program":"claude","argv":[],"cwd":"/fixtures/project","brief_path":paths.brief,"brief_source":"fixture","label":"action-state",
+            "start_timestamp":Utc::now(),"first_output_deadline":Utc::now()
+        }).to_string()).unwrap();
+        events::dispatch(&paths, &paths.read_meta().unwrap()).unwrap();
+        assert_eq!(
+            action_unavailable(&store, &Action::Cancel(paths.handle.clone())).unwrap(),
+            None
+        );
+        assert!(
+            action_unavailable(&store, &Action::Ack(paths.handle.clone()))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            action_unavailable(&store, &Action::Queue(paths.handle.clone())).unwrap(),
+            None
+        );
+        paths
+            .write_terminal_once(
+                &crate::ExitRecord {
+                    kind: None,
+                    signal: None,
+                    status: 0,
+                    end_timestamp: Utc::now(),
+                    reason: None,
+                },
+                "exited",
+            )
+            .unwrap();
+        assert!(
+            action_unavailable(&store, &Action::Cancel(paths.handle.clone()))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            action_unavailable(&store, &Action::Ack(paths.handle.clone())).unwrap(),
+            None
+        );
+        assert!(
+            action_unavailable(&store, &Action::Queue(paths.handle.clone()))
+                .unwrap()
+                .is_some()
+        );
+        events::acknowledge(&paths, COLLECT_CONSUMER).unwrap();
+        assert!(
+            action_unavailable(&store, &Action::Ack(paths.handle.clone()))
+                .unwrap()
+                .is_some()
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

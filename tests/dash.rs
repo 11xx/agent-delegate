@@ -1712,12 +1712,12 @@ fn regression_real_completion_clears_progress_through_loop() {
     fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
     let mut pty = Pty::start(&fixture);
     pty.wait_text("enter open");
-    pty.send(b"cy");
-    pty.wait_text(&format!("cancel {handle}:"));
+    pty.send(b"a");
+    pty.wait_text(&format!("collected {handle}"));
     pty.send(b"x");
     pty.wait_text("enter open");
     let last = pty.output.rsplit("\x1b[H").next().unwrap();
-    assert!(!last.contains("cancelling"), "{last:?}");
+    assert!(!last.contains(&format!("collect {handle}…")), "{last:?}");
     pty.send(b"q");
     assert!(pty.exited_within(EVENT_WAIT));
     pty.assert_restored();
@@ -2728,4 +2728,69 @@ fn regression_first_report_visit_batches_navigation_in_the_loop() {
     pty.send(b"q");
     assert!(pty.exited_within(EVENT_WAIT));
     pty.assert_restored();
+}
+
+#[test]
+fn regression_live_control_changes_refresh_steer_availability() {
+    let fixture = Fixture::new();
+    let seed = fixture.launch("control-template", None);
+    fixture.await_exit(&seed, Instant::now() + EVENT_WAIT);
+    let paths = fixture
+        .store()
+        .create_run(Some("controls"), "claude")
+        .unwrap();
+    let mut meta = fixture.paths(&seed).read_meta().unwrap();
+    meta.supervisor_pid = Some(std::process::id());
+    paths.write_meta(&meta).unwrap();
+    for backend in ["claude", "codex"] {
+        paths
+            .modify_meta(|meta| {
+                meta.backend = backend.into();
+                meta.argv = if backend == "codex" {
+                    vec!["app-server".into()]
+                } else {
+                    vec!["--input-format".into(), "stream-json".into()]
+                };
+            })
+            .unwrap();
+        let control = paths.dir.join("controls.json");
+        fs::write(
+            &control,
+            r#"{"codex_live_turn":{"thread_id":"fixture-thread","turn_id":"fixture-turn"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            dash::rows(&fixture.store(), &Scope::All)
+                .iter()
+                .find(|row| row.handle == paths.handle)
+                .unwrap()
+                .steer,
+            SteerSupport::Ready
+        );
+        let monitor = events::EventMonitor::new(&fixture.store().runs_dir()).unwrap();
+        monitor.watch(&paths.dir).unwrap();
+        fs::write(
+            &control,
+            if backend == "claude" {
+                r#"{"input_closed":true}"#
+            } else {
+                r#"{"codex_live_turn":null}"#
+            },
+        )
+        .unwrap();
+        let changes = monitor
+            .wait_until(Some(Instant::now() + Duration::from_millis(200)))
+            .unwrap();
+        assert!(
+            changes.is_some_and(|changes| changes.directories.contains(&paths.dir)),
+            "{backend}: control changes were ignored"
+        );
+        let steer = dash::rows(&fixture.store(), &Scope::All)
+            .iter()
+            .find(|row| row.handle == paths.handle)
+            .unwrap()
+            .steer
+            .clone();
+        assert!(matches!(steer, SteerSupport::Blocked(_)));
+    }
 }

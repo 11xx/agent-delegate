@@ -692,6 +692,9 @@ impl EventMonitor {
         let mask = libc::IN_CREATE
             | libc::IN_CLOSE_WRITE
             | libc::IN_MOVED_TO
+            | libc::IN_MOVED_FROM
+            | libc::IN_DELETE
+            | libc::IN_ATTRIB
             | libc::IN_DELETE_SELF
             | libc::IN_MOVE_SELF
             | libc::IN_Q_OVERFLOW;
@@ -779,10 +782,19 @@ impl EventMonitor {
                             }
                         } else if (matches!(
                             name,
-                            b"events.jsonl" | b"exit" | b"state.json" | b"meta.json"
+                            b"events.jsonl"
+                                | b"exit"
+                                | b"state.json"
+                                | b"meta.json"
+                                | b"controls.json"
                         ) || name.starts_with(b".follow-"))
                             && event.mask
-                                & (libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE)
+                                & (libc::IN_CLOSE_WRITE
+                                    | libc::IN_MOVED_TO
+                                    | libc::IN_MOVED_FROM
+                                    | libc::IN_CREATE
+                                    | libc::IN_DELETE
+                                    | libc::IN_ATTRIB)
                                 != 0
                         {
                             changes.directories.insert(directory.clone());
