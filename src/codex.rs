@@ -278,7 +278,9 @@ fn drive(
                                 .as_str()
                                 .context("thread response has no id")?;
                             state.thread_id = Some(id.into());
-                            paths.modify_meta(|m| m.session_id = Some(id.into()))?;
+                            let confirmed =
+                                paths.modify_meta(|m| m.session_id = Some(id.into()))?;
+                            crate::activity::prepare_codex_thread(paths, &confirmed)?;
                             crate::events::append(
                                 paths,
                                 "executor-identified",
@@ -319,6 +321,9 @@ fn drive(
                 }
                 let finished = state.observe(&record);
                 if state.live != previous_live {
+                    if let Some(turn) = &state.live {
+                        crate::activity::start_codex_turn(paths, turn)?;
+                    }
                     crate::control::set_codex_live_turn(paths, state.live.clone())?;
                 }
                 if let Some(result) = finished {

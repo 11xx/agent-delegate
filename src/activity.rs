@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -119,10 +120,10 @@ pub fn normalize(backend: &str, line: &str) -> Vec<Activity> {
         "codex" => {
             let payload = &record["payload"];
             match (record["type"].as_str(), payload["type"].as_str()) {
-                (Some("event_msg"), Some("task_started")) => {
+                (Some("event_msg"), Some("task_started" | "turn_started")) => {
                     result.push(Activity::new("turn-start", &record))
                 }
-                (Some("event_msg"), Some("task_complete")) => {
+                (Some("event_msg"), Some("task_complete" | "turn_complete")) => {
                     result.push(Activity::new("turn-end", &record))
                 }
                 (Some("event_msg"), Some("token_count")) => {
@@ -241,6 +242,63 @@ impl OpenCalls {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct CodexActivityBoundary {
+    schema: String,
+    thread_id: String,
+    path: Option<PathBuf>,
+    offset: u64,
+    turn_id: Option<String>,
+}
+
+fn codex_boundary(paths: &RunPaths) -> anyhow::Result<CodexActivityBoundary> {
+    let boundary: CodexActivityBoundary = serde_json::from_slice(&std::fs::read(
+        paths.dir.join("codex-activity-boundary.json"),
+    )?)?;
+    anyhow::ensure!(
+        boundary.schema == "agent-delegate-codex-activity-boundary/1",
+        "unsupported Codex activity boundary"
+    );
+    Ok(boundary)
+}
+
+/// Capture the confirmed thread's rollout position before sending its brief.
+pub(crate) fn prepare_codex_thread(paths: &RunPaths, meta: &crate::RunMeta) -> anyhow::Result<()> {
+    let path = match locate_session_file(meta) {
+        SessionFileObservation::Found { path, .. } => Some(path),
+        _ => None,
+    };
+    let offset = path
+        .as_ref()
+        .map(std::fs::metadata)
+        .transpose()?
+        .map_or(0, |meta| meta.len());
+    let boundary = CodexActivityBoundary {
+        schema: "agent-delegate-codex-activity-boundary/1".into(),
+        thread_id: meta
+            .session_id
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("Codex thread has no confirmed identity"))?,
+        path,
+        offset,
+        turn_id: None,
+    };
+    crate::store::write_json_atomic(&paths.dir.join("codex-activity-boundary.json"), &boundary)
+}
+
+pub(crate) fn start_codex_turn(
+    paths: &RunPaths,
+    turn: &crate::codex::LiveTurn,
+) -> anyhow::Result<()> {
+    let mut boundary = codex_boundary(paths)?;
+    anyhow::ensure!(
+        boundary.thread_id == turn.thread_id,
+        "Codex turn belongs to another thread"
+    );
+    boundary.turn_id = Some(turn.turn_id.clone());
+    crate::store::write_json_atomic(&paths.dir.join("codex-activity-boundary.json"), &boundary)
+}
+
 pub struct Tailer {
     backend: String,
     path: Option<PathBuf>,
@@ -255,7 +313,8 @@ pub struct Tailer {
     stalled: Option<u64>,
     stall_after: u64,
     stopping: Option<Arc<AtomicBool>>,
-    start_timestamp: Option<DateTime<Utc>>,
+    codex_boundary: Option<CodexActivityBoundary>,
+    codex_in_turn: bool,
 }
 
 impl Tailer {
@@ -274,7 +333,8 @@ impl Tailer {
             stalled: None,
             stall_after,
             stopping: None,
-            start_timestamp: None,
+            codex_boundary: None,
+            codex_in_turn: false,
         }
     }
 
@@ -286,20 +346,19 @@ impl Tailer {
     /// absent so a store that never receives it costs a lookup every few
     /// seconds rather than every poll.
     fn source(&mut self, paths: &RunPaths) -> Option<PathBuf> {
-        if let Some(meta) = paths
-            .read_meta()
-            .ok()
-            .filter(|meta| meta.backend == "codex")
-        {
-            self.start_timestamp = Some(meta.start_timestamp);
-            if crate::codex::is_app_server(&meta) && self.session_id.is_none() {
-                self.session_id = crate::events::read(paths)
-                    .ok()?
-                    .iter()
-                    .rev()
-                    .find(|event| event.kind == "executor-identified")
-                    .and_then(|event| event.data["session_id"].as_str().map(str::to_owned));
-                self.session_id.as_ref()?;
+        if let Some(meta) = paths.read_meta().ok().filter(crate::codex::is_app_server) {
+            let boundary = codex_boundary(paths).ok()?;
+            if meta.session_id.as_deref() != Some(&boundary.thread_id) || boundary.turn_id.is_none()
+            {
+                return None;
+            }
+            if self.codex_boundary.as_ref().is_none_or(|cached| {
+                cached.thread_id != boundary.thread_id || cached.turn_id != boundary.turn_id
+            }) {
+                self.session_id = Some(boundary.thread_id.clone());
+                self.codex_boundary = Some(boundary);
+                self.path = None;
+                self.codex_in_turn = false;
                 self.next_discovery = Instant::now();
             }
         }
@@ -349,7 +408,11 @@ impl Tailer {
         };
         if self.path.as_ref() != Some(&path) {
             self.path = Some(path.clone());
-            self.offset = 0;
+            self.offset = self
+                .codex_boundary
+                .as_ref()
+                .filter(|boundary| boundary.path.as_ref() == Some(&path))
+                .map_or(0, |boundary| boundary.offset);
             self.pending.clear();
         }
         let Ok(mut file) = File::open(&path) else {
@@ -357,6 +420,7 @@ impl Tailer {
             return;
         };
         if file.metadata().is_ok_and(|m| m.len() < self.offset) {
+            self.codex_in_turn = false;
             self.offset = 0;
             self.pending.clear();
         }
@@ -375,18 +439,34 @@ impl Tailer {
                 continue;
             }
             if let Ok(line) = std::str::from_utf8(&line) {
-                for activity in normalize(&self.backend, line) {
-                    if self.backend == "codex"
-                        && self.start_timestamp.is_some_and(|start| {
-                            activity.data["source_ts"]
-                                .as_str()
-                                .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
-                                .is_some_and(|ts| ts < start)
-                        })
-                    {
+                let mut ends_turn = false;
+                if let Some(boundary) = &self.codex_boundary {
+                    let Ok(record) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
+                    if record["type"] == "event_msg" {
+                        let payload = &record["payload"];
+                        if matches!(
+                            payload["type"].as_str(),
+                            Some("task_started" | "turn_started")
+                        ) {
+                            self.codex_in_turn =
+                                payload["turn_id"].as_str() == boundary.turn_id.as_deref();
+                        }
+                        ends_turn = matches!(
+                            payload["type"].as_str(),
+                            Some("task_complete" | "turn_complete")
+                        ) && payload["turn_id"].as_str() == boundary.turn_id.as_deref();
+                    }
+                    if !self.codex_in_turn {
                         continue;
                     }
+                }
+                for activity in normalize(&self.backend, line) {
                     self.record(paths, activity);
+                }
+                if ends_turn {
+                    self.codex_in_turn = false;
                 }
             }
         }

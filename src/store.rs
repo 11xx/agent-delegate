@@ -1736,7 +1736,7 @@ pub fn validate_handle(handle: &str) -> Result<()> {
     Ok(())
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let temporary = path.with_file_name(format!(
         ".{}.tmp-{}",
         path.file_name()

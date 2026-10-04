@@ -88,7 +88,7 @@ directory = os.path.join(os.environ['CODEX_HOME'], 'sessions', '2026', '01', '01
 os.makedirs(directory, exist_ok=True)
 rollout = os.path.join(directory, 'rollout-fixture-00000000-0000-4000-8000-000000000002.jsonl')
 def native(kind, payload):
-    timestamp = '2020-01-01T00:00:00Z' if scenario == 'active-parent' and sid != '00000000-0000-4000-8000-000000000002' else datetime.datetime.now(datetime.timezone.utc).isoformat()
+    timestamp = '2020-01-01T00:00:00Z' if scenario in ['active-parent', 'delayed-history'] and sid != '00000000-0000-4000-8000-000000000002' else datetime.datetime.now(datetime.timezone.utc).isoformat()
     with open(rollout, 'a') as f: f.write(json.dumps({'type':kind,'payload':payload,'timestamp':timestamp}) + '\n')
 def parent_activity():
     while not os.path.exists(os.environ['FAKE_GATE']):
@@ -117,17 +117,19 @@ for line in sys.stdin:
         rollout = os.path.join(directory, 'rollout-fixture-' + sid + '.jsonl')
         if method in ['thread/fork', 'thread/resume']:
             with open(rollout, 'w') as f: f.write(json.dumps({'type':'event_msg','payload':{'type':'task_started'},'timestamp':'2020-01-01T00:00:00Z'}) + '\n')
-        if method == 'thread/fork' and scenario == 'active-parent':
+        if method == 'thread/fork' and scenario in ['active-parent', 'delayed-history']:
             parent_rollout = os.path.join(directory, 'rollout-fixture-' + r['params']['threadId'] + '.jsonl')
-            shutil.copyfile(parent_rollout, rollout)
+            if scenario == 'active-parent': shutil.copyfile(parent_rollout, rollout)
+            else: os.unlink(rollout)
         tid = 'turn-1' if sid.endswith('002') else 'turn-' + sid[-1]
         result = {'thread':{'id':sid}}
     elif method == 'turn/start':
         if scenario == 'idle':
             while not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
         if scenario == 'disconnect': sys.exit(0)
+        if scenario == 'delayed-history' and sid.endswith('004'): shutil.copyfile(parent_rollout, rollout)
         native('event_msg', {'type':'task_started','turn_id':tid})
-        if scenario == 'active-parent' and sid.endswith('002'):
+        if scenario in ['active-parent', 'delayed-history'] and sid.endswith('002'):
             threading.Thread(target=parent_activity, daemon=True).start()
         result = {'turn':{'id':tid,'status':'inProgress'}}
         emit({'method':'turn/started','params':{'threadId':sid,'turn':result['turn']}})
@@ -799,6 +801,92 @@ fn terminal_publication_follows_complete_activity_drain() {
             .count(),
         601
     );
+}
+
+#[test]
+fn codex_active_parent_fork_excludes_inherited_records_without_clock_assumptions() {
+    for scenario in ["active-parent", "delayed-history"] {
+        let fixture = Fixture::new("codex");
+        fs::write(fixture.root.join("scenario"), scenario).unwrap();
+        let parent = fixture.run("codex", true);
+        let store = RunStore::new(fixture.state.join("agent-delegate"));
+        let parent_paths = store.paths(&parent).unwrap();
+        fixture.wait_for(|| {
+            fs::read_to_string(parent_paths.dir.join("controls.json"))
+                .is_ok_and(|s| s.contains("turn-1"))
+        });
+        let output = fixture
+            .command()
+            .args(["fork", &parent, "--brief"])
+            .arg(&fixture.brief)
+            .arg("--steerable")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        let handle = text
+            .lines()
+            .find_map(|line| line.strip_prefix("handle: "))
+            .unwrap();
+        let paths = store.paths(handle).unwrap();
+        fixture.wait_for(|| {
+            fs::read_to_string(paths.dir.join("controls.json")).is_ok_and(|s| s.contains("turn-4"))
+        });
+        fixture.control(&[
+            "steer",
+            handle,
+            "--message",
+            "finish child",
+            "--command-id",
+            "child",
+        ]);
+        fixture.wait_for(|| paths.read_exit().unwrap().is_some());
+        assert!(parent_paths.read_exit().unwrap().is_none());
+        fs::write(&fixture.gate, "done").unwrap();
+        fixture.control(&[
+            "steer",
+            &parent,
+            "--message",
+            "finish parent",
+            "--command-id",
+            "parent",
+        ]);
+        fixture.wait_for(|| parent_paths.read_exit().unwrap().is_some());
+        let all = events::read(&paths).unwrap();
+        assert!(
+            !all.iter()
+                .any(|e| e.kind == "activity" && e.data["tool"] == "parent_probe"),
+            "inherited parent activity: {all:?}"
+        );
+        assert_eq!(
+            all.iter()
+                .filter(|e| e.kind == "activity" && e.data["type"] == "turn-start")
+                .count(),
+            1
+        );
+        assert!(all
+            .iter()
+            .any(|e| e.kind == "activity" && e.data["type"] == "turn-end"));
+        let child_rollout = fixture.root.join(
+            ".codex/sessions/2026/01/01/rollout-fixture-00000000-0000-4000-8000-000000000004.jsonl",
+        );
+        let inherited: Vec<Value> = fs::read_to_string(child_rollout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|v| v["payload"]["name"] == "parent_probe")
+            .collect();
+        assert!(inherited
+            .iter()
+            .any(
+                |v| chrono::DateTime::parse_from_rfc3339(v["timestamp"].as_str().unwrap()).unwrap()
+                    > paths.read_meta().unwrap().start_timestamp
+            ));
+    }
 }
 
 #[test]
