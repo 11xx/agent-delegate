@@ -426,7 +426,7 @@ run is then acknowledged, so repeated calls print each terminal event once.
 Acknowledge finished runs for a consumer:
 
 ```sh
-agent-delegate ack --consumer native-tasks --caller-session SESSION --json
+agent-delegate ack --consumer dashboard --caller-session SESSION --json
 ```
 
 Select runs with repeated `--run HANDLE` or with `--caller-session SESSION`.
@@ -810,6 +810,44 @@ agent-delegate list --summary --caller-session SESSION --json
 `stalled` event has no later `stall-cleared`, and `total` counts every selected
 run. `--json` prints them in an `agent-delegate-summary/1` object; the plain
 output is one `N running · N ready · N stalled` line.
+
+### `dash`
+
+```sh
+agent-delegate dash [--caller-session SESSION | --all] [--once]
+```
+
+A terminal dashboard over delegated runs. By default it shows the runs of the
+caller session captured from the environment, as `run` records it; with no
+captured caller, or with `--all`, it shows every run `list` shows under its
+default window. Each row carries an indicator, the handle, `backend
+model#effort`, the age (since dispatch while running, since the terminal event
+once finished) and the latest activity:
+
+| Indicator | Label | Meaning |
+| --- | --- | --- |
+| `▶` | `running` | not terminal |
+| `!` | `stalled` | the latest `stalled` has no later `stall-cleared` |
+| `✓` | `ready` | exited 0 and pending for `collect` |
+| `·` | `collected` | exited 0 and acknowledged by `collect` |
+| `✗` | `failed` | terminal with a non-zero status, not cancelled |
+| `⊘` | `cancelled` | cancelled |
+| `?` | `?` | the event log is unreadable |
+
+Keys: `j`/`k` or arrows move; `Enter` toggles a detail pane with the last 15
+events and the first 40 report lines, where activity reads as `seq type tool`
+and other events show their data as JSON; `c` cancels after a `y/N`
+confirmation, showing `cancelling…` while the cancel's grace wait and
+escalation run without blocking the screen; `a` acknowledges for `collect`;
+`f` opens `$EDITOR` (default `vi`) on a follow-up brief and runs `resume` with
+it when saved non-empty; `r` re-reads every run; `q` or Ctrl-C quits, waiting
+for a cancel still in flight. The screen redraws on run-event changes and
+every second, re-reading only the runs whose files changed and new run
+directories. SIGTERM, SIGHUP or SIGINT from outside restores the terminal
+before the process ends by that signal; a signal already ignored, as under
+`nohup`, stays ignored. It needs a terminal on stdin and stdout; `--once`
+instead prints one plain-text
+snapshot with the text labels and no escapes, then exits 0.
 
 ### `follow` and `attach`
 

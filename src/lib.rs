@@ -4,6 +4,7 @@ mod background;
 mod contracts;
 pub mod control;
 mod cu;
+pub mod dash;
 pub mod events;
 pub mod follow;
 mod invocation;

@@ -807,13 +807,13 @@ fn native_attach_follow_emits_new_dispatch_once() {
 }
 
 #[test]
-fn native_adapter_help_and_guide_retire_dash() {
+fn native_adapter_help_and_guide_keep_dash() {
     let fixture = Fixture::new();
     for args in [&["--help"][..], &[][..]] {
         let output = run(&fixture, args);
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains("follow") && text.contains("attach"));
-        assert!(!text.contains("dash"), "{text}");
+        assert!(text.contains("dash"), "{text}");
     }
 }
 
