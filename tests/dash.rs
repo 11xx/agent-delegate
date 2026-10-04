@@ -1985,6 +1985,297 @@ fn regression_codex_code_mode_shows_one_command_with_its_result() {
     assert_eq!(commands[0].result.as_ref().unwrap().text, "owned-command");
 }
 
+fn shared_record(harness: &str, session: &str, index: usize, text: &str) -> String {
+    let timestamp = format!("2026-01-01T10:00:{:02}Z", index + 1);
+    let record = match harness {
+        "claude" => {
+            serde_json::json!({"type":"assistant","sessionId":session,"uuid":format!("entry-{index}"),"timestamp":timestamp,"cwd":"/fixtures/project","message":{"role":"assistant","content":[{"type":"text","text":text}]}})
+        }
+        "codex" => {
+            serde_json::json!({"type":"response_item","timestamp":timestamp,"payload":{"type":"message","id":format!("entry-{index}"),"role":"assistant","content":[{"type":"output_text","text":text}]}})
+        }
+        "pi" => {
+            serde_json::json!({"type":"message","id":format!("entry-{index}"),"timestamp":timestamp,"message":{"role":"assistant","content":[{"type":"text","text":text}],"stopReason":"stop"}})
+        }
+        _ => unreachable!(),
+    };
+    record.to_string() + "\n"
+}
+
+fn shared_session_runs(harness: &str) {
+    let fixture = Fixture::new();
+    let first = fixture.launch("shared", None);
+    let second = fixture.launch("shared", None);
+    fixture.await_exit(&first, Instant::now() + EVENT_WAIT);
+    fixture.await_exit(&second, Instant::now() + EVENT_WAIT);
+    let root = fixture.root.join("recordings");
+    let session = if harness == "codex" {
+        "00000000-0000-0000-0000-000000000001"
+    } else {
+        "shared-session"
+    };
+    let path = root.join(match harness {
+        "claude" => "project/shared-session.jsonl",
+        "pi" => "project/2026-01-01T10-00-00_shared-session.jsonl",
+        "codex" => {
+            "2026/01/01/rollout-2026-01-01T10-00-00-00000000-0000-0000-0000-000000000001.jsonl"
+        }
+        _ => unreachable!(),
+    });
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let header = match harness {
+        "codex" => CODEX_SESSION.lines().next().unwrap().to_owned() + "\n",
+        "pi" => serde_json::json!({"type":"session","version":3,"id":session,"timestamp":"2026-01-01T10:00:00Z","cwd":"/fixtures/project"}).to_string() + "\n",
+        _ => String::new(),
+    };
+    let first_record = shared_record(harness, session, 0, "first run only");
+    let second_record = shared_record(harness, session, 1, "second run only");
+    let first_end = (header.len() + first_record.len()) as u64;
+    fs::write(&path, header.clone() + &first_record + &second_record).unwrap();
+    let stores = Stores::rooted(harness, &root).unwrap();
+    for (index, handle) in [&first, &second].iter().enumerate() {
+        let paths = fixture.paths(handle);
+        let mut meta = paths.read_meta().unwrap();
+        meta.backend = harness.into();
+        meta.session_id = Some(session.into());
+        meta.mode = agent_delegate::RunMode::Resume;
+        meta.start_timestamp = "2026-01-01T10:00:00Z"
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap()
+            + Span::seconds(index as i64);
+        paths.write_meta(&meta).unwrap();
+        fs::write(paths.dir.join("exchange-boundary.json"), serde_json::json!({
+            "schema":"agent-delegate-exchange-boundary/1", "backend":harness,"session_id":session,"path":path,
+            "offset":if index == 0 { header.len() as u64 } else { first_end },
+            "end":if index == 0 { first_end } else { fs::metadata(&path).unwrap().len() },
+        }).to_string()).unwrap();
+        // The run reader must apply this handle's boundary before its tail limit.
+        let exchange = stores.read_run(&paths, Limits::default()).unwrap();
+        let texts: Vec<_> = exchange
+            .entries
+            .iter()
+            .filter_map(message)
+            .map(|(_, text)| text)
+            .collect();
+        let expected = if index == 0 {
+            "first run only"
+        } else {
+            "second run only"
+        };
+        assert_eq!(texts, vec![expected], "{harness}, handle {index}");
+    }
+    let first_paths = fixture.paths(&first);
+    let boundary_path = first_paths.dir.join("exchange-boundary.json");
+    let mut boundary: serde_json::Value =
+        serde_json::from_slice(&fs::read(&boundary_path).unwrap()).unwrap();
+    boundary["end"] = serde_json::Value::Null;
+    fs::write(boundary_path, boundary.to_string()).unwrap();
+    fixture
+        .paths(&second)
+        .modify_meta(|meta| meta.start_timestamp -= Span::hours(1))
+        .unwrap();
+    let exchange = stores.read_run(&first_paths, Limits::default()).unwrap();
+    assert_eq!(
+        exchange
+            .entries
+            .iter()
+            .filter_map(message)
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>(),
+        vec!["first run only"],
+        "next run's byte start must fence a pre-created follow-up"
+    );
+}
+
+#[test]
+fn regression_shared_claude_session_is_scoped_to_each_handle() {
+    shared_session_runs("claude");
+}
+#[test]
+fn regression_shared_pi_session_is_scoped_to_each_handle() {
+    shared_session_runs("pi");
+}
+#[test]
+fn regression_shared_codex_exec_session_is_scoped_to_each_handle() {
+    shared_session_runs("codex");
+}
+
+#[test]
+fn regression_shared_codex_app_server_uses_confirmed_turn_boundaries() {
+    let fixture = Fixture::new();
+    let first = fixture.launch("app", None);
+    let second = fixture.launch("app", None);
+    for handle in [&first, &second] {
+        fixture.await_exit(handle, Instant::now() + EVENT_WAIT);
+    }
+    let recordings = Recordings::new();
+    let session = "00000000-0000-0000-0000-000000000001";
+    let path = recordings.root.join(
+        "codex/2026/01/01/rollout-2026-01-01T10-00-00-00000000-0000-0000-0000-000000000001.jsonl",
+    );
+    let stores = Stores::rooted("codex", recordings.root.join("codex")).unwrap();
+    let header = CODEX_SESSION.lines().next().unwrap().to_owned() + "\n";
+    let marker = |kind: &str, id: &str| {
+        serde_json::json!({"timestamp":"2026-01-01T10:00:00Z","type":"event_msg","payload":{"type":kind,"turn_id":id}}).to_string() + "\n"
+    };
+    let a = marker("task_started", "turn-a")
+        + &shared_record("codex", session, 0, "first app turn")
+        + &marker("task_complete", "turn-a");
+    let b = marker("task_started", "turn-b")
+        + &shared_record("codex", session, 1, "second app turn")
+        + &marker("task_complete", "turn-b");
+    fs::write(&path, header.clone() + &a + &b).unwrap();
+    for (index, handle) in [&first, &second].iter().enumerate() {
+        let paths = fixture.paths(handle);
+        let mut meta = paths.read_meta().unwrap();
+        meta.backend = "codex".into();
+        meta.argv = vec!["app-server".into()];
+        meta.session_id = Some(session.into());
+        meta.start_timestamp = "2026-01-01T10:00:00Z"
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap()
+            + Span::seconds(index as i64);
+        paths.write_meta(&meta).unwrap();
+        fs::remove_file(paths.dir.join("exchange-boundary.json")).unwrap();
+        fs::write(
+            paths.dir.join("codex-activity-boundary.json"),
+            serde_json::json!({
+                "schema":"agent-delegate-codex-activity-boundary/1","thread_id":session,"path":path,
+                "offset":if index == 0 { header.len() } else { header.len() + a.len() },
+                "turn_id":if index == 0 { "turn-a" } else { "turn-b" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let exchange = stores.read_run(&paths, Limits::default()).unwrap();
+        let texts: Vec<_> = exchange
+            .entries
+            .iter()
+            .filter_map(message)
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(
+            texts,
+            vec![if index == 0 {
+                "first app turn"
+            } else {
+                "second app turn"
+            }]
+        );
+        paths
+            .modify_meta(|meta| meta.session_id = Some("requested-parent".into()))
+            .unwrap();
+        assert!(stores
+            .read_run(&paths, Limits::default())
+            .unwrap_err()
+            .to_string()
+            .contains("another executor"));
+    }
+}
+
+#[test]
+fn regression_recorded_start_and_end_exclude_history_and_later_runs() {
+    let fixture = Fixture::new();
+    let handle = fixture.launch("bound", None);
+    fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
+    let paths = fixture.paths(&handle);
+    let recordings = Recordings::new();
+    let path = recordings
+        .root
+        .join("claude/-fixtures-project/session-claude.jsonl");
+    let stores = Stores::rooted("claude", recordings.root.join("claude")).unwrap();
+    let mut meta = paths.read_meta().unwrap();
+    meta.mode = agent_delegate::RunMode::Resume;
+    meta.session_id = Some("session-claude".into());
+    paths.write_meta(&meta).unwrap();
+    stores.record_start(&paths).unwrap();
+    let own = shared_record("claude", "session-claude", 10, "owned span");
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(own.as_bytes())
+        .unwrap();
+    stores.record_end(&paths, Utc::now()).unwrap();
+    let later = (0..300)
+        .map(|index| shared_record("claude", "session-claude", index % 50, "later handle"))
+        .collect::<String>();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(later.as_bytes())
+        .unwrap();
+    let exchange = stores
+        .read_run(
+            &paths,
+            Limits {
+                tail: 1,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        exchange
+            .entries
+            .iter()
+            .filter_map(message)
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>(),
+        vec!["owned span"]
+    );
+    fs::remove_file(paths.dir.join("exchange-boundary.json")).unwrap();
+    assert!(stores
+        .read_run(&paths, Limits::default())
+        .unwrap_err()
+        .to_string()
+        .contains("boundary unavailable"));
+}
+
+#[test]
+fn regression_copied_fork_history_is_not_the_forks_exchange() {
+    let fixture = Fixture::new();
+    let handle = fixture.launch("fork", None);
+    fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
+    let paths = fixture.paths(&handle);
+    let recordings = Recordings::new();
+    let stores = Stores::rooted("claude", recordings.root.join("claude")).unwrap();
+    let mut meta = paths.read_meta().unwrap();
+    meta.mode = agent_delegate::RunMode::Fork;
+    meta.session_id = None;
+    meta.argv = vec![
+        "--resume".into(),
+        "session-claude".into(),
+        "--fork-session".into(),
+    ];
+    paths.write_meta(&meta).unwrap();
+    stores.record_start(&paths).unwrap();
+    let forked = recordings
+        .root
+        .join("claude/-fixtures-project/forked-session.jsonl");
+    let inherited = CLAUDE_SESSION.replace("session-claude", "forked-session");
+    fs::write(
+        &forked,
+        inherited + &shared_record("claude", "forked-session", 20, "fork only"),
+    )
+    .unwrap();
+    paths
+        .modify_meta(|meta| meta.session_id = Some("forked-session".into()))
+        .unwrap();
+    stores.record_end(&paths, Utc::now()).unwrap();
+    let exchange = stores.read_run(&paths, Limits::default()).unwrap();
+    assert_eq!(
+        exchange
+            .entries
+            .iter()
+            .filter_map(message)
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>(),
+        vec!["fork only"]
+    );
+}
+
 #[test]
 fn regression_codex_wrapper_folds_multiple_commands_and_empty_results() {
     let recordings = Recordings::new();
@@ -2009,4 +2300,42 @@ fn regression_codex_wrapper_folds_multiple_commands_and_empty_results() {
     assert!(!commands[0].result.as_ref().unwrap().error);
     assert_eq!(commands[1].input, "false");
     assert!(commands[1].result.as_ref().unwrap().error);
+}
+
+#[test]
+fn regression_terminal_time_excludes_late_untracked_records() {
+    let fixture = Fixture::new();
+    let handle = fixture.launch("terminal", None);
+    fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
+    let paths = fixture.paths(&handle);
+    let recordings = Recordings::new();
+    let stores = Stores::rooted("claude", recordings.root.join("claude")).unwrap();
+    let path = recordings
+        .root
+        .join("claude/-fixtures-project/session-claude.jsonl");
+    fs::write(
+        &path,
+        shared_record("claude", "session-claude", 0, "own final")
+            + &shared_record("claude", "session-claude", 1, "late foreign"),
+    )
+    .unwrap();
+    paths
+        .modify_meta(|meta| meta.session_id = Some("session-claude".into()))
+        .unwrap();
+    let terminal = "2026-01-01T10:00:01Z"
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap();
+    fs::write(paths.dir.join("exchange-boundary.json"), serde_json::json!({
+        "schema":"agent-delegate-exchange-boundary/1","backend":"claude","session_id":"session-claude","path":path,"offset":0,"ended_at":terminal
+    }).to_string()).unwrap();
+    let exchange = stores.read_run(&paths, Limits::default()).unwrap();
+    assert_eq!(
+        exchange
+            .entries
+            .iter()
+            .filter_map(message)
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>(),
+        vec!["own final"]
+    );
 }

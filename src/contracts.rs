@@ -67,7 +67,7 @@ run finishes next:
 It blocks until a selected run is pending, acknowledges the earliest finished
 one, prints it, and exits with its status (124 on timeout).
 dash [--caller-session SESSION | --all] [--once] shows runs live for an operator,
-opening each run's exchange and report, with responsive background reads and
+opening each run's captured session span and report, with background reads and
 independent pane scroll positions.
 Harness adapters surface runs with native tasks:
   agent-delegate attach --caller-session SESSION --consumer NAME [--follow]

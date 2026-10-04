@@ -72,6 +72,9 @@ impl Stores {
             .backends
             .iter()
             .find(|backend| backend.harness() == harness)?;
+        if harness == "opencode" {
+            return None;
+        }
         let session = backend.locate(session).ok()??;
         let path = PathBuf::from(session.source.location?.locator);
         path.is_file().then_some(path)
@@ -90,6 +93,699 @@ impl Stores {
             limits.tail,
         )?;
         Ok(Exchange::from_transcript(transcript, limits))
+    }
+}
+
+/// The start position is captured before the backend receives its brief.
+/// A fork can relocate inherited records, so its last inherited record id
+/// complements the byte position in the parent recording.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct RunBoundary {
+    schema: String,
+    backend: String,
+    session_id: Option<String>,
+    path: Option<PathBuf>,
+    offset: u64,
+    #[serde(default)]
+    after_record: Option<String>,
+    #[serde(default)]
+    record_mode: bool,
+    #[serde(default)]
+    end_record: Option<String>,
+    #[serde(default)]
+    started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    unavailable: Option<String>,
+    #[serde(default)]
+    turn_id: Option<String>,
+    #[serde(default)]
+    end: Option<u64>,
+    #[serde(default)]
+    end_path: Option<PathBuf>,
+    #[serde(default)]
+    ended_at: Option<DateTime<Utc>>,
+}
+
+const BOUNDARY_SCHEMA: &str = "agent-delegate-exchange-boundary/1";
+const RECORDING_BYTES: u64 = 4 * 1024 * 1024;
+const RECORD_BYTES: u64 = RECORDING_BYTES;
+
+fn boundary_path(paths: &crate::RunPaths) -> PathBuf {
+    paths.dir.join("exchange-boundary.json")
+}
+
+fn run_boundary(paths: &crate::RunPaths, meta: &crate::RunMeta) -> Result<RunBoundary> {
+    match std::fs::read(boundary_path(paths)) {
+        Ok(bytes) => {
+            let boundary: RunBoundary = serde_json::from_slice(&bytes)?;
+            anyhow::ensure!(
+                boundary.schema == BOUNDARY_SCHEMA && boundary.backend == meta.backend,
+                "run exchange boundary does not match its backend"
+            );
+            Ok(boundary)
+        }
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && crate::codex::is_app_server(meta) =>
+        {
+            let value: Value = serde_json::from_slice(&std::fs::read(
+                paths.dir.join("codex-activity-boundary.json"),
+            )?)?;
+            anyhow::ensure!(
+                value["schema"] == "agent-delegate-codex-activity-boundary/1",
+                "unsupported Codex activity boundary"
+            );
+            let session = value["thread_id"]
+                .as_str()
+                .ok_or_else(|| anyhow!("Codex boundary has no thread"))?;
+            anyhow::ensure!(
+                meta.session_id.as_deref() == Some(session),
+                "Codex boundary belongs to another executor"
+            );
+            Ok(RunBoundary {
+                schema: BOUNDARY_SCHEMA.into(),
+                backend: "codex".into(),
+                session_id: Some(session.into()),
+                path: serde_json::from_value(value["path"].clone())?,
+                offset: value["offset"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow!("Codex boundary has no position"))?,
+                after_record: None,
+                record_mode: false,
+                end_record: None,
+                started_at: Some(meta.start_timestamp),
+                unavailable: None,
+                turn_id: value["turn_id"].as_str().map(str::to_owned),
+                end: None,
+                end_path: None,
+                ended_at: None,
+            })
+        }
+        Err(error) => {
+            Err(error).map_err(|error| anyhow!("run exchange boundary unavailable: {error}"))
+        }
+    }
+}
+
+fn record_id(value: &Value) -> Option<&str> {
+    [
+        value.get("uuid"),
+        value.get("id"),
+        value.pointer("/payload/id"),
+        value.pointer("/payload/item/id"),
+        value.pointer("/message/id"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(Value::as_str)
+}
+
+pub(crate) fn prepare_run(paths: &crate::RunPaths) -> Result<()> {
+    let meta = paths.read_meta()?;
+    if crate::codex::is_app_server(&meta) || boundary_path(paths).exists() {
+        return Ok(());
+    }
+    Stores::from_env().record_start(paths)
+}
+
+pub(crate) fn finish_run(paths: &crate::RunPaths, observed_at: DateTime<Utc>) -> Result<()> {
+    let meta = paths.read_meta()?;
+    if meta.lifecycle.is_none() {
+        Stores::from_env().record_end(paths, observed_at)?;
+    }
+    Ok(())
+}
+
+/// Native task progress uses the same captured start as exchange readers.
+/// Claude's stdout is already a separate recording owned by the run.
+pub(crate) fn activity_start(paths: &crate::RunPaths, path: &std::path::Path) -> Result<u64> {
+    use std::io::{BufRead, Read};
+    let meta = paths.read_meta()?;
+    let boundary = run_boundary(paths, &meta)?;
+    if let Some(reason) = boundary.unavailable {
+        bail!("activity boundary unavailable: {reason}");
+    }
+    if boundary
+        .path
+        .as_deref()
+        .is_none_or(|original| original == path)
+    {
+        return Ok(boundary.offset);
+    }
+    let record = boundary
+        .after_record
+        .ok_or_else(|| anyhow!("recording changed without a native record boundary"))?;
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut offset = 0;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let count = reader
+            .by_ref()
+            .take(RECORD_BYTES + 1)
+            .read_until(b'\n', &mut line)?;
+        if count == 0 {
+            break;
+        }
+        anyhow::ensure!(
+            count as u64 <= RECORD_BYTES,
+            "activity record exceeds its bound"
+        );
+        offset += count as u64;
+        if serde_json::from_slice::<Value>(&line)
+            .is_ok_and(|value| record_id(&value) == Some(record.as_str()))
+        {
+            return Ok(offset);
+        }
+    }
+    bail!("inherited activity boundary is absent")
+}
+
+pub(crate) fn activity_end(paths: &crate::RunPaths, path: &std::path::Path) -> Option<u64> {
+    let meta = paths.read_meta().ok()?;
+    let boundary = run_boundary(paths, &meta).ok()?;
+    let mut end = boundary
+        .end
+        .filter(|_| boundary.end_path.as_deref().is_none_or(|end| end == path));
+    let store = crate::RunStore::new(paths.dir.parent()?.parent()?);
+    for candidate in store.list_paths().ok()? {
+        let Ok(other) = candidate.read_meta() else {
+            continue;
+        };
+        if candidate.handle == paths.handle || other.backend != meta.backend {
+            continue;
+        }
+        if let Ok(next) = run_boundary(&candidate, &other) {
+            let later = next.offset > boundary.offset
+                || next.started_at.unwrap_or(other.start_timestamp)
+                    > boundary.started_at.unwrap_or(meta.start_timestamp);
+            if next.path.as_deref() == Some(path) && next.offset >= boundary.offset && later {
+                end = Some(end.map_or(next.offset, |end| end.min(next.offset)));
+            }
+        }
+    }
+    end
+}
+
+#[derive(Debug)]
+struct SpanComplete;
+impl std::fmt::Display for SpanComplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("run span complete")
+    }
+}
+impl std::error::Error for SpanComplete {}
+
+struct Snapshot(PathBuf);
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl Stores {
+    /// Retain the run's start before delivering its brief. Missing source
+    /// evidence remains explicit rather than claiming existing session turns.
+    pub fn record_start(&self, paths: &crate::RunPaths) -> Result<()> {
+        let meta = paths.read_meta()?;
+        let requested = meta.session_id.clone().or_else(|| {
+            meta.argv
+                .windows(2)
+                .find(|pair| {
+                    matches!(
+                        pair[0].as_str(),
+                        "--resume" | "--session" | "--fork" | "resume" | "fork"
+                    )
+                })
+                .map(|pair| pair[1].clone())
+        });
+        let path = requested
+            .as_deref()
+            .and_then(|session| self.session_file(&meta.backend, session));
+        let offset = path
+            .as_ref()
+            .map(std::fs::metadata)
+            .transpose()?
+            .map_or(0, |file| file.len());
+        let mut after_record = None;
+        let mut missing_record_identity = false;
+        let record_mode = meta.backend == "opencode";
+        let mut source_found = path.is_some();
+        if meta.mode == crate::RunMode::Fork || record_mode {
+            if let Some(session) = requested.as_deref() {
+                let backend = self
+                    .backends
+                    .iter()
+                    .find(|backend| backend.harness() == meta.backend);
+                if let Some(backend) = backend {
+                    if let Some(session) = backend.locate(session)? {
+                        source_found = true;
+                        let transcript = backend.transcript(&session, 1)?;
+                        after_record = transcript
+                            .turns
+                            .last()
+                            .and_then(|turn| turn.native_id.clone());
+                        missing_record_identity =
+                            record_mode && !transcript.turns.is_empty() && after_record.is_none();
+                    }
+                }
+            }
+        }
+        let unavailable = if missing_record_identity {
+            Some("the session has no stable native record identity".into())
+        } else if meta.mode != crate::RunMode::Run && !source_found {
+            Some("the existing session's start position could not be captured".into())
+        } else {
+            None
+        };
+        let boundary = RunBoundary {
+            schema: BOUNDARY_SCHEMA.into(),
+            backend: meta.backend,
+            session_id: requested,
+            path,
+            offset,
+            after_record,
+            record_mode,
+            end_record: None,
+            started_at: Some(Utc::now()),
+            unavailable,
+            turn_id: None,
+            end: None,
+            end_path: None,
+            ended_at: None,
+        };
+        crate::store::write_json_atomic(&boundary_path(paths), &boundary)
+    }
+
+    /// Retain a terminal source position separately from the mutable session.
+    pub fn record_end(&self, paths: &crate::RunPaths, observed_at: DateTime<Utc>) -> Result<()> {
+        let meta = paths.read_meta()?;
+        let Ok(mut boundary) = run_boundary(paths, &meta) else {
+            return Ok(());
+        };
+        if let Some(session) = meta.session_id.as_deref() {
+            if boundary.record_mode {
+                if let Some(backend) = self
+                    .backends
+                    .iter()
+                    .find(|backend| backend.harness() == meta.backend)
+                {
+                    if let Some(session) = backend.locate(session)? {
+                        boundary.end_record = backend
+                            .transcript(&session, 1)?
+                            .turns
+                            .last()
+                            .and_then(|turn| turn.native_id.clone());
+                    }
+                }
+            }
+            if let Some(path) = self.session_file(&meta.backend, session) {
+                let relocated = boundary.path.as_ref().is_some_and(|old| old != &path);
+                if relocated && boundary.after_record.is_none() {
+                    boundary.unavailable = Some(
+                        "executor recording changed without an inherited record boundary".into(),
+                    );
+                }
+                boundary.end_path = Some(path.clone());
+                boundary.end = Some(std::fs::metadata(path)?.len());
+            }
+            // Fork identity is bound only after the executor reports it.
+            boundary.session_id = Some(session.into());
+        }
+        boundary.ended_at = Some(observed_at);
+        crate::store::write_json_atomic(&boundary_path(paths), &boundary)
+    }
+
+    /// Read only the handle's recorded span, then apply the exchange tail.
+    /// Session-wide reads cannot establish attribution to a delegated run.
+    pub fn read_run(&self, paths: &crate::RunPaths, limits: Limits) -> Result<Exchange> {
+        use std::io::{BufRead, Read, Seek, SeekFrom, Write};
+        let meta = paths.read_meta()?;
+        let id = meta
+            .session_id
+            .as_deref()
+            .ok_or_else(|| anyhow!("executor session is not confirmed"))?;
+        let boundary = run_boundary(paths, &meta)?;
+        if let Some(reason) = &boundary.unavailable {
+            bail!("run exchange boundary unavailable: {reason}");
+        }
+        let backend = self
+            .backends
+            .iter()
+            .find(|backend| backend.harness() == meta.backend)
+            .ok_or_else(|| anyhow!("no {} session store is available", meta.backend))?;
+        let mut session = backend
+            .locate(id)?
+            .ok_or_else(|| anyhow!("the agent has not written its recording yet"))?;
+        anyhow::ensure!(
+            boundary
+                .session_id
+                .as_deref()
+                .is_none_or(|session| session == id)
+                || (meta.mode == crate::RunMode::Fork && boundary.after_record.is_some()),
+            "run exchange boundary belongs to another session"
+        );
+        if boundary.record_mode {
+            return self.read_record_span(
+                paths,
+                &meta,
+                backend.as_ref(),
+                &session,
+                &boundary,
+                limits,
+            );
+        }
+        let path = PathBuf::from(
+            session
+                .source
+                .location
+                .as_ref()
+                .ok_or_else(|| anyhow!("exchange has no file source"))?
+                .locator
+                .clone(),
+        );
+        let mut input = std::fs::File::open(&path)?;
+        let length = input.metadata()?.len();
+        let relocated = boundary.path.as_ref().is_some_and(|old| old != &path);
+        let mut start = if relocated { 0 } else { boundary.offset };
+        let inherited = if relocated {
+            boundary.after_record.as_deref()
+        } else {
+            None
+        };
+        anyhow::ensure!(
+            !relocated || inherited.is_some(),
+            "fork recording has no inherited record boundary"
+        );
+        let captured_end = boundary.end.filter(|_| {
+            boundary
+                .end_path
+                .as_ref()
+                .is_none_or(|end_path| end_path == &path)
+        });
+        let mut end = captured_end.unwrap_or(length).min(length);
+        anyhow::ensure!(
+            !crate::codex::is_app_server(&meta) || boundary.turn_id.is_some(),
+            "the Codex turn is not confirmed"
+        );
+        let ended_at = boundary
+            .ended_at
+            .or(paths.read_exit()?.map(|exit| exit.end_timestamp));
+        let store = crate::RunStore::new(
+            paths
+                .dir
+                .parent()
+                .and_then(std::path::Path::parent)
+                .ok_or_else(|| anyhow!("run is not beneath a store"))?,
+        );
+        for candidate in store.list_paths()? {
+            if candidate.handle == paths.handle {
+                continue;
+            }
+            let Ok(other) = candidate.read_meta() else {
+                continue;
+            };
+            if other.backend != meta.backend || other.session_id.as_deref() != Some(id) {
+                continue;
+            }
+            if let Ok(next) = run_boundary(&candidate, &other) {
+                let later = next.offset > start
+                    || next.started_at.unwrap_or(other.start_timestamp)
+                        > boundary.started_at.unwrap_or(meta.start_timestamp);
+                if next.path.as_ref() == Some(&path) && next.offset >= start && later {
+                    end = end.min(next.offset);
+                }
+            }
+        }
+        anyhow::ensure!(
+            start <= length && start <= end,
+            "run recording was truncated or its boundary is invalid"
+        );
+        if start > 0 {
+            input.seek(SeekFrom::Start(start - 1))?;
+            let mut preceding = [0];
+            input.read_exact(&mut preceding)?;
+            if preceding[0] != b'\n' {
+                input.seek(SeekFrom::Start(start))?;
+                let mut skipped = Vec::new();
+                let count = std::io::BufReader::new((&mut input).take(end - start))
+                    .read_until(b'\n', &mut skipped)?;
+                start += count as u64;
+            }
+        }
+        let mut found_inherited = inherited.is_none();
+        let mut in_turn = boundary.turn_id.is_none();
+        let mut found_turn = in_turn;
+        input.seek(SeekFrom::Start(start))?;
+        let mut reader = std::io::BufReader::new(input.take(end - start));
+        let mut position = start;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let size = reader
+                .by_ref()
+                .take(RECORD_BYTES + 1)
+                .read_until(b'\n', &mut line)?;
+            if size == 0 {
+                break;
+            }
+            anyhow::ensure!(
+                size as u64 <= RECORD_BYTES,
+                "exchange record exceeds its read bound"
+            );
+            let line_start = position;
+            position += size as u64;
+            if line.last() != Some(&b'\n') {
+                break;
+            }
+            let Ok(value) = serde_json::from_slice::<Value>(&line) else {
+                continue;
+            };
+            if !found_inherited {
+                if record_id(&value) == inherited {
+                    start = position;
+                    found_inherited = true;
+                }
+                continue;
+            }
+            let payload = &value["payload"];
+            let native_start = value["type"] == "event_msg"
+                && matches!(
+                    payload["type"].as_str(),
+                    Some("task_started" | "turn_started")
+                )
+                || value["type"] == "turn_context";
+            if let Some(turn) = &boundary.turn_id {
+                if native_start && payload["turn_id"].as_str().is_some() {
+                    if payload["turn_id"].as_str() == Some(turn) {
+                        if !found_turn {
+                            start = line_start;
+                            found_turn = true;
+                            in_turn = true;
+                        }
+                    } else if in_turn {
+                        end = line_start;
+                        break;
+                    }
+                }
+                if !in_turn {
+                    continue;
+                }
+                if value["type"] == "event_msg"
+                    && matches!(
+                        payload["type"].as_str(),
+                        Some("task_complete" | "turn_complete" | "turn_aborted")
+                    )
+                    && payload["turn_id"].as_str() == Some(turn)
+                {
+                    end = position;
+                    break;
+                }
+            }
+            if ended_at.is_some_and(|ended| {
+                value["timestamp"]
+                    .as_str()
+                    .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                    .is_some_and(|ts| ts.with_timezone(&Utc) > ended)
+            }) {
+                end = line_start;
+                break;
+            }
+        }
+        anyhow::ensure!(
+            found_inherited,
+            "fork's inherited record boundary is absent"
+        );
+        anyhow::ensure!(
+            found_turn,
+            "the confirmed Codex turn has not been recorded yet"
+        );
+        // Materialize only bounded source bytes for the native tapes decoder.
+        // Header records carry format metadata; message history is excluded.
+        let mut input = std::fs::File::open(&path)?;
+        let mut header = Vec::new();
+        std::io::BufReader::new((&mut input).take(64 * 1024)).read_until(b'\n', &mut header)?;
+        if !serde_json::from_slice::<Value>(&header)
+            .is_ok_and(|value| matches!(value["type"].as_str(), Some("session_meta" | "session")))
+        {
+            header.clear();
+        }
+        let budget = RECORDING_BYTES.saturating_sub(header.len() as u64);
+        let clipped = end.saturating_sub(start) > budget;
+        let mut copied_start = start.max(end.saturating_sub(budget));
+        input.seek(SeekFrom::Start(copied_start))?;
+        if copied_start > start {
+            let mut skip = Vec::new();
+            let size = std::io::BufReader::new((&mut input).take(end - copied_start))
+                .read_until(b'\n', &mut skip)?;
+            copied_start += size as u64;
+        }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = store.root().join("exchange-cache");
+        std::fs::create_dir_all(&directory)?;
+        let snapshot_path = directory.join(format!(
+            "{}-{}.jsonl",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&snapshot_path)?;
+        let snapshot = Snapshot(snapshot_path);
+        output.write_all(&header)?;
+        input.seek(SeekFrom::Start(copied_start))?;
+        std::io::copy(
+            &mut input.take(end.saturating_sub(copied_start)),
+            &mut output,
+        )?;
+        drop(output);
+        session.source.location = Some(serde_json::from_value(
+            serde_json::json!({"locator":snapshot.0,"member":null,"container":null}),
+        )?);
+        let mut transcript = backend.transcript(&session, limits.tail)?;
+        for turn in &mut transcript.turns {
+            if let Some(record) = &mut turn.record_ref {
+                record.domain = format!("file:{}", path.display());
+                if let Some(span) = &mut record.span {
+                    span.start = copied_start + span.start.saturating_sub(header.len() as u64);
+                    span.end = copied_start + span.end.saturating_sub(header.len() as u64);
+                }
+            }
+        }
+        let mut exchange = Exchange::from_transcript(transcript, limits);
+        exchange.model = None;
+        if clipped {
+            exchange
+                .notes
+                .push("earlier bytes of this run's recording are not shown".into());
+        }
+        Ok(exchange)
+    }
+
+    fn read_record_span(
+        &self,
+        paths: &crate::RunPaths,
+        meta: &crate::RunMeta,
+        backend: &dyn Backend,
+        session: &agent_tapes_core::model::Session,
+        boundary: &RunBoundary,
+        limits: Limits,
+    ) -> Result<Exchange> {
+        let store = crate::RunStore::new(
+            paths
+                .dir
+                .parent()
+                .and_then(std::path::Path::parent)
+                .ok_or_else(|| anyhow!("run store is unavailable"))?,
+        );
+        let mut ends: BTreeSet<String> = boundary.end_record.iter().cloned().collect();
+        for candidate in store.list_paths()? {
+            let Ok(other) = candidate.read_meta() else {
+                continue;
+            };
+            if candidate.handle == paths.handle
+                || other.backend != meta.backend
+                || other.session_id != meta.session_id
+            {
+                continue;
+            }
+            if let Ok(next) = run_boundary(&candidate, &other) {
+                if next.started_at.unwrap_or(other.start_timestamp)
+                    > boundary.started_at.unwrap_or(meta.start_timestamp)
+                {
+                    ends.extend(next.after_record);
+                }
+            }
+        }
+        let ended_at = boundary
+            .ended_at
+            .or(paths.read_exit()?.map(|exit| exit.end_timestamp));
+        let mut turns = std::collections::VecDeque::new();
+        let mut found = boundary.after_record.is_none();
+        let mut started = found;
+        let mut reached_end: Option<String> = None;
+        let mut total = 0usize;
+        let empty = boundary.after_record.is_some() && boundary.after_record == boundary.end_record;
+        if !empty {
+            let read = backend.stream_transcript(session, None, &mut |turn| {
+                let id = turn.native_id.as_deref().or_else(|| {
+                    turn.record_ref
+                        .as_ref()
+                        .and_then(|record| record.native_id.as_deref())
+                });
+                if !started {
+                    if id == boundary.after_record.as_deref() {
+                        found = true;
+                        return Ok(());
+                    }
+                    if !found {
+                        return Ok(());
+                    }
+                    started = true;
+                }
+                if reached_end.as_deref().is_some_and(|end| id != Some(end)) {
+                    return Err(SpanComplete.into());
+                }
+                if ended_at.is_some_and(|end| turn.ts.is_some_and(|ts| ts > end)) {
+                    return Err(SpanComplete.into());
+                }
+                if ended_at.is_some() && ends.is_empty() && turn.ts.is_none() {
+                    return Ok(());
+                }
+                if reached_end.is_none() {
+                    reached_end = id.filter(|id| ends.contains(*id)).map(str::to_owned);
+                }
+                total += 1;
+                turns.push_back(turn);
+                if turns.len() > limits.tail {
+                    turns.pop_front();
+                }
+                Ok(())
+            });
+            if let Err(error) = read {
+                if error.downcast_ref::<SpanComplete>().is_none() {
+                    return Err(error);
+                }
+            }
+            anyhow::ensure!(found, "run's native record boundary is absent");
+        }
+        let mut exchange = Exchange {
+            harness: meta.backend.clone(),
+            session: session.id.clone(),
+            model: None,
+            earlier: total.saturating_sub(turns.len()),
+            entries: Vec::new(),
+            omitted: BTreeMap::new(),
+            notes: Vec::new(),
+        };
+        let mut pending = HashMap::new();
+        for turn in turns {
+            exchange.admit(&turn, limits, &mut pending);
+        }
+        Ok(exchange)
     }
 }
 
@@ -989,5 +1685,103 @@ mod tests {
             "a␍␛[2J␇\\u{009b}2J\n    x"
         );
         assert_eq!(sanitize(&sanitize("x\t\x1b")), sanitize("x\t\x1b"));
+    }
+    struct RecordStore(Box<dyn Backend>);
+    impl Backend for RecordStore {
+        fn harness(&self) -> &'static str {
+            "opencode"
+        }
+        fn available(&self) -> bool {
+            self.0.available()
+        }
+        fn list(&self, query: &backend::Query) -> Result<backend::Listing> {
+            self.0.list(query)
+        }
+        fn locate(&self, id: &str) -> Result<Option<agent_tapes_core::model::Session>> {
+            Ok(self.0.locate(id)?.map(|mut session| {
+                session.source.recorded_harness = Some("opencode".into());
+                session
+            }))
+        }
+        fn transcript(
+            &self,
+            session: &agent_tapes_core::model::Session,
+            tail: usize,
+        ) -> Result<Transcript> {
+            self.0.transcript(session, tail)
+        }
+        fn stream_transcript(
+            &self,
+            session: &agent_tapes_core::model::Session,
+            replay: Option<&backend::StreamedTranscript>,
+            turn: &mut dyn FnMut(Turn) -> Result<()>,
+        ) -> Result<backend::StreamedTranscript> {
+            self.0.stream_transcript(session, replay, turn)
+        }
+        fn kinds(&self) -> agent_tapes_core::model::KindDeclaration {
+            self.0.kinds()
+        }
+    }
+
+    #[test]
+    fn opaque_native_record_spans_stop_at_the_first_endpoint() {
+        use std::io::Write;
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/exchange-record-spans-{}",
+            std::process::id()
+        ));
+        let project = root.join("recordings/project");
+        std::fs::create_dir_all(&project).unwrap();
+        let recording = project.join("shared-records.jsonl");
+        let record = |id: &str, text: &str| {
+            serde_json::json!({"type":"assistant","sessionId":"shared-records","uuid":id,
+            "timestamp":"2026-01-01T10:00:00Z","cwd":"/fixtures/project","message":{"role":"assistant","content":[{"type":"text","text":text},
+                {"type":"tool_use","id":format!("tool-{id}"),"name":"fixture_tool","input":{"path":"fixture"}}]}}).to_string() + "\n"
+        };
+        std::fs::write(&recording, record("history", "prior history")).unwrap();
+        let stores = Stores {
+            backends: vec![Box::new(RecordStore(Box::new(
+                backend::claude::ClaudeBackend::new(root.join("recordings")),
+            )))],
+        };
+        let store = crate::RunStore::new(root.join("state"));
+        let mut handles = Vec::new();
+        for (index, label) in ["first", "second", "third"].iter().enumerate() {
+            let paths = store.create_run(Some(label), "opencode").unwrap();
+            let time = Utc::now() + chrono::Duration::seconds(index as i64);
+            std::fs::write(&paths.meta, serde_json::json!({"route":{"backend":"opencode","model":"fixture-model","provider":"fixture","profile":"implement","effort":"low","route_version":"fixture","stability":"stable"},
+                "backend":"opencode","mode":"resume","program":"opencode","argv":[],"cwd":"/fixtures/project","brief_path":paths.brief,"brief_source":"fixture","label":label,
+                "session_id":"shared-records","start_timestamp":time,"first_output_deadline":time}).to_string()).unwrap();
+            stores.record_start(&paths).unwrap();
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&recording)
+                .unwrap()
+                .write_all(record(label, label).as_bytes())
+                .unwrap();
+            stores.record_end(&paths, Utc::now()).unwrap();
+            handles.push(paths);
+        }
+        for (index, paths) in handles.iter().take(2).enumerate() {
+            let exchange = stores.read_run(paths, Limits::default()).unwrap();
+            let texts: Vec<_> = exchange
+                .entries
+                .iter()
+                .filter_map(|entry| match &entry.body {
+                    Body::Message(message) => Some(message.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(texts, vec![if index == 0 { "first" } else { "second" }]);
+            assert_eq!(
+                exchange
+                    .entries
+                    .iter()
+                    .filter(|entry| matches!(entry.body, Body::Tool(_)))
+                    .count(),
+                1
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 }

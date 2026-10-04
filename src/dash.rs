@@ -1855,11 +1855,14 @@ fn read_report(path: &std::path::Path) -> Option<String> {
     Some(text)
 }
 
-fn exchange_view(stores: &Stores, row: &Row) -> ExchangeView {
-    let Some(session) = &row.session else {
+fn exchange_view(stores: &Stores, row: &Row, paths: Option<&RunPaths>) -> ExchangeView {
+    let Some(_session) = &row.session else {
         return ExchangeView::Waiting("the run has not reported its session yet".into());
     };
-    match stores.read(&row.backend, session, EXCHANGE_LIMITS) {
+    let result = paths
+        .ok_or_else(|| anyhow::anyhow!("run is unavailable"))
+        .and_then(|paths| stores.read_run(paths, EXCHANGE_LIMITS));
+    match result {
         Ok(exchange) => ExchangeView::Loaded(exchange),
         Err(error) if exchange::is_not_found(&error) => {
             ExchangeView::Waiting("the agent has not written to its session yet".into())
@@ -1881,6 +1884,7 @@ struct DetailReader {
     session_file: Option<PathBuf>,
     report_file: Option<PathBuf>,
     session: Stamp,
+    boundary: (Stamp, Stamp, Stamp),
     report: Stamp,
     read_at: Instant,
     revision: u64,
@@ -1895,6 +1899,7 @@ impl DetailReader {
             session_file: None,
             report_file: None,
             session: None,
+            boundary: (None, None, None),
             report: None,
             read_at: Instant::now() - DETAIL_REREAD,
             revision: 0,
@@ -1929,6 +1934,14 @@ impl DetailReader {
             || (self.session_file.is_none()
                 && row.ended.is_none()
                 && now.duration_since(self.read_at) >= DETAIL_REREAD);
+        let boundary = paths.as_ref().map_or((None, None, None), |paths| {
+            (
+                stamp(&paths.dir.join("exchange-boundary.json")),
+                stamp(&paths.dir.join("codex-activity-boundary.json")),
+                stamp(&paths.exit),
+            )
+        });
+        let exchange_changed = exchange_changed || boundary != self.boundary;
         let report_changed = !settled || report_file != self.report_file || report != self.report;
         if exchange_changed
             || report_changed
@@ -1940,8 +1953,9 @@ impl DetailReader {
             self.revision = self.revision.wrapping_add(1);
         }
         if exchange_changed {
-            let exchange = exchange_view(stores, row);
+            let exchange = exchange_view(stores, row, paths.as_ref());
             self.session = session;
+            self.boundary = boundary;
             self.read_at = now;
             match &mut self.loaded {
                 Some(detail) => detail.exchange = exchange,
@@ -2683,6 +2697,15 @@ mod tests {
         let paths = store.create_run(Some("cached"), "claude").unwrap();
         let mut row = sample(&paths.handle, Indicator::Running);
         row.session = Some("cached-session".into());
+        let meta = serde_json::json!({
+            "route":{"backend":"claude","provider":"fixture","model":"fixture-model","effort":"low","profile":"implement","route_version":"fixture","stability":"stable"},
+            "backend":"claude","mode":"run","program":"claude","argv":[],"cwd":"/fixtures/project", "brief_path":paths.brief,"brief_source":"fixture",
+            "label":"cached","session_id":"cached-session", "start_timestamp":Utc::now(), "first_output_deadline":Utc::now()
+        });
+        std::fs::write(&paths.meta, meta.to_string()).unwrap();
+        std::fs::write(paths.dir.join("exchange-boundary.json"), serde_json::json!({
+            "schema":"agent-delegate-exchange-boundary/1","backend":"claude","session_id":"cached-session","path":recording,"offset":0
+        }).to_string()).unwrap();
         let mut reader = DetailReader::new();
         let now = Instant::now();
         reader.get(&store, &stores, &row, now);

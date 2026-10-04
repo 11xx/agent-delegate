@@ -811,6 +811,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
     {
         return Ok(());
     }
+    crate::exchange::prepare_run(paths)?;
     install_new_session(&mut command, computer_use)?;
     let mut child = match command.spawn().with_context(|| {
         format!(
@@ -2050,6 +2051,7 @@ fn finish_run_locked(
         }
     })?;
 
+    crate::exchange::finish_run(paths, observed_at)?;
     if meta.backend == "claude" {
         if let (Some(report_path), Some(report)) = (
             meta.report_path.as_deref(),
@@ -3476,6 +3478,14 @@ fn extract_backend_session_id(backend: &str, output: &str) -> Option<String> {
         "claude" => extract_claude_session_id(output),
         "codex" => extract_codex_session_id(output),
         "opencode" => extract_opencode_session_id(output),
+        "pi" => output
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find_map(|record| {
+                (record["type"] == "session")
+                    .then(|| record["id"].as_str().map(str::to_owned))
+                    .flatten()
+            }),
         _ => None,
     }
 }
@@ -3616,6 +3626,21 @@ pub fn record_supervisor_failure(run_dir: &Path, error: &anyhow::Error) -> Resul
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pi_executor_identity_requires_a_native_session_header() {
+        assert_eq!(
+            extract_backend_session_id("pi", r#"{"type":"session","id":"forked-session"}"#),
+            Some("forked-session".into())
+        );
+        assert_eq!(
+            extract_backend_session_id(
+                "pi",
+                r#"{"type":"message","id":"message-id","message":{"role":"assistant"}}"#
+            ),
+            None
+        );
+    }
+
     #[test]
     fn a_reused_pid_is_gone_for_the_recorded_start_time() {
         let pid = std::process::id();

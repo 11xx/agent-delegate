@@ -863,9 +863,9 @@ window only as far as it must.
 
 `Enter` opens the selected run. The detail view names the run, its status,
 route and Arc change in a header, and holds two panes a `Tab` apart. The
-**exchange** is the delegated agent's own session, read through tapes from
-the backend session `status --json` names as `backend_session_file`: operator
-and assistant messages, including the intermediate and summary messages the
+**exchange** is the handle's recorded span of its backend session, read
+through tapes from the session `status --json` names as
+`backend_session_file`: operator and assistant messages, including the intermediate and summary messages the
 agent writes while it works, and its tool calls paired with their results on
 one compact line each. Codex command rows use the native command and its
 result; code-mode wrappers and their receipts are folded into a count.
@@ -877,6 +877,13 @@ read or resize is pending; activity and report updates
 reuse an unchanged recording. Scrolling up holds an entry and its text offset
 until that entry leaves the bounded window; `G` resumes following. The
 **report** pane shows the run's report once it has written one.
+
+Session reuse does not merge runs' exchanges. A start position is retained
+before the brief is sent, and a terminal position or the next run's start
+bounds its end. Codex app-server runs also use their confirmed turn id;
+forks use an inherited record boundary when history moves to another file.
+The tail limit applies inside that span. A run with no trustworthy boundary
+shows an explicit unavailable message instead of session-wide history.
 
 Keys:
 

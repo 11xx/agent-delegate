@@ -407,12 +407,17 @@ impl Tailer {
             return;
         };
         if self.path.as_ref() != Some(&path) {
+            let offset = match &self.codex_boundary {
+                Some(boundary) if boundary.path.as_ref() == Some(&path) => boundary.offset,
+                Some(_) => 0,
+                None if self.backend == "claude" => 0,
+                None => match crate::exchange::activity_start(paths, &path) {
+                    Ok(offset) => offset,
+                    Err(_) => return,
+                },
+            };
             self.path = Some(path.clone());
-            self.offset = self
-                .codex_boundary
-                .as_ref()
-                .filter(|boundary| boundary.path.as_ref() == Some(&path))
-                .map_or(0, |boundary| boundary.offset);
+            self.offset = offset;
             self.pending.clear();
         }
         let Ok(mut file) = File::open(&path) else {
@@ -421,14 +426,21 @@ impl Tailer {
         };
         if file.metadata().is_ok_and(|m| m.len() < self.offset) {
             self.codex_in_turn = false;
-            self.offset = 0;
             self.pending.clear();
+            return;
         }
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
             return;
         }
+        let limit = if self.backend == "claude" {
+            MAX_LINE as u64
+        } else {
+            crate::exchange::activity_end(paths, &path).map_or(MAX_LINE as u64, |end| {
+                end.saturating_sub(self.offset).min(MAX_LINE as u64)
+            })
+        };
         let mut bytes = Vec::new();
-        if file.take(MAX_LINE as u64).read_to_end(&mut bytes).is_err() {
+        if file.take(limit).read_to_end(&mut bytes).is_err() {
             return;
         }
         self.offset += bytes.len() as u64;

@@ -1321,10 +1321,8 @@ fn start_plan(
     let session_id = match (&plan.backend, &plan.operation) {
         (Backend::Pi, OperationPlan::Fresh) => fresh_session_id,
         (Backend::Codex, _) if plan.steerable => None,
-        (Backend::Codex | Backend::Claude, OperationPlan::Fork { .. }) => None,
-        (_, OperationPlan::Resume { session_id }) | (_, OperationPlan::Fork { session_id }) => {
-            Some(session_id.clone())
-        }
+        (_, OperationPlan::Fork { .. }) => None,
+        (_, OperationPlan::Resume { session_id }) => Some(session_id.clone()),
         _ => None,
     };
     let round_deadline = plan
