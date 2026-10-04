@@ -671,6 +671,8 @@ pub struct DashState {
     pub list_height: usize,
     /// Lines the detail pane holds and shows, from the last frame.
     pub pane_extent: (usize, usize),
+    /// Per-pane viewports, restored before processing the next key.
+    pub pane_extents: [(usize, usize); 2],
 }
 
 impl Default for DashState {
@@ -689,6 +691,7 @@ impl Default for DashState {
             progress: BTreeMap::new(),
             list_height: 1,
             pane_extent: (0, 1),
+            pane_extents: [(0, 1); 2],
         }
     }
 }
@@ -742,6 +745,7 @@ impl DashState {
         self.list_height = frame.list_height.max(1);
         self.pane_extent = (frame.pane.0, frame.pane.1.max(1));
         if let Mode::Detail { pane, scroll } = self.mode {
+            self.pane_extents[pane.index()] = self.pane_extent;
             self.pane_positions[pane.index()] = frame.pane_positions.clone();
             if matches!(scroll, Scroll::At(_)) && !frame.pane_positions.is_empty() {
                 self.mode = Mode::Detail {
@@ -827,6 +831,8 @@ impl DashState {
                         self.detail_handle = Some(row.handle.clone());
                         self.pane_scroll = [Scroll::Follow; 2];
                         self.pane_anchors = [None, None];
+                        self.pane_extents = [(0, 1); 2];
+                        self.pane_extent = (0, 1);
                         self.pane_positions = [Arc::new(Vec::new()), Arc::new(Vec::new())];
                         self.mode = Mode::Detail {
                             pane: Pane::Exchange,
@@ -840,10 +846,12 @@ impl DashState {
                 Key::Esc | Key::Backspace | Key::Enter => self.mode = Mode::List,
                 Key::Tab => {
                     self.pane_scroll[pane.index()] = scroll;
+                    self.pane_extents[pane.index()] = self.pane_extent;
                     let pane = match pane {
                         Pane::Exchange => Pane::Report,
                         Pane::Report => Pane::Exchange,
                     };
+                    self.pane_extent = self.pane_extents[pane.index()];
                     self.mode = Mode::Detail {
                         pane,
                         scroll: self.pane_scroll[pane.index()],

@@ -1932,3 +1932,26 @@ python3 -c 'import sys; open(sys.argv[1], "w").write("x" * 60000)' "$1"
     drop(release);
     fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
 }
+
+#[test]
+fn regression_tab_then_scroll_uses_the_destination_viewport() {
+    let runs = rows();
+    let mut state = DashState::default();
+    state.handle(Key::Enter, &runs);
+    state.pane_extent = (40, 10);
+    state.handle(Key::Char('g'), &runs);
+    for _ in 0..5 {
+        state.handle(Key::Down, &runs);
+    }
+    state.handle(Key::Tab, &runs);
+    state.pane_extent = (2, 10);
+    state.handle(Key::Tab, &runs);
+    state.handle(Key::Down, &runs);
+    assert_eq!(
+        state.mode,
+        Mode::Detail {
+            pane: Pane::Exchange,
+            scroll: Scroll::At(6)
+        }
+    );
+}
