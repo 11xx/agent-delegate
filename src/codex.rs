@@ -149,7 +149,7 @@ pub(crate) fn supervise(
 ) -> Result<()> {
     let (tx, rx) = mpsc::sync_channel(128);
     let log_paths = paths.clone();
-    std::thread::spawn(move || {
+    let reader = std::thread::spawn(move || {
         let Ok(mut log) = OpenOptions::new()
             .create(true)
             .append(true)
@@ -162,13 +162,14 @@ pub(crate) fn supervise(
                 writeln!(log, "{line}")?;
                 serde_json::from_str::<Value>(&line).context("parse app-server message")
             });
-            if tx.send(record).is_err() {
-                break;
-            }
+            let _ = tx.send(record);
         }
     });
     let result = drive(paths, &mut stdin, rx, &stop);
-    crate::control::close_codex_input(paths)?;
+    let closed = crate::control::close_codex_input(paths);
+    drop(stdin);
+    let _ = reader.join();
+    closed?;
     result
 }
 

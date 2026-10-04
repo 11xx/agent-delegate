@@ -115,6 +115,9 @@ for line in sys.stdin:
         native('event_msg', {'type':'task_complete'})
         emit({'method':'item/completed','params':{'threadId':r['params']['threadId'],'turnId':'turn-1','item':{'type':'agentMessage','id':'message-1','text':'steered report','phase':'final_answer'}}})
         emit({'method':'turn/completed','params':{'threadId':r['params']['threadId'],'turn':{'id':'turn-1','status':'failed' if scenario == 'failed' else 'completed','error':{'message':'fixture failed'} if scenario == 'failed' else None}}})
+        if scenario == 'trailing':
+            for n in range(512): emit({'method':'thread/status/changed','params':{'threadId':r['params']['threadId'],'status':{'type':'idle'},'sequence':n}})
+            emit({'method':'thread/status/changed','params':{'shutdownMarker':'drained'}})
         continue
     else: raise Exception(method)
     emit({'id':r['id'],'result':result})
@@ -605,4 +608,33 @@ fn codex_records_server_rejection_and_consumption_receipts() {
         }
         fixture.wait_for(|| paths.read_exit().unwrap().is_some());
     }
+}
+
+#[test]
+fn codex_drains_shutdown_notifications_after_turn_completion() {
+    let fixture = Fixture::new("codex");
+    fs::write(fixture.root.join("scenario"), "trailing").unwrap();
+    let handle = fixture.run("codex", true);
+    let paths = RunStore::new(fixture.state.join("agent-delegate"))
+        .paths(&handle)
+        .unwrap();
+    fixture.wait_for(|| {
+        fs::read_to_string(paths.dir.join("controls.json")).is_ok_and(|s| s.contains("turn-1"))
+    });
+    assert_eq!(
+        fixture.control(&[
+            "steer",
+            &handle,
+            "--message",
+            "correct",
+            "--command-id",
+            "trailing"
+        ])["outcome"],
+        "accepted"
+    );
+    fixture.wait_for(|| paths.read_exit().unwrap().is_some());
+    assert_eq!(paths.read_exit().unwrap().unwrap().status, 0);
+    assert!(fs::read_to_string(&paths.log)
+        .unwrap()
+        .contains("shutdownMarker"));
 }
