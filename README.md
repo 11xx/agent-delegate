@@ -880,15 +880,19 @@ Keys:
   detail view the same keys scroll the pane.
 - `Enter` opens the selected run; `Esc`, `Backspace` or `Enter` return to the
   list with the selection kept.
-- `Tab` switches between the exchange and the report.
+- `Tab` switches between the exchange and the report, keeping each pane's
+  scroll position and follow state.
 - `c` cancels after a `y/N` confirmation; declining restores the screen
-  exactly. The cancel's grace wait and escalation run without blocking the
+  exactly. The selection, detail and confirmation stay tied to the run's
+  handle across sorting and refreshes; a missing run is shown as unavailable.
+  The cancel's grace wait and escalation run without blocking the
   screen.
 - `a` acknowledges for `collect`.
 - `s` steers: it opens `$EDITOR` (default `vi`) on an empty message and
   delivers what was written with `steer` into the running run. The key is
-  offered only where steering can reach, a run started `--steerable` on
-  Claude or Pi; elsewhere pressing it says why not.
+  offered where the control layer supports the invocation, the supervisor
+  is alive and the input channel is open: Claude or Pi started `--steerable`,
+  or a Codex app-server run with a live turn. Elsewhere it says why not.
 - `f` queues a follow-up: the same editor, delivered with `follow-up`, which
   resumes from the brief when the run ends, or at once for a run that has
   ended. Leaving the editor with nothing written sends nothing.
@@ -897,7 +901,8 @@ Keys:
 
 The footer is a one-line key hint for the current mode. Outcomes and errors
 take its place only briefly: they expire after a few seconds or on the next
-key, and an action in flight shows as `…` until it finishes.
+key, and an action in flight shows as `…` until it finishes. Each run accepts one
+action at a time; another action shows a notice before opening an editor.
 
 Colour comes from the terminal's own 16-colour palette; `NO_COLOR`, or
 `TERM=dumb`, keeps only bold, dim and reverse. The screen redraws on

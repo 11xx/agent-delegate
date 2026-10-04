@@ -11,7 +11,6 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::btree_map::{BTreeMap, Entry as MapEntry};
-use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -225,22 +224,21 @@ fn live_activity(events: &[RunEvent]) -> String {
 
 /// Steering reaches a run started `--steerable` on a backend with a live
 /// input channel: Claude through stream-json input, Pi through RPC input.
-fn steer_support(meta: Option<&RunMeta>, ended: bool) -> SteerSupport {
+fn steer_support(paths: &RunPaths, meta: Option<&RunMeta>, ended: bool) -> SteerSupport {
+    let blocked = |reason: &str| SteerSupport::Blocked(reason.into());
+    if ended || paths.read_exit().ok().flatten().is_some() {
+        return blocked("run has ended; f queues a follow-up");
+    }
     let Some(meta) = meta else {
-        return SteerSupport::Blocked("run metadata is unreadable".into());
+        return blocked("run metadata is unreadable");
     };
-    if ended {
-        return SteerSupport::Blocked("run has ended; f queues a follow-up".into());
+    if crate::control::steer_support(meta).is_none() {
+        return blocked("run was not started --steerable");
     }
-    if meta.lifecycle.is_some() {
-        return SteerSupport::Blocked("computer-use rounds take no live input".into());
-    }
-    let launched_with = |pair: [&str; 2]| meta.argv.windows(2).any(|window| window == pair);
-    match meta.backend.as_str() {
-        "claude" if launched_with(["--input-format", "stream-json"]) => SteerSupport::Ready,
-        "pi" if launched_with(["--mode", "rpc"]) => SteerSupport::Ready,
-        "claude" | "pi" => SteerSupport::Blocked("run was not started --steerable".into()),
-        other => SteerSupport::Blocked(format!("{other} takes no live input")),
+    match crate::control::steer_unavailable(paths) {
+        Ok(None) => SteerSupport::Ready,
+        Ok(Some(reason)) => SteerSupport::Blocked(reason),
+        Err(_) => blocked("run controls are unreadable"),
     }
 }
 
@@ -303,7 +301,7 @@ fn row(paths: &RunPaths) -> Row {
             (Some(events), None) => live_activity(events),
         },
         session: meta.as_ref().and_then(|meta| meta.session_id.clone()),
-        steer: steer_support(meta.as_ref(), terminal.is_some()),
+        steer: steer_support(paths, meta.as_ref(), terminal.is_some()),
     }
 }
 
@@ -605,6 +603,15 @@ pub enum Pane {
     Report,
 }
 
+impl Pane {
+    fn index(self) -> usize {
+        match self {
+            Self::Exchange => 0,
+            Self::Report => 1,
+        }
+    }
+}
+
 /// Where a pane is scrolled: following its end as it grows, or held at a
 /// line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -646,14 +653,19 @@ pub struct Notice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DashState {
     pub selected: usize,
+    /// Stable selection and open detail identities; indices are layout only.
+    pub selected_handle: Option<String>,
+    pub detail_handle: Option<String>,
+    /// Each pane retains its own held position or follow state.
+    pub pane_scroll: [Scroll; 2],
     /// The first list row on screen.
     pub first: usize,
     pub mode: Mode,
     /// The handle awaiting a cancel confirmation.
     pub confirm: Option<String>,
     pub notice: Option<Notice>,
-    /// Actions still running, by description.
-    pub progress: BTreeSet<String>,
+    /// Actions still running, keyed by run handle.
+    pub progress: BTreeMap<String, String>,
     /// Rows the list showed on the last frame.
     pub list_height: usize,
     /// Lines the detail pane holds and shows, from the last frame.
@@ -664,11 +676,14 @@ impl Default for DashState {
     fn default() -> Self {
         Self {
             selected: 0,
+            selected_handle: None,
+            detail_handle: None,
+            pane_scroll: [Scroll::Follow; 2],
             first: 0,
             mode: Mode::List,
             confirm: None,
             notice: None,
-            progress: BTreeSet::new(),
+            progress: BTreeMap::new(),
             list_height: 1,
             pane_extent: (0, 1),
         }
@@ -725,33 +740,66 @@ impl DashState {
         self.pane_extent = (frame.pane.0, frame.pane.1.max(1));
     }
 
-    /// Apply one key against the current rows and return the effect, if any,
-    /// for the caller to perform. A key always clears a notice; a key that
-    /// declines a confirmation changes nothing else.
+    /// Reconcile identities with refreshed rows without choosing another run.
+    pub fn reconcile(&mut self, rows: &[Row]) {
+        if let Some(handle) = &self.selected_handle {
+            if let Some(index) = rows.iter().position(|row| &row.handle == handle) {
+                self.selected = index;
+            }
+        } else if let Some(row) = rows.get(self.selected) {
+            self.selected_handle = Some(row.handle.clone());
+        }
+    }
+
+    fn selected_index(&self, rows: &[Row]) -> Option<usize> {
+        match &self.selected_handle {
+            Some(handle) => rows.iter().position(|row| &row.handle == handle),
+            None => (self.selected < rows.len()).then_some(self.selected),
+        }
+    }
+
+    fn current<'a>(&self, rows: &'a [Row]) -> Option<&'a Row> {
+        match self.mode {
+            Mode::List => self.selected_index(rows).and_then(|index| rows.get(index)),
+            Mode::Detail { .. } => match &self.detail_handle {
+                Some(handle) => rows.iter().find(|row| &row.handle == handle),
+                None => self.selected_index(rows).and_then(|index| rows.get(index)),
+            },
+        }
+    }
+
+    /// Apply one key against the current rows. Global quit works in every mode.
     pub fn handle(&mut self, key: Key, rows: &[Row]) -> Option<Action> {
         self.notice = None;
-        if let Some(handle) = self.confirm.take() {
-            return (key == Key::Char('y')).then_some(Action::Cancel(handle));
-        }
-        self.selected = self.selected.min(rows.len().saturating_sub(1));
+        self.reconcile(rows);
         if matches!(key, Key::Char('q') | Key::CtrlC) {
             return Some(Action::Quit);
         }
-        let current = rows.get(self.selected);
+        if let Some(handle) = self.confirm.take() {
+            if key == Key::Char('y') {
+                if !rows.iter().any(|row| row.handle == handle) {
+                    self.notify(format!("run {handle} unavailable"));
+                } else if self.progress.contains_key(&handle) {
+                    self.notify(format!("action pending for {handle}"));
+                } else {
+                    return Some(Action::Cancel(handle));
+                }
+            }
+            return None;
+        }
+        let current = self.current(rows);
         match self.mode {
             Mode::List => match key {
-                Key::Char('j') | Key::Down => self.select(self.selected + 1, rows.len()),
-                Key::Char('k') | Key::Up => {
-                    self.select(self.selected.saturating_sub(1), rows.len())
-                }
-                Key::PageDown => self.select(self.selected + self.list_height, rows.len()),
-                Key::PageUp => {
-                    self.select(self.selected.saturating_sub(self.list_height), rows.len())
-                }
-                Key::Char('g') => self.select(0, rows.len()),
-                Key::Char('G') => self.select(usize::MAX, rows.len()),
+                Key::Char('j') | Key::Down => self.select(self.selected + 1, rows),
+                Key::Char('k') | Key::Up => self.select(self.selected.saturating_sub(1), rows),
+                Key::PageDown => self.select(self.selected + self.list_height, rows),
+                Key::PageUp => self.select(self.selected.saturating_sub(self.list_height), rows),
+                Key::Char('g') => self.select(0, rows),
+                Key::Char('G') => self.select(usize::MAX, rows),
                 Key::Enter => {
-                    if current.is_some() {
+                    if let Some(row) = current {
+                        self.detail_handle = Some(row.handle.clone());
+                        self.pane_scroll = [Scroll::Follow; 2];
                         self.mode = Mode::Detail {
                             pane: Pane::Exchange,
                             scroll: Scroll::Follow,
@@ -763,13 +811,15 @@ impl DashState {
             Mode::Detail { pane, scroll } => match key {
                 Key::Esc | Key::Backspace | Key::Enter => self.mode = Mode::List,
                 Key::Tab => {
+                    self.pane_scroll[pane.index()] = scroll;
+                    let pane = match pane {
+                        Pane::Exchange => Pane::Report,
+                        Pane::Report => Pane::Exchange,
+                    };
                     self.mode = Mode::Detail {
-                        pane: match pane {
-                            Pane::Exchange => Pane::Report,
-                            Pane::Report => Pane::Exchange,
-                        },
-                        scroll: Scroll::Follow,
-                    }
+                        pane,
+                        scroll: self.pane_scroll[pane.index()],
+                    };
                 }
                 Key::Char('j') | Key::Down => self.scroll_by(1, pane, scroll),
                 Key::Char('k') | Key::Up => self.scroll_by(-1, pane, scroll),
@@ -798,7 +848,18 @@ impl DashState {
         if key == Key::Char('r') {
             return Some(Action::Refresh);
         }
-        let row = current?;
+        let Some(row) = current else {
+            if matches!(key, Key::Char('c' | 'a' | 's' | 'f')) {
+                self.notify("selected run unavailable");
+            }
+            return None;
+        };
+        if matches!(key, Key::Char('c' | 'a' | 's' | 'f'))
+            && self.progress.contains_key(&row.handle)
+        {
+            self.notify(format!("action pending for {}", row.handle));
+            return None;
+        }
         match key {
             Key::Char('c') => {
                 self.confirm = Some(row.handle.clone());
@@ -817,8 +878,9 @@ impl DashState {
         }
     }
 
-    fn select(&mut self, index: usize, count: usize) {
-        self.selected = index.min(count.saturating_sub(1));
+    fn select(&mut self, index: usize, rows: &[Row]) {
+        self.selected = index.min(rows.len().saturating_sub(1));
+        self.selected_handle = rows.get(self.selected).map(|row| row.handle.clone());
         if self.selected < self.first {
             self.first = self.selected;
         } else if self.selected >= self.first + self.list_height {
@@ -867,12 +929,22 @@ impl DashState {
             .iter()
             .map(|notice| notice.text.clone())
             .collect();
-        parts.extend(self.progress.iter().map(|job| format!("{job}…")));
+        parts.extend(self.progress.values().map(|job| format!("{job}…")));
         if !parts.is_empty() {
             return parts.join("  ·  ");
         }
-        let steer = rows
-            .get(self.selected)
+        if self.current(rows).is_none() {
+            if let Some(handle) = self
+                .detail_handle
+                .as_ref()
+                .filter(|_| matches!(self.mode, Mode::Detail { .. }))
+                .or(self.selected_handle.as_ref())
+            {
+                return format!("run {handle} unavailable · j/k move q quit");
+            }
+        }
+        let steer = self
+            .current(rows)
             .is_some_and(|row| row.steer == SteerSupport::Ready);
         let mut hints: Vec<(&str, &str)> = match self.mode {
             Mode::List => vec![("j/k", "move"), ("enter", "open")],
@@ -1020,13 +1092,19 @@ fn render_list(
     } else {
         body
     };
-    let first = list_window(state.first, state.selected, rows.len(), list_height);
+    let selected = state.selected_index(rows);
+    let first = list_window(
+        state.first,
+        selected.unwrap_or(state.first),
+        rows.len(),
+        list_height,
+    );
     let columns = Columns::fit(rows, width, now);
     for (index, row) in rows.iter().enumerate().skip(first).take(list_height) {
         lines.push(row_line(
             row,
             &columns,
-            index == state.selected,
+            Some(index) == selected,
             now,
             tick,
             theme,
@@ -1099,17 +1177,17 @@ fn render_detail(
     now: DateTime<Utc>,
 ) -> Frame {
     let mut lines = Vec::new();
-    let Some(row) = detail
-        .map(|detail| &detail.row)
-        .or(rows.get(state.selected))
-    else {
-        lines.push(theme.paint(DIM, "", "no runs"));
+    let Some(row) = state.current(rows) else {
+        let handle = state.detail_handle.as_deref().unwrap_or("selected");
+        lines.push(theme.paint(DIM, "", &fit(&format!("run {handle} unavailable"), width)));
         return Frame {
             lines,
             list_height: 0,
             pane: (0, 0),
         };
     };
+    let detail = detail.filter(|detail| detail.row.handle == row.handle);
+    let row = detail.map_or(row, |detail| &detail.row);
     let status = match row.ended {
         Some(ended) => format!(
             "{} · {} · {} ago",
@@ -1199,51 +1277,111 @@ fn fit_styled(line: &str, width: usize) -> String {
     out
 }
 
-/// Split raw terminal input into keys. Escape sequences are read whole: the
-/// arrows and paging keys are mapped, other sequences are dropped, and an
-/// escape on its own is `Esc`.
-pub fn parse_keys(bytes: &[u8]) -> Vec<Key> {
-    let mut keys = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        index += 1;
-        if byte != 0x1b {
-            keys.extend(match byte {
-                b'\r' | b'\n' => Some(Key::Enter),
-                0x03 => Some(Key::CtrlC),
-                0x09 => Some(Key::Tab),
-                0x7f | 0x08 => Some(Key::Backspace),
-                0x20..=0x7e => Some(Key::Char(byte as char)),
+/// Maximum delay used to distinguish a lone Escape from a split sequence.
+pub const ESC_TIMEOUT: Duration = Duration::from_millis(40);
+
+/// Terminal input is a stream: incomplete CSI/SS3 sequences survive reads.
+#[derive(Default)]
+pub struct InputDecoder {
+    pending: Vec<u8>,
+    since: Option<Instant>,
+}
+
+impl InputDecoder {
+    pub fn feed(&mut self, bytes: &[u8], now: Instant) -> Vec<Key> {
+        let mut keys = self.expire(now);
+        self.pending.extend_from_slice(bytes);
+        keys.extend(self.decode(now));
+        keys
+    }
+
+    pub fn expire(&mut self, now: Instant) -> Vec<Key> {
+        if self
+            .since
+            .is_some_and(|since| now.duration_since(since) >= ESC_TIMEOUT)
+        {
+            let lone = self.pending == [0x1b];
+            self.pending.clear();
+            self.since = None;
+            return if lone { vec![Key::Esc] } else { Vec::new() };
+        }
+        Vec::new()
+    }
+
+    fn timeout(&self, now: Instant, cadence: libc::c_int) -> libc::c_int {
+        self.since.map_or(cadence, |since| {
+            let left = ESC_TIMEOUT.saturating_sub(now.duration_since(since));
+            cadence.min(left.as_millis().max(1) as libc::c_int)
+        })
+    }
+
+    fn decode(&mut self, now: Instant) -> Vec<Key> {
+        let mut keys = Vec::new();
+        let mut index = 0;
+        while index < self.pending.len() {
+            let byte = self.pending[index];
+            if byte != 0x1b {
+                index += 1;
+                keys.extend(match byte {
+                    b'\r' | b'\n' => Some(Key::Enter),
+                    0x03 => Some(Key::CtrlC),
+                    0x09 => Some(Key::Tab),
+                    0x7f | 0x08 => Some(Key::Backspace),
+                    0x20..=0x7e => Some(Key::Char(byte as char)),
+                    _ => None,
+                });
+                continue;
+            }
+            let Some(&introducer) = self.pending.get(index + 1) else {
+                break;
+            };
+            if introducer != b'[' && introducer != b'O' {
+                keys.push(Key::Esc);
+                index += 1;
+                continue;
+            }
+            let start = index + 2;
+            let mut end = start;
+            while end < self.pending.len() && (0x20..=0x3f).contains(&self.pending[end]) {
+                end += 1;
+            }
+            if end == self.pending.len() {
+                if end - index > 64 {
+                    index = end;
+                } // Bound malformed input retention.
+                break;
+            }
+            let final_byte = self.pending[end];
+            if !(0x40..=0x7e).contains(&final_byte) {
+                index = end;
+                continue;
+            }
+            keys.extend(match (final_byte, &self.pending[start..end]) {
+                (b'A', _) => Some(Key::Up),
+                (b'B', _) => Some(Key::Down),
+                (b'~', b"5") => Some(Key::PageUp),
+                (b'~', b"6") => Some(Key::PageDown),
                 _ => None,
             });
-            continue;
+            index = end + 1;
         }
-        let Some(&introducer) = bytes.get(index) else {
-            keys.push(Key::Esc);
-            continue;
-        };
-        if introducer != b'[' && introducer != b'O' {
-            keys.push(Key::Esc);
-            continue;
+        self.pending.drain(..index);
+        if self.pending.is_empty() {
+            self.since = None;
+        } else if index > 0 || self.since.is_none() {
+            self.since = Some(now);
         }
-        index += 1;
-        let start = index;
-        while index < bytes.len() && !(0x40..=0x7e).contains(&bytes[index]) {
-            index += 1;
-        }
-        let Some(&final_byte) = bytes.get(index) else {
-            break;
-        };
-        index += 1;
-        keys.extend(match (final_byte, &bytes[start..index - 1]) {
-            (b'A', _) => Some(Key::Up),
-            (b'B', _) => Some(Key::Down),
-            (b'~', b"5") => Some(Key::PageUp),
-            (b'~', b"6") => Some(Key::PageDown),
-            _ => None,
-        });
+        keys
     }
+}
+
+/// Decode a complete input packet, including a standalone Escape. Interactive
+/// callers retain an [`InputDecoder`] across reads instead.
+pub fn parse_keys(bytes: &[u8]) -> Vec<Key> {
+    let now = Instant::now();
+    let mut decoder = InputDecoder::default();
+    let mut keys = decoder.feed(bytes, now);
+    keys.extend(decoder.expire(now + ESC_TIMEOUT));
     keys
 }
 
@@ -1464,8 +1602,8 @@ impl Jobs {
         handle: &str,
         job: impl FnOnce() -> String + Send + 'static,
     ) {
-        if let MapEntry::Vacant(entry) = self.running.entry(description) {
-            entry.insert((handle.to_owned(), thread::spawn(job)));
+        if let MapEntry::Vacant(entry) = self.running.entry(handle.to_owned()) {
+            entry.insert((description, thread::spawn(job)));
         }
     }
 
@@ -1475,11 +1613,11 @@ impl Jobs {
             .running
             .iter()
             .filter(|(_, (_, thread))| thread.is_finished())
-            .map(|(description, _)| description.clone())
+            .map(|(handle, _)| handle.clone())
             .collect();
         done.into_iter()
-            .filter_map(|description| {
-                let (handle, thread) = self.running.remove(&description)?;
+            .filter_map(|handle| {
+                let (description, thread) = self.running.remove(&handle)?;
                 let outcome = join(&description, thread);
                 Some((description, handle, outcome))
             })
@@ -1494,9 +1632,9 @@ impl Jobs {
     /// to a hung-up terminal are dropped rather than fatal.
     fn wait(self) {
         let mut err = std::io::stderr();
-        for (description, (_, thread)) in self.running {
-            let _ = writeln!(err, "waiting for {description}…");
-            let _ = writeln!(err, "{}", join(&description, thread));
+        for (_, (description, thread)) in self.running {
+            let _ = writeln!(err, "waiting for {}…", exchange::collapse(&description));
+            let _ = writeln!(err, "{}", exchange::collapse(&join(&description, thread)));
         }
     }
 }
@@ -1752,16 +1890,17 @@ fn dash_loop(
     let mut rows = cache.rows();
     let mut detail = DetailCache::new();
     let mut tick = 0usize;
+    let mut input = InputDecoder::default();
     loop {
-        for (description, handle, outcome) in jobs.finished() {
-            state.progress.remove(&description);
+        for (_description, handle, outcome) in jobs.finished() {
+            state.progress.remove(&handle);
             state.notify(outcome);
             cache.update(store, scope, &handle);
             rows = cache.rows();
         }
         state.expire(Instant::now());
-        state.selected = state.selected.min(rows.len().saturating_sub(1));
-        let current = match (state.mode, rows.get(state.selected)) {
+        state.reconcile(&rows);
+        let current = match (state.mode, state.current(&rows)) {
             (Mode::Detail { .. }, Some(row)) => {
                 Some(detail.get(store, &stores, row, Instant::now()))
             }
@@ -1792,7 +1931,7 @@ fn dash_loop(
                 revents: 0,
             },
         ];
-        let timeout = poll_timeout(&rows, jobs);
+        let timeout = input.timeout(Instant::now(), poll_timeout(&rows, jobs));
         let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 3, timeout) };
         if ready == -1 {
             let error = std::io::Error::last_os_error();
@@ -1825,35 +1964,37 @@ fn dash_loop(
                 }
             }
         }
+        let mut keys = input.expire(Instant::now());
         if descriptors[0].revents != 0 {
             let mut buffer = [0u8; 64];
             let size = std::io::stdin().read(&mut buffer)?;
             if size == 0 {
                 return Ok(None);
             }
-            for key in parse_keys(&buffer[..size]) {
-                match state.handle(key, &rows) {
-                    Some(Action::Quit) => return Ok(None),
-                    Some(Action::Cancel(handle)) => {
-                        let description = format!("cancelling {handle}");
-                        state.progress.insert(description.clone());
-                        let store = store.clone();
-                        let run = handle.clone();
-                        jobs.start(description, &handle, move || cancel(&store, &run));
-                    }
-                    Some(Action::Ack(handle)) => {
-                        state.notify(acknowledge(store, &handle));
-                        cache.update(store, scope, &handle);
-                    }
-                    Some(Action::Steer(handle)) => {
-                        start_input(store, jobs, &mut state, &handle, "steer", steer)
-                    }
-                    Some(Action::Queue(handle)) => {
-                        start_input(store, jobs, &mut state, &handle, "queue", queue)
-                    }
-                    Some(Action::Refresh) => cache = RowCache::load(store, scope),
-                    None => {}
+            keys.extend(input.feed(&buffer[..size], Instant::now()));
+        }
+        for key in keys {
+            match state.handle(key, &rows) {
+                Some(Action::Quit) => return Ok(None),
+                Some(Action::Cancel(handle)) => {
+                    let description = format!("cancelling {handle}");
+                    state.progress.insert(handle.clone(), description.clone());
+                    let store = store.clone();
+                    let run = handle.clone();
+                    jobs.start(description, &handle, move || cancel(&store, &run));
                 }
+                Some(Action::Ack(handle)) => {
+                    state.notify(acknowledge(store, &handle));
+                    cache.update(store, scope, &handle);
+                }
+                Some(Action::Steer(handle)) => {
+                    start_input(store, jobs, &mut state, &handle, "steer", steer)
+                }
+                Some(Action::Queue(handle)) => {
+                    start_input(store, jobs, &mut state, &handle, "queue", queue)
+                }
+                Some(Action::Refresh) => cache = RowCache::load(store, scope),
+                None => {}
             }
         }
         rows = cache.rows();
@@ -1870,10 +2011,16 @@ fn start_input(
     kind: &'static str,
     deliver: fn(&RunStore, &str, &str) -> String,
 ) {
+    if jobs.running.contains_key(handle) || state.progress.contains_key(handle) {
+        state.notify(format!("action pending for {handle}"));
+        return;
+    }
     match compose(store, handle, kind) {
         Ok(Some(text)) => {
             let description = format!("{kind} {handle}");
-            state.progress.insert(description.clone());
+            state
+                .progress
+                .insert(handle.to_owned(), description.clone());
             let store = store.clone();
             let run = handle.to_owned();
             jobs.start(description, handle, move || deliver(&store, &run, &text));
@@ -1972,7 +2119,13 @@ mod tests {
     #[test]
     fn steer_support_names_the_blocker() {
         assert_eq!(
-            steer_support(None, false),
+            steer_support(
+                &RunStore::new("target/missing-steer-test")
+                    .paths("missing")
+                    .unwrap(),
+                None,
+                false
+            ),
             SteerSupport::Blocked("run metadata is unreadable".into())
         );
     }

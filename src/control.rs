@@ -178,6 +178,33 @@ pub fn steer_support(meta: &RunMeta) -> Option<&'static str> {
     }
 }
 
+/// Why the current run cannot receive live input, or `None` when reachable.
+/// This is a read-only observation; delivery rechecks under the run lock.
+pub fn steer_unavailable(paths: &RunPaths) -> Result<Option<String>> {
+    let meta = paths.read_meta()?;
+    let controls = read_controls(paths)?;
+    steer_reason(paths, &meta, &controls)
+}
+
+fn steer_reason(paths: &RunPaths, meta: &RunMeta, controls: &Controls) -> Result<Option<String>> {
+    Ok(if paths.read_exit()?.is_some() {
+        Some("run is terminal; use resume".to_owned())
+    } else if controls.input_closed {
+        Some("backend input closed; use resume".to_owned())
+    } else if !meta.supervisor_pid.is_some_and(crate::is_process_alive) {
+        Some("run supervisor is unavailable; live input cannot be verified".to_owned())
+    } else if steer_support(meta).is_none() {
+        Some(format!(
+            "live steering is unsupported for {} or this run was not started --steerable",
+            meta.backend
+        ))
+    } else if crate::codex::is_app_server(meta) && controls.codex_live_turn.is_none() {
+        Some("no live Codex turn; use resume".to_owned())
+    } else {
+        None
+    })
+}
+
 pub fn request_steer(paths: &RunPaths, command_id: &str, text: &str) -> Result<ControlOutcome> {
     if command_id.trim().is_empty() {
         bail!("command id must not be empty");
@@ -197,22 +224,7 @@ pub fn request_steer(paths: &RunPaths, command_id: &str, text: &str) -> Result<C
             return Ok((existing.outcome != "in-flight").then(|| result(paths, existing)));
         }
         let meta = paths.read_meta()?;
-        let reason = if paths.read_exit()?.is_some() {
-            Some("run is terminal; use resume".to_owned())
-        } else if controls.input_closed {
-            Some("backend input closed; use resume".to_owned())
-        } else if !meta.supervisor_pid.is_some_and(crate::is_process_alive) {
-            Some("run supervisor is unavailable; live input cannot be verified".to_owned())
-        } else if steer_support(&meta).is_none() {
-            Some(format!(
-                "live steering is unsupported for {} or this run was not started --steerable",
-                meta.backend
-            ))
-        } else if crate::codex::is_app_server(&meta) && controls.codex_live_turn.is_none() {
-            Some("no live Codex turn; use resume".to_owned())
-        } else {
-            None
-        };
+        let reason = steer_reason(paths, &meta, &controls)?;
         let command = ControlCommand {
             command_id: command_id.into(),
             requester,

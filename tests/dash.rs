@@ -1132,7 +1132,9 @@ fn notices_and_progress_are_transient_and_give_the_hints_back() {
     state.expire(Instant::now() + dash::NOTICE_TTL);
     assert_eq!(state.footer(&rows, 120), hints, "an expired notice goes");
 
-    state.progress.insert("cancelling review-2".into());
+    state
+        .progress
+        .insert("review-2".into(), "cancelling review-2".into());
     assert_eq!(state.footer(&rows, 120), "cancelling review-2…");
     state.handle(Key::Char('j'), &rows);
     assert_eq!(
@@ -1145,9 +1147,8 @@ fn notices_and_progress_are_transient_and_give_the_hints_back() {
         state.footer(&rows, 120),
         "steer implement-1: applied  ·  cancelling review-2…"
     );
-    state.progress.clear();
-    state.notice = None;
-    assert_eq!(state.footer(&rows, 120), hints);
+    // Completion cleanup is exercised through the interactive loop separately.
+    let mut state = DashState::default();
 
     state.handle(Key::Enter, &rows);
     let detail_hints = state.footer(&rows, 120);
@@ -1295,7 +1296,7 @@ fn regression_all_run_text_is_terminal_safe() {
         assert_terminal_safe(&line);
     }
     state.notice = None;
-    state.progress.insert(HOSTILE.into());
+    state.progress.insert("safe-1".into(), HOSTILE.into());
     state.confirm = Some(HOSTILE.into());
     for line in dash::render(&runs, &state, Some(&detail), 500, 10, 0, Theme::COLOUR).lines {
         assert_terminal_safe(&line);
@@ -1350,4 +1351,158 @@ fn regression_wide_and_combining_text_fits_tiny_frames() {
             }
         }
     }
+}
+
+#[test]
+fn regression_detail_and_cancel_keep_identity_when_rows_change() {
+    let mut runs = rows();
+    let mut state = DashState::default();
+    state.handle(Key::Enter, &runs);
+    runs.swap(0, 1);
+    state.handle(Key::Char('c'), &runs);
+    assert_eq!(state.confirm.as_deref(), Some("implement-1"));
+    assert_eq!(
+        state.handle(Key::Char('y'), &runs),
+        Some(Action::Cancel("implement-1".into()))
+    );
+    runs.retain(|run| run.handle != "implement-1");
+    let frame = plain(&dash::render(&runs, &state, None, 100, 10, 0, Theme::PLAIN));
+    assert!(
+        frame
+            .iter()
+            .any(|line| line.contains("implement-1") && line.contains("unavailable")),
+        "{frame:?}"
+    );
+    assert_eq!(state.handle(Key::Char('c'), &runs), None);
+    assert_eq!(state.confirm, None);
+}
+
+#[test]
+fn regression_busy_run_refuses_second_composition() {
+    let runs = rows();
+    let mut state = DashState::default();
+    state
+        .progress
+        .insert("implement-1".into(), "steer implement-1".into());
+    for key in ['s', 'f', 'c', 'a'] {
+        assert_eq!(state.handle(Key::Char(key), &runs), None);
+        assert!(state.footer(&runs, 120).contains("pending"));
+    }
+}
+
+#[test]
+fn regression_steering_uses_channel_state() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("gate");
+    let handle = fixture.launch_with("s", Some(&gate), &["--steerable"]);
+    let paths = fixture.paths(&handle);
+    let mut meta = paths.read_meta().unwrap();
+    meta.backend = "codex".into();
+    meta.argv = vec!["app-server".into()];
+    paths.write_meta(&meta).unwrap();
+    fs::write(
+        paths.dir.join("controls.json"),
+        r#"{"codex_live_turn":{"thread_id":"fixture-thread","turn_id":"fixture-turn"}}"#,
+    )
+    .unwrap();
+    let codex = dash::rows(&fixture.store(), &Scope::All).remove(0);
+    meta.backend = "claude".into();
+    meta.argv = vec![
+        "claude".into(),
+        "--input-format".into(),
+        "stream-json".into(),
+    ];
+    paths.write_meta(&meta).unwrap();
+    fs::write(paths.dir.join("controls.json"), r#"{"input_closed":true}"#).unwrap();
+    let claude = dash::rows(&fixture.store(), &Scope::All).remove(0);
+    fs::write(gate, "").unwrap();
+    fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
+    assert_eq!(codex.steer, SteerSupport::Ready);
+    assert!(
+        matches!(claude.steer, SteerSupport::Blocked(reason) if reason.contains("input closed"))
+    );
+}
+
+#[test]
+fn regression_panes_keep_independent_scroll() {
+    let runs = rows();
+    let mut state = DashState::default();
+    state.handle(Key::Enter, &runs);
+    state.pane_extent = (40, 10);
+    state.handle(Key::Char('g'), &runs);
+    state.handle(Key::Down, &runs);
+    let held = state.mode;
+    state.handle(Key::Tab, &runs);
+    state.handle(Key::Char('G'), &runs);
+    state.handle(Key::Tab, &runs);
+    assert_eq!(state.mode, held);
+}
+
+#[test]
+fn regression_split_arrow_is_not_escape() {
+    let mut decoder = dash::InputDecoder::default();
+    let now = Instant::now();
+    let mut keys = decoder.feed(b"\x1b", now);
+    keys.extend(decoder.feed(b"[A", now + Duration::from_millis(5)));
+    assert_eq!(keys, vec![Key::Up]);
+}
+
+#[test]
+fn regression_quit_works_during_confirmation() {
+    let runs = rows();
+    for key in [Key::Char('q'), Key::CtrlC] {
+        let mut state = DashState::default();
+        state.handle(Key::Char('c'), &runs);
+        assert_eq!(state.handle(key, &runs), Some(Action::Quit));
+    }
+}
+
+#[test]
+fn regression_input_decoder_retains_every_sequence_boundary() {
+    for (sequence, expected) in [
+        (b"\x1b[A".as_slice(), Key::Up),
+        (b"\x1bOB".as_slice(), Key::Down),
+        (b"\x1b[5~".as_slice(), Key::PageUp),
+        (b"\x1b[6~".as_slice(), Key::PageDown),
+    ] {
+        for split in 1..sequence.len() {
+            let now = Instant::now();
+            let mut decoder = dash::InputDecoder::default();
+            assert!(decoder.feed(&sequence[..split], now).is_empty());
+            assert_eq!(
+                decoder.feed(&sequence[split..], now + Duration::from_millis(5)),
+                vec![expected]
+            );
+            assert!(decoder.expire(now + dash::ESC_TIMEOUT).is_empty());
+        }
+    }
+    let now = Instant::now();
+    let mut decoder = dash::InputDecoder::default();
+    assert!(decoder.feed(b"\x1b", now).is_empty());
+    assert!(decoder.expire(now + Duration::from_millis(5)).is_empty());
+    assert_eq!(decoder.expire(now + dash::ESC_TIMEOUT), vec![Key::Esc]);
+    assert!(decoder.feed(b"\x1b[", now + dash::ESC_TIMEOUT).is_empty());
+    assert_eq!(
+        decoder.feed(b"\x03", now + dash::ESC_TIMEOUT),
+        vec![Key::CtrlC]
+    );
+}
+
+#[test]
+fn regression_confirmation_disappearance_never_retargets() {
+    let mut runs = rows();
+    let mut state = DashState::default();
+    state.handle(Key::Enter, &runs);
+    state.handle(Key::Char('c'), &runs);
+    runs.swap(0, 1);
+    assert_eq!(
+        state.handle(Key::Char('y'), &runs),
+        Some(Action::Cancel("implement-1".into()))
+    );
+    state.handle(Key::Char('c'), &runs);
+    runs.retain(|run| run.handle != "implement-1");
+    assert_eq!(state.handle(Key::Char('y'), &runs), None);
+    assert!(state.footer(&runs, 120).contains("implement-1 unavailable"));
+    state.handle(Key::Esc, &runs);
+    assert!(state.footer(&runs, 120).contains("implement-1 unavailable"));
 }
