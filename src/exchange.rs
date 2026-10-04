@@ -96,6 +96,31 @@ impl Stores {
     }
 }
 
+/// Plain absence wording shared by terminal and native task surfaces.
+pub const NO_EXCHANGE_RECORDED: &str = "no exchange recorded for this run yet";
+
+#[derive(Debug)]
+struct NoExchangeRecorded;
+impl std::fmt::Display for NoExchangeRecorded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(NO_EXCHANGE_RECORDED)
+    }
+}
+impl std::error::Error for NoExchangeRecorded {}
+
+pub fn is_unrecorded(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<NoExchangeRecorded>().is_some()
+}
+
+#[derive(Debug)]
+struct ExecutorMismatch;
+impl std::fmt::Display for ExecutorMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Codex boundary belongs to another executor")
+    }
+}
+impl std::error::Error for ExecutorMismatch {}
+
 /// The start position is captured before the backend receives its brief.
 /// A fork can relocate inherited records, so its last inherited record id
 /// complements the byte position in the parent recording.
@@ -158,10 +183,9 @@ fn run_boundary(paths: &crate::RunPaths, meta: &crate::RunMeta) -> Result<RunBou
             let session = value["thread_id"]
                 .as_str()
                 .ok_or_else(|| anyhow!("Codex boundary has no thread"))?;
-            anyhow::ensure!(
-                meta.session_id.as_deref() == Some(session),
-                "Codex boundary belongs to another executor"
-            );
+            if meta.session_id.as_deref() != Some(session) {
+                return Err(ExecutorMismatch.into());
+            }
             Ok(RunBoundary {
                 schema: BOUNDARY_SCHEMA.into(),
                 backend: "codex".into(),
@@ -416,27 +440,26 @@ impl Stores {
         crate::store::write_json_atomic(&boundary_path(paths), &boundary)
     }
 
-    /// Read only the handle's recorded span, then apply the exchange tail.
-    /// Session-wide reads cannot establish attribution to a delegated run.
+    /// Read the handle's recorded span, or degrade to its exclusive session
+    /// or an explicitly estimated time window before applying the tail.
     pub fn read_run(&self, paths: &crate::RunPaths, limits: Limits) -> Result<Exchange> {
         use std::io::{BufRead, Read, Seek, SeekFrom, Write};
         let meta = paths.read_meta()?;
-        let id = meta
-            .session_id
-            .as_deref()
-            .ok_or_else(|| anyhow!("executor session is not confirmed"))?;
-        let boundary = run_boundary(paths, &meta)?;
-        if let Some(reason) = &boundary.unavailable {
-            bail!("run exchange boundary unavailable: {reason}");
-        }
+        let id = meta.session_id.as_deref().ok_or(NoExchangeRecorded)?;
+        let boundary = match run_boundary(paths, &meta) {
+            Ok(boundary) if boundary.unavailable.is_none() => boundary,
+            Err(error) if error.downcast_ref::<ExecutorMismatch>().is_some() => return Err(error),
+            _ => return self.read_legacy_run(paths, &meta, limits),
+        };
         let backend = self
             .backends
             .iter()
             .find(|backend| backend.harness() == meta.backend)
             .ok_or_else(|| anyhow!("no {} session store is available", meta.backend))?;
         let mut session = backend
-            .locate(id)?
-            .ok_or_else(|| anyhow!("the agent has not written its recording yet"))?;
+            .locate(id)
+            .map_err(|_| NoExchangeRecorded)?
+            .ok_or(NoExchangeRecorded)?;
         anyhow::ensure!(
             boundary
                 .session_id
@@ -464,7 +487,7 @@ impl Stores {
                 .locator
                 .clone(),
         );
-        let mut input = std::fs::File::open(&path)?;
+        let mut input = std::fs::File::open(&path).map_err(|_| NoExchangeRecorded)?;
         let length = input.metadata()?.len();
         let relocated = boundary.path.as_ref().is_some_and(|old| old != &path);
         let mut start = if relocated { 0 } else { boundary.offset };
@@ -685,6 +708,117 @@ impl Stores {
         Ok(exchange)
     }
 
+    fn read_legacy_run(
+        &self,
+        paths: &crate::RunPaths,
+        meta: &crate::RunMeta,
+        limits: Limits,
+    ) -> Result<Exchange> {
+        let id = meta.session_id.as_deref().ok_or(NoExchangeRecorded)?;
+        let index = self
+            .backends
+            .iter()
+            .position(|backend| backend.harness() == meta.backend)
+            .ok_or(NoExchangeRecorded)?;
+        let backends = &self.backends[index..=index];
+        let resolved =
+            agent_tapes_core::resolve_session(backends, id).map_err(|_| NoExchangeRecorded)?;
+        let store = crate::RunStore::new(
+            paths
+                .dir
+                .parent()
+                .and_then(std::path::Path::parent)
+                .ok_or(NoExchangeRecorded)?,
+        );
+        let peers = store.list_paths().map_err(|_| NoExchangeRecorded)?;
+        let mut shared = false;
+        for peer in peers {
+            if peer.handle == paths.handle {
+                continue;
+            }
+            let other = match peer.read_meta() {
+                Ok(meta) => meta,
+                Err(_) => {
+                    shared = true;
+                    break;
+                }
+            };
+            if other.backend != meta.backend {
+                continue;
+            }
+            let Some(other_id) = other.session_id.as_deref() else {
+                continue;
+            };
+            if other_id == id
+                || agent_tapes_core::resolve_session(backends, other_id).is_ok_and(|other| {
+                    other.session.id == resolved.session.id
+                        || (other.session.locator().is_some()
+                            && other.session.locator() == resolved.session.locator())
+                })
+            {
+                shared = true;
+                break;
+            }
+        }
+        if !shared {
+            let exchange = self
+                .read(&meta.backend, id, limits)
+                .map_err(|_| NoExchangeRecorded)?;
+            if exchange.entries.is_empty() {
+                return Err(NoExchangeRecorded.into());
+            }
+            return Ok(exchange);
+        }
+        let events = crate::events::read(paths).ok();
+        let start = events
+            .as_ref()
+            .and_then(|events| events.iter().find(|event| event.kind == "dispatched"))
+            .map_or(meta.start_timestamp, |event| event.ts);
+        let end = events
+            .as_ref()
+            .and_then(|events| {
+                events
+                    .iter()
+                    .find(|event| crate::events::is_terminal(&event.kind))
+            })
+            .map(|event| event.ts)
+            .or(paths
+                .read_exit()
+                .ok()
+                .flatten()
+                .map(|exit| exit.end_timestamp))
+            .unwrap_or_else(Utc::now);
+        let mut sink = TimedTurns {
+            session: None,
+            turns: std::collections::VecDeque::new(),
+            start,
+            end,
+            total: 0,
+            limit: limits.tail,
+        };
+        agent_tapes_core::show_full_with_backends(backends, Selection::Id(id), &mut sink)
+            .map_err(|_| NoExchangeRecorded)?;
+        if sink.total == 0 {
+            return Err(NoExchangeRecorded.into());
+        }
+        let earlier = sink.total.saturating_sub(sink.turns.len());
+        let transcript = Transcript::new(
+            sink.session.ok_or(NoExchangeRecorded)?,
+            sink.turns.into_iter().collect(),
+            agent_tapes_core::model::Truncation::default(),
+            None,
+            Vec::new(),
+        );
+        let mut exchange = Exchange::from_transcript(transcript, limits);
+        exchange.earlier = earlier;
+        exchange.model = None;
+        exchange.estimated = true;
+        if exchange.entries.is_empty() {
+            return Err(NoExchangeRecorded.into());
+        }
+        Ok(exchange)
+    }
+
     fn read_record_span(
         &self,
         paths: &crate::RunPaths,
@@ -773,6 +907,7 @@ impl Stores {
             anyhow::ensure!(found, "run's native record boundary is absent");
         }
         let mut exchange = Exchange {
+            estimated: false,
             harness: meta.backend.clone(),
             session: session.id.clone(),
             model: None,
@@ -789,6 +924,31 @@ impl Stores {
     }
 }
 
+struct TimedTurns {
+    session: Option<agent_tapes_core::model::Session>,
+    turns: std::collections::VecDeque<Turn>,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    total: usize,
+    limit: usize,
+}
+impl agent_tapes_core::TurnSink for TimedTurns {
+    fn session(&mut self, session: &agent_tapes_core::model::Session) -> Result<()> {
+        self.session = Some(session.clone());
+        Ok(())
+    }
+    fn turn(&mut self, turn: Turn) -> Result<()> {
+        if turn.ts.is_some_and(|ts| ts >= self.start && ts <= self.end) {
+            self.total += 1;
+            self.turns.push_back(turn);
+            if self.turns.len() > self.limit {
+                self.turns.pop_front();
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Whether a read failed because the store holds no such session, which for
 /// a run that has just started means its agent has not written yet.
 pub fn is_not_found(error: &anyhow::Error) -> bool {
@@ -800,6 +960,9 @@ pub fn is_not_found(error: &anyhow::Error) -> bool {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Exchange {
+    /// Attribution uses recorded run times because its session is shared and
+    /// no readable source boundary is available.
+    pub estimated: bool,
     pub harness: String,
     pub session: String,
     pub model: Option<String>,
@@ -873,6 +1036,7 @@ impl Exchange {
             ..
         } = transcript;
         let mut exchange = Self {
+            estimated: false,
             harness: session.harness().to_owned(),
             session: session.id.clone(),
             model: session.model.as_ref().map(|model| model.identity()),

@@ -882,8 +882,12 @@ Session reuse does not merge runs' exchanges. A start position is retained
 before the brief is sent, and a terminal position or the next run's start
 bounds its end. Codex app-server runs also use their confirmed turn id;
 forks use an inherited record boundary when history moves to another file.
-The tail limit applies inside that span. A run with no trustworthy boundary
-shows an explicit unavailable message instead of session-wide history.
+The tail limit applies inside that span. Without a readable boundary, an
+exclusive session is shown whole. A shared session uses the run's dispatch
+and terminal times (or the current time while live), and the detail header
+marks that exchange as estimated. If no usable recording is available, the
+pane says `no exchange recorded for this run yet`; `Tab` still opens the
+report.
 
 Keys:
 

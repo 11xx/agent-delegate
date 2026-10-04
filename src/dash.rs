@@ -1215,7 +1215,12 @@ fn pane_lines(
                 })
                 .collect(),
             ExchangeView::Waiting(reason) => {
-                status(theme.paint(DIM, "", &fit(&format!("waiting: {reason}"), width)))
+                let text = if reason == exchange::NO_EXCHANGE_RECORDED {
+                    reason.clone()
+                } else {
+                    format!("waiting: {reason}")
+                };
+                status(theme.paint(DIM, "", &fit(&text, width)))
             }
             ExchangeView::Failed(error) => status(theme.paint(
                 "",
@@ -1334,7 +1339,11 @@ fn render_detail(
         ),
         None => format!("{} · {}", row.indicator.label(), row.elapsed(now)),
     };
-    let mut header = format!("{}  {status}  {}", row.handle, row.route());
+    let estimated = detail.is_some_and(
+        |detail| matches!(&detail.exchange, ExchangeView::Loaded(exchange) if exchange.estimated),
+    );
+    let label = if estimated { "[estimated] " } else { "" };
+    let mut header = format!("{label}{}  {status}  {}", row.handle, row.route());
     if let Some(arc) = &row.arc {
         header.push_str(&format!("  {arc}"));
     }
@@ -1857,13 +1866,16 @@ fn read_report(path: &std::path::Path) -> Option<String> {
 
 fn exchange_view(stores: &Stores, row: &Row, paths: Option<&RunPaths>) -> ExchangeView {
     let Some(_session) = &row.session else {
-        return ExchangeView::Waiting("the run has not reported its session yet".into());
+        return ExchangeView::Waiting(exchange::NO_EXCHANGE_RECORDED.into());
     };
     let result = paths
         .ok_or_else(|| anyhow::anyhow!("run is unavailable"))
         .and_then(|paths| stores.read_run(paths, EXCHANGE_LIMITS));
     match result {
         Ok(exchange) => ExchangeView::Loaded(exchange),
+        Err(error) if exchange::is_unrecorded(&error) => {
+            ExchangeView::Waiting(exchange::NO_EXCHANGE_RECORDED.into())
+        }
         Err(error) if exchange::is_not_found(&error) => {
             ExchangeView::Waiting("the agent has not written to its session yet".into())
         }
@@ -2761,6 +2773,7 @@ mod tests {
         let detail = Detail {
             row: row.clone(),
             exchange: ExchangeView::Loaded(Exchange {
+                estimated: false,
                 harness: "claude".into(),
                 session: "prepared".into(),
                 model: None,

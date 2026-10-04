@@ -2226,11 +2226,13 @@ fn regression_recorded_start_and_end_exclude_history_and_later_runs() {
         vec!["owned span"]
     );
     fs::remove_file(paths.dir.join("exchange-boundary.json")).unwrap();
-    assert!(stores
-        .read_run(&paths, Limits::default())
-        .unwrap_err()
-        .to_string()
-        .contains("boundary unavailable"));
+    let recovered = stores.read_run(&paths, Limits::default()).unwrap();
+    assert!(!recovered.estimated);
+    assert!(recovered
+        .entries
+        .iter()
+        .filter_map(message)
+        .any(|(_, text)| text == "later handle"));
 }
 
 #[test]
@@ -2338,4 +2340,276 @@ fn regression_terminal_time_excludes_late_untracked_records() {
             .collect::<Vec<_>>(),
         vec!["own final"]
     );
+}
+
+fn legacy_exchange_case(harness: &str, case: &str) {
+    let fixture = Fixture::new();
+    let handle = fixture.launch("legacy", None);
+    fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
+    let paths = fixture.paths(&handle);
+    let recordings = Recordings::new();
+    let (session, root) = if harness == "codex" {
+        (
+            "00000000-0000-0000-0000-000000000001",
+            recordings.root.join("codex"),
+        )
+    } else {
+        ("session-claude", recordings.root.join("claude"))
+    };
+    let stores = Stores::rooted(harness, root).unwrap();
+    paths
+        .modify_meta(|meta| {
+            meta.backend = harness.into();
+            meta.session_id = Some(session.into());
+        })
+        .unwrap();
+    fs::remove_file(paths.dir.join("exchange-boundary.json")).unwrap();
+    if case == "corrupt" {
+        fs::write(paths.dir.join("exchange-boundary.json"), "{broken boundary").unwrap();
+    }
+    fs::write(&paths.report, "report remains available").unwrap();
+    if case == "shared" {
+        let other = fixture.launch("other", None);
+        fixture.await_exit(&other, Instant::now() + EVENT_WAIT);
+        fixture
+            .paths(&other)
+            .modify_meta(|meta| {
+                meta.backend = harness.into();
+                meta.session_id = Some(session.into());
+            })
+            .unwrap();
+        let start = if harness == "claude" {
+            "2026-01-01T10:00:03Z"
+        } else {
+            "2026-01-01T10:00:02Z"
+        }
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap();
+        let end = if harness == "claude" {
+            "2026-01-01T10:00:03Z"
+        } else {
+            "2026-01-01T10:00:05Z"
+        }
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap();
+        paths
+            .modify_meta(|meta| meta.start_timestamp = start - Span::hours(1))
+            .unwrap();
+        let mut events = events::read(&paths).unwrap();
+        for event in &mut events {
+            event.ts = if event.kind == "dispatched" {
+                start
+            } else {
+                end
+            };
+        }
+        fs::write(
+            &paths.events,
+            events
+                .iter()
+                .map(|event| serde_json::to_string(event).unwrap() + "\n")
+                .collect::<String>(),
+        )
+        .unwrap();
+        let mut exit = paths.read_exit().unwrap().unwrap();
+        exit.end_timestamp = end;
+        paths.write_exit(&exit).unwrap();
+    }
+    if case == "missing" {
+        paths
+            .modify_meta(|meta| meta.session_id = Some("missing-session".into()))
+            .unwrap();
+        let error = stores.read_run(&paths, Limits::default()).unwrap_err();
+        assert_eq!(error.to_string(), "no exchange recorded for this run yet");
+        let detail = Detail {
+            row: row(&handle, Indicator::Ready),
+            exchange: ExchangeView::Waiting(error.to_string()),
+            report: Some("report remains available".into()),
+        };
+        let rows = vec![detail.row.clone()];
+        let mut state = DashState::default();
+        state.handle(Key::Enter, &rows);
+        let screen = plain(&dash::render(
+            &rows,
+            &state,
+            Some(&detail),
+            160,
+            12,
+            0,
+            Theme::PLAIN,
+        ));
+        assert!(screen
+            .iter()
+            .any(|line| line == "no exchange recorded for this run yet"));
+        assert!(!screen.iter().any(|line| line.contains("os error")));
+        state.handle(Key::Tab, &rows);
+        let screen = plain(&dash::render(
+            &rows,
+            &state,
+            Some(&detail),
+            160,
+            12,
+            0,
+            Theme::PLAIN,
+        ));
+        assert!(screen.iter().any(|line| line == "report remains available"));
+        return;
+    }
+    let exchange = stores.read_run(&paths, Limits::default()).unwrap();
+    let texts: Vec<_> = exchange
+        .entries
+        .iter()
+        .filter_map(message)
+        .map(|(_, text)| text)
+        .collect();
+    if case == "shared" {
+        let expected = if harness == "codex" {
+            "Inspect the fixture."
+        } else {
+            "Fixture inspected."
+        };
+        assert_eq!(texts, vec![expected]);
+    } else {
+        assert!(texts.contains(&"Inspect the fixture."));
+        assert!(texts.contains(&"Fixture inspected."));
+    }
+    let mut row = row(&handle, Indicator::Ready);
+    row.backend = harness.into();
+    let detail = Detail {
+        row: row.clone(),
+        exchange: ExchangeView::Loaded(exchange),
+        report: Some("report remains available".into()),
+    };
+    let rows = vec![row];
+    let mut state = DashState::default();
+    state.handle(Key::Enter, &rows);
+    let frame = plain(&dash::render(
+        &rows,
+        &state,
+        Some(&detail),
+        160,
+        12,
+        0,
+        Theme::PLAIN,
+    ));
+    assert_eq!(
+        frame[0].contains("estimated"),
+        case == "shared",
+        "{}",
+        frame[0]
+    );
+    state.handle(Key::Tab, &rows);
+    let report = plain(&dash::render(
+        &rows,
+        &state,
+        Some(&detail),
+        160,
+        12,
+        0,
+        Theme::PLAIN,
+    ));
+    assert!(report
+        .iter()
+        .any(|line| line.contains("report remains available")));
+}
+
+#[test]
+fn regression_legacy_unshared_claude_exchange_is_available() {
+    legacy_exchange_case("claude", "unshared");
+}
+#[test]
+fn regression_legacy_shared_claude_exchange_is_estimated() {
+    legacy_exchange_case("claude", "shared");
+}
+#[test]
+fn regression_legacy_missing_claude_exchange_uses_plain_words() {
+    legacy_exchange_case("claude", "missing");
+}
+#[test]
+fn regression_legacy_unshared_codex_exchange_is_available() {
+    legacy_exchange_case("codex", "unshared");
+}
+#[test]
+fn regression_legacy_shared_codex_exchange_is_estimated() {
+    legacy_exchange_case("codex", "shared");
+}
+#[test]
+fn regression_legacy_missing_codex_exchange_uses_plain_words() {
+    legacy_exchange_case("codex", "missing");
+}
+
+#[test]
+fn regression_corrupt_claude_boundary_degrades_to_its_session() {
+    legacy_exchange_case("claude", "corrupt");
+}
+#[test]
+fn regression_corrupt_codex_boundary_degrades_to_its_session() {
+    legacy_exchange_case("codex", "corrupt");
+}
+
+#[test]
+fn regression_legacy_live_shared_exchange_uses_now_as_its_end() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("gate");
+    let mut release = ReleaseGate(gate.clone(), None);
+    let handle = fixture.launch("live-legacy", Some(&gate));
+    let paths = fixture.paths(&handle);
+    release.1 = Some(paths.clone());
+    let other = fixture.launch("shared-peer", None);
+    fixture.await_exit(&other, Instant::now() + EVENT_WAIT);
+    for handle in [&handle, &other] {
+        fixture
+            .paths(handle)
+            .modify_meta(|meta| meta.session_id = Some("session-claude".into()))
+            .unwrap();
+    }
+    fs::remove_file(paths.dir.join("exchange-boundary.json")).unwrap();
+    let start = Utc::now() - Span::seconds(5);
+    let mut log = events::read(&paths).unwrap();
+    for event in &mut log {
+        if event.kind == "dispatched" {
+            event.ts = start;
+        }
+    }
+    fs::write(
+        &paths.events,
+        log.iter()
+            .map(|event| serde_json::to_string(event).unwrap() + "\n")
+            .collect::<String>(),
+    )
+    .unwrap();
+    let recordings = Recordings::new();
+    let mut own: serde_json::Value = serde_json::from_str(&shared_record(
+        "claude",
+        "session-claude",
+        0,
+        "live own message",
+    ))
+    .unwrap();
+    own["timestamp"] = serde_json::json!(Utc::now() - Span::seconds(1));
+    let mut future = own.clone();
+    future["uuid"] = "future".into();
+    future["timestamp"] = serde_json::json!(Utc::now() + Span::hours(1));
+    future["message"]["content"][0]["text"] = "future message".into();
+    fs::write(
+        recordings
+            .root
+            .join("claude/-fixtures-project/session-claude.jsonl"),
+        own.to_string() + "\n" + &future.to_string() + "\n",
+    )
+    .unwrap();
+    let stores = Stores::rooted("claude", recordings.root.join("claude")).unwrap();
+    let exchange = stores.read_run(&paths, Limits::default()).unwrap();
+    assert!(exchange.estimated);
+    assert_eq!(
+        exchange
+            .entries
+            .iter()
+            .filter_map(message)
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>(),
+        vec!["live own message"]
+    );
+    assert!(paths.read_exit().unwrap().is_none());
+    drop(release);
 }
