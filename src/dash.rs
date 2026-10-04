@@ -1,28 +1,43 @@
-//! Terminal dashboard over delegated runs.
+//! Terminal dashboard over delegated runs: the operator's view.
 //!
-//! Rows, rendering and key handling are pure; only [`run_interactive`]
-//! touches the terminal. The dashboard reads the run event log and the store;
-//! between redraws it keeps only the rows it read, re-reading a run when its
-//! files change.
+//! Rows, layout, rendering and key handling are pure; only [`run_interactive`]
+//! touches the terminal. The list shows one row per run, live runs first; a
+//! row opens into the run's exchange, read through [`crate::exchange`], and
+//! its report. The dashboard reads the run event log and the store, and
+//! between redraws keeps only what it read, re-reading a run when its files
+//! change.
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use std::collections::btree_map::{BTreeMap, Entry};
+use std::collections::btree_map::{BTreeMap, Entry as MapEntry};
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
+use crate::control::ControlOutcome;
 use crate::events::{self, RunEvent, COLLECT_CONSUMER};
-use crate::{RunPaths, RunStore};
+use crate::exchange::{self, fit, Exchange, Limits, LineKind, Speaker, Stores};
+use crate::status::{locate_session_file, SessionFileObservation};
+use crate::{RunMeta, RunPaths, RunStore};
 
 /// Finished runs stay listed this long after their terminal event, matching
 /// the default `list` window.
 const WINDOW: chrono::Duration = chrono::Duration::hours(24);
-const DETAIL_EVENTS: usize = 15;
-const DETAIL_REPORT_LINES: usize = 40;
+/// How long an outcome stays in the footer before the key hints return.
+pub const NOTICE_TTL: Duration = Duration::from_secs(6);
+/// The most of a report the detail view reads.
+const REPORT_BYTES: u64 = 256 * 1024;
+/// The exchange window the detail view reads.
+const EXCHANGE_LIMITS: Limits = Limits {
+    tail: 200,
+    message_chars: 2000,
+};
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
@@ -42,9 +57,10 @@ pub enum Indicator {
 }
 
 impl Indicator {
-    pub fn glyph(self) -> &'static str {
+    /// The row mark; a running run spins with `tick`.
+    pub fn glyph(self, tick: usize) -> &'static str {
         match self {
-            Self::Running => "▶",
+            Self::Running => SPINNER[tick % SPINNER.len()],
             Self::Stalled => "!",
             Self::Ready => "✓",
             Self::Collected => "·",
@@ -65,17 +81,80 @@ impl Indicator {
             Self::Unknown => "?",
         }
     }
+
+    /// Whether the run is still going, or cannot be told to have ended.
+    pub fn live(self) -> bool {
+        matches!(self, Self::Running | Self::Stalled | Self::Unknown)
+    }
+
+    fn colour(self) -> &'static str {
+        match self {
+            Self::Running => CYAN,
+            Self::Stalled => YELLOW,
+            Self::Ready => GREEN,
+            Self::Failed => RED,
+            Self::Collected | Self::Cancelled | Self::Unknown => "",
+        }
+    }
+}
+
+/// Whether `steer` can reach the run, and why not when it cannot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SteerSupport {
+    Ready,
+    Blocked(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     pub handle: String,
+    pub label: String,
     pub indicator: Indicator,
-    pub route: String,
+    pub backend: String,
+    pub model: String,
+    pub effort: String,
+    pub arc: Option<String>,
     pub dispatched: Option<DateTime<Utc>>,
-    /// Dispatch time while running, terminal time once finished.
-    pub since: Option<DateTime<Utc>>,
+    /// The terminal event's time, once there is one.
+    pub ended: Option<DateTime<Utc>>,
+    /// The latest activity while live; how the run ended once it has.
     pub activity: String,
+    /// The backend session id, once the run has reported it.
+    pub session: Option<String>,
+    pub steer: SteerSupport,
+}
+
+impl Row {
+    pub fn route(&self) -> String {
+        format!("{} {}#{}", self.backend, self.model, self.effort)
+    }
+
+    /// Time from dispatch to the end of the run, or to `now` while it runs.
+    pub fn elapsed(&self, now: DateTime<Utc>) -> String {
+        let Some(dispatched) = self.dispatched else {
+            return "—".into();
+        };
+        duration(self.ended.unwrap_or(now) - dispatched)
+    }
+
+    /// The activity column: the latest activity while live, and how long ago
+    /// the run ended once it has.
+    pub fn activity_text(&self, now: DateTime<Utc>) -> String {
+        match self.ended {
+            Some(ended) => format!("{} · {} ago", self.activity, duration(now - ended)),
+            None => self.activity.clone(),
+        }
+    }
+}
+
+fn duration(span: chrono::Duration) -> String {
+    let seconds = span.num_seconds().max(0);
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86400 => format!("{}h{:02}m", seconds / 3600, seconds % 3600 / 60),
+        _ => format!("{}d{}h", seconds / 86400, seconds % 86400 / 3600),
+    }
 }
 
 fn indicator(events: &[RunEvent]) -> Indicator {
@@ -103,52 +182,127 @@ fn indicator(events: &[RunEvent]) -> Indicator {
     }
 }
 
-fn route_of(events: &[RunEvent]) -> String {
-    let Some(dispatched) = events.iter().find(|event| event.kind == "dispatched") else {
-        return "—".into();
-    };
-    let text = |value: &Value| value.as_str().unwrap_or("?").to_owned();
-    let route = &dispatched.data["route"];
-    let backend = dispatched.data.get("backend").map_or("?".into(), text);
-    format!(
-        "{backend} {}#{}",
-        text(&route["model"]),
-        text(&route["effort"])
-    )
+/// How a finished run ended, for its activity column.
+fn ending(terminal: &RunEvent, indicator: Indicator) -> String {
+    match indicator {
+        Indicator::Ready => "done".into(),
+        Indicator::Collected => "collected".into(),
+        Indicator::Cancelled => "cancelled".into(),
+        _ => match terminal.data.get("status").and_then(Value::as_i64) {
+            Some(status) if terminal.kind == "exited" => format!("failed, status {status}"),
+            _ => terminal.kind.clone(),
+        },
+    }
 }
 
-fn activity_of(events: &[RunEvent]) -> String {
-    let Some(activity) = events.iter().rev().find(|event| event.kind == "activity") else {
+/// The latest thing a live run did, from its newest activity or stall event.
+fn live_activity(events: &[RunEvent]) -> String {
+    let latest = events.iter().rev().find(|event| match event.kind.as_str() {
+        "activity" => event.data["type"] != "usage",
+        "stalled" | "stall-cleared" | "started" | "dispatched" => true,
+        _ => false,
+    });
+    let Some(event) = latest else {
         return "—".into();
     };
-    let kind = activity.data["type"].as_str().unwrap_or("activity");
-    match activity.data["tool"].as_str() {
-        Some(tool) => format!("{kind} {tool}"),
-        None => kind.to_owned(),
+    let tool = || event.data["tool"].as_str().unwrap_or("tool");
+    match event.kind.as_str() {
+        "stalled" => format!("waiting on {}", tool()),
+        "stall-cleared" => "resumed".into(),
+        "started" => "started".into(),
+        "dispatched" => "dispatched".into(),
+        _ => match event.data["type"].as_str().unwrap_or("activity") {
+            "tool-call" => format!("⚙ {}", tool()),
+            "tool-result" => "tool result".into(),
+            "message" => "message".into(),
+            "turn-start" => "thinking".into(),
+            "turn-end" => "turn ended".into(),
+            other => other.to_owned(),
+        },
+    }
+}
+
+/// Steering reaches a run started `--steerable` on a backend with a live
+/// input channel: Claude through stream-json input, Pi through RPC input.
+fn steer_support(meta: Option<&RunMeta>, ended: bool) -> SteerSupport {
+    let Some(meta) = meta else {
+        return SteerSupport::Blocked("run metadata is unreadable".into());
+    };
+    if ended {
+        return SteerSupport::Blocked("run has ended; f queues a follow-up".into());
+    }
+    if meta.lifecycle.is_some() {
+        return SteerSupport::Blocked("computer-use rounds take no live input".into());
+    }
+    let launched_with = |pair: [&str; 2]| meta.argv.windows(2).any(|window| window == pair);
+    match meta.backend.as_str() {
+        "claude" if launched_with(["--input-format", "stream-json"]) => SteerSupport::Ready,
+        "pi" if launched_with(["--mode", "rpc"]) => SteerSupport::Ready,
+        "claude" | "pi" => SteerSupport::Blocked("run was not started --steerable".into()),
+        other => SteerSupport::Blocked(format!("{other} takes no live input")),
     }
 }
 
 fn row(paths: &RunPaths) -> Row {
-    let unknown = || Row {
-        handle: paths.handle.clone(),
-        indicator: Indicator::Unknown,
-        route: "—".into(),
-        dispatched: paths.read_meta().ok().map(|meta| meta.start_timestamp),
-        since: None,
-        activity: "—".into(),
+    let meta = paths.read_meta().ok();
+    let events = events::read(paths).ok();
+    let terminal = events
+        .as_deref()
+        .and_then(|events| events.iter().find(|event| events::is_terminal(&event.kind)));
+    let indicator = events.as_deref().map_or(Indicator::Unknown, indicator);
+    let text = |value: Option<&str>| value.unwrap_or("?").to_owned();
+    let dispatched_event = events
+        .as_deref()
+        .and_then(|events| events.iter().find(|event| event.kind == "dispatched"));
+    let route_field = |field: &str| {
+        dispatched_event
+            .and_then(|event| event.data["route"][field].as_str())
+            .map(str::to_owned)
     };
-    let Ok(events) = events::read(paths) else {
-        return unknown();
-    };
-    let dispatched = events.first().map(|event| event.ts);
-    let terminal = events.iter().find(|event| events::is_terminal(&event.kind));
     Row {
         handle: paths.handle.clone(),
-        indicator: indicator(&events),
-        route: route_of(&events),
-        dispatched,
-        since: terminal.map(|event| event.ts).or(dispatched),
-        activity: activity_of(&events),
+        label: meta
+            .as_ref()
+            .map(|meta| meta.label.clone())
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| paths.handle.clone()),
+        indicator,
+        backend: meta
+            .as_ref()
+            .map(|meta| meta.backend.clone())
+            .or_else(|| {
+                dispatched_event
+                    .and_then(|event| event.data["backend"].as_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "?".into()),
+        model: meta
+            .as_ref()
+            .map(|meta| meta.route.model.clone())
+            .or_else(|| route_field("model"))
+            .unwrap_or_else(|| "?".into()),
+        effort: text(
+            meta.as_ref()
+                .map(|meta| meta.route.effort.as_str())
+                .or(dispatched_event.and_then(|event| event.data["route"]["effort"].as_str())),
+        ),
+        arc: meta
+            .as_ref()
+            .and_then(|meta| meta.arc.as_ref())
+            .and_then(|arc| arc.change.clone()),
+        dispatched: events
+            .as_deref()
+            .and_then(|events| events.first())
+            .map(|event| event.ts)
+            .or_else(|| meta.as_ref().map(|meta| meta.start_timestamp)),
+        ended: terminal.map(|event| event.ts),
+        activity: match (events.as_deref(), terminal) {
+            (None, _) => "event log unreadable".into(),
+            (Some(_), Some(terminal)) => ending(terminal, indicator),
+            (Some(events), None) => live_activity(events),
+        },
+        session: meta.as_ref().and_then(|meta| meta.session_id.clone()),
+        steer: steer_support(meta.as_ref(), terminal.is_some()),
     }
 }
 
@@ -163,8 +317,8 @@ fn in_scope(paths: &RunPaths, scope: &Scope) -> bool {
     }
 }
 
-/// One row per run in `scope`, newest dispatch first. Finished runs older
-/// than the default listing window are left out.
+/// One row per run in `scope`: live runs first, each group newest dispatch
+/// first. Finished runs older than the default listing window are left out.
 pub fn rows(store: &RunStore, scope: &Scope) -> Vec<Row> {
     visible(
         store
@@ -179,16 +333,13 @@ pub fn rows(store: &RunStore, scope: &Scope) -> Vec<Row> {
 
 fn visible(rows: impl Iterator<Item = Row>, now: DateTime<Utc>) -> Vec<Row> {
     let mut rows: Vec<Row> = rows
-        .filter(|row| {
-            matches!(
-                row.indicator,
-                Indicator::Running | Indicator::Stalled | Indicator::Unknown
-            ) || row.since.is_none_or(|since| now - since <= WINDOW)
-        })
+        .filter(|row| row.indicator.live() || row.ended.is_none_or(|ended| now - ended <= WINDOW))
         .collect();
     rows.sort_by(|a, b| {
-        b.dispatched
-            .cmp(&a.dispatched)
+        b.indicator
+            .live()
+            .cmp(&a.indicator.live())
+            .then(b.dispatched.cmp(&a.dispatched))
             .then(b.handle.cmp(&a.handle))
     });
     rows
@@ -229,51 +380,16 @@ impl RowCache {
     }
 }
 
-fn age(row: &Row, now: DateTime<Utc>) -> String {
-    let Some(since) = row.since else {
-        return "—".into();
-    };
-    let seconds = (now - since).num_seconds().max(0);
-    match seconds {
-        0..60 => format!("{seconds}s"),
-        60..3600 => format!("{}m", seconds / 60),
-        3600..86400 => format!("{}h", seconds / 3600),
-        _ => format!("{}d", seconds / 86400),
-    }
-}
-
-fn truncate_left(text: &str, width: usize) -> String {
-    let count = text.chars().count();
-    if count <= width {
-        return format!("{text:<width$}");
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let tail: String = text.chars().skip(count - width + 1).collect();
-    format!("…{tail}")
-}
-
-fn truncate_right(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_owned();
-    }
-    let mut kept: String = text.chars().take(width.saturating_sub(1)).collect();
-    if width > 0 {
-        kept.push('…');
-    }
-    kept
-}
-
-/// One plain-text row: `label handle route age activity`, no escapes.
+/// One plain-text row: `label handle route arc elapsed activity`, no escapes.
 pub fn plain_line(row: &Row, now: DateTime<Utc>) -> String {
     format!(
-        "{:<9} {} {} {} {}",
+        "{:<9} {} {} {} {} {}",
         row.indicator.label(),
         row.handle,
-        row.route,
-        age(row, now),
-        row.activity
+        row.route(),
+        row.arc.as_deref().unwrap_or("-"),
+        row.elapsed(now),
+        row.activity_text(now)
     )
 }
 
@@ -291,137 +407,279 @@ pub fn snapshot(rows: &[Row]) -> String {
     text
 }
 
-/// One detail-pane event line. Activity reads as `seq type tool`; other
-/// kinds keep their data as compact JSON.
-fn event_line(event: &RunEvent) -> String {
-    let text = if event.kind == "activity" {
-        let kind = event.data["type"].as_str().unwrap_or("activity");
-        match event.data["tool"].as_str() {
-            Some(tool) => format!("{} {kind} {tool}", event.seq),
-            None => format!("{} {kind}", event.seq),
-        }
-    } else {
-        let data = match &event.data {
-            Value::Object(map) if map.is_empty() => String::new(),
-            Value::Null => String::new(),
-            data => data.to_string(),
-        };
-        format!("{} {} {data}", event.seq, event.kind)
-    };
-    text.trim_end().to_owned()
-}
-
-/// The detail pane for one run: its last events, then its report excerpt.
-pub fn detail_lines(paths: &RunPaths) -> Vec<String> {
-    let mut lines = vec!["events:".to_owned()];
-    match events::read(paths) {
-        Ok(events) => {
-            let skip = events.len().saturating_sub(DETAIL_EVENTS);
-            lines.extend(events[skip..].iter().map(event_line));
-        }
-        Err(error) => lines.push(format!("unreadable event log: {error:#}")),
-    }
-    lines.push("report:".to_owned());
-    let report = paths
-        .read_meta()
-        .ok()
-        .and_then(|meta| meta.report_path)
-        .unwrap_or_else(|| paths.report.clone());
-    match std::fs::read_to_string(&report) {
-        Ok(text) => lines.extend(text.lines().take(DETAIL_REPORT_LINES).map(str::to_owned)),
-        Err(_) => lines.push("(no report)".to_owned()),
-    }
-    lines
-}
-
 const BOLD: &str = "\x1b[1m";
 const DIM: &str = "\x1b[2m";
 const REVERSE: &str = "\x1b[7m";
 const RESET: &str = "\x1b[0m";
+const RED: &str = "\x1b[31m";
+const GREEN: &str = "\x1b[32m";
+const YELLOW: &str = "\x1b[33m";
+const BLUE: &str = "\x1b[34m";
+const MAGENTA: &str = "\x1b[35m";
+const CYAN: &str = "\x1b[36m";
 
-/// Draw the screen as `height` lines at most, each at most `width` columns
-/// of text. The selected row carries a `>` marker; ready rows are bold and
-/// collected rows dim.
-pub fn render(
-    rows: &[Row],
-    selected: usize,
-    detail: Option<&[String]>,
-    footer: &str,
-    width: usize,
-    height: usize,
-) -> Vec<String> {
-    render_at(rows, selected, detail, footer, width, height, Utc::now())
+/// How the screen is styled. Colours come from the terminal's own 16-colour
+/// palette; `NO_COLOR` or a dumb terminal keeps only bold, dim and reverse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Theme {
+    pub colour: bool,
 }
 
-fn render_at(
-    rows: &[Row],
-    selected: usize,
-    detail: Option<&[String]>,
-    footer: &str,
-    width: usize,
-    height: usize,
-    now: DateTime<Utc>,
-) -> Vec<String> {
-    let mut lines = Vec::new();
-    let body = height.saturating_sub(1);
-    let list_height = match detail {
-        Some(_) => (body / 3).max(1).min(rows.len().max(1)),
-        None => body,
-    };
-    let first = selected.saturating_sub(list_height.saturating_sub(1));
-    if rows.is_empty() {
-        lines.push(truncate_right("no runs", width));
+impl Theme {
+    pub const PLAIN: Theme = Theme { colour: false };
+    pub const COLOUR: Theme = Theme { colour: true };
+
+    pub fn from_env() -> Self {
+        let no_colour = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+        let dumb = std::env::var("TERM").is_ok_and(|term| term == "dumb");
+        Self {
+            colour: !no_colour && !dumb,
+        }
     }
-    for (index, row) in rows.iter().enumerate().skip(first).take(list_height) {
-        let marker = if index == selected { ">" } else { " " };
-        let tail = format!(" {} {:>4} {}", row.route, age(row, now), row.activity);
-        let fixed = 4 + tail.chars().count();
-        let handle_width = width.saturating_sub(fixed).clamp(8.min(width), 40);
-        let text = truncate_right(
-            &format!(
-                "{marker} {} {}{tail}",
-                row.indicator.glyph(),
-                truncate_left(&row.handle, handle_width)
-            ),
-            width,
-        );
-        let style = match (index == selected, row.indicator) {
-            (true, _) => REVERSE,
-            (_, Indicator::Ready) => BOLD,
-            (_, Indicator::Collected) => DIM,
-            _ => "",
+
+    /// `text` under `attrs` (bold, dim, reverse) and, when colour is on,
+    /// `colour`.
+    fn paint(self, attrs: &str, colour: &str, text: &str) -> String {
+        let colour = if self.colour { colour } else { "" };
+        if attrs.is_empty() && colour.is_empty() || text.is_empty() {
+            return text.to_owned();
+        }
+        format!("{attrs}{colour}{text}{RESET}")
+    }
+}
+
+/// `text` cut or padded to exactly `width` columns.
+fn pad(text: &str, width: usize) -> String {
+    let fitted = fit(text, width);
+    let count = fitted.chars().count();
+    format!("{fitted}{}", " ".repeat(width - count))
+}
+
+/// The columns a list row shows at a width. As the width shrinks, a long
+/// label gives way first, then columns drop from the right: the arc change,
+/// the route, then the activity, so a narrow terminal still names every run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Columns {
+    pub label: usize,
+    pub route: Option<usize>,
+    pub arc: Option<usize>,
+    pub elapsed: Option<usize>,
+    pub activity: Option<usize>,
+}
+
+/// Marker, glyph and the space after them.
+const ROW_PREFIX: usize = 3;
+const MIN_ACTIVITY: usize = 10;
+const MAX_LABEL: usize = 24;
+/// The label width a crowded screen falls back to before dropping columns.
+const SHORT_LABEL: usize = 12;
+
+impl Columns {
+    pub fn fit(rows: &[Row], width: usize, now: DateTime<Utc>) -> Self {
+        let widest = |texts: &mut dyn Iterator<Item = String>| {
+            texts.map(|text| text.chars().count()).max().unwrap_or(1)
         };
-        lines.push(if style.is_empty() {
-            text
-        } else {
-            format!("{style}{text}{RESET}")
-        });
-    }
-    if let Some(detail) = detail {
-        lines.push("─".repeat(width));
-        let room = body.saturating_sub(lines.len());
-        lines.extend(
-            detail
+        let label = widest(&mut rows.iter().map(|row| row.label.clone())).clamp(1, MAX_LABEL);
+        let route = widest(&mut rows.iter().map(Row::route)).clamp(1, 30);
+        let arc = widest(
+            &mut rows
                 .iter()
-                .take(room)
-                .map(|line| truncate_right(line, width)),
-        );
+                .map(|row| row.arc.clone().unwrap_or_else(|| "—".into())),
+        )
+        .clamp(1, 20);
+        let elapsed = widest(&mut rows.iter().map(|row| row.elapsed(now))).max(2);
+        let shapes = [
+            (Some(route), Some(arc), Some(MIN_ACTIVITY)),
+            (Some(route), None, Some(MIN_ACTIVITY)),
+            (None, None, Some(MIN_ACTIVITY)),
+            (None, None, None),
+        ];
+        for (route, arc, activity) in shapes {
+            for label in [label, label.min(SHORT_LABEL)] {
+                let candidate = Self {
+                    label,
+                    route,
+                    arc,
+                    elapsed: Some(elapsed),
+                    activity,
+                };
+                if candidate.width() <= width {
+                    return Self {
+                        activity: activity.map(|_| width - candidate.width() + MIN_ACTIVITY),
+                        ..candidate
+                    };
+                }
+            }
+        }
+        Self {
+            label: width.saturating_sub(ROW_PREFIX).max(1),
+            route: None,
+            arc: None,
+            elapsed: None,
+            activity: None,
+        }
     }
-    lines.truncate(body);
-    while lines.len() < body {
-        lines.push(String::new());
+
+    fn width(&self) -> usize {
+        ROW_PREFIX
+            + self.label
+            + [self.route, self.arc, self.elapsed, self.activity]
+                .into_iter()
+                .flatten()
+                .map(|column| column + 1)
+                .sum::<usize>()
     }
-    if height > 0 {
-        lines.push(truncate_right(footer, width));
+}
+
+/// The text of one list row after its marker and glyph.
+fn row_text(row: &Row, columns: &Columns, now: DateTime<Utc>) -> String {
+    let mut text = pad(&row.label, columns.label);
+    if let Some(width) = columns.route {
+        text.push(' ');
+        text.push_str(&pad(&row.route(), width));
     }
-    lines
+    if let Some(width) = columns.arc {
+        text.push(' ');
+        text.push_str(&pad(row.arc.as_deref().unwrap_or("—"), width));
+    }
+    if let Some(width) = columns.elapsed {
+        text.push_str(&format!(" {:>width$}", row.elapsed(now)));
+    }
+    if let Some(width) = columns.activity {
+        text.push(' ');
+        text.push_str(&pad(&row.activity_text(now), width));
+    }
+    text
+}
+
+fn row_line(
+    row: &Row,
+    columns: &Columns,
+    selected: bool,
+    now: DateTime<Utc>,
+    tick: usize,
+    theme: Theme,
+    width: usize,
+) -> String {
+    let marker = if selected { "›" } else { " " };
+    let glyph = row.indicator.glyph(tick);
+    let text = fit(
+        &row_text(row, columns, now),
+        width.saturating_sub(ROW_PREFIX),
+    );
+    if selected {
+        return theme.paint(REVERSE, "", &format!("{marker}{glyph} {text}"));
+    }
+    let attrs = match row.indicator {
+        Indicator::Ready => BOLD,
+        Indicator::Collected | Indicator::Cancelled | Indicator::Unknown => DIM,
+        _ => "",
+    };
+    format!(
+        "{marker}{} {}",
+        theme.paint(attrs, row.indicator.colour(), glyph),
+        theme.paint(attrs, "", &text)
+    )
+}
+
+fn title_text(rows: &[Row]) -> String {
+    let count = |indicator: Indicator| rows.iter().filter(|row| row.indicator == indicator).count();
+    format!(
+        "delegated runs   {} running · {} stalled · {} ready · {} shown",
+        count(Indicator::Running),
+        count(Indicator::Stalled),
+        count(Indicator::Ready),
+        rows.len()
+    )
+}
+
+/// Which detail pane is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    Exchange,
+    Report,
+}
+
+/// Where a pane is scrolled: following its end as it grows, or held at a
+/// line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scroll {
+    Follow,
+    At(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    List,
+    Detail { pane: Pane, scroll: Scroll },
+}
+
+/// What the detail view knows of the selected run's exchange.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExchangeView {
+    Loaded(Exchange),
+    /// Nothing to show yet, and why.
+    Waiting(String),
+    Failed(String),
+}
+
+/// The selected run as the detail view shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Detail {
+    pub row: Row,
+    pub exchange: ExchangeView,
+    pub report: Option<String>,
+}
+
+/// An outcome shown in the footer until it expires or a key is pressed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub text: String,
+    pub until: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DashState {
+    pub selected: usize,
+    /// The first list row on screen.
+    pub first: usize,
+    pub mode: Mode,
+    /// The handle awaiting a cancel confirmation.
+    pub confirm: Option<String>,
+    pub notice: Option<Notice>,
+    /// Actions still running, by description.
+    pub progress: BTreeSet<String>,
+    /// Rows the list showed on the last frame.
+    pub list_height: usize,
+    /// Lines the detail pane holds and shows, from the last frame.
+    pub pane_extent: (usize, usize),
+}
+
+impl Default for DashState {
+    fn default() -> Self {
+        Self {
+            selected: 0,
+            first: 0,
+            mode: Mode::List,
+            confirm: None,
+            notice: None,
+            progress: BTreeSet::new(),
+            list_height: 1,
+            pane_extent: (0, 1),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Up,
     Down,
+    PageUp,
+    PageDown,
     Enter,
+    Esc,
+    Backspace,
+    Tab,
     CtrlC,
     Char(char),
 }
@@ -430,89 +688,551 @@ pub enum Key {
 pub enum Action {
     Cancel(String),
     Ack(String),
-    FollowUp(String),
+    Steer(String),
+    Queue(String),
     Refresh,
     Quit,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct DashState {
-    pub selected: usize,
-    pub detail: bool,
-    /// The handle awaiting a cancel confirmation.
-    pub confirm: Option<String>,
-    pub footer: String,
-}
-
 impl DashState {
+    /// Show `text` in the footer until it expires or the next key.
+    pub fn notify(&mut self, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            text: text.into(),
+            until: Instant::now() + NOTICE_TTL,
+        });
+    }
+
+    /// Drop a notice whose time is up.
+    pub fn expire(&mut self, now: Instant) {
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|notice| notice.until <= now)
+        {
+            self.notice = None;
+        }
+    }
+
+    /// Record what the last frame showed, so movement scrolls by what fits.
+    pub fn fit(&mut self, frame: &Frame) {
+        self.list_height = frame.list_height.max(1);
+        self.pane_extent = (frame.pane.0, frame.pane.1.max(1));
+    }
+
     /// Apply one key against the current rows and return the effect, if any,
-    /// for the caller to perform.
+    /// for the caller to perform. A key always clears a notice; a key that
+    /// declines a confirmation changes nothing else.
     pub fn handle(&mut self, key: Key, rows: &[Row]) -> Option<Action> {
+        self.notice = None;
         if let Some(handle) = self.confirm.take() {
-            if key == Key::Char('y') {
-                return Some(Action::Cancel(handle));
-            }
-            self.footer = "cancel aborted".into();
-            return None;
+            return (key == Key::Char('y')).then_some(Action::Cancel(handle));
         }
         self.selected = self.selected.min(rows.len().saturating_sub(1));
-        let current = rows.get(self.selected).map(|row| row.handle.clone());
+        if matches!(key, Key::Char('q') | Key::CtrlC) {
+            return Some(Action::Quit);
+        }
+        let current = rows.get(self.selected);
+        match self.mode {
+            Mode::List => match key {
+                Key::Char('j') | Key::Down => self.select(self.selected + 1, rows.len()),
+                Key::Char('k') | Key::Up => {
+                    self.select(self.selected.saturating_sub(1), rows.len())
+                }
+                Key::PageDown => self.select(self.selected + self.list_height, rows.len()),
+                Key::PageUp => {
+                    self.select(self.selected.saturating_sub(self.list_height), rows.len())
+                }
+                Key::Char('g') => self.select(0, rows.len()),
+                Key::Char('G') => self.select(usize::MAX, rows.len()),
+                Key::Enter => {
+                    if current.is_some() {
+                        self.mode = Mode::Detail {
+                            pane: Pane::Exchange,
+                            scroll: Scroll::Follow,
+                        };
+                    }
+                }
+                other => return self.run_key(other, current),
+            },
+            Mode::Detail { pane, scroll } => match key {
+                Key::Esc | Key::Backspace | Key::Enter => self.mode = Mode::List,
+                Key::Tab => {
+                    self.mode = Mode::Detail {
+                        pane: match pane {
+                            Pane::Exchange => Pane::Report,
+                            Pane::Report => Pane::Exchange,
+                        },
+                        scroll: Scroll::Follow,
+                    }
+                }
+                Key::Char('j') | Key::Down => self.scroll_by(1, pane, scroll),
+                Key::Char('k') | Key::Up => self.scroll_by(-1, pane, scroll),
+                Key::PageDown => self.scroll_by(self.pane_extent.1 as isize, pane, scroll),
+                Key::PageUp => self.scroll_by(-(self.pane_extent.1 as isize), pane, scroll),
+                Key::Char('g') => {
+                    self.mode = Mode::Detail {
+                        pane,
+                        scroll: Scroll::At(0),
+                    }
+                }
+                Key::Char('G') => {
+                    self.mode = Mode::Detail {
+                        pane,
+                        scroll: Scroll::Follow,
+                    }
+                }
+                other => return self.run_key(other, current),
+            },
+        }
+        None
+    }
+
+    /// Keys that act on the selected run, the same in every mode.
+    fn run_key(&mut self, key: Key, current: Option<&Row>) -> Option<Action> {
+        if key == Key::Char('r') {
+            return Some(Action::Refresh);
+        }
+        let row = current?;
         match key {
-            Key::Char('q') | Key::CtrlC => Some(Action::Quit),
-            Key::Char('j') | Key::Down => {
-                self.selected = (self.selected + 1).min(rows.len().saturating_sub(1));
-                None
-            }
-            Key::Char('k') | Key::Up => {
-                self.selected = self.selected.saturating_sub(1);
-                None
-            }
-            Key::Enter => {
-                self.detail = !self.detail;
-                None
-            }
-            Key::Char('r') => Some(Action::Refresh),
             Key::Char('c') => {
-                let handle = current?;
-                self.footer = format!("cancel {handle}? y/N");
-                self.confirm = Some(handle);
+                self.confirm = Some(row.handle.clone());
                 None
             }
-            Key::Char('a') => current.map(Action::Ack),
-            Key::Char('f') => current.map(Action::FollowUp),
+            Key::Char('a') => Some(Action::Ack(row.handle.clone())),
+            Key::Char('f') => Some(Action::Queue(row.handle.clone())),
+            Key::Char('s') => match &row.steer {
+                SteerSupport::Ready => Some(Action::Steer(row.handle.clone())),
+                SteerSupport::Blocked(reason) => {
+                    self.notify(format!("steer unavailable: {reason}"));
+                    None
+                }
+            },
             _ => None,
         }
     }
+
+    fn select(&mut self, index: usize, count: usize) {
+        self.selected = index.min(count.saturating_sub(1));
+        if self.selected < self.first {
+            self.first = self.selected;
+        } else if self.selected >= self.first + self.list_height {
+            self.first = self.selected + 1 - self.list_height;
+        }
+    }
+
+    fn scroll_by(&mut self, delta: isize, pane: Pane, scroll: Scroll) {
+        let (total, visible) = self.pane_extent;
+        let bottom = total.saturating_sub(visible);
+        let current = match scroll {
+            Scroll::Follow => bottom,
+            Scroll::At(line) => line.min(bottom),
+        };
+        let line = current.saturating_add_signed(delta).min(bottom);
+        self.mode = Mode::Detail {
+            pane,
+            scroll: if line == bottom {
+                Scroll::Follow
+            } else {
+                Scroll::At(line)
+            },
+        };
+    }
+
+    /// How the footer is styled: a question stands out, outcomes read
+    /// plainly, and the key hints stay quiet.
+    fn footer_style(&self) -> (&'static str, &'static str) {
+        if self.confirm.is_some() {
+            (BOLD, YELLOW)
+        } else if self.notice.is_some() || !self.progress.is_empty() {
+            ("", "")
+        } else {
+            (DIM, "")
+        }
+    }
+
+    /// The footer at `width`: a pending confirmation, else notices and
+    /// actions in progress, else the key hints for the mode.
+    pub fn footer(&self, rows: &[Row], width: usize) -> String {
+        if let Some(handle) = &self.confirm {
+            return format!("cancel {handle}? y/N");
+        }
+        let mut parts: Vec<String> = self
+            .notice
+            .iter()
+            .map(|notice| notice.text.clone())
+            .collect();
+        parts.extend(self.progress.iter().map(|job| format!("{job}…")));
+        if !parts.is_empty() {
+            return parts.join("  ·  ");
+        }
+        let steer = rows
+            .get(self.selected)
+            .is_some_and(|row| row.steer == SteerSupport::Ready);
+        let mut hints: Vec<(&str, &str)> = match self.mode {
+            Mode::List => vec![("j/k", "move"), ("enter", "open")],
+            Mode::Detail { pane, .. } => vec![
+                ("esc", "back"),
+                (
+                    "tab",
+                    match pane {
+                        Pane::Exchange => "report",
+                        Pane::Report => "exchange",
+                    },
+                ),
+                ("j/k", "scroll"),
+            ],
+        };
+        hints.extend([("c", "cancel"), ("a", "collect")]);
+        if steer {
+            hints.push(("s", "steer"));
+        }
+        hints.push(("f", "queue"));
+        if self.mode == Mode::List {
+            hints.push(("r", "refresh"));
+        }
+        hints.push(("q", "quit"));
+        hint_line(&hints, width)
+    }
 }
 
-/// Split raw terminal input into keys.
+/// Key hints joined to fit `width`: spaced out, then tightly, then as the
+/// keys alone.
+fn hint_line(hints: &[(&str, &str)], width: usize) -> String {
+    let named = |separator: &str| {
+        hints
+            .iter()
+            .map(|(key, verb)| format!("{key} {verb}"))
+            .collect::<Vec<_>>()
+            .join(separator)
+    };
+    [named("  "), named(" ")]
+        .into_iter()
+        .find(|line| line.chars().count() <= width)
+        .unwrap_or_else(|| {
+            hints
+                .iter()
+                .map(|(key, _)| *key)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+}
+
+/// One drawn screen and what it showed, for the state to scroll by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub lines: Vec<String>,
+    pub list_height: usize,
+    /// Lines the detail pane holds and the lines it had room for.
+    pub pane: (usize, usize),
+}
+
+/// Draw the screen as exactly `height` lines, each at most `width` columns
+/// of text.
+pub fn render(
+    rows: &[Row],
+    state: &DashState,
+    detail: Option<&Detail>,
+    width: usize,
+    height: usize,
+    tick: usize,
+    theme: Theme,
+) -> Frame {
+    render_at(rows, state, detail, width, height, tick, theme, Utc::now())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_at(
+    rows: &[Row],
+    state: &DashState,
+    detail: Option<&Detail>,
+    width: usize,
+    height: usize,
+    tick: usize,
+    theme: Theme,
+    now: DateTime<Utc>,
+) -> Frame {
+    let width = width.max(1);
+    let mut frame = match state.mode {
+        Mode::List => render_list(rows, state, width, height, tick, theme, now),
+        Mode::Detail { pane, scroll } => render_detail(
+            rows, state, detail, pane, scroll, width, height, tick, theme, now,
+        ),
+    };
+    frame.lines.truncate(height.saturating_sub(1));
+    while frame.lines.len() < height.saturating_sub(1) {
+        frame.lines.push(String::new());
+    }
+    if height > 0 {
+        let (attrs, colour) = state.footer_style();
+        frame
+            .lines
+            .push(theme.paint(attrs, colour, &fit(&state.footer(rows, width), width)));
+    }
+    frame
+}
+
+/// The first row shown: `first` kept within the rows, moved only as far as
+/// the selection needs.
+fn list_window(first: usize, selected: usize, count: usize, height: usize) -> usize {
+    let first = first.min(count.saturating_sub(height));
+    if selected < first {
+        selected
+    } else if selected >= first + height {
+        selected + 1 - height
+    } else {
+        first
+    }
+}
+
+fn render_list(
+    rows: &[Row],
+    state: &DashState,
+    width: usize,
+    height: usize,
+    tick: usize,
+    theme: Theme,
+    now: DateTime<Utc>,
+) -> Frame {
+    let mut lines = Vec::new();
+    let title = height >= 4;
+    if title {
+        lines.push(theme.paint(BOLD, "", &fit(&title_text(rows), width)));
+    }
+    let body = height.saturating_sub(1 + usize::from(title));
+    if rows.is_empty() {
+        lines.push(theme.paint(DIM, "", &fit("no runs", width)));
+        return Frame {
+            lines,
+            list_height: body,
+            pane: (0, 0),
+        };
+    }
+    let list_height = if rows.len() > body {
+        body.saturating_sub(1)
+    } else {
+        body
+    };
+    let first = list_window(state.first, state.selected, rows.len(), list_height);
+    let columns = Columns::fit(rows, width, now);
+    for (index, row) in rows.iter().enumerate().skip(first).take(list_height) {
+        lines.push(row_line(
+            row,
+            &columns,
+            index == state.selected,
+            now,
+            tick,
+            theme,
+            width,
+        ));
+    }
+    let hidden = rows.len() - list_height.min(rows.len());
+    if hidden > 0 && body > 0 {
+        lines.push(theme.paint(DIM, "", &fit(&format!("… {hidden} more runs"), width)));
+    }
+    Frame {
+        lines,
+        list_height,
+        pane: (0, 0),
+    }
+}
+
+/// The detail body: the exchange or the report as styled lines.
+fn pane_lines(detail: Option<&Detail>, pane: Pane, width: usize, theme: Theme) -> Vec<String> {
+    let Some(detail) = detail else {
+        return vec![theme.paint(DIM, "", "loading…")];
+    };
+    match pane {
+        Pane::Exchange => match &detail.exchange {
+            ExchangeView::Loaded(exchange) => exchange::lines(exchange, width)
+                .into_iter()
+                .map(|line| {
+                    let (attrs, colour) = match line.kind {
+                        LineKind::Speaker(Speaker::Operator) => (BOLD, MAGENTA),
+                        LineKind::Speaker(Speaker::Assistant) => (BOLD, GREEN),
+                        LineKind::Text | LineKind::Blank => ("", ""),
+                        LineKind::Tool => (DIM, ""),
+                        LineKind::ToolPending => ("", CYAN),
+                        LineKind::ToolError => ("", RED),
+                        LineKind::Note => (DIM, BLUE),
+                    };
+                    theme.paint(attrs, colour, &line.text)
+                })
+                .collect(),
+            ExchangeView::Waiting(reason) => {
+                vec![theme.paint(DIM, "", &fit(&format!("waiting: {reason}"), width))]
+            }
+            ExchangeView::Failed(error) => vec![theme.paint(
+                "",
+                RED,
+                &fit(&format!("exchange unavailable: {error}"), width),
+            )],
+        },
+        Pane::Report => match &detail.report {
+            Some(report) => report
+                .lines()
+                .flat_map(|line| exchange::wrap(line, width))
+                .collect(),
+            None if detail.row.ended.is_none() => {
+                vec![theme.paint(DIM, "", "no report yet; the run is still going")]
+            }
+            None => vec![theme.paint(DIM, "", "no report")],
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_detail(
+    rows: &[Row],
+    state: &DashState,
+    detail: Option<&Detail>,
+    pane: Pane,
+    scroll: Scroll,
+    width: usize,
+    height: usize,
+    tick: usize,
+    theme: Theme,
+    now: DateTime<Utc>,
+) -> Frame {
+    let mut lines = Vec::new();
+    let Some(row) = detail
+        .map(|detail| &detail.row)
+        .or(rows.get(state.selected))
+    else {
+        lines.push(theme.paint(DIM, "", "no runs"));
+        return Frame {
+            lines,
+            list_height: 0,
+            pane: (0, 0),
+        };
+    };
+    let status = match row.ended {
+        Some(ended) => format!(
+            "{} · {} · {} ago",
+            row.indicator.label(),
+            row.elapsed(now),
+            duration(now - ended)
+        ),
+        None => format!("{} · {}", row.indicator.label(), row.elapsed(now)),
+    };
+    let mut header = format!("{}  {status}  {}", row.handle, row.route());
+    if let Some(arc) = &row.arc {
+        header.push_str(&format!("  {arc}"));
+    }
+    lines.push(format!(
+        "{} {}",
+        theme.paint(BOLD, row.indicator.colour(), row.indicator.glyph(tick)),
+        theme.paint(BOLD, "", &fit(&header, width.saturating_sub(2)))
+    ));
+    let tabs = height >= 4;
+    if tabs {
+        let tab = |name: &str, active: bool| {
+            if active {
+                theme.paint(BOLD, CYAN, &format!("▸ {name}"))
+            } else {
+                theme.paint(DIM, "", &format!("  {name}"))
+            }
+        };
+        lines.push(fit_styled(
+            &format!(
+                "{}   {}",
+                tab("exchange", pane == Pane::Exchange),
+                tab("report", pane == Pane::Report)
+            ),
+            width,
+        ));
+    }
+    let body = height.saturating_sub(lines.len() + 1);
+    let pane_lines = pane_lines(detail, pane, width, theme);
+    let total = pane_lines.len();
+    let bottom = total.saturating_sub(body);
+    let start = match scroll {
+        Scroll::Follow => bottom,
+        Scroll::At(line) => line.min(bottom),
+    };
+    lines.extend(pane_lines.into_iter().skip(start).take(body));
+    Frame {
+        lines,
+        list_height: 0,
+        pane: (total, body),
+    }
+}
+
+/// Cut a line that may carry escapes to `width` visible columns, closing
+/// any style the cut leaves open.
+fn fit_styled(line: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut columns = 0;
+    let mut styled = false;
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            styled = true;
+            out.push(ch);
+            for next in chars.by_ref() {
+                out.push(next);
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        if columns == width {
+            if styled && !out.ends_with(RESET) {
+                out.push_str(RESET);
+            }
+            break;
+        }
+        out.push(ch);
+        columns += 1;
+    }
+    out
+}
+
+/// Split raw terminal input into keys. Escape sequences are read whole: the
+/// arrows and paging keys are mapped, other sequences are dropped, and an
+/// escape on its own is `Esc`.
 pub fn parse_keys(bytes: &[u8]) -> Vec<Key> {
     let mut keys = Vec::new();
     let mut index = 0;
     while index < bytes.len() {
-        match bytes[index..] {
-            [0x1b, b'[', b'A', ..] => {
-                keys.push(Key::Up);
-                index += 3;
-            }
-            [0x1b, b'[', b'B', ..] => {
-                keys.push(Key::Down);
-                index += 3;
-            }
-            [b'\r' | b'\n', ..] => {
-                keys.push(Key::Enter);
-                index += 1;
-            }
-            [0x03, ..] => {
-                keys.push(Key::CtrlC);
-                index += 1;
-            }
-            [byte, ..] if byte.is_ascii() && byte != 0x1b => {
-                keys.push(Key::Char(byte as char));
-                index += 1;
-            }
-            _ => index += 1,
+        let byte = bytes[index];
+        index += 1;
+        if byte != 0x1b {
+            keys.extend(match byte {
+                b'\r' | b'\n' => Some(Key::Enter),
+                0x03 => Some(Key::CtrlC),
+                0x09 => Some(Key::Tab),
+                0x7f | 0x08 => Some(Key::Backspace),
+                0x20..=0x7e => Some(Key::Char(byte as char)),
+                _ => None,
+            });
+            continue;
         }
+        let Some(&introducer) = bytes.get(index) else {
+            keys.push(Key::Esc);
+            continue;
+        };
+        if introducer != b'[' && introducer != b'O' {
+            keys.push(Key::Esc);
+            continue;
+        }
+        index += 1;
+        let start = index;
+        while index < bytes.len() && !(0x40..=0x7e).contains(&bytes[index]) {
+            index += 1;
+        }
+        let Some(&final_byte) = bytes.get(index) else {
+            break;
+        };
+        index += 1;
+        keys.extend(match (final_byte, &bytes[start..index - 1]) {
+            (b'A', _) => Some(Key::Up),
+            (b'B', _) => Some(Key::Down),
+            (b'~', b"5") => Some(Key::PageUp),
+            (b'~', b"6") => Some(Key::PageDown),
+            _ => None,
+        });
     }
     keys
 }
@@ -542,7 +1262,7 @@ fn enter_terminal() -> Result<()> {
         return Err(std::io::Error::last_os_error()).context("enter raw mode");
     }
     let mut out = std::io::stdout();
-    out.write_all(b"\x1b[?1049h\x1b[?25l")?;
+    out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J")?;
     out.flush()?;
     Ok(())
 }
@@ -667,16 +1387,18 @@ fn terminal_size() -> (usize, usize) {
     }
 }
 
-fn cancel(store: &RunStore, handle: &str) -> String {
-    let nonce = std::time::SystemTime::now()
+fn command_id(prefix: &str) -> String {
+    let nonce = SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let command_id = format!("dash-{}-{nonce}", std::process::id());
-    match store
-        .paths(handle)
-        .and_then(|paths| crate::cancel_run(&paths, &command_id, Some("cancelled from dash")))
-    {
+    format!("dash-{prefix}-{}-{nonce}", std::process::id())
+}
+
+fn cancel(store: &RunStore, handle: &str) -> String {
+    match store.paths(handle).and_then(|paths| {
+        crate::cancel_run(&paths, &command_id("cancel"), Some("cancelled from dash"))
+    }) {
         Ok(outcome) => match outcome.reason {
             Some(reason) => format!("cancel {handle}: {} ({reason})", outcome.outcome),
             None => format!("cancel {handle}: {}", outcome.outcome),
@@ -685,36 +1407,71 @@ fn cancel(store: &RunStore, handle: &str) -> String {
     }
 }
 
-/// Cancellations in flight, each on its own thread so the grace wait and
-/// escalation never block redraws.
-#[derive(Default)]
-struct Cancels {
-    running: BTreeMap<String, JoinHandle<String>>,
+fn describe(kind: &str, handle: &str, outcome: &ControlOutcome) -> String {
+    let mut text = format!("{kind} {handle}: {}", outcome.outcome);
+    if let Some(detail) = &outcome.detail {
+        text.push_str(&format!(" ({detail})"));
+    }
+    if let Some(new_handle) = &outcome.new_handle {
+        text.push_str(&format!(" → {new_handle}"));
+    }
+    text
 }
 
-impl Cancels {
-    fn start(&mut self, store: &RunStore, handle: String) -> String {
-        let footer = format!("cancelling {handle}…");
-        if let Entry::Vacant(entry) = self.running.entry(handle) {
-            let store = store.clone();
-            let run = entry.key().clone();
-            entry.insert(thread::spawn(move || cancel(&store, &run)));
+fn steer(store: &RunStore, handle: &str, text: &str) -> String {
+    match store
+        .paths(handle)
+        .and_then(|paths| crate::control::request_steer(&paths, &command_id("steer"), text))
+    {
+        Ok(outcome) => describe("steer", handle, &outcome),
+        Err(error) => format!("steer {handle} failed: {error:#}"),
+    }
+}
+
+fn queue(store: &RunStore, handle: &str, brief: &str) -> String {
+    match store
+        .paths(handle)
+        .and_then(|paths| crate::control::request_follow_up(&paths, &command_id("queue"), brief))
+    {
+        Ok(outcome) => describe("queue", handle, &outcome),
+        Err(error) => format!("queue {handle} failed: {error:#}"),
+    }
+}
+
+/// Actions in flight, each on its own thread so a cancel's grace wait or a
+/// steer's delivery wait never blocks redraws.
+#[derive(Default)]
+struct Jobs {
+    running: BTreeMap<String, (String, JoinHandle<String>)>,
+}
+
+impl Jobs {
+    /// Start `job` under `description` unless one with that description is
+    /// already running.
+    fn start(
+        &mut self,
+        description: String,
+        handle: &str,
+        job: impl FnOnce() -> String + Send + 'static,
+    ) {
+        if let MapEntry::Vacant(entry) = self.running.entry(description) {
+            entry.insert((handle.to_owned(), thread::spawn(job)));
         }
-        footer
     }
 
-    /// Take the outcome of every cancellation that has finished.
-    fn finished(&mut self) -> Vec<(String, String)> {
+    /// Take `(description, handle, outcome)` of every job that has finished.
+    fn finished(&mut self) -> Vec<(String, String, String)> {
         let done: Vec<String> = self
             .running
             .iter()
-            .filter(|(_, thread)| thread.is_finished())
-            .map(|(handle, _)| handle.clone())
+            .filter(|(_, (_, thread))| thread.is_finished())
+            .map(|(description, _)| description.clone())
             .collect();
         done.into_iter()
-            .filter_map(|handle| {
-                let thread = self.running.remove(&handle)?;
-                Some((handle.clone(), join_cancel(&handle, thread)))
+            .filter_map(|description| {
+                let (handle, thread) = self.running.remove(&description)?;
+                let outcome = join(&description, thread);
+                Some((description, handle, outcome))
             })
             .collect()
     }
@@ -723,21 +1480,21 @@ impl Cancels {
         self.running.is_empty()
     }
 
-    /// Wait for the cancellations still running once the screen is restored.
-    /// Writes to a hung-up terminal are dropped rather than fatal.
+    /// Wait for the jobs still running once the screen is restored. Writes
+    /// to a hung-up terminal are dropped rather than fatal.
     fn wait(self) {
         let mut err = std::io::stderr();
-        for (handle, thread) in self.running {
-            let _ = writeln!(err, "waiting for cancel of {handle}…");
-            let _ = writeln!(err, "{}", join_cancel(&handle, thread));
+        for (description, (_, thread)) in self.running {
+            let _ = writeln!(err, "waiting for {description}…");
+            let _ = writeln!(err, "{}", join(&description, thread));
         }
     }
 }
 
-fn join_cancel(handle: &str, thread: JoinHandle<String>) -> String {
+fn join(description: &str, thread: JoinHandle<String>) -> String {
     thread
         .join()
-        .unwrap_or_else(|_| format!("cancel {handle} failed: the cancel thread panicked"))
+        .unwrap_or_else(|_| format!("{description} failed: its thread panicked"))
 }
 
 fn acknowledge(store: &RunStore, handle: &str) -> String {
@@ -751,11 +1508,13 @@ fn acknowledge(store: &RunStore, handle: &str) -> String {
     }
 }
 
-fn follow_up(store: &RunStore, handle: &str) -> Result<String> {
+/// Open `$EDITOR` on an empty file and return what was written, or `None`
+/// when nothing was.
+fn compose(store: &RunStore, handle: &str, kind: &str) -> Result<Option<String>> {
     let directory = store.root().join("dash");
     std::fs::create_dir_all(&directory)?;
-    let brief = directory.join(format!("follow-up-{}-{handle}.md", std::process::id()));
-    std::fs::write(&brief, "")?;
+    let path = directory.join(format!("{kind}-{}-{handle}.md", std::process::id()));
+    std::fs::write(&path, "")?;
     let editor = std::env::var("EDITOR")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -765,47 +1524,148 @@ fn follow_up(store: &RunStore, handle: &str) -> Result<String> {
         .arg("-c")
         .arg(format!("{editor} \"$1\""))
         .arg("sh")
-        .arg(&brief)
+        .arg(&path)
         .status();
     enter_terminal()?;
-    let result = (|| {
-        let status = edited.context("start editor")?;
-        if !status.success() {
-            return Ok(format!("editor exited with {status}; no follow-up"));
-        }
-        if std::fs::read_to_string(&brief)?.trim().is_empty() {
-            return Ok("empty brief; no follow-up".into());
-        }
-        let output = std::process::Command::new(std::env::current_exe()?)
-            .args(["resume", handle, "--brief"])
-            .arg(&brief)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .context("start resume")?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(
-            match stdout
-                .lines()
-                .find_map(|line| line.strip_prefix("handle: "))
-            {
-                Some(child) if output.status.success() => format!("follow-up {child}"),
-                _ => format!(
-                    "resume failed: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
-            },
-        )
-    })();
-    let _ = std::fs::remove_file(&brief);
-    result
+    let text = std::fs::read_to_string(&path);
+    let _ = std::fs::remove_file(&path);
+    let status = edited.context("start editor")?;
+    if !status.success() {
+        bail!("editor exited with {status}");
+    }
+    Ok(Some(text?).filter(|text| !text.trim().is_empty()))
 }
 
-fn detail_for(store: &RunStore, rows: &[Row], state: &DashState) -> Option<Vec<String>> {
-    let row = rows.get(state.selected).filter(|_| state.detail)?;
-    store
-        .paths(&row.handle)
-        .ok()
-        .map(|paths| detail_lines(&paths))
+/// The modification time and size of a file, to tell a change without
+/// reading it.
+type Stamp = Option<(SystemTime, u64)>;
+
+fn stamp(path: &std::path::Path) -> Stamp {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
+fn report_path(paths: &RunPaths, meta: Option<&RunMeta>) -> PathBuf {
+    meta.and_then(|meta| meta.report_path.clone())
+        .unwrap_or_else(|| paths.report.clone())
+}
+
+fn read_report(path: &std::path::Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut text = String::new();
+    file.take(REPORT_BYTES).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+fn exchange_view(stores: &Stores, row: &Row) -> ExchangeView {
+    let Some(session) = &row.session else {
+        return ExchangeView::Waiting("the run has not reported its session yet".into());
+    };
+    match stores.read(&row.backend, session, EXCHANGE_LIMITS) {
+        Ok(exchange) => ExchangeView::Loaded(exchange),
+        Err(error) if exchange::is_not_found(&error) => {
+            ExchangeView::Waiting("the agent has not written to its session yet".into())
+        }
+        Err(error) => ExchangeView::Failed(format!("{error:#}")),
+    }
+}
+
+/// The selected run's detail, re-read when its session file or report
+/// changes, or on a schedule for a live run whose session leaves no file.
+struct DetailCache {
+    handle: String,
+    loaded: Option<Detail>,
+    /// The backend session file, once found; a store is searched for it
+    /// only until then.
+    session_file: Option<PathBuf>,
+    session: Stamp,
+    report: Stamp,
+    checked: Instant,
+    read_at: Instant,
+}
+
+const DETAIL_CHECK: Duration = Duration::from_millis(500);
+const DETAIL_REREAD: Duration = Duration::from_secs(2);
+
+impl DetailCache {
+    fn new() -> Self {
+        Self {
+            handle: String::new(),
+            loaded: None,
+            session_file: None,
+            session: None,
+            report: None,
+            checked: Instant::now() - DETAIL_CHECK,
+            read_at: Instant::now(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.handle.clear();
+        self.loaded = None;
+        self.session_file = None;
+    }
+
+    fn get(&mut self, store: &RunStore, stores: &Stores, row: &Row, now: Instant) -> &Detail {
+        let same_run = self.handle == row.handle;
+        let changed_row = self.loaded.as_ref().is_none_or(|detail| detail.row != *row);
+        if !same_run || changed_row || now.duration_since(self.checked) >= DETAIL_CHECK {
+            self.refresh(store, stores, row, now, same_run && !changed_row);
+        }
+        self.loaded.as_ref().expect("refresh loads a detail")
+    }
+
+    /// Re-read the run's exchange and report when their files changed, or
+    /// unconditionally unless `settled` says the loaded detail is this row's.
+    fn refresh(
+        &mut self,
+        store: &RunStore,
+        stores: &Stores,
+        row: &Row,
+        now: Instant,
+        settled: bool,
+    ) {
+        self.checked = now;
+        if !settled {
+            self.session_file = None;
+        }
+        let paths = store.paths(&row.handle).ok();
+        let meta = paths.as_ref().and_then(|paths| paths.read_meta().ok());
+        if self.session_file.is_none() {
+            self.session_file = meta
+                .as_ref()
+                .and_then(|meta| match locate_session_file(meta) {
+                    SessionFileObservation::Found { path, .. } => Some(path),
+                    _ => None,
+                });
+        }
+        let session_file = self.session_file.clone();
+        let session = session_file.as_deref().and_then(stamp);
+        let report = paths
+            .as_ref()
+            .map(|paths| report_path(paths, meta.as_ref()))
+            .as_deref()
+            .and_then(stamp);
+        let fileless_live = session_file.is_none() && row.ended.is_none();
+        let stale = !settled
+            || session != self.session
+            || report != self.report
+            || (fileless_live && now.duration_since(self.read_at) >= DETAIL_REREAD);
+        if !stale {
+            return;
+        }
+        self.handle = row.handle.clone();
+        self.session = session;
+        self.report = report;
+        self.read_at = now;
+        self.loaded = Some(Detail {
+            row: row.clone(),
+            exchange: exchange_view(stores, row),
+            report: paths
+                .as_ref()
+                .and_then(|paths| read_report(&report_path(paths, meta.as_ref()))),
+        });
+    }
 }
 
 fn draw(lines: &[String]) -> Result<()> {
@@ -839,19 +1699,31 @@ pub fn run_interactive(store: &RunStore, scope: &Scope) -> Result<()> {
     let monitor = events::EventMonitor::new(&store.runs_dir())?;
     watch_all(&monitor, store);
     let signals = SignalPipe::install()?;
-    let mut cancels = Cancels::default();
+    let mut jobs = Jobs::default();
     let result = TerminalGuard::new()
-        .and_then(|_guard| dash_loop(store, scope, &monitor, &signals, &mut cancels));
+        .and_then(|_guard| dash_loop(store, scope, &monitor, &signals, &mut jobs));
     let signal = match &result {
         Ok(signal) => *signal,
         Err(_) => signals.received(),
     };
     drop(signals);
-    cancels.wait();
+    jobs.wait();
     if let Some(signal) = signal {
         unsafe { libc::raise(signal) };
     }
     result.map(|_| ())
+}
+
+/// Redraw cadence: fast enough for the spinner while a run is live or an
+/// action is in flight, otherwise once a second for the elapsed times.
+fn poll_timeout(rows: &[Row], jobs: &Jobs) -> libc::c_int {
+    if !jobs.is_empty() {
+        100
+    } else if rows.iter().any(|row| row.indicator == Indicator::Running) {
+        150
+    } else {
+        1000
+    }
 }
 
 /// Run the dashboard until the operator quits, returning the exit signal
@@ -861,32 +1733,38 @@ fn dash_loop(
     scope: &Scope,
     monitor: &events::EventMonitor,
     signals: &SignalPipe,
-    cancels: &mut Cancels,
+    jobs: &mut Jobs,
 ) -> Result<Option<libc::c_int>> {
-    let mut state = DashState {
-        footer: "j/k move  enter detail  c cancel  a collect  f follow-up  r refresh  q quit"
-            .into(),
-        ..DashState::default()
-    };
+    let theme = Theme::from_env();
+    let stores = Stores::from_env();
+    let mut state = DashState::default();
     let mut cache = RowCache::load(store, scope);
     let mut rows = cache.rows();
+    let mut detail = DetailCache::new();
+    let mut tick = 0usize;
     loop {
-        for (handle, outcome) in cancels.finished() {
-            state.footer = outcome;
+        for (description, handle, outcome) in jobs.finished() {
+            state.progress.remove(&description);
+            state.notify(outcome);
             cache.update(store, scope, &handle);
             rows = cache.rows();
         }
+        state.expire(Instant::now());
         state.selected = state.selected.min(rows.len().saturating_sub(1));
-        let detail = detail_for(store, &rows, &state);
+        let current = match (state.mode, rows.get(state.selected)) {
+            (Mode::Detail { .. }, Some(row)) => {
+                Some(detail.get(store, &stores, row, Instant::now()))
+            }
+            _ => {
+                detail.clear();
+                None
+            }
+        };
         let (width, height) = terminal_size();
-        draw(&render(
-            &rows,
-            state.selected,
-            detail.as_deref(),
-            &state.footer,
-            width,
-            height,
-        ))?;
+        let frame = render(&rows, &state, current, width, height, tick, theme);
+        state.fit(&frame);
+        draw(&frame.lines)?;
+        tick = tick.wrapping_add(1);
         let mut descriptors = [
             libc::pollfd {
                 fd: libc::STDIN_FILENO,
@@ -904,7 +1782,7 @@ fn dash_loop(
                 revents: 0,
             },
         ];
-        let timeout = if cancels.is_empty() { 1000 } else { 100 };
+        let timeout = poll_timeout(&rows, jobs);
         let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 3, timeout) };
         if ready == -1 {
             let error = std::io::Error::last_os_error();
@@ -946,15 +1824,22 @@ fn dash_loop(
             for key in parse_keys(&buffer[..size]) {
                 match state.handle(key, &rows) {
                     Some(Action::Quit) => return Ok(None),
-                    Some(Action::Cancel(handle)) => state.footer = cancels.start(store, handle),
+                    Some(Action::Cancel(handle)) => {
+                        let description = format!("cancelling {handle}");
+                        state.progress.insert(description.clone());
+                        let store = store.clone();
+                        let run = handle.clone();
+                        jobs.start(description, &handle, move || cancel(&store, &run));
+                    }
                     Some(Action::Ack(handle)) => {
-                        state.footer = acknowledge(store, &handle);
+                        state.notify(acknowledge(store, &handle));
                         cache.update(store, scope, &handle);
                     }
-                    Some(Action::FollowUp(handle)) => {
-                        state.footer = follow_up(store, &handle)
-                            .unwrap_or_else(|error| format!("follow-up failed: {error:#}"));
-                        print!("\x1b[2J");
+                    Some(Action::Steer(handle)) => {
+                        start_input(store, jobs, &mut state, &handle, "steer", steer)
+                    }
+                    Some(Action::Queue(handle)) => {
+                        start_input(store, jobs, &mut state, &handle, "queue", queue)
                     }
                     Some(Action::Refresh) => cache = RowCache::load(store, scope),
                     None => {}
@@ -965,19 +1850,53 @@ fn dash_loop(
     }
 }
 
+/// Compose a message in the editor and deliver it off the UI thread. Leaving
+/// the editor with nothing written sends nothing and says so.
+fn start_input(
+    store: &RunStore,
+    jobs: &mut Jobs,
+    state: &mut DashState,
+    handle: &str,
+    kind: &'static str,
+    deliver: fn(&RunStore, &str, &str) -> String,
+) {
+    match compose(store, handle, kind) {
+        Ok(Some(text)) => {
+            let description = format!("{kind} {handle}");
+            state.progress.insert(description.clone());
+            let store = store.clone();
+            let run = handle.to_owned();
+            jobs.start(description, handle, move || deliver(&store, &run, &text));
+        }
+        Ok(None) => state.notify(format!("{kind}: nothing written, nothing sent")),
+        Err(error) => state.notify(format!("{kind} failed: {error:#}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn sample(handle: &str, indicator: Indicator) -> Row {
         let now = Utc::now();
+        let ended = (!indicator.live()).then(|| now - chrono::Duration::seconds(30));
         Row {
             handle: handle.into(),
+            label: handle.split('-').next().unwrap_or(handle).into(),
             indicator,
-            route: "claude fixture-model#low".into(),
-            dispatched: Some(now),
-            since: Some(now - chrono::Duration::seconds(90)),
-            activity: "tool-call grep".into(),
+            backend: "claude".into(),
+            model: "fixture-model".into(),
+            effort: "low".into(),
+            arc: Some("fixture-change".into()),
+            dispatched: Some(now - chrono::Duration::seconds(90)),
+            ended,
+            activity: if ended.is_some() {
+                "done".into()
+            } else {
+                "⚙ grep".into()
+            },
+            session: None,
+            steer: SteerSupport::Ready,
         }
     }
 
@@ -999,92 +1918,126 @@ mod tests {
     }
 
     #[test]
-    fn render_truncates_to_width_60() {
-        let long = format!("{}-tail", "x".repeat(80));
-        let rows = vec![sample(&long, Indicator::Running)];
-        let lines = render(&rows, 0, None, "footer", 60, 5);
-        assert_eq!(lines.len(), 5);
-        for line in &lines {
-            assert!(strip(line).chars().count() <= 60, "{line}");
-        }
-        let first = strip(&lines[0]);
-        assert!(first.contains("…"), "{first}");
-        assert!(first.contains("-tail"), "handle keeps its end: {first}");
-        assert!(first.contains("1m"), "{first}");
-        assert!(first.contains("tool-call grep"), "{first}");
+    fn durations_read_compactly() {
+        let seconds = |n| chrono::Duration::seconds(n);
+        assert_eq!(duration(seconds(42)), "42s");
+        assert_eq!(duration(seconds(125)), "2m");
+        assert_eq!(duration(seconds(3 * 3600 + 7 * 60)), "3h07m");
+        assert_eq!(duration(seconds(2 * 86400 + 5 * 3600)), "2d5h");
+        assert_eq!(duration(seconds(-5)), "0s");
     }
 
     #[test]
-    fn render_marks_the_selected_row() {
-        let rows = vec![
-            sample("a", Indicator::Ready),
-            sample("b", Indicator::Collected),
-        ];
-        let lines = render(&rows, 1, None, "", 60, 5);
-        assert!(strip(&lines[0]).starts_with("  ✓ a"), "{}", lines[0]);
-        assert!(strip(&lines[1]).starts_with("> · b"), "{}", lines[1]);
-        assert!(lines[0].starts_with(BOLD));
-        assert!(lines[1].starts_with(REVERSE));
+    fn columns_drop_from_the_right_as_width_shrinks() {
+        let rows = vec![sample("implement-1", Indicator::Running)];
+        let now = Utc::now();
+        let wide = Columns::fit(&rows, 100, now);
+        assert!(wide.route.is_some() && wide.arc.is_some() && wide.activity.is_some());
+        assert_eq!(wide.width(), 100, "activity takes the remaining width");
+        let medium = Columns::fit(&rows, 52, now);
+        assert!(medium.route.is_some());
+        assert_eq!(medium.arc, None);
+        let narrow = Columns::fit(&rows, 30, now);
+        assert_eq!(narrow.route, None);
+        assert!(narrow.activity.is_some());
+        let tiny = Columns::fit(&rows, 12, now);
+        assert_eq!(tiny.activity, None);
+        assert_eq!(tiny.label, 9);
     }
 
     #[test]
-    fn render_detail_shows_events_then_report() {
-        let rows = vec![sample("a", Indicator::Ready)];
-        let detail = vec![
-            "events:".to_owned(),
-            "1 dispatched".to_owned(),
-            "2 exited {\"status\":0}".to_owned(),
-            "report:".to_owned(),
-            "report line one".to_owned(),
-        ];
-        let lines: Vec<_> = render(&rows, 0, Some(&detail), "", 60, 12)
-            .iter()
-            .map(|line| strip(line))
+    fn live_rows_sort_first_then_newest() {
+        let now = Utc::now();
+        let mut old_live = sample("old-live", Indicator::Running);
+        old_live.dispatched = Some(now - chrono::Duration::hours(3));
+        let mut new_done = sample("new-done", Indicator::Ready);
+        new_done.dispatched = Some(now - chrono::Duration::minutes(1));
+        let mut stale = sample("stale", Indicator::Collected);
+        stale.ended = Some(now - chrono::Duration::hours(30));
+        let rows = visible(vec![new_done, stale, old_live].into_iter(), now);
+        let handles: Vec<_> = rows.iter().map(|row| row.handle.as_str()).collect();
+        assert_eq!(handles, vec!["old-live", "new-done"]);
+    }
+
+    #[test]
+    fn steer_support_names_the_blocker() {
+        assert_eq!(
+            steer_support(None, false),
+            SteerSupport::Blocked("run metadata is unreadable".into())
+        );
+    }
+
+    #[test]
+    fn list_window_moves_only_as_far_as_the_selection_needs() {
+        assert_eq!(list_window(0, 0, 10, 4), 0);
+        assert_eq!(list_window(0, 4, 10, 4), 1);
+        assert_eq!(list_window(3, 2, 10, 4), 2);
+        assert_eq!(list_window(3, 5, 10, 4), 3);
+        assert_eq!(
+            list_window(9, 9, 10, 4),
+            6,
+            "the window stays within the rows"
+        );
+    }
+
+    #[test]
+    fn detail_scrolls_within_the_pane_and_follows_the_end() {
+        let rows = vec![sample("a", Indicator::Running)];
+        let mut state = DashState::default();
+        state.handle(Key::Enter, &rows);
+        state.pane_extent = (30, 10);
+        state.handle(Key::Char('k'), &rows);
+        assert_eq!(
+            state.mode,
+            Mode::Detail {
+                pane: Pane::Exchange,
+                scroll: Scroll::At(19)
+            }
+        );
+        state.handle(Key::PageUp, &rows);
+        assert_eq!(
+            state.mode,
+            Mode::Detail {
+                pane: Pane::Exchange,
+                scroll: Scroll::At(9)
+            }
+        );
+        state.handle(Key::Char('g'), &rows);
+        assert_eq!(
+            state.mode,
+            Mode::Detail {
+                pane: Pane::Exchange,
+                scroll: Scroll::At(0)
+            }
+        );
+        state.handle(Key::PageDown, &rows);
+        state.handle(Key::PageDown, &rows);
+        assert_eq!(
+            state.mode,
+            Mode::Detail {
+                pane: Pane::Exchange,
+                scroll: Scroll::Follow
+            },
+            "scrolling to the end resumes following it"
+        );
+    }
+
+    #[test]
+    fn render_fills_exactly_the_height_at_any_width() {
+        let rows: Vec<Row> = (0..6)
+            .map(|index| sample(&format!("run-{index}"), Indicator::Running))
             .collect();
-        let position = |needle: &str| lines.iter().position(|line| line == needle).unwrap();
-        assert!(position("1 dispatched") < position("2 exited {\"status\":0}"));
-        assert!(position("2 exited {\"status\":0}") < position("report:"));
-        assert!(position("report:") < position("report line one"));
-    }
-
-    #[test]
-    fn detail_reads_activity_as_type_and_tool() {
-        let event = |seq, kind: &str, data| RunEvent {
-            schema: events::EVENT_SCHEMA.into(),
-            handle: "a".into(),
-            seq,
-            id: format!("a#{seq}"),
-            ts: Utc::now(),
-            attempt: 1,
-            kind: kind.into(),
-            caller: None,
-            data,
-            synthesized: false,
-        };
-        assert_eq!(
-            event_line(&event(
-                4,
-                "activity",
-                serde_json::json!({"call_id": "c1", "summary": "grep call", "tool": "grep", "type": "tool-call"})
-            )),
-            "4 tool-call grep"
-        );
-        assert_eq!(
-            event_line(&event(
-                5,
-                "activity",
-                serde_json::json!({"type": "turn-end"})
-            )),
-            "5 turn-end"
-        );
-        assert_eq!(
-            event_line(&event(6, "exited", serde_json::json!({"status": 0}))),
-            "6 exited {\"status\":0}"
-        );
-        assert_eq!(
-            event_line(&event(7, "acknowledged", serde_json::json!({}))),
-            "7 acknowledged"
-        );
+        let state = DashState::default();
+        for (width, height) in [(120, 24), (60, 8), (20, 4), (8, 3), (3, 2), (1, 1)] {
+            let frame = render(&rows, &state, None, width, height, 0, Theme::COLOUR);
+            assert_eq!(frame.lines.len(), height, "{width}x{height}");
+            for line in &frame.lines {
+                assert!(
+                    strip(line).chars().count() <= width,
+                    "{width}x{height}: {line:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1113,38 +2066,37 @@ mod tests {
     }
 
     #[test]
-    fn cancel_runs_off_the_ui_loop_and_reports_its_outcome() {
+    fn jobs_run_off_the_ui_loop_and_report_their_outcome() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("target/dash-cancel-tests-{}", std::process::id()));
         let store = RunStore::new(&root);
-        let mut cancels = Cancels::default();
-        assert_eq!(
-            cancels.start(&store, "missing-run".into()),
-            "cancelling missing-run…"
-        );
-        assert_eq!(
-            cancels.start(&store, "missing-run".into()),
-            "cancelling missing-run…"
-        );
-        assert_eq!(cancels.running.len(), 1, "one cancellation per run");
+        let mut jobs = Jobs::default();
+        for _ in 0..2 {
+            let store = store.clone();
+            jobs.start("cancelling missing-run".into(), "missing-run", move || {
+                cancel(&store, "missing-run")
+            });
+        }
+        assert_eq!(jobs.running.len(), 1, "one job per description");
 
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         let finished = loop {
-            let finished = cancels.finished();
+            let finished = jobs.finished();
             if !finished.is_empty() {
                 break finished;
             }
             assert!(Instant::now() < deadline, "cancel thread did not finish");
-            thread::sleep(std::time::Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(10));
         };
         assert_eq!(finished.len(), 1);
-        assert_eq!(finished[0].0, "missing-run");
+        assert_eq!(finished[0].0, "cancelling missing-run");
+        assert_eq!(finished[0].1, "missing-run");
         assert!(
-            finished[0].1.starts_with("cancel missing-run failed"),
+            finished[0].2.starts_with("cancel missing-run failed"),
             "{}",
-            finished[0].1
+            finished[0].2
         );
-        assert!(cancels.is_empty());
+        assert!(jobs.is_empty());
     }
 
     #[test]
@@ -1164,51 +2116,26 @@ mod tests {
     }
 
     #[test]
-    fn cancel_requires_confirmation() {
-        let rows = vec![sample("a", Indicator::Running)];
-        let mut state = DashState::default();
-        assert_eq!(state.handle(Key::Char('c'), &rows), None);
-        assert_eq!(state.footer, "cancel a? y/N");
+    fn keys_parse_whole_escape_sequences() {
         assert_eq!(
-            state.handle(Key::Char('y'), &rows),
-            Some(Action::Cancel("a".into()))
+            parse_keys(b"j\x1b[A\x1b[B\r\x03\t\x7f\x1b[5~\x1b[6~\x1b"),
+            vec![
+                Key::Char('j'),
+                Key::Up,
+                Key::Down,
+                Key::Enter,
+                Key::CtrlC,
+                Key::Tab,
+                Key::Backspace,
+                Key::PageUp,
+                Key::PageDown,
+                Key::Esc
+            ]
         );
-        assert_eq!(state.handle(Key::Char('c'), &rows), None);
-        assert_eq!(state.handle(Key::Char('n'), &rows), None);
-        assert_eq!(state.confirm, None);
-    }
-
-    #[test]
-    fn enter_toggles_detail() {
-        let rows = vec![sample("a", Indicator::Running)];
-        let mut state = DashState::default();
-        state.handle(Key::Enter, &rows);
-        assert!(state.detail);
-        state.handle(Key::Enter, &rows);
-        assert!(!state.detail);
-    }
-
-    #[test]
-    fn movement_clamps_at_the_ends() {
-        let rows = vec![
-            sample("a", Indicator::Running),
-            sample("b", Indicator::Running),
-        ];
-        let mut state = DashState::default();
-        state.handle(Key::Char('k'), &rows);
-        assert_eq!(state.selected, 0);
-        state.handle(Key::Char('j'), &rows);
-        state.handle(Key::Down, &rows);
-        assert_eq!(state.selected, 1);
-        state.handle(Key::Up, &rows);
-        assert_eq!(state.selected, 0);
-    }
-
-    #[test]
-    fn keys_parse_arrows_enter_and_interrupt() {
         assert_eq!(
-            parse_keys(b"j\x1b[A\x1b[B\r\x03"),
-            vec![Key::Char('j'), Key::Up, Key::Down, Key::Enter, Key::CtrlC]
+            parse_keys(b"\x1b[Cx\x1bOA\x1bq"),
+            vec![Key::Char('x'), Key::Up, Key::Esc, Key::Char('q')],
+            "unknown sequences drop whole; a lone escape before a key is Esc"
         );
     }
 }

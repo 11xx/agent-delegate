@@ -66,7 +66,8 @@ run finishes next:
       [--consumer NAME] [--timeout SECS] [--json]
 It blocks until a selected run is pending, acknowledges the earliest finished
 one, prints it, and exits with its status (124 on timeout).
-dash [--caller-session SESSION | --all] [--once] shows runs live for an operator.
+dash [--caller-session SESSION | --all] [--once] shows runs live for an operator,
+opening each run's exchange and report.
 Harness adapters surface runs with native tasks:
   agent-delegate attach --caller-session SESSION --consumer NAME [--follow]
   agent-delegate follow HANDLE [--consumer NAME] [--json]

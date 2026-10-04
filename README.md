@@ -832,16 +832,26 @@ output is one `N running · N ready · N stalled` line.
 agent-delegate dash [--caller-session SESSION | --all] [--once]
 ```
 
-A terminal dashboard over delegated runs. By default it shows the runs of the
-caller session captured from the environment, as `run` records it; with no
-captured caller, or with `--all`, it shows every run `list` shows under its
-default window. Each row carries an indicator, the handle, `backend
-model#effort`, the age (since dispatch while running, since the terminal event
-once finished) and the latest activity:
+A terminal dashboard over delegated runs: the operator's side of delegation,
+for watching delegated agents the way a harness shows its own subagents. By
+default it shows the runs of the caller session captured from the
+environment, as `run` records it; with no captured caller, or with `--all`,
+it shows every run `list` shows under its default window.
 
-| Indicator | Label | Meaning |
+The list has one row per run, live runs first and then the most recently
+dispatched. A row carries a status mark, the label, `backend model#effort`,
+the Arc change, the elapsed time (from dispatch to the end of the run, or to
+now while it runs) and a short activity line: the latest tool call or message
+while the run is live, and how it ended and how long ago once it has. Columns
+align across rows; as the terminal narrows a long label gives way first, then
+the Arc change, the route and the activity drop in that order, so a narrow
+screen still names every run. The list is bounded by the screen: a dim `… N
+more runs` line counts what it does not show, and the selection scrolls the
+window only as far as it must.
+
+| Mark | Label | Meaning |
 | --- | --- | --- |
-| `▶` | `running` | not terminal |
+| spinner | `running` | not terminal |
 | `!` | `stalled` | the latest `stalled` has no later `stall-cleared` |
 | `✓` | `ready` | exited 0 and pending for `collect` |
 | `·` | `collected` | exited 0 and acknowledged by `collect` |
@@ -849,20 +859,55 @@ once finished) and the latest activity:
 | `⊘` | `cancelled` | cancelled |
 | `?` | `?` | the event log is unreadable |
 
-Keys: `j`/`k` or arrows move; `Enter` toggles a detail pane with the last 15
-events and the first 40 report lines, where activity reads as `seq type tool`
-and other events show their data as JSON; `c` cancels after a `y/N`
-confirmation, showing `cancelling…` while the cancel's grace wait and
-escalation run without blocking the screen; `a` acknowledges for `collect`;
-`f` opens `$EDITOR` (default `vi`) on a follow-up brief and runs `resume` with
-it when saved non-empty; `r` re-reads every run; `q` or Ctrl-C quits, waiting
-for a cancel still in flight. The screen redraws on run-event changes and
-every second, re-reading only the runs whose files changed and new run
-directories. SIGTERM, SIGHUP or SIGINT from outside restores the terminal
-before the process ends by that signal; a signal already ignored, as under
-`nohup`, stays ignored. It needs a terminal on stdin and stdout; `--once`
-instead prints one plain-text
-snapshot with the text labels and no escapes, then exits 0.
+`Enter` opens the selected run. The detail view names the run, its status,
+route and Arc change in a header, and holds two panes a `Tab` apart. The
+**exchange** is the delegated agent's own session, read through tapes from
+the backend session `status --json` names as `backend_session_file`: operator
+and assistant messages, including the intermediate and summary messages the
+agent writes while it works, and its tool calls paired with their results on
+one compact line each; reasoning, harness commands and notices are folded
+into a count. The exchange follows its end while the run is live and is
+re-read whenever the backend session file changes (every two seconds for a
+harness whose session leaves no file); scrolling up holds the position until
+`G` resumes following. The **report** pane shows the run's report once it has
+written one.
+
+Keys:
+
+- `j`/`k` or the arrows move; `PageUp`/`PageDown`, `g` and `G` jump. In the
+  detail view the same keys scroll the pane.
+- `Enter` opens the selected run; `Esc`, `Backspace` or `Enter` return to the
+  list with the selection kept.
+- `Tab` switches between the exchange and the report.
+- `c` cancels after a `y/N` confirmation; declining restores the screen
+  exactly. The cancel's grace wait and escalation run without blocking the
+  screen.
+- `a` acknowledges for `collect`.
+- `s` steers: it opens `$EDITOR` (default `vi`) on an empty message and
+  delivers what was written with `steer` into the running run. The key is
+  offered only where steering can reach, a run started `--steerable` on
+  Claude or Pi; elsewhere pressing it says why not.
+- `f` queues a follow-up: the same editor, delivered with `follow-up`, which
+  resumes from the brief when the run ends, or at once for a run that has
+  ended. Leaving the editor with nothing written sends nothing.
+- `r` re-reads every run. `q` or Ctrl-C quits, waiting for a cancel, steer
+  or follow-up still in flight.
+
+The footer is a one-line key hint for the current mode. Outcomes and errors
+take its place only briefly: they expire after a few seconds or on the next
+key, and an action in flight shows as `…` until it finishes.
+
+Colour comes from the terminal's own 16-colour palette; `NO_COLOR`, or
+`TERM=dumb`, keeps only bold, dim and reverse. The screen redraws on
+run-event changes, several times a second while a run is live and once a
+second otherwise, re-reading only the runs whose files changed and new run
+directories; every frame rewrites the whole screen, so nothing stale
+remains, and it fits any size down to a few lines. SIGTERM, SIGHUP or SIGINT
+from outside restores the terminal before the process ends by that signal; a
+signal already ignored, as under `nohup`, stays ignored. It needs a terminal
+on stdin and stdout; `--once` instead prints one plain-text snapshot, one
+line per run as `label handle backend model#effort arc-change elapsed
+activity` with the text labels and no escapes, then exits 0.
 
 ### `follow` and `attach`
 

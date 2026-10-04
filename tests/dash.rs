@@ -1,5 +1,11 @@
+use agent_delegate::dash::{
+    self, Action, DashState, Detail, ExchangeView, Indicator, Key, Mode, Pane, Row, Scope, Scroll,
+    SteerSupport, Theme,
+};
 use agent_delegate::events;
+use agent_delegate::exchange::{self, Body, Limits, Speaker, Stores};
 use agent_delegate::RunStore;
+use chrono::{Duration as Span, Utc};
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -15,6 +21,16 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 /// event itself; the bound only catches an event that never arrives.
 const EVENT_WAIT: Duration = Duration::from_secs(60);
 
+fn scratch(prefix: &str) -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "target/{prefix}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&root).unwrap();
+    root
+}
+
 struct Fixture {
     root: PathBuf,
     bin: PathBuf,
@@ -25,11 +41,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "target/dash-tests-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let root = scratch("dash-tests");
         let bin = root.join("bin");
         let state = root.join("state");
         let repo = root.join("repo");
@@ -40,7 +52,8 @@ impl Fixture {
         fs::write(&brief, "A bounded fixture run.\n").unwrap();
         fs::write(bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"claude\",\"effort\":\"low\",\"model\":\"fixture-model\",\"profile\":\"implement\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n").unwrap();
         fs::write(bin.join("claude"), "#!/bin/sh\nif [ -n \"${EVENT_GATE:-}\" ]; then while [ ! -e \"$EVENT_GATE\" ]; do sleep 0.02; done; fi\nprintf '%s\\n' '{\"type\":\"result\",\"session_id\":\"00000000-0000-4000-8000-000000000001\",\"result\":\"done\"}'\n").unwrap();
-        for name in ["agent-routing", "claude"] {
+        fs::write(bin.join("arc"), "#!/bin/sh\nexit 0\n").unwrap();
+        for name in ["agent-routing", "claude", "arc"] {
             fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
         }
         Self {
@@ -82,6 +95,10 @@ impl Fixture {
     }
 
     fn launch(&self, session: &str, gate: Option<&Path>) -> String {
+        self.launch_with(session, gate, &[])
+    }
+
+    fn launch_with(&self, session: &str, gate: Option<&Path>, extra: &[&str]) -> String {
         let mut command = self.command();
         command
             .args(["run", "--profile", "implement", "--backend", "claude"])
@@ -89,7 +106,8 @@ impl Fixture {
             .arg("--repo")
             .arg(&self.repo)
             .arg("--brief")
-            .arg(&self.brief);
+            .arg(&self.brief)
+            .args(extra);
         if let Some(gate) = gate {
             command.env("EVENT_GATE", gate);
         }
@@ -107,10 +125,12 @@ impl Fixture {
             .to_owned()
     }
 
-    fn paths(&self, handle: &str) -> agent_delegate::RunPaths {
+    fn store(&self) -> RunStore {
         RunStore::new(self.state.join("agent-delegate"))
-            .paths(handle)
-            .unwrap()
+    }
+
+    fn paths(&self, handle: &str) -> agent_delegate::RunPaths {
+        self.store().paths(handle).unwrap()
     }
 
     fn await_exit(&self, handle: &str, deadline: Instant) {
@@ -136,14 +156,15 @@ impl Drop for Fixture {
     }
 }
 
-fn label_of<'a>(output: &'a str, handle: &str) -> &'a str {
+fn line_of<'a>(output: &'a str, handle: &str) -> &'a str {
     output
         .lines()
         .find(|line| line.contains(handle))
         .unwrap_or_else(|| panic!("no row for {handle} in:\n{output}"))
-        .split_whitespace()
-        .next()
-        .unwrap()
+}
+
+fn label_of<'a>(output: &'a str, handle: &str) -> &'a str {
+    line_of(output, handle).split_whitespace().next().unwrap()
 }
 
 #[test]
@@ -180,13 +201,56 @@ fn once_labels_every_run_state_without_escapes() {
     assert_eq!(label_of(&output, &ready), "ready");
     assert_eq!(label_of(&output, &cancelled), "cancelled");
     assert_eq!(label_of(&output, &malformed), "?");
+    let collected_line = line_of(&output, &collected);
     assert!(
-        output
-            .lines()
-            .find(|line| line.contains(&collected))
-            .unwrap()
-            .contains("claude fixture-model#low"),
+        collected_line.contains("claude fixture-model#low"),
         "{output}"
+    );
+    assert!(
+        collected_line.contains("collected · ") && collected_line.ends_with(" ago"),
+        "a finished row says how long ago it ended: {collected_line}"
+    );
+    let first = output.lines().next().unwrap();
+    assert!(
+        first.contains(&running) || first.contains(&malformed),
+        "live runs come first: {output}"
+    );
+}
+
+#[test]
+fn once_shows_label_route_arc_change_and_elapsed() {
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new();
+    let handle = fixture.launch_with(
+        "s",
+        None,
+        &["--label", "review", "--arc", "--change", "dash-fixture"],
+    );
+    fixture.await_exit(&handle, deadline);
+    let output = fixture.dash(&["--all"]);
+    let line = line_of(&output, &handle);
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(fields[0], "ready", "{line}");
+    assert_eq!(fields[1], handle, "{line}");
+    assert_eq!(
+        &fields[2..5],
+        ["claude", "fixture-model#low", "dash-fixture"],
+        "{line}"
+    );
+    assert!(
+        fields[5].ends_with('s') || fields[5].ends_with('m'),
+        "elapsed is a duration: {line}"
+    );
+    let rows = dash::rows(&fixture.store(), &Scope::All);
+    let row = rows.iter().find(|row| row.handle == handle).unwrap();
+    assert_eq!(row.label, "review");
+    assert_eq!(row.arc.as_deref(), Some("dash-fixture"));
+    assert_eq!(row.indicator, Indicator::Ready);
+    assert_eq!(row.activity, "done");
+    assert!(row.ended.is_some());
+    assert_eq!(
+        row.session.as_deref(),
+        Some("00000000-0000-4000-8000-000000000001")
     );
 }
 
@@ -203,4 +267,946 @@ fn caller_session_scopes_the_rows() {
     assert!(!output.contains(&theirs), "{output}");
     let everything = fixture.dash(&["--all"]);
     assert!(everything.contains(&mine) && everything.contains(&theirs));
+}
+
+#[test]
+fn rows_say_whether_steer_can_reach_the_run() {
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("gate");
+    let steerable = fixture.launch_with("s", Some(&gate), &["--steerable"]);
+    let plain = fixture.launch("s", Some(&gate));
+    let finished = fixture.launch("s", None);
+    fixture.await_exit(&finished, deadline);
+
+    let rows = dash::rows(&fixture.store(), &Scope::All);
+    let steer_of = |handle: &str| {
+        rows.iter()
+            .find(|row| row.handle == handle)
+            .unwrap()
+            .steer
+            .clone()
+    };
+    assert_eq!(steer_of(&steerable), SteerSupport::Ready);
+    assert_eq!(
+        steer_of(&plain),
+        SteerSupport::Blocked("run was not started --steerable".into())
+    );
+    assert_eq!(
+        steer_of(&finished),
+        SteerSupport::Blocked("run has ended; f queues a follow-up".into())
+    );
+
+    fs::write(&gate, "").unwrap();
+    fixture.await_exit(&steerable, deadline);
+    fixture.await_exit(&plain, deadline);
+}
+
+/// A Claude Code recording: an operator prompt, a tool call and its result,
+/// an answer, harness commands and notices, and an unanswered tool call.
+const CLAUDE_SESSION: &str = r#"{"type":"user","sessionId":"session-claude","uuid":"user-1","parentUuid":null,"timestamp":"2026-01-01T10:00:00Z","cwd":"/fixtures/project","message":{"role":"user","content":"Inspect the fixture."}}
+{"type":"ai-title","sessionId":"session-claude","aiTitle":"Fixture session"}
+{"type":"assistant","sessionId":"session-claude","uuid":"assistant-1","requestId":"request-1","parentUuid":"user-1","timestamp":"2026-01-01T10:00:01Z","cwd":"/fixtures/project","message":{"role":"assistant","model":"claude-fixture","usage":{"input_tokens":11,"output_tokens":22,"cache_read_input_tokens":33,"cache_creation_input_tokens":44,"output_tokens_details":{"thinking_tokens":55}},"content":[{"type":"thinking","thinking":"Consider the fixture.","signature":"fixture"},{"type":"tool_use","id":"tool-1","name":"fixture_tool","input":{"path":"fixture"}}]}}
+{"type":"user","sessionId":"session-claude","uuid":"tool-result-1","parentUuid":"assistant-1","timestamp":"2026-01-01T10:00:02Z","cwd":"/fixtures/project","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-1","content":"Tool complete."}]}}
+{"type":"assistant","sessionId":"session-claude","uuid":"assistant-2","requestId":"request-1","parentUuid":"tool-result-1","timestamp":"2026-01-01T10:00:03Z","cwd":"/fixtures/project","message":{"role":"assistant","model":"claude-fixture","usage":{"input_tokens":11,"output_tokens":22,"cache_read_input_tokens":33,"cache_creation_input_tokens":44,"output_tokens_details":{"thinking_tokens":55}},"content":[{"type":"text","text":"Fixture inspected."}]}}
+{"type": "user", "sessionId": "session-claude", "uuid": "user-2", "parentUuid": "assistant-2", "timestamp": "2026-01-01T10:00:03.100Z", "cwd": "/fixtures/project", "origin": {"kind": "human"}, "promptSource": "typed", "message": {"role": "user", "content": "Check the ending."}}
+{"type": "user", "sessionId": "session-claude", "uuid": "user-3", "parentUuid": "user-2", "timestamp": "2026-01-01T10:00:03.200Z", "cwd": "/fixtures/project", "origin": {"kind": "human"}, "promptSource": "typed", "message": {"role": "user", "content": "<command-name>/exit</command-name>"}}
+{"type": "user", "sessionId": "session-claude", "uuid": "meta-hook", "parentUuid": "user-3", "timestamp": "2026-01-01T10:00:03.300Z", "cwd": "/fixtures/project", "isMeta": true, "message": {"role": "user", "content": "Fixture hook ran before the command."}}
+{"type": "user", "sessionId": "session-claude", "uuid": "meta-caveat", "parentUuid": "meta-hook", "timestamp": "2026-01-01T10:00:03.400Z", "cwd": "/fixtures/project", "isMeta": true, "message": {"role": "user", "content": "<local-command-caveat>Caveat: the messages below were generated by the user while running local commands.</local-command-caveat>"}}
+{"type": "user", "sessionId": "session-claude", "uuid": "command-low-priority", "parentUuid": "meta-caveat", "timestamp": "2026-01-01T10:00:03.500Z", "cwd": "/fixtures/project", "message": {"role": "user", "content": "<command-name>/low-priority</command-name>\n<command-message>low-priority</command-message>\n<command-args></command-args>"}}
+{"type": "user", "sessionId": "session-claude", "uuid": "command-exit", "parentUuid": "command-low-priority", "timestamp": "2026-01-01T10:00:03.600Z", "cwd": "/fixtures/project", "message": {"role": "user", "content": "<command-name>/exit</command-name>\n<command-message>exit</command-message>\n<command-args></command-args>"}}
+{"type": "user", "sessionId": "session-claude", "uuid": "command-exit-stdout", "parentUuid": "command-exit", "timestamp": "2026-01-01T10:00:03.700Z", "cwd": "/fixtures/project", "message": {"role": "user", "content": "<local-command-stdout>(no content)</local-command-stdout>"}}
+{"type": "user", "sessionId": "session-claude", "uuid": "notice-task", "parentUuid": "command-exit-stdout", "timestamp": "2026-01-01T10:00:03.800Z", "cwd": "/fixtures/project", "origin": {"kind": "task-notification"}, "promptSource": "system", "message": {"role": "user", "content": "A background task finished."}}
+{"type":"assistant","sessionId":"session-claude","uuid":"assistant-agent","parentUuid":"notice-task","timestamp":"2026-01-01T10:00:03.900Z","cwd":"/fixtures/project","message":{"role":"assistant","model":"claude-fixture","content":[{"type":"tool_use","id":"tool-agent-1","name":"Agent","input":{"subagent_type":"Explore","description":"Inspect the fixture subagent."}}]}}
+{"type":"user","sessionId":"session-claude","uuid":"tool-result-agent","parentUuid":"assistant-agent","timestamp":"2026-01-01T10:00:03.950Z","cwd":"/fixtures/project","toolUseResult":{"status":"completed","agentId":"fixture","agentType":"Explore","resolvedModel":"claude-fixture-sonnet","totalDurationMs":1200,"totalTokens":345,"totalToolUseCount":2},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-agent-1","content":"Subagent complete."}]}}
+{"type":"assistant","sessionId":"session-claude","uuid":"assistant-pending","parentUuid":"assistant-2","timestamp":"2026-01-01T10:00:04Z","cwd":"/fixtures/project","message":{"role":"assistant","model":"claude-fixture","content":[{"type":"tool_use","id":"tool-pending","name":"fixture_pending","input":{"path":"fixture-pending"}}]}}
+{"type":"last-prompt","sessionId":"session-claude","lastPrompt":"Inspect the fixture.","leafUuid":"assistant-pending"}
+{"type":"ai-title","sessionId":"session-claude","aiTitle":"Fixture session"}
+{"type":"mode","sessionId":"session-claude","mode":"default"}
+{"type":"permission-mode","sessionId":"session-claude","permissionMode":"default"}
+{"type":"atis-latch","sessionId":"session-claude","atis":"fixture"}
+"#;
+
+/// A Codex rollout: an operator prompt, reasoning, a function call and its
+/// output, an answer, and an unanswered custom tool call.
+const CODEX_SESSION: &str = r#"{"timestamp":"2026-01-01T10:00:00Z","type":"session_meta","payload":{"id":"00000000-0000-0000-0000-000000000001","session_id":"00000000-0000-0000-0000-000000000001","timestamp":"2026-01-01T10:00:00Z","cwd":"/fixtures/project","model_provider":"openai"}}
+{"timestamp":"2026-01-01T10:00:01Z","type":"turn_context","payload":{"cwd":"/fixtures/project","model":"gpt-fixture","effort":"high"}}
+{"timestamp":"2026-01-01T10:00:02Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Inspect the fixture."}]}}
+{"timestamp":"2026-01-01T10:00:03Z","type":"response_item","payload":{"type":"reasoning","id":"reasoning-1","summary":[{"type":"summary_text","text":"Consider the fixture."}],"encrypted_content":"fixture"}}
+{"timestamp":"2026-01-01T10:00:04Z","type":"response_item","payload":{"type":"function_call","name":"fixture_tool","arguments":"{\"path\":\"fixture\"}","call_id":"call-1"}}
+{"timestamp":"2026-01-01T10:00:04.500Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500,"cached_input_tokens":0,"output_tokens":100,"reasoning_output_tokens":50,"total_tokens":600},"last_token_usage":{"input_tokens":500,"cached_input_tokens":0,"output_tokens":100,"reasoning_output_tokens":50,"total_tokens":600},"model_context_window":272000},"rate_limits":null}}
+{"timestamp":"2026-01-01T10:00:05Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call-1","output":"Tool complete."}}
+{"timestamp":"2026-01-01T10:00:06Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Fixture inspected."}]}}
+{"timestamp":"2026-01-01T10:00:06.500Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1200,"cached_input_tokens":1000,"cache_write_input_tokens":0,"output_tokens":300,"total_tokens":1500},"last_token_usage":{"input_tokens":700,"cached_input_tokens":1000,"cache_write_input_tokens":0,"output_tokens":200,"total_tokens":900},"model_context_window":272000},"rate_limits":null}}
+{"timestamp":"2026-01-01T10:00:06.700Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"codex","primary":{"used_percent":12,"window_minutes":300,"resets_at":1767276000},"secondary":{"used_percent":92,"window_minutes":10080,"resets_at":1767607200},"credits":{"balance":"0","has_credits":false,"unlimited":false},"spend_control_reached":false,"rate_limit_reached":false,"rate_limit_reached_type":"primary","plan_type":"fixture"}}}
+{"timestamp":"2026-01-01T10:00:06.800Z","type":"response_item","payload":{"type":"custom_tool_call","name":"fixture_pending","input":"check fixture","call_id":"call-pending","status":"completed","id":"ctc_fixture_pending"}}
+{"timestamp":"2026-01-01T10:00:07Z","type":"event_msg","payload":{"type":"task_complete"}}
+"#;
+
+/// Recorded sessions laid out as their harnesses store them: Claude under a
+/// project slug in its `projects` directory, Codex under a date path in its
+/// `sessions` directory.
+struct Recordings {
+    root: PathBuf,
+}
+
+impl Recordings {
+    fn new() -> Self {
+        let root = scratch("dash-recordings");
+        let claude = root.join("claude/-fixtures-project");
+        fs::create_dir_all(&claude).unwrap();
+        fs::write(claude.join("session-claude.jsonl"), CLAUDE_SESSION).unwrap();
+        let codex = root.join("codex/2026/01/01");
+        fs::create_dir_all(&codex).unwrap();
+        fs::write(
+            codex.join("rollout-2026-01-01T10-00-00-00000000-0000-0000-0000-000000000001.jsonl"),
+            CODEX_SESSION,
+        )
+        .unwrap();
+        Self { root }
+    }
+
+    fn read(&self, harness: &str, session: &str) -> exchange::Exchange {
+        Stores::rooted(harness, self.root.join(harness))
+            .unwrap()
+            .read(harness, session, Limits::default())
+            .unwrap()
+    }
+}
+
+impl Drop for Recordings {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn message(entry: &exchange::Entry) -> Option<(Speaker, &str)> {
+    match &entry.body {
+        Body::Message(message) => Some((message.speaker, message.text.as_str())),
+        Body::Tool(_) => None,
+    }
+}
+
+fn tool(entry: &exchange::Entry) -> Option<&exchange::ToolAction> {
+    match &entry.body {
+        Body::Tool(action) => Some(action),
+        Body::Message(_) => None,
+    }
+}
+
+#[test]
+fn exchange_reads_recordings_of_two_harnesses() {
+    let recordings = Recordings::new();
+    let claude = recordings.read("claude", "session-claude");
+    assert_eq!(claude.harness, "claude");
+    assert_eq!(claude.model.as_deref(), Some("claude-fixture"));
+    assert_eq!(
+        message(&claude.entries[0]),
+        Some((Speaker::Operator, "Inspect the fixture."))
+    );
+    let call = tool(&claude.entries[1]).unwrap();
+    assert_eq!(call.name, "fixture_tool");
+    assert_eq!(call.input, "fixture");
+    assert_eq!(
+        call.result.as_ref().map(|result| result.text.as_str()),
+        Some("Tool complete.")
+    );
+    assert_eq!(
+        message(&claude.entries[2]),
+        Some((Speaker::Assistant, "Fixture inspected."))
+    );
+    assert_eq!(
+        message(&claude.entries[3]),
+        Some((Speaker::Operator, "Check the ending."))
+    );
+    let agent = claude
+        .entries
+        .iter()
+        .filter_map(tool)
+        .find(|action| action.name == "Agent")
+        .expect("the subagent call");
+    assert_eq!(agent.input, "Inspect the fixture subagent.");
+    let pending = tool(claude.entries.last().unwrap()).unwrap();
+    assert_eq!(pending.name, "fixture_pending");
+    assert_eq!(pending.result, None, "an unanswered call stays pending");
+    assert_eq!(claude.omitted.get("reasoning"), Some(&1));
+    assert_eq!(claude.omitted.get("control"), Some(&4));
+    assert_eq!(claude.omitted.get("notice"), Some(&1));
+    assert!(
+        !claude.entries.iter().any(|entry| {
+            message(entry).is_some_and(|(_, text)| text.contains("local-command-caveat"))
+        }),
+        "harness control messages are folded, not shown"
+    );
+
+    let codex = recordings.read("codex", "00000000-0000-0000-0000-000000000001");
+    assert_eq!(codex.harness, "codex");
+    assert_eq!(codex.model.as_deref(), Some("gpt-fixture (high)"));
+    assert_eq!(
+        message(&codex.entries[0]),
+        Some((Speaker::Operator, "Inspect the fixture."))
+    );
+    let call = tool(&codex.entries[1]).unwrap();
+    assert_eq!(
+        (call.name.as_str(), call.input.as_str()),
+        ("fixture_tool", "fixture")
+    );
+    assert_eq!(
+        call.result.as_ref().map(|result| result.text.as_str()),
+        Some("Tool complete.")
+    );
+    assert_eq!(
+        message(&codex.entries[2]),
+        Some((Speaker::Assistant, "Fixture inspected."))
+    );
+    let pending = tool(&codex.entries[3]).unwrap();
+    assert_eq!(pending.name, "fixture_pending");
+    assert_eq!(pending.input, "check fixture");
+    assert_eq!(pending.result, None);
+    assert_eq!(codex.omitted.get("reasoning"), Some(&1));
+
+    let lines: Vec<String> = exchange::lines(&claude, 60)
+        .into_iter()
+        .map(|line| line.text)
+        .collect();
+    assert!(
+        lines.iter().any(|line| line.starts_with("operator")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"  Inspect the fixture.".to_owned()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"  ⚙ fixture_tool fixture → Tool complete.".to_owned()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"  ⚙ fixture_pending fixture-pending …".to_owned()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("turns folded")),
+        "{lines:?}"
+    );
+    assert_eq!(
+        claude.latest(60).as_deref(),
+        Some("⚙ fixture_pending fixture-pending …")
+    );
+}
+
+#[test]
+fn exchange_read_misses_name_an_absent_session() {
+    let recordings = Recordings::new();
+    let stores = Stores::rooted("codex", recordings.root.join("codex")).unwrap();
+    let error = stores
+        .read(
+            "codex",
+            "ffffffff-0000-0000-0000-000000000000",
+            Limits::default(),
+        )
+        .unwrap_err();
+    assert!(exchange::is_not_found(&error), "{error:#}");
+    let wrong_store = stores
+        .read("claude", "session-claude", Limits::default())
+        .unwrap_err();
+    assert!(!exchange::is_not_found(&wrong_store), "{wrong_store:#}");
+    assert!(Stores::rooted("opencode", &recordings.root).is_err());
+}
+
+fn strip(line: &str) -> String {
+    let mut text = String::new();
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            text.push(ch);
+        }
+    }
+    text
+}
+
+fn row(handle: &str, indicator: Indicator) -> Row {
+    let now = Utc::now();
+    let ended = (!indicator.live()).then(|| now - Span::seconds(30));
+    Row {
+        handle: handle.into(),
+        label: handle
+            .rsplit_once('-')
+            .map_or(handle, |(label, _)| label)
+            .into(),
+        indicator,
+        backend: "claude".into(),
+        model: "fixture-model".into(),
+        effort: "low".into(),
+        arc: Some("dash-fixture".into()),
+        dispatched: Some(now - Span::seconds(125)),
+        ended,
+        activity: if ended.is_some() {
+            "done".into()
+        } else {
+            "⚙ Bash".into()
+        },
+        session: Some("session-claude".into()),
+        steer: if indicator.live() {
+            SteerSupport::Ready
+        } else {
+            SteerSupport::Blocked("run has ended; f queues a follow-up".into())
+        },
+    }
+}
+
+fn rows() -> Vec<Row> {
+    vec![
+        row("implement-1", Indicator::Running),
+        row("review-2", Indicator::Stalled),
+        row("explore-3", Indicator::Ready),
+        row("explore-4", Indicator::Collected),
+        row("implement-5", Indicator::Failed),
+        row("review-6", Indicator::Cancelled),
+        row("odd-7", Indicator::Unknown),
+    ]
+}
+
+fn plain(frame: &dash::Frame) -> Vec<String> {
+    frame.lines.iter().map(|line| strip(line)).collect()
+}
+
+#[test]
+fn list_renders_glyphs_columns_and_truncation_at_several_widths() {
+    let rows = rows();
+    let state = DashState::default();
+    let frame = dash::render(&rows, &state, None, 100, 12, 0, Theme::COLOUR);
+    let lines = plain(&frame);
+    assert_eq!(lines.len(), 12);
+    assert!(lines[0].starts_with("delegated runs"), "{}", lines[0]);
+    assert!(lines[0].contains("1 running · 1 stalled · 1 ready · 7 shown"));
+    let marks: Vec<char> = lines[1..8]
+        .iter()
+        .map(|line| line.chars().nth(1).unwrap())
+        .collect();
+    assert_eq!(marks, vec!['⠋', '!', '✓', '·', '✗', '⊘', '?']);
+    assert!(
+        lines[1].starts_with('›'),
+        "the selected row is marked: {}",
+        lines[1]
+    );
+    assert!(
+        frame.lines[1].contains("\x1b[7m"),
+        "the selected row is reversed"
+    );
+    assert!(
+        frame.lines[3].contains("\x1b[1m\x1b[32m✓"),
+        "ready glyph is bold green"
+    );
+    assert!(
+        frame.lines[2].contains("\x1b[33m!"),
+        "stalled glyph is yellow"
+    );
+    for line in &lines[1..8] {
+        assert!(line.contains("claude fixture-model#low"), "{line}");
+        assert!(line.contains("dash-fixture"), "{line}");
+    }
+    assert!(
+        lines[1].contains(" 2m "),
+        "elapsed since dispatch while live: {}",
+        lines[1]
+    );
+    assert!(
+        lines[3].contains(" 1m "),
+        "dispatch to end once finished: {}",
+        lines[3]
+    );
+    assert!(lines[1].contains("⚙ Bash"), "{}", lines[1]);
+    assert!(lines[3].contains("done · 30s ago"), "{}", lines[3]);
+    let column = |line: &str, needle: &str| line[..line.find(needle).unwrap()].chars().count();
+    assert!(
+        lines[1..8]
+            .iter()
+            .all(|line| column(line, "claude") == column(&lines[1], "claude")),
+        "columns align: {lines:#?}"
+    );
+    assert!(
+        lines[11].contains("j/k move") && lines[11].contains("s steer"),
+        "{}",
+        lines[11]
+    );
+
+    let spinning = dash::render(&rows, &state, None, 100, 12, 1, Theme::COLOUR);
+    assert_eq!(
+        plain(&spinning)[1].chars().nth(1),
+        Some('⠙'),
+        "the spinner turns with the tick"
+    );
+
+    let narrow = plain(&dash::render(&rows, &state, None, 40, 12, 0, Theme::PLAIN));
+    for line in &narrow {
+        assert!(line.chars().count() <= 40, "{line:?}");
+    }
+    assert!(
+        !narrow[1].contains("dash-fixture"),
+        "the arc column drops first: {}",
+        narrow[1]
+    );
+    assert!(narrow[1].contains("implement"), "{}", narrow[1]);
+
+    let mut long = rows.clone();
+    long[0].label = "a-very-long-label-that-cannot-fit-the-column".into();
+    let truncated = plain(&dash::render(&long, &state, None, 60, 12, 0, Theme::PLAIN));
+    assert!(
+        truncated[1].contains("a-very-long… claude"),
+        "a long label gives way before the route: {}",
+        truncated[1]
+    );
+}
+
+#[test]
+fn list_bounds_the_rows_and_counts_the_hidden_ones() {
+    let rows = rows();
+    let mut state = DashState::default();
+    let frame = dash::render(&rows, &state, None, 80, 6, 0, Theme::PLAIN);
+    let lines = plain(&frame);
+    assert_eq!(lines.len(), 6);
+    assert_eq!(
+        frame.list_height, 3,
+        "title, three rows, the hidden count and the footer"
+    );
+    assert!(
+        lines[1].contains("implement-1") || lines[1].contains("implement"),
+        "{}",
+        lines[1]
+    );
+    assert_eq!(lines[4], "… 4 more runs");
+    state.fit(&frame);
+    for _ in 0..4 {
+        state.handle(Key::Char('j'), &rows);
+    }
+    let scrolled = plain(&dash::render(&rows, &state, None, 80, 6, 0, Theme::PLAIN));
+    assert!(
+        scrolled[3].starts_with('›'),
+        "selection stays on screen: {scrolled:#?}"
+    );
+    assert!(scrolled[3].contains("implement"), "{}", scrolled[3]);
+    assert_eq!(scrolled[4], "… 4 more runs");
+    let tiny = plain(&dash::render(&rows, &state, None, 80, 3, 0, Theme::PLAIN));
+    assert_eq!(tiny.len(), 3, "no title below four lines: {tiny:#?}");
+    assert!(tiny[0].starts_with('›'), "{tiny:#?}");
+    assert_eq!(tiny[1], "… 6 more runs");
+    let empty = plain(&dash::render(
+        &[],
+        &DashState::default(),
+        None,
+        80,
+        5,
+        0,
+        Theme::PLAIN,
+    ));
+    assert_eq!(empty[1], "no runs");
+}
+
+fn detail(indicator: Indicator) -> Detail {
+    let recordings = Recordings::new();
+    let exchange = recordings.read("claude", "session-claude");
+    let row = row("implement-1", indicator);
+    Detail {
+        row,
+        exchange: ExchangeView::Loaded(exchange),
+        report: Some("# Report\n\nAll good, nothing left.\n".into()),
+    }
+}
+
+#[test]
+fn detail_renders_the_exchange_and_the_report_a_key_away() {
+    let rows = rows();
+    let detail = detail(Indicator::Running);
+    let mut state = DashState::default();
+    state.handle(Key::Enter, &rows);
+    let frame = dash::render(&rows, &state, Some(&detail), 80, 16, 0, Theme::COLOUR);
+    let lines = plain(&frame);
+    assert_eq!(lines.len(), 16);
+    assert!(
+        lines[0].starts_with("⠋ implement-1  running · 2m  claude fixture-model#low  dash-fixture"),
+        "{}",
+        lines[0]
+    );
+    assert_eq!(lines[1], "▸ exchange     report");
+    let body = lines[2..15].join("\n");
+    assert!(body.contains("operator"), "{body}");
+    assert!(body.contains("  Inspect the fixture."), "{body}");
+    assert!(
+        body.contains("  ⚙ fixture_tool fixture → Tool complete."),
+        "{body}"
+    );
+    assert!(body.contains("assistant"), "{body}");
+    assert!(
+        body.contains("  ⚙ fixture_pending fixture-pending …"),
+        "{body}"
+    );
+    assert!(
+        lines[15].starts_with("esc back  tab report  j/k scroll"),
+        "{}",
+        lines[15]
+    );
+    assert!(frame.pane.0 > 0 && frame.pane.1 == 13, "{:?}", frame.pane);
+
+    state.handle(Key::Tab, &rows);
+    let report = plain(&dash::render(
+        &rows,
+        &state,
+        Some(&detail),
+        80,
+        16,
+        0,
+        Theme::PLAIN,
+    ));
+    assert_eq!(report[1], "  exchange   ▸ report");
+    assert!(
+        report[2..]
+            .iter()
+            .any(|line| line == "All good, nothing left."),
+        "{report:#?}"
+    );
+    assert!(report[15].contains("tab exchange"), "{}", report[15]);
+
+    let waiting = Detail {
+        exchange: ExchangeView::Waiting("the agent has not written to its session yet".into()),
+        report: None,
+        ..detail.clone()
+    };
+    state.handle(Key::Tab, &rows);
+    let lines = plain(&dash::render(
+        &rows,
+        &state,
+        Some(&waiting),
+        80,
+        8,
+        0,
+        Theme::PLAIN,
+    ));
+    assert_eq!(
+        lines[2],
+        "waiting: the agent has not written to its session yet"
+    );
+    state.handle(Key::Tab, &rows);
+    let lines = plain(&dash::render(
+        &rows,
+        &state,
+        Some(&waiting),
+        80,
+        8,
+        0,
+        Theme::PLAIN,
+    ));
+    assert_eq!(lines[2], "no report yet; the run is still going");
+
+    let done = Detail {
+        row: row("implement-1", Indicator::Ready),
+        report: None,
+        ..detail.clone()
+    };
+    let lines = plain(&dash::render(
+        &rows,
+        &state,
+        Some(&done),
+        80,
+        8,
+        0,
+        Theme::PLAIN,
+    ));
+    assert!(lines[0].contains("ready · 1m · 30s ago"), "{}", lines[0]);
+    assert_eq!(lines[2], "no report");
+
+    let loading = plain(&dash::render(&rows, &state, None, 80, 8, 0, Theme::PLAIN));
+    assert_eq!(loading[2], "loading…");
+}
+
+#[test]
+fn detail_wraps_scrolls_and_fits_small_screens() {
+    let rows = rows();
+    let detail = detail(Indicator::Running);
+    let mut state = DashState::default();
+    state.handle(Key::Enter, &rows);
+    for (width, height) in [(80, 6), (30, 8), (20, 4), (12, 3), (5, 2)] {
+        let frame = dash::render(
+            &rows,
+            &state,
+            Some(&detail),
+            width,
+            height,
+            0,
+            Theme::COLOUR,
+        );
+        assert_eq!(frame.lines.len(), height, "{width}x{height}");
+        for line in &frame.lines {
+            assert!(
+                strip(line).chars().count() <= width,
+                "{width}x{height}: {line:?}"
+            );
+        }
+    }
+    let frame = dash::render(&rows, &state, Some(&detail), 30, 10, 0, Theme::PLAIN);
+    let lines = plain(&frame);
+    assert!(
+        lines[2..9].iter().any(|line| line.ends_with("…")),
+        "following the end shows the pending call last: {lines:#?}"
+    );
+    state.fit(&frame);
+    state.handle(Key::Char('g'), &rows);
+    let top = plain(&dash::render(
+        &rows,
+        &state,
+        Some(&detail),
+        30,
+        10,
+        0,
+        Theme::PLAIN,
+    ));
+    assert!(top[2].starts_with("("), "the fold note leads: {top:#?}");
+    assert!(
+        top[2..9].iter().any(|line| line.starts_with("operator")),
+        "{top:#?}"
+    );
+    state.handle(Key::Char('j'), &rows);
+    let down = plain(&dash::render(
+        &rows,
+        &state,
+        Some(&detail),
+        30,
+        10,
+        0,
+        Theme::PLAIN,
+    ));
+    assert_eq!(down[2], top[3], "one line down");
+    state.handle(Key::Char('G'), &rows);
+    assert_eq!(
+        state.mode,
+        Mode::Detail {
+            pane: Pane::Exchange,
+            scroll: Scroll::Follow
+        }
+    );
+}
+
+#[test]
+fn themes_keep_the_palette_or_only_attributes() {
+    let rows = rows();
+    let state = DashState::default();
+    let colour = dash::render(&rows, &state, None, 80, 10, 0, Theme::COLOUR);
+    assert!(colour.lines.iter().any(|line| line.contains("\x1b[32m")));
+    let plain_theme = dash::render(&rows, &state, None, 80, 10, 0, Theme::PLAIN);
+    assert!(
+        !plain_theme.lines.iter().any(|line| line.contains("\x1b[3")),
+        "no colour under NO_COLOR"
+    );
+    assert!(
+        plain_theme.lines[1].contains("\x1b[7m"),
+        "the selection still reverses"
+    );
+    assert!(
+        plain_theme.lines[3].contains("\x1b[1m"),
+        "ready rows stay bold"
+    );
+    assert_eq!(
+        plain(&colour),
+        plain(&plain_theme),
+        "styling changes no text"
+    );
+}
+
+#[test]
+fn list_keys_move_open_and_act() {
+    let rows = rows();
+    let mut state = DashState {
+        list_height: 3,
+        ..DashState::default()
+    };
+    assert_eq!(state.handle(Key::Char('k'), &rows), None);
+    assert_eq!(state.selected, 0);
+    assert_eq!(state.handle(Key::Char('j'), &rows), None);
+    assert_eq!(state.handle(Key::Down, &rows), None);
+    assert_eq!(state.selected, 2);
+    assert_eq!(state.handle(Key::Up, &rows), None);
+    assert_eq!(state.selected, 1);
+    state.handle(Key::PageDown, &rows);
+    assert_eq!((state.selected, state.first), (4, 2));
+    state.handle(Key::PageUp, &rows);
+    assert_eq!((state.selected, state.first), (1, 1));
+    state.handle(Key::Char('G'), &rows);
+    assert_eq!((state.selected, state.first), (6, 4));
+    state.handle(Key::Char('g'), &rows);
+    assert_eq!((state.selected, state.first), (0, 0));
+    for _ in 0..20 {
+        state.handle(Key::Char('j'), &rows);
+    }
+    assert_eq!(state.selected, 6, "movement clamps at the end");
+
+    state.handle(Key::Char('g'), &rows);
+    assert_eq!(state.handle(Key::Char('r'), &rows), Some(Action::Refresh));
+    assert_eq!(
+        state.handle(Key::Char('a'), &rows),
+        Some(Action::Ack("implement-1".into()))
+    );
+    assert_eq!(
+        state.handle(Key::Char('f'), &rows),
+        Some(Action::Queue("implement-1".into()))
+    );
+    assert_eq!(
+        state.handle(Key::Char('s'), &rows),
+        Some(Action::Steer("implement-1".into()))
+    );
+    assert_eq!(state.handle(Key::Enter, &rows), None);
+    assert_eq!(
+        state.mode,
+        Mode::Detail {
+            pane: Pane::Exchange,
+            scroll: Scroll::Follow
+        }
+    );
+    assert_eq!(state.handle(Key::Char('q'), &rows), Some(Action::Quit));
+    assert_eq!(state.handle(Key::CtrlC, &rows), Some(Action::Quit));
+    let mut listing = DashState::default();
+    assert_eq!(listing.handle(Key::Char('q'), &rows), Some(Action::Quit));
+    assert_eq!(listing.handle(Key::CtrlC, &rows), Some(Action::Quit));
+    assert_eq!(
+        listing.handle(Key::Char('x'), &rows),
+        None,
+        "unknown keys do nothing"
+    );
+    assert_eq!(listing.handle(Key::Enter, &[]), None);
+    assert_eq!(listing.mode, Mode::List, "nothing to open without rows");
+}
+
+#[test]
+fn steer_is_offered_only_where_it_can_reach() {
+    let rows = rows();
+    let mut state = DashState::default();
+    assert!(
+        state.footer(&rows, 120).contains("s steer"),
+        "{}",
+        state.footer(&rows, 120)
+    );
+    state.handle(Key::Char('j'), &rows);
+    state.handle(Key::Char('j'), &rows);
+    assert_eq!(state.selected, 2, "a finished run");
+    assert!(
+        !state.footer(&rows, 120).contains("s steer"),
+        "{}",
+        state.footer(&rows, 120)
+    );
+    assert_eq!(state.handle(Key::Char('s'), &rows), None);
+    assert_eq!(
+        state.footer(&rows, 120),
+        "steer unavailable: run has ended; f queues a follow-up"
+    );
+    assert_eq!(
+        state.handle(Key::Char('f'), &rows),
+        Some(Action::Queue("explore-3".into())),
+        "queueing a follow-up is offered for every run"
+    );
+    assert!(
+        state.footer(&rows, 120).starts_with("j/k move"),
+        "the notice cleared on the key"
+    );
+}
+
+#[test]
+fn detail_keys_scroll_switch_panes_and_return_to_the_list() {
+    let rows = rows();
+    let mut state = DashState::default();
+    state.handle(Key::Char('j'), &rows);
+    state.handle(Key::Enter, &rows);
+    state.pane_extent = (40, 10);
+    let opened = state.clone();
+    assert_eq!(state.handle(Key::Char('k'), &rows), None);
+    assert_eq!(
+        state.mode,
+        Mode::Detail {
+            pane: Pane::Exchange,
+            scroll: Scroll::At(29)
+        }
+    );
+    state.handle(Key::Up, &rows);
+    state.handle(Key::Down, &rows);
+    state.handle(Key::Char('j'), &rows);
+    assert_eq!(
+        state.mode, opened.mode,
+        "back at the end means following it"
+    );
+    state.handle(Key::Tab, &rows);
+    assert_eq!(
+        state.mode,
+        Mode::Detail {
+            pane: Pane::Report,
+            scroll: Scroll::Follow
+        }
+    );
+    assert!(state.footer(&rows, 120).contains("tab exchange"));
+    state.handle(Key::Tab, &rows);
+    assert_eq!(state.mode, opened.mode);
+    assert_eq!(state.handle(Key::Char('r'), &rows), Some(Action::Refresh));
+    assert_eq!(
+        state.handle(Key::Char('a'), &rows),
+        Some(Action::Ack("review-2".into()))
+    );
+    assert_eq!(
+        state.handle(Key::Char('s'), &rows),
+        Some(Action::Steer("review-2".into()))
+    );
+    assert_eq!(
+        state.handle(Key::Char('f'), &rows),
+        Some(Action::Queue("review-2".into()))
+    );
+    assert_eq!(state.mode, opened.mode, "actions keep the detail open");
+
+    for back in [Key::Esc, Key::Backspace, Key::Enter] {
+        let mut state = opened.clone();
+        assert_eq!(state.handle(back, &rows), None, "{back:?}");
+        assert_eq!(state.mode, Mode::List, "{back:?}");
+        assert_eq!(state.selected, 1, "{back:?}: the selection is kept");
+    }
+    let mut quitting = opened.clone();
+    assert_eq!(quitting.handle(Key::Char('q'), &rows), Some(Action::Quit));
+    assert_eq!(quitting.handle(Key::CtrlC, &rows), Some(Action::Quit));
+}
+
+#[test]
+fn cancel_asks_first_and_declining_restores_the_state_exactly() {
+    let rows = rows();
+    for open in [false, true] {
+        let mut state = DashState::default();
+        state.handle(Key::Char('j'), &rows);
+        if open {
+            state.handle(Key::Enter, &rows);
+            state.handle(Key::Tab, &rows);
+        }
+        let before = state.clone();
+        assert_eq!(state.handle(Key::Char('c'), &rows), None);
+        assert_eq!(state.confirm.as_deref(), Some("review-2"));
+        assert_eq!(state.footer(&rows, 120), "cancel review-2? y/N");
+        assert_eq!(state.mode, before.mode, "asking changes no mode");
+        for decline in [Key::Char('n'), Key::Esc, Key::Enter, Key::Char('j')] {
+            let mut state = state.clone();
+            assert_eq!(state.handle(decline, &rows), None, "{decline:?}");
+            assert_eq!(state, before, "{decline:?} restores the state exactly");
+            assert_eq!(state.footer(&rows, 120), before.footer(&rows, 120));
+        }
+        assert_eq!(
+            state.handle(Key::Char('y'), &rows),
+            Some(Action::Cancel("review-2".into()))
+        );
+        assert_eq!(state.confirm, None);
+        assert_eq!(state.mode, before.mode, "confirming keeps the mode");
+    }
+}
+
+#[test]
+fn notices_and_progress_are_transient_and_give_the_hints_back() {
+    let rows = rows();
+    let mut state = DashState::default();
+    let hints = state.footer(&rows, 120);
+    assert!(
+        hints.starts_with("j/k move  enter open  c cancel  a collect"),
+        "{hints}"
+    );
+
+    state.notify("queue: nothing written, nothing sent");
+    assert_eq!(
+        state.footer(&rows, 120),
+        "queue: nothing written, nothing sent"
+    );
+    state.handle(Key::Char('k'), &rows);
+    assert_eq!(state.footer(&rows, 120), hints, "any key clears a notice");
+
+    state.notify("steer implement-1: applied");
+    state.expire(Instant::now());
+    assert_eq!(
+        state.footer(&rows, 120),
+        "steer implement-1: applied",
+        "a fresh notice stays"
+    );
+    state.expire(Instant::now() + dash::NOTICE_TTL);
+    assert_eq!(state.footer(&rows, 120), hints, "an expired notice goes");
+
+    state.progress.insert("cancelling review-2".into());
+    assert_eq!(state.footer(&rows, 120), "cancelling review-2…");
+    state.handle(Key::Char('j'), &rows);
+    assert_eq!(
+        state.footer(&rows, 120),
+        "cancelling review-2…",
+        "a key leaves progress showing"
+    );
+    state.notify("steer implement-1: applied");
+    assert_eq!(
+        state.footer(&rows, 120),
+        "steer implement-1: applied  ·  cancelling review-2…"
+    );
+    state.progress.clear();
+    state.notice = None;
+    assert_eq!(state.footer(&rows, 120), hints);
+
+    state.handle(Key::Enter, &rows);
+    let detail_hints = state.footer(&rows, 120);
+    state.notify("collected review-2");
+    state.handle(Key::Esc, &rows);
+    assert_eq!(state.mode, Mode::List);
+    assert_eq!(
+        state.footer(&rows, 120),
+        hints,
+        "leaving a mode leaves no notice behind"
+    );
+    state.handle(Key::Enter, &rows);
+    assert_eq!(state.footer(&rows, 120), detail_hints);
+}
+
+#[test]
+fn frames_keep_their_shape_across_mode_changes() {
+    let rows = rows();
+    let detail = detail(Indicator::Running);
+    let mut state = DashState::default();
+    let list = dash::render(&rows, &state, None, 80, 12, 0, Theme::PLAIN);
+    state.fit(&list);
+    state.handle(Key::Enter, &rows);
+    let opened = dash::render(&rows, &state, Some(&detail), 80, 12, 1, Theme::PLAIN);
+    state.fit(&opened);
+    state.handle(Key::Tab, &rows);
+    let report = dash::render(&rows, &state, Some(&detail), 80, 12, 2, Theme::PLAIN);
+    state.handle(Key::Esc, &rows);
+    let back = dash::render(&rows, &state, None, 80, 12, 0, Theme::PLAIN);
+    for frame in [&list, &opened, &report, &back] {
+        assert_eq!(frame.lines.len(), 12);
+    }
+    assert_eq!(
+        plain(&list)[1..11],
+        plain(&back)[1..11],
+        "the list returns as it was"
+    );
+    assert_eq!(plain(&list)[0], plain(&back)[0]);
+    assert_ne!(
+        plain(&list)[11],
+        plain(&opened)[11],
+        "the hints follow the mode"
+    );
+    assert_eq!(plain(&list)[11], plain(&back)[11]);
+}
+
+#[test]
+fn hints_compact_to_the_width() {
+    let rows = rows();
+    let state = DashState::default();
+    assert_eq!(
+        state.footer(&rows, 120),
+        "j/k move  enter open  c cancel  a collect  s steer  f queue  r refresh  q quit"
+    );
+    assert_eq!(
+        state.footer(&rows, 72),
+        "j/k move enter open c cancel a collect s steer f queue r refresh q quit"
+    );
+    assert_eq!(state.footer(&rows, 30), "j/k enter c a s f r q");
+    let frame = dash::render(&rows, &state, None, 30, 5, 0, Theme::PLAIN);
+    assert_eq!(plain(&frame)[4], "j/k enter c a s f r q");
 }
