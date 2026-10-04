@@ -923,7 +923,13 @@ take its place only briefly: they expire after a few seconds or on the next
 key, and an action in flight shows as `…` until it finishes. Each run accepts one
 action at a time; another action shows a notice before opening an editor.
 Action checks read current run state at submission; delivery also checks the
-state under its owner's rules.
+state under its owner's rules. Admission checks run in the background and
+show as `checking …` while pending. If a check cannot finish within half a
+second, the action is refused with a notice; retrying starts a fresh check.
+Startup, refresh and event-driven row reads also run in the background,
+keeping the last rows visible during owner contention or slow file reads.
+Quit keys and external signals remain available while checks or reads are
+pending; quitting discards pending checks before restoring the terminal.
 
 Colour comes from the terminal's own 16-colour palette; `NO_COLOR`, or
 `TERM=dumb`, keeps only bold, dim and reverse. The screen redraws on

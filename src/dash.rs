@@ -10,7 +10,7 @@
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use std::collections::btree_map::{BTreeMap, Entry as MapEntry};
+use std::collections::{btree_map::Entry as MapEntry, BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -31,6 +31,9 @@ const WINDOW: chrono::Duration = chrono::Duration::hours(24);
 pub const NOTICE_TTL: Duration = Duration::from_secs(6);
 /// The most of a report the detail view reads.
 const REPORT_BYTES: u64 = 256 * 1024;
+/// Admission expires even when a worker is stalled in filesystem IO.
+const ACTION_CHECK_WAIT: Duration = Duration::from_millis(500);
+const STATE_BUSY: &str = "run state is busy; try again";
 /// The exchange window the detail view reads.
 const EXCHANGE_LIMITS: Limits = Limits {
     tail: 200,
@@ -221,8 +224,7 @@ fn live_activity(events: &[RunEvent]) -> String {
     }
 }
 
-/// Steering reaches a run started `--steerable` on a backend with a live
-/// input channel: Claude through stream-json input, Pi through RPC input.
+/// The owner decides whether the invocation has a reachable live input channel.
 fn steer_support(paths: &RunPaths, meta: Option<&RunMeta>, ended: bool) -> SteerSupport {
     let blocked = |reason: &str| SteerSupport::Blocked(reason.into());
     if ended || paths.read_exit().ok().flatten().is_some() {
@@ -242,8 +244,11 @@ fn steer_support(paths: &RunPaths, meta: Option<&RunMeta>, ended: bool) -> Steer
 }
 
 fn row(paths: &RunPaths) -> Row {
+    row_with_events(paths, events::read(paths).ok())
+}
+
+fn row_with_events(paths: &RunPaths, events: Option<Vec<RunEvent>>) -> Row {
     let meta = paths.read_meta().ok();
-    let events = events::read(paths).ok();
     let terminal = events
         .as_deref()
         .and_then(|events| events.iter().find(|event| events::is_terminal(&event.kind)));
@@ -345,36 +350,165 @@ fn visible(rows: impl Iterator<Item = Row>, now: DateTime<Utc>) -> Vec<Row> {
 
 /// The rows of every in-scope run, keyed by handle, so a redraw re-reads
 /// only the runs whose files changed.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct RowCache {
     rows: BTreeMap<String, Row>,
 }
 
 impl RowCache {
+    #[cfg(test)]
     fn load(store: &RunStore, scope: &Scope) -> Self {
-        let rows = store
-            .list_paths()
-            .unwrap_or_default()
-            .iter()
-            .filter(|paths| in_scope(paths, scope))
-            .map(|paths| (paths.handle.clone(), row(paths)))
-            .collect();
-        Self { rows }
+        let mut cache = Self::default();
+        cache.rescan(store, scope);
+        cache
     }
 
-    fn update(&mut self, store: &RunStore, scope: &Scope, handle: &str) {
+    fn rescan(&mut self, store: &RunStore, scope: &Scope) -> RowChanges {
+        let Ok(paths) = store.list_paths() else {
+            return RowChanges {
+                rescan: true,
+                ..RowChanges::default()
+            };
+        };
+        let handles: BTreeSet<_> = paths.into_iter().map(|paths| paths.handle).collect();
+        self.rows.retain(|handle, _| handles.contains(handle));
+        let mut retry = RowChanges::default();
+        for handle in handles {
+            if !self.update(store, scope, &handle) {
+                retry.handles.insert(handle);
+            }
+        }
+        retry
+    }
+
+    fn update(&mut self, store: &RunStore, scope: &Scope, handle: &str) -> bool {
         match store.paths(handle) {
             Ok(paths) if paths.dir.is_dir() && in_scope(&paths, scope) => {
-                self.rows.insert(handle.to_owned(), row(&paths));
+                let deadline = Instant::now() + ACTION_CHECK_WAIT;
+                match events::read_until(&paths, deadline) {
+                    Ok(events) => {
+                        self.rows
+                            .insert(handle.to_owned(), row_with_events(&paths, Some(events)));
+                    }
+                    Err(_) if Instant::now() >= deadline => {
+                        self.rows
+                            .entry(handle.to_owned())
+                            .or_insert_with(|| row_with_events(&paths, None));
+                        return false;
+                    }
+                    Err(_) => {
+                        self.rows
+                            .insert(handle.to_owned(), row_with_events(&paths, None));
+                    }
+                }
             }
             _ => {
                 self.rows.remove(handle);
             }
         }
+        true
     }
 
     fn rows(&self) -> Vec<Row> {
         visible(self.rows.values().cloned(), Utc::now())
+    }
+}
+
+#[derive(Default)]
+struct RowChanges {
+    rescan: bool,
+    handles: BTreeSet<String>,
+}
+
+enum RowUpdate {
+    Watch(PathBuf),
+    Loaded(RowCache, RowChanges),
+}
+
+/// Store discovery and row reads run on one worker with coalesced requests.
+/// The UI keeps its previous rows while an owner lock or file read is busy.
+struct RowWorker {
+    request: mpsc::SyncSender<RowChanges>,
+    result: mpsc::Receiver<RowUpdate>,
+    queued: RowChanges,
+    pending: bool,
+    loaded: bool,
+}
+
+impl RowWorker {
+    fn new(store: RunStore, scope: Scope) -> Self {
+        let (request, requests) = mpsc::sync_channel::<RowChanges>(1);
+        let (results, result) = mpsc::channel();
+        thread::spawn(move || {
+            let mut cache = RowCache::default();
+            while let Ok(changes) = requests.recv() {
+                let retry = if changes.rescan {
+                    for paths in store.list_paths().unwrap_or_default() {
+                        if results.send(RowUpdate::Watch(paths.dir)).is_err() {
+                            return;
+                        }
+                    }
+                    cache.rescan(&store, &scope)
+                } else {
+                    let mut retry = RowChanges::default();
+                    for handle in changes.handles {
+                        if !cache.update(&store, &scope, &handle) {
+                            retry.handles.insert(handle);
+                        }
+                    }
+                    retry
+                };
+                if results
+                    .send(RowUpdate::Loaded(cache.clone(), retry))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            request,
+            result,
+            queued: RowChanges {
+                rescan: true,
+                ..RowChanges::default()
+            },
+            pending: false,
+            loaded: false,
+        }
+    }
+
+    fn update(&mut self, handle: &str) {
+        self.queued.handles.insert(handle.to_owned());
+    }
+
+    fn receive(&mut self, monitor: &events::EventMonitor, cache: &mut RowCache) {
+        while let Ok(update) = self.result.try_recv() {
+            match update {
+                RowUpdate::Watch(directory) => {
+                    let _ = monitor.watch(&directory);
+                    // Cover changes between discovery and watch registration.
+                    if let Some(handle) = directory.file_name().and_then(|name| name.to_str()) {
+                        self.update(handle);
+                    }
+                }
+                RowUpdate::Loaded(loaded, retry) => {
+                    self.pending = false;
+                    self.loaded = true;
+                    *cache = loaded;
+                    self.queued.rescan |= retry.rescan;
+                    self.queued.handles.extend(retry.handles);
+                }
+            }
+        }
+        if !self.pending && (self.queued.rescan || !self.queued.handles.is_empty()) {
+            let changes = std::mem::take(&mut self.queued);
+            match self.request.try_send(changes) {
+                Ok(()) => self.pending = true,
+                Err(mpsc::TrySendError::Full(changes)) => self.queued = changes,
+                Err(mpsc::TrySendError::Disconnected(_)) => {}
+            }
+        }
     }
 }
 
@@ -720,6 +854,18 @@ pub enum Action {
     Quit,
 }
 
+impl Action {
+    fn target(&self) -> Option<(&str, &'static str)> {
+        match self {
+            Self::Cancel(handle) => Some((handle, "cancel")),
+            Self::Ack(handle) => Some((handle, "collect")),
+            Self::Steer(handle) => Some((handle, "steer")),
+            Self::Queue(handle) => Some((handle, "queue")),
+            Self::Quit | Self::Refresh => None,
+        }
+    }
+}
+
 impl DashState {
     /// Show `text` in the footer until it expires or the next key.
     pub fn notify(&mut self, text: impl Into<String>) {
@@ -908,13 +1054,7 @@ impl DashState {
             }
             Key::Char('a') => Some(Action::Ack(row.handle.clone())),
             Key::Char('f') => Some(Action::Queue(row.handle.clone())),
-            Key::Char('s') => match &row.steer {
-                SteerSupport::Ready => Some(Action::Steer(row.handle.clone())),
-                SteerSupport::Blocked(reason) => {
-                    self.notify(format!("steer unavailable: {reason}"));
-                    None
-                }
-            },
+            Key::Char('s') => Some(Action::Steer(row.handle.clone())),
             _ => None,
         }
     }
@@ -1777,6 +1917,117 @@ fn queue(store: &RunStore, handle: &str, brief: &str) -> String {
     }
 }
 
+struct ValidationRequest {
+    id: u64,
+    action: Action,
+    deadline: Instant,
+}
+
+/// Admission has a bounded queue and a UI deadline. Late results cannot open
+/// an editor or deliver an action, and this worker is never joined on quit.
+struct Validations {
+    request: mpsc::SyncSender<ValidationRequest>,
+    result: mpsc::Receiver<(u64, Result<Option<String>>)>,
+    pending: BTreeMap<u64, ValidationRequest>,
+    next: u64,
+}
+
+impl Validations {
+    fn new(store: RunStore) -> Self {
+        Self::with_validator(move |action, deadline| action_unavailable(&store, action, deadline))
+    }
+
+    fn with_validator(
+        validate: impl Fn(&Action, Instant) -> Result<Option<String>> + Send + 'static,
+    ) -> Self {
+        let (request, requests) = mpsc::sync_channel::<ValidationRequest>(1);
+        let (results, result) = mpsc::channel();
+        thread::spawn(move || {
+            while let Ok(request) = requests.recv() {
+                let reason = if Instant::now() >= request.deadline {
+                    Ok(Some(STATE_BUSY.into()))
+                } else {
+                    validate(&request.action, request.deadline)
+                };
+                if results.send((request.id, reason)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            request,
+            result,
+            pending: BTreeMap::new(),
+            next: 0,
+        }
+    }
+
+    fn start(&mut self, action: Action, state: &mut DashState, now: Instant) {
+        let (handle, kind) = action.target().expect("run action needs validation");
+        if state.progress.contains_key(handle) {
+            state.notify(format!("action pending for {handle}"));
+            return;
+        }
+        let request = ValidationRequest {
+            id: self.next,
+            action: action.clone(),
+            deadline: now + ACTION_CHECK_WAIT,
+        };
+        self.next = self.next.wrapping_add(1);
+        let id = request.id;
+        let deadline = request.deadline;
+        match self.request.try_send(request) {
+            Ok(()) => {
+                state
+                    .progress
+                    .insert(handle.to_owned(), format!("checking {kind} {handle}"));
+                self.pending.insert(
+                    id,
+                    ValidationRequest {
+                        id,
+                        action,
+                        deadline,
+                    },
+                );
+            }
+            Err(_) => state.notify(format!("{kind} unavailable: {STATE_BUSY}")),
+        }
+    }
+
+    fn ready(&mut self, state: &mut DashState, now: Instant) -> Vec<ValidationRequest> {
+        let mut ready = Vec::new();
+        while let Ok((id, result)) = self.result.try_recv() {
+            if let Some(request) = self.pending.remove(&id) {
+                let (handle, kind) = request.action.target().unwrap();
+                state.progress.remove(handle);
+                let reason = if now >= request.deadline {
+                    Some(STATE_BUSY.into())
+                } else {
+                    result.unwrap_or_else(|_| Some("run state could not be read; try again".into()))
+                };
+                if let Some(reason) = reason {
+                    state.notify(format!("{kind} unavailable: {reason}"));
+                } else {
+                    ready.push(request);
+                }
+            }
+        }
+        let expired: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|(_, request)| now >= request.deadline)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            let request = self.pending.remove(&id).unwrap();
+            let (handle, kind) = request.action.target().unwrap();
+            state.progress.remove(handle);
+            state.notify(format!("{kind} unavailable: {STATE_BUSY}"));
+        }
+        ready
+    }
+}
+
 /// Actions in flight, each on its own thread so a cancel's grace wait or a
 /// steer's delivery wait never blocks redraws.
 #[derive(Default)]
@@ -1851,9 +2102,13 @@ fn acknowledge(store: &RunStore, handle: &str) -> String {
 /// when nothing was.
 fn compose(store: &RunStore, handle: &str, kind: &str) -> Result<Option<String>> {
     let directory = store.root().join("dash");
-    std::fs::create_dir_all(&directory)?;
-    let path = directory.join(format!("{kind}-{}-{handle}.md", std::process::id()));
-    std::fs::write(&path, "")?;
+    let path = directory.join(format!("{}-{handle}.md", command_id(kind)));
+    let message = path.clone();
+    message_io(move || {
+        std::fs::create_dir_all(&directory)?;
+        std::fs::write(message, "")?;
+        Ok(())
+    })?;
     let editor = std::env::var("EDITOR")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -1865,14 +2120,30 @@ fn compose(store: &RunStore, handle: &str, kind: &str) -> Result<Option<String>>
         .arg("sh")
         .arg(&path)
         .status();
+    let text = message_io(move || {
+        let text = std::fs::read_to_string(&path);
+        let _ = std::fs::remove_file(&path);
+        Ok(text?)
+    });
     enter_terminal()?;
-    let text = std::fs::read_to_string(&path);
-    let _ = std::fs::remove_file(&path);
     let status = edited.context("start editor")?;
     if !status.success() {
         bail!("editor exited with {status}");
     }
     Ok(Some(text?).filter(|text| !text.trim().is_empty()))
+}
+
+/// Editor message files are read and written off-thread with a short bound.
+fn message_io<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (result, receive) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = result.send(operation());
+    });
+    receive
+        .recv_timeout(Duration::from_millis(100))
+        .map_err(|_| anyhow::anyhow!("message file is busy; try again"))?
 }
 
 /// The modification time and size of a file, to tell a change without
@@ -2187,12 +2458,6 @@ fn draw(lines: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn watch_all(monitor: &events::EventMonitor, store: &RunStore) {
-    for paths in store.list_paths().unwrap_or_default() {
-        let _ = monitor.watch(&paths.dir);
-    }
-}
-
 /// Run the interactive dashboard until the operator quits.
 pub fn run_interactive(store: &RunStore, scope: &Scope) -> Result<()> {
     let tty = |fd| unsafe { libc::isatty(fd) } == 1;
@@ -2201,7 +2466,6 @@ pub fn run_interactive(store: &RunStore, scope: &Scope) -> Result<()> {
     }
     std::fs::create_dir_all(store.runs_dir())?;
     let monitor = events::EventMonitor::new(&store.runs_dir())?;
-    watch_all(&monitor, store);
     let signals = SignalPipe::install()?;
     let mut jobs = Jobs::default();
     let result = TerminalGuard::new()
@@ -2241,8 +2505,9 @@ fn dash_loop(
 ) -> Result<Option<libc::c_int>> {
     let theme = Theme::from_env();
     let mut state = DashState::default();
-    let mut cache = RowCache::load(store, scope);
-    let mut rows = cache.rows();
+    let mut cache = RowCache::default();
+    let mut row_worker = RowWorker::new(store.clone(), scope.clone());
+    let mut validations = Validations::new(store.clone());
     let mut detail = DetailCache::new(store.clone());
     let mut tick = 0usize;
     let mut input = InputDecoder::default();
@@ -2250,9 +2515,16 @@ fn dash_loop(
         for (_description, handle, outcome) in jobs.finished() {
             state.progress.remove(&handle);
             state.notify(outcome);
-            cache.update(store, scope, &handle);
-            rows = cache.rows();
+            row_worker.update(&handle);
         }
+        let initializing = !row_worker.loaded;
+        row_worker.receive(monitor, &mut cache);
+        if !row_worker.loaded && state.notice.is_none() {
+            state.notify("loading runs… q quit");
+        } else if initializing && row_worker.loaded {
+            state.notice = None;
+        }
+        let rows = cache.rows();
         state.expire(Instant::now());
         state.reconcile(&rows);
         let (width, height) = terminal_size();
@@ -2291,7 +2563,7 @@ fn dash_loop(
                 revents: 0,
             },
         ];
-        let cadence = if detail.pending {
+        let cadence = if detail.pending || row_worker.pending || !validations.pending.is_empty() {
             poll_timeout(&rows, jobs).min(50)
         } else {
             poll_timeout(&rows, jobs)
@@ -2312,25 +2584,22 @@ fn dash_loop(
             if let Some(changes) = monitor.wait_until(Some(Instant::now()))? {
                 if changes.rescan {
                     monitor.watch(&store.runs_dir())?;
-                    watch_all(monitor, store);
-                    cache = RowCache::load(store, scope);
+                    row_worker.queued.rescan = true;
                 } else {
                     for handle in &changes.new_runs {
                         if let Ok(paths) = store.paths(handle) {
                             let _ = monitor.watch(&paths.dir);
                         }
-                        cache.update(store, scope, handle);
+                        row_worker.update(handle);
                     }
                     for directory in &changes.directories {
                         if let Some(handle) = directory.file_name().and_then(|name| name.to_str()) {
-                            cache.update(store, scope, handle);
+                            row_worker.update(handle);
                         }
                     }
                 }
             }
         }
-        rows = cache.rows();
-        state.reconcile(&rows);
         let mut keys = input.expire(Instant::now());
         if descriptors[0].revents != 0 {
             let mut buffer = [0u8; 64];
@@ -2341,16 +2610,6 @@ fn dash_loop(
             keys.extend(input.feed(&buffer[..size], Instant::now()));
         }
         for key in keys {
-            if matches!(key, Key::Char('s' | 'f' | 'c' | 'a' | 'y')) {
-                let handle = state
-                    .confirm
-                    .clone()
-                    .or_else(|| state.current(&rows).map(|row| row.handle.clone()));
-                if let Some(handle) = handle {
-                    cache.update(store, scope, &handle);
-                    rows = cache.rows();
-                }
-            }
             if matches!(state.mode, Mode::Detail { .. }) {
                 if let Some(row) = state.current(&rows) {
                     if let Some(loaded) = detail.get(row, width, theme, Instant::now()) {
@@ -2369,83 +2628,85 @@ fn dash_loop(
                     }
                 }
             }
-            let action = state.handle(key, &rows);
-            if let Some(action) = &action {
-                if !action_ready(store, &mut state, action) {
-                    continue;
-                }
+            match state.handle(key, &rows) {
+                Some(Action::Quit) => return Ok(None),
+                Some(Action::Refresh) => row_worker.queued.rescan = true,
+                Some(action) => validations.start(action, &mut state, Instant::now()),
+                None => {}
+            }
+        }
+        if let Some(signal) = signals.received() {
+            return Ok(Some(signal));
+        }
+        // Input and signals take precedence over worker replies in this poll.
+        for request in validations.ready(&mut state, Instant::now()) {
+            let action = request.action;
+            let (handle, kind) = action.target().unwrap();
+            row_worker.update(handle);
+            if Instant::now() >= request.deadline {
+                state.notify(format!("{kind} unavailable: {STATE_BUSY}"));
+                continue;
+            }
+            if !rows.iter().any(|row| row.handle == handle) {
+                state.notify(format!("run {handle} unavailable"));
+                continue;
             }
             match action {
-                Some(Action::Quit) => return Ok(None),
-                Some(Action::Cancel(handle)) => {
+                Action::Cancel(handle) => {
                     let description = format!("cancelling {handle}");
                     state.progress.insert(handle.clone(), description.clone());
                     let store = store.clone();
                     let run = handle.clone();
                     jobs.start(description, &handle, move || cancel(&store, &run));
                 }
-                Some(Action::Ack(handle)) => {
+                Action::Ack(handle) => {
                     let description = format!("collect {handle}");
                     state.progress.insert(handle.clone(), description.clone());
                     let store = store.clone();
                     let run = handle.clone();
                     jobs.start(description, &handle, move || acknowledge(&store, &run));
                 }
-                Some(Action::Steer(handle)) => {
+                Action::Steer(handle) => {
                     start_input(store, jobs, &mut state, &handle, "steer", steer)
                 }
-                Some(Action::Queue(handle)) => {
+                Action::Queue(handle) => {
                     start_input(store, jobs, &mut state, &handle, "queue", queue)
                 }
-                Some(Action::Refresh) => cache = RowCache::load(store, scope),
-                None => {}
+                Action::Quit | Action::Refresh => unreachable!(),
             }
         }
-        rows = cache.rows();
     }
 }
 
-fn action_unavailable(store: &RunStore, action: &Action) -> Result<Option<String>> {
-    let (handle, kind) = match action {
-        Action::Cancel(handle) => (handle, "cancel"),
-        Action::Ack(handle) => (handle, "collect"),
-        Action::Steer(handle) => (handle, "steer"),
-        Action::Queue(handle) => (handle, "queue"),
-        Action::Quit | Action::Refresh => return Ok(None),
+fn action_unavailable(
+    store: &RunStore,
+    action: &Action,
+    deadline: Instant,
+) -> Result<Option<String>> {
+    let Some((handle, kind)) = action.target() else {
+        return Ok(None);
     };
     let paths = store.paths(handle)?;
+    if !paths.dir.is_dir() {
+        return Ok(Some("run is unavailable".into()));
+    }
+    if kind == "collect" && !paths.events.exists() {
+        return Ok(Some("run is not ready for collect".into()));
+    }
+    let events = events::read_until(&paths, deadline)?;
+    let ended = events.iter().any(|event| events::is_terminal(&event.kind));
     let meta = paths.read_meta()?;
     match kind {
+        "steer" if ended => Ok(Some("run is terminal".into())),
         "steer" => crate::control::steer_unavailable(&paths),
-        "cancel" if paths.read_exit()?.is_some() => Ok(Some("run is already terminal".into())),
-        "collect" if events::pending(&paths, COLLECT_CONSUMER)?.is_none() => {
+        "cancel" if ended => Ok(Some("run is already terminal".into())),
+        "collect" if events::pending_in(&events, COLLECT_CONSUMER).is_none() => {
             Ok(Some("run is not ready for collect".into()))
         }
-        "queue" if paths.read_exit()?.is_some() && meta.session_id.is_none() => Ok(Some(
+        "queue" if ended && meta.session_id.is_none() => Ok(Some(
             "the executor has no confirmed session to resume".into(),
         )),
         _ => Ok(None),
-    }
-}
-
-fn action_ready(store: &RunStore, state: &mut DashState, action: &Action) -> bool {
-    match action_unavailable(store, action) {
-        Ok(None) => true,
-        result => {
-            let reason = match result {
-                Ok(Some(reason)) => reason,
-                Err(error) => format!("{error:#}"),
-                _ => unreachable!(),
-            };
-            let kind = match action {
-                Action::Cancel(_) => "cancel",
-                Action::Ack(_) => "collect",
-                Action::Queue(_) => "queue",
-                _ => "steer",
-            };
-            state.notify(format!("{kind} unavailable: {reason}"));
-            false
-        }
     }
 }
 
@@ -2476,14 +2737,6 @@ fn start_input_with(
         state.notify(format!("action pending for {handle}"));
         return;
     }
-    let action = if kind == "steer" {
-        Action::Steer(handle.into())
-    } else {
-        Action::Queue(handle.into())
-    };
-    if !action_ready(store, state, &action) {
-        return;
-    }
     match compose(store, handle, kind) {
         Ok(Some(text)) => {
             let description = format!("{kind} {handle}");
@@ -2502,6 +2755,46 @@ fn start_input_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_validation_ignores_late_admission_and_accepts_a_fresh_request() {
+        let (request, requests) = mpsc::sync_channel(1);
+        let (results, result) = mpsc::channel();
+        let mut validations = Validations {
+            request,
+            result,
+            pending: BTreeMap::new(),
+            next: 0,
+        };
+        let mut state = DashState::default();
+        let now = Instant::now();
+        let action = Action::Steer("fixture-run".into());
+        validations.start(action.clone(), &mut state, now);
+        let first = requests.try_recv().unwrap();
+        assert!(state.progress["fixture-run"].starts_with("checking steer"));
+        validations.start(Action::Queue("fixture-run".into()), &mut state, now);
+        assert!(state
+            .notice
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("action pending"));
+        assert!(requests.try_recv().is_err());
+        assert!(validations.ready(&mut state, first.deadline).is_empty());
+        assert!(state.progress.is_empty());
+        assert!(state.notice.as_ref().unwrap().text.contains(STATE_BUSY));
+
+        validations.start(action.clone(), &mut state, first.deadline);
+        let fresh = requests.try_recv().unwrap();
+        results.send((first.id, Ok(None))).unwrap();
+        assert!(validations.ready(&mut state, first.deadline).is_empty());
+        assert!(state.progress.contains_key("fixture-run"));
+        results.send((fresh.id, Ok(None))).unwrap();
+        let ready = validations.ready(&mut state, first.deadline);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].action, action);
+        assert!(state.progress.is_empty());
+    }
 
     fn sample(handle: &str, indicator: Indicator) -> Row {
         let now = Utc::now();
@@ -3046,18 +3339,32 @@ mod tests {
             .unwrap();
             let mut jobs = Jobs::default();
             let mut opened = false;
-            start_input_with(
-                &store,
-                &mut jobs,
+            let mut validations = Validations::new(store.clone());
+            validations.start(
+                Action::Steer(paths.handle.clone()),
                 &mut state,
-                &paths.handle,
-                "steer",
-                steer,
-                |_, _, _| {
-                    opened = true;
-                    Ok(None)
-                },
+                Instant::now(),
             );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !validations.pending.is_empty() {
+                for request in validations.ready(&mut state, Instant::now()) {
+                    assert_eq!(request.action, Action::Steer(paths.handle.clone()));
+                    start_input_with(
+                        &store,
+                        &mut jobs,
+                        &mut state,
+                        &paths.handle,
+                        "steer",
+                        steer,
+                        |_, _, _| {
+                            opened = true;
+                            Ok(None)
+                        },
+                    );
+                }
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
             assert!(!opened, "{backend}: editor opened from stale readiness");
             let reason = &state.notice.as_ref().unwrap().text;
             assert!(
@@ -3086,19 +3393,12 @@ mod tests {
             "start_timestamp":Utc::now(),"first_output_deadline":Utc::now()
         }).to_string()).unwrap();
         events::dispatch(&paths, &paths.read_meta().unwrap()).unwrap();
-        assert_eq!(
-            action_unavailable(&store, &Action::Cancel(paths.handle.clone())).unwrap(),
-            None
-        );
-        assert!(
-            action_unavailable(&store, &Action::Ack(paths.handle.clone()))
-                .unwrap()
-                .is_some()
-        );
-        assert_eq!(
-            action_unavailable(&store, &Action::Queue(paths.handle.clone())).unwrap(),
-            None
-        );
+        let unavailable = |action| {
+            action_unavailable(&store, &action, Instant::now() + ACTION_CHECK_WAIT).unwrap()
+        };
+        assert_eq!(unavailable(Action::Cancel(paths.handle.clone())), None);
+        assert!(unavailable(Action::Ack(paths.handle.clone())).is_some());
+        assert_eq!(unavailable(Action::Queue(paths.handle.clone())), None);
         paths
             .write_terminal_once(
                 &crate::ExitRecord {
@@ -3111,26 +3411,11 @@ mod tests {
                 "exited",
             )
             .unwrap();
-        assert!(
-            action_unavailable(&store, &Action::Cancel(paths.handle.clone()))
-                .unwrap()
-                .is_some()
-        );
-        assert_eq!(
-            action_unavailable(&store, &Action::Ack(paths.handle.clone())).unwrap(),
-            None
-        );
-        assert!(
-            action_unavailable(&store, &Action::Queue(paths.handle.clone()))
-                .unwrap()
-                .is_some()
-        );
+        assert!(unavailable(Action::Cancel(paths.handle.clone())).is_some());
+        assert_eq!(unavailable(Action::Ack(paths.handle.clone())), None);
+        assert!(unavailable(Action::Queue(paths.handle.clone())).is_some());
         events::acknowledge(&paths, COLLECT_CONSUMER).unwrap();
-        assert!(
-            action_unavailable(&store, &Action::Ack(paths.handle.clone()))
-                .unwrap()
-                .is_some()
-        );
+        assert!(unavailable(Action::Ack(paths.handle.clone())).is_some());
         let _ = std::fs::remove_dir_all(root);
     }
 }

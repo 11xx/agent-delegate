@@ -69,7 +69,8 @@ one, prints it, and exits with its status (124 on timeout).
 dash [--caller-session SESSION | --all] [--once] shows runs live for an operator,
 opening each run's exchange and report, with background reads and independent
 pane scroll positions. Missing spans use an exclusive session or an estimated
-window of recorded run times.
+window of recorded run times. Action checks run in the background with a
+half-second deadline; pending reads and checks keep quit keys and signals live.
 Harness adapters surface runs with native tasks:
   agent-delegate attach --caller-session SESSION --consumer NAME [--follow]
   agent-delegate follow HANDLE [--consumer NAME] [--json]

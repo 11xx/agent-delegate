@@ -1004,10 +1004,10 @@ fn steer_is_offered_only_where_it_can_reach() {
         "{}",
         state.footer(&rows, 120)
     );
-    assert_eq!(state.handle(Key::Char('s'), &rows), None);
     assert_eq!(
-        state.footer(&rows, 120),
-        "steer unavailable: run has ended; f queues a follow-up"
+        state.handle(Key::Char('s'), &rows),
+        Some(Action::Steer("explore-3".into())),
+        "the worker validates intent against current owner state"
     );
     assert_eq!(
         state.handle(Key::Char('f'), &rows),
@@ -1622,15 +1622,21 @@ impl Pty {
     }
 
     fn exited_within(&mut self, duration: Duration) -> bool {
+        self.status_within(duration).is_some_and(|status| {
+            assert!(status.success(), "{status}: {:?}", self.output);
+            true
+        })
+    }
+
+    fn status_within(&mut self, duration: Duration) -> Option<std::process::ExitStatus> {
         let deadline = Instant::now() + duration;
         loop {
             self.read();
             if let Some(status) = self.child.try_wait().unwrap() {
-                assert!(status.success(), "{status}: {:?}", self.output);
-                return true;
+                return Some(status);
             }
             if Instant::now() >= deadline {
-                return false;
+                return None;
             }
             thread::sleep(Duration::from_millis(5));
         }
@@ -1662,6 +1668,286 @@ impl Drop for Pty {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn owner_lock(paths: &agent_delegate::RunPaths, name: &str) -> fs::File {
+    use std::os::fd::AsRawFd;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(paths.dir.join(name))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        assert!(Instant::now() < deadline, "could not hold {name}");
+        thread::sleep(Duration::from_millis(5));
+    }
+    file
+}
+
+fn contended_owner_exit(keys: &[u8], signal: Option<i32>, control_change: bool, lock_name: &str) {
+    use std::os::unix::process::ExitStatusExt;
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("gate");
+    let mut release = ReleaseGate(gate.clone(), None);
+    let handle = fixture.launch_with("locked", Some(&gate), &["--steerable"]);
+    let paths = fixture.paths(&handle);
+    release.1 = Some(paths.clone());
+    fs::write(fixture.bin.join("editor"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(
+        fixture.bin.join("editor"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let mut pty = Pty::start(&fixture);
+    pty.wait_text("s steer");
+    let lock = owner_lock(&paths, lock_name);
+    if control_change {
+        fs::write(paths.dir.join("controls.json"), r#"{"input_closed":true}"#).unwrap();
+    }
+    if keys == b"s\x03" {
+        pty.send(b"s");
+        thread::sleep(Duration::from_millis(100));
+        pty.send(b"\x03");
+    } else {
+        pty.send(keys);
+    }
+    if let Some(signal) = signal {
+        // Allow the action key to reach admission before sending the signal.
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(unsafe { libc::kill(pty.child.id() as i32, signal) }, 0);
+    }
+    let status = pty.status_within(Duration::from_secs(1));
+    let responsive = status.is_some();
+    drop(lock);
+    let status = status
+        .or_else(|| pty.status_within(Duration::from_secs(10)))
+        .expect("dash did not exit after owner release");
+    if let Some(signal) = signal {
+        assert_eq!(status.signal(), Some(signal));
+    } else {
+        assert!(status.success(), "{status}: {:?}", pty.output);
+    }
+    pty.assert_restored();
+    assert!(
+        responsive,
+        "owner lock blocked quit/signal: {:?}",
+        pty.output
+    );
+}
+
+#[test]
+fn regression_owner_lock_steer_ctrl_c_restores_promptly() {
+    contended_owner_exit(b"s\x03", None, false, ".lifecycle.lock");
+}
+
+#[test]
+fn regression_owner_lock_steer_sigterm_restores_promptly() {
+    contended_owner_exit(b"s", Some(libc::SIGTERM), false, ".lifecycle.lock");
+}
+
+#[test]
+fn regression_owner_lock_refresh_quit_restores_promptly() {
+    contended_owner_exit(b"rq", None, false, ".lifecycle.lock");
+}
+
+#[test]
+fn regression_owner_lock_event_refresh_ctrl_c_restores_promptly() {
+    contended_owner_exit(b"\x03", None, true, ".lifecycle.lock");
+}
+
+#[test]
+fn regression_events_lock_steer_ctrl_c_restores_promptly() {
+    contended_owner_exit(b"s\x03", None, false, ".events.lock");
+}
+
+#[test]
+fn regression_contended_control_refresh_retries_without_another_event() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("gate");
+    let mut release = ReleaseGate(gate.clone(), None);
+    let handle = fixture.launch_with("locked", Some(&gate), &["--steerable"]);
+    let paths = fixture.paths(&handle);
+    release.1 = Some(paths.clone());
+    let mut pty = Pty::start(&fixture);
+    pty.wait_text("s steer");
+    let lock = owner_lock(&paths, ".lifecycle.lock");
+    pty.output.clear();
+    fs::write(paths.dir.join("controls.json"), r#"{"input_closed":true}"#).unwrap();
+    let deadline = Instant::now() + Duration::from_millis(700);
+    while Instant::now() < deadline {
+        pty.read();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(pty.output.matches("\x1b[H").count() >= 2, "redraws stopped");
+    assert!(pty.output.contains("s steer"), "last known rows were lost");
+    drop(lock);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        pty.read();
+        let frame = pty.output.rsplit("\x1b[H").next().unwrap();
+        if frame.contains("q quit") && !frame.contains("s steer") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "control change was not retried");
+        thread::sleep(Duration::from_millis(5));
+    }
+    pty.send(b"q");
+    assert!(pty.exited_within(Duration::from_secs(1)));
+    pty.assert_restored();
+}
+
+#[test]
+fn regression_editor_message_file_read_is_bounded() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("gate");
+    let mut release = ReleaseGate(gate.clone(), None);
+    let handle = fixture.launch_with("message-fifo", Some(&gate), &["--steerable"]);
+    release.1 = Some(fixture.paths(&handle));
+    fs::write(
+        fixture.bin.join("editor"),
+        "#!/bin/sh\npython3 -c 'import os, sys; os.unlink(sys.argv[1]); os.mkfifo(sys.argv[1])' \"$1\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(
+        fixture.bin.join("editor"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let mut pty = Pty::start(&fixture);
+    pty.wait_text("s steer");
+    pty.send(b"s");
+    pty.wait_text("steer failed: message file is busy; try again");
+    pty.send(b"q");
+    assert!(pty.exited_within(Duration::from_secs(1)));
+    pty.assert_restored();
+}
+
+#[test]
+fn regression_owner_lock_admission_is_pending_then_refuses_and_recovers() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("gate");
+    let mut release = ReleaseGate(gate.clone(), None);
+    let handle = fixture.launch_with("locked", Some(&gate), &["--steerable"]);
+    let paths = fixture.paths(&handle);
+    release.1 = Some(paths.clone());
+    let calls = fixture.root.join("editor-calls");
+    fs::write(
+        fixture.bin.join("editor"),
+        format!("#!/bin/sh\nprintf 'call\\n' >> '{}'\n", calls.display()),
+    )
+    .unwrap();
+    fs::set_permissions(
+        fixture.bin.join("editor"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let mut pty = Pty::start(&fixture);
+    pty.wait_text("s steer");
+    let lock = owner_lock(&paths, ".lifecycle.lock");
+    pty.send(b"s");
+    pty.wait_text(&format!("checking steer {handle}"));
+    pty.send(b"f");
+    pty.wait_text(&format!("action pending for {handle}"));
+    pty.wait_text("steer unavailable: run state is busy; try again");
+    assert!(!calls.exists(), "editor opened during owner contention");
+    drop(lock);
+    pty.send(b"s");
+    pty.wait_text("steer: nothing written, nothing sent");
+    assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 1);
+    pty.send(b"q");
+    assert!(pty.exited_within(Duration::from_secs(1)));
+    pty.assert_restored();
+}
+
+#[test]
+fn regression_initial_row_file_read_keeps_quit_responsive() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let fixture = Fixture::new();
+    let handle = fixture.launch("fifo", None);
+    fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
+    let paths = fixture.paths(&handle);
+    let meta = fs::read(&paths.meta).unwrap();
+    fs::remove_file(&paths.meta).unwrap();
+    let path = std::ffi::CString::new(paths.meta.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let mut pty = Pty::start(&fixture);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let writer = loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&paths.meta)
+        {
+            Ok(writer) => break writer,
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                assert!(Instant::now() < deadline, "row reader never opened FIFO");
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("FIFO writer: {error}"),
+        }
+    };
+    pty.send(b"q");
+    let responsive = pty.exited_within(Duration::from_secs(1));
+    fs::remove_file(&paths.meta).unwrap();
+    fs::write(&paths.meta, meta).unwrap();
+    drop(writer);
+    if !responsive {
+        assert!(pty.exited_within(Duration::from_secs(5)));
+    }
+    pty.assert_restored();
+    assert!(responsive, "initial row file IO blocked quit");
+}
+
+#[test]
+fn regression_action_file_read_expires_and_keeps_quit_responsive() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("gate");
+    let mut release = ReleaseGate(gate.clone(), None);
+    let handle = fixture.launch_with("control-fifo", Some(&gate), &["--steerable"]);
+    let paths = fixture.paths(&handle);
+    release.1 = Some(paths.clone());
+    let mut pty = Pty::start(&fixture);
+    pty.wait_text("s steer");
+    let control = paths.dir.join("controls.json");
+    if control.exists() {
+        fs::remove_file(&control).unwrap();
+    }
+    let path = std::ffi::CString::new(control.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    pty.send(b"s");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let writer = loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&control)
+        {
+            Ok(writer) => break writer,
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "control reader never opened FIFO"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("FIFO writer: {error}"),
+        }
+    };
+    pty.wait_text("steer unavailable: run state is busy; try again");
+    pty.send(b"q");
+    let responsive = pty.exited_within(Duration::from_secs(1));
+    fs::remove_file(&control).unwrap();
+    fs::write(&control, "{}").unwrap();
+    drop(writer);
+    if !responsive {
+        assert!(pty.exited_within(Duration::from_secs(5)));
+    }
+    pty.assert_restored();
+    assert!(responsive, "control file IO blocked quit");
 }
 
 #[test]

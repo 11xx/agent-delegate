@@ -809,6 +809,9 @@ impl EventMonitor {
                 {
                     return Ok(Some(changes));
                 }
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return Ok(None);
+                }
                 continue;
             }
             if size == -1
@@ -830,11 +833,20 @@ impl Drop for EventMonitor {
 }
 
 pub fn read(paths: &RunPaths) -> Result<Vec<RunEvent>> {
+    read_with_deadline(paths, None)
+}
+
+/// Read current events without waiting past `deadline` for an owner lock.
+pub(crate) fn read_until(paths: &RunPaths, deadline: Instant) -> Result<Vec<RunEvent>> {
+    read_with_deadline(paths, Some(deadline))
+}
+
+fn read_with_deadline(paths: &RunPaths, deadline: Option<Instant>) -> Result<Vec<RunEvent>> {
     if !paths.events.exists() {
         return legacy(paths);
     }
-    let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), None)?;
-    Ok(transition(paths, None, false, None)?.0)
+    let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), deadline)?;
+    Ok(transition(paths, None, false, deadline)?.0)
 }
 
 fn legacy(paths: &RunPaths) -> Result<Vec<RunEvent>> {
