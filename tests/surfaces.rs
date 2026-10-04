@@ -1348,3 +1348,108 @@ fn follow_exchange_cursor_advances_only_through_complete_records() {
         fixture.finish(&handle);
     }
 }
+
+#[test]
+fn legacy_claude_dot_directory_uses_status_recording() {
+    use agent_delegate::exchange::{Body, Limits, RunCursor, Stores};
+    use std::io::Write;
+    if std::env::var_os("EXCHANGE_DOT_DIRECTORY_CHILD").is_none() {
+        let fixture = Fixture::new();
+        let home = fixture.root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "legacy_claude_dot_directory_uses_status_recording",
+                "--nocapture",
+            ])
+            .env("EXCHANGE_DOT_DIRECTORY_CHILD", "1")
+            .env("HOME", &home)
+            .env("CLAUDE_CONFIG_DIR", fixture.root.join("observer-config"))
+            .env("XDG_STATE_HOME", &fixture.state)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("follow-gate");
+    let handle = fixture.launch(&[], Some(&gate));
+    let paths = fixture.paths(&handle);
+    let id = "00000000-0000-4000-8000-000000000004";
+    let project = PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join(".claude/projects/-fixtures--worktrees-project");
+    fs::create_dir_all(&project).unwrap();
+    let recording = project.join(format!("{id}.jsonl"));
+    let record = |text| {
+        let mut value: Value = serde_json::from_str(&exchange_record("claude", id, text)).unwrap();
+        value["cwd"] = json!("/fixtures/.worktrees/project");
+        format!("{value}\n")
+    };
+    fs::write(&recording, record("legacy dot-directory message")).unwrap();
+    paths
+        .modify_meta(|meta| {
+            meta.cwd = PathBuf::from("/fixtures/.worktrees/project");
+            meta.repo = meta.cwd.clone();
+            meta.session_id = Some(id.into());
+        })
+        .unwrap();
+    fs::remove_file(paths.dir.join("exchange-boundary.json")).unwrap();
+    let status = json_out(&run(&fixture, &["status", &handle, "--json"]));
+    assert_eq!(status["backend_session_file"]["state"], "found");
+    assert_eq!(
+        status["backend_session_file"]["path"],
+        recording.to_string_lossy().as_ref()
+    );
+    let stores = Stores::from_env();
+    assert!(stores.session_file("claude", id).is_none());
+    let texts = |exchange: agent_delegate::exchange::Exchange| {
+        exchange
+            .entries
+            .into_iter()
+            .filter_map(|entry| {
+                if let Body::Message(message) = entry.body {
+                    Some(message.text)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let full = stores.read_run(&paths, Limits::default());
+    let mut cursor = RunCursor::default();
+    let initial = stores.read_updates(&paths, Limits::default(), &mut cursor);
+    assert!(
+        full.is_ok() && initial.is_ok(),
+        "read_run: {:?}; read_updates: {:?}",
+        full.as_ref().err(),
+        initial.as_ref().err()
+    );
+    let full = full.unwrap();
+    assert!(!full.estimated);
+    assert_eq!(texts(full), ["legacy dot-directory message"]);
+    let initial = initial.unwrap();
+    assert!(!initial.estimated);
+    assert_eq!(texts(initial), ["legacy dot-directory message"]);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&recording)
+        .unwrap()
+        .write_all(record("appended dot-directory message").as_bytes())
+        .unwrap();
+    assert_eq!(
+        texts(
+            stores
+                .read_updates(&paths, Limits::default(), &mut cursor)
+                .unwrap()
+        ),
+        ["appended dot-directory message"]
+    );
+    fs::write(&gate, "").unwrap();
+    fixture.finish(&handle);
+}

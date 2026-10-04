@@ -983,7 +983,9 @@ in the summary.
 
 Assistant messages from this run's shared exchange reader appear between
 lifecycle lines, with a short time and role header. Captured run boundaries
-and legacy attribution keep messages scoped to their handle. Every message
+and legacy attribution keep messages scoped to their handle. Claude recordings
+located by `status` remain readable when the observer's configured store differs
+from the run's. Every message
 is sanitized and limited to 12 text lines or 2000 characters, followed by
 `… [message elided]` when cut. Reads advance through complete records rather
 than reparsing session history on each update. An unavailable exchange prints

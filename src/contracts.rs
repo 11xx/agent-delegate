@@ -83,7 +83,9 @@ native task title and exact follow argv. --follow watches new dispatches.
 follow interleaves the run's assistant messages with compact lifecycle
 progress. The shared exchange reader applies captured spans or its legacy
 attribution and advances through complete records without reparsing session
-history on each update. Messages are sanitized, carry a time and role header,
+history on each update. Claude recording lookup falls back to the file status
+locates when the observer's configured store cannot locate the run's session.
+Messages are sanitized, carry a time and role header,
 and retain at most 12 text lines or 2000 characters plus an elision marker.
 An unavailable exchange prints one notice; lifecycle progress continues.
 Tool calls are coalesced at most once per 10 seconds. Its header carries

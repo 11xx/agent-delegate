@@ -136,6 +136,32 @@ impl std::fmt::Display for ExecutorMismatch {
 }
 impl std::error::Error for ExecutorMismatch {}
 
+/// A run's native recording remains readable across observer store overrides.
+fn locate_run_session(
+    backend: &dyn Backend,
+    meta: &crate::RunMeta,
+) -> Result<agent_tapes_core::model::Session> {
+    let id = meta.session_id.as_deref().ok_or(NoExchangeRecorded)?;
+    if let Ok(Some(session)) = backend.locate(id) {
+        return Ok(session);
+    }
+    if meta.backend == "claude" {
+        if let crate::status::SessionFileObservation::Found { path, .. } =
+            crate::status::locate_session_file(meta)
+        {
+            let root = path
+                .parent()
+                .and_then(std::path::Path::parent)
+                .ok_or(NoExchangeRecorded)?;
+            return backend::claude::ClaudeBackend::new(root)
+                .locate(id)
+                .map_err(|_| NoExchangeRecorded)?
+                .ok_or_else(|| NoExchangeRecorded.into());
+        }
+    }
+    Err(NoExchangeRecorded.into())
+}
+
 /// The start position is captured before the backend receives its brief.
 /// A fork can relocate inherited records, so its last inherited record id
 /// complements the byte position in the parent recording.
@@ -506,10 +532,7 @@ impl Stores {
                         .iter()
                         .find(|backend| backend.harness() == meta.backend)
                         .ok_or(NoExchangeRecorded)?;
-                    let session = backend
-                        .locate(id)
-                        .map_err(|_| NoExchangeRecorded)?
-                        .ok_or(NoExchangeRecorded)?;
+                    let session = locate_run_session(backend.as_ref(), &meta)?;
                     let path = session
                         .source
                         .location
@@ -577,10 +600,7 @@ impl Stores {
             if let Some(cached) = cursor.as_ref().and_then(|cursor| cursor.session.as_ref()) {
                 cached.clone()
             } else {
-                let session = backend
-                    .locate(id)
-                    .map_err(|_| NoExchangeRecorded)?
-                    .ok_or(NoExchangeRecorded)?;
+                let session = locate_run_session(backend.as_ref(), &meta)?;
                 if let Some(cursor) = cursor.as_deref_mut() {
                     cursor.session = Some(session.clone());
                     cursor.requested = Some((meta.backend.clone(), id.to_owned()));
@@ -900,8 +920,10 @@ impl Stores {
             .position(|backend| backend.harness() == meta.backend)
             .ok_or(NoExchangeRecorded)?;
         let backends = &self.backends[index..=index];
-        let resolved =
-            agent_tapes_core::resolve_session(backends, id).map_err(|_| NoExchangeRecorded)?;
+        let backend = backends[0].as_ref();
+        let session = agent_tapes_core::resolve_session(backends, id)
+            .map(|resolved| resolved.session)
+            .or_else(|_| locate_run_session(backend, meta))?;
         let store = crate::RunStore::new(
             paths
                 .dir
@@ -930,9 +952,9 @@ impl Stores {
             };
             if other_id == id
                 || agent_tapes_core::resolve_session(backends, other_id).is_ok_and(|other| {
-                    other.session.id == resolved.session.id
+                    other.session.id == session.id
                         || (other.session.locator().is_some()
-                            && other.session.locator() == resolved.session.locator())
+                            && other.session.locator() == session.locator())
                 })
             {
                 shared = true;
@@ -943,9 +965,10 @@ impl Stores {
             *estimated = shared;
         }
         if !shared {
-            let exchange = self
-                .read(&meta.backend, id, limits)
+            let transcript = backend
+                .transcript(&session, limits.tail)
                 .map_err(|_| NoExchangeRecorded)?;
+            let exchange = Exchange::from_transcript(transcript, limits);
             if exchange.entries.is_empty() {
                 return Err(NoExchangeRecorded.into());
             }
@@ -971,14 +994,17 @@ impl Stores {
                 .map(|exit| exit.end_timestamp))
             .unwrap_or_else(Utc::now);
         let mut sink = TimedTurns {
-            session: None,
+            session: Some(session.clone()),
             turns: std::collections::VecDeque::new(),
             start,
             end,
             total: 0,
             limit: limits.tail,
         };
-        agent_tapes_core::show_full_with_backends(backends, Selection::Id(id), &mut sink)
+        backend
+            .stream_transcript(&session, None, &mut |turn| {
+                agent_tapes_core::TurnSink::turn(&mut sink, turn)
+            })
             .map_err(|_| NoExchangeRecorded)?;
         if sink.total == 0 {
             return Err(NoExchangeRecorded.into());
