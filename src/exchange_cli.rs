@@ -10,9 +10,31 @@ use crate::exchange::{self, Body, Entry, Limits, RunCursor, Stores, ToolAction, 
 use crate::{RunPaths, RunStore};
 
 pub const SCHEMA: &str = "agent-delegate-exchange/1";
-const CONTENT_CHARS: usize = 2000;
+const TOOL_CONTENT_CHARS: usize = 2000;
 const LABEL_CHARS: usize = 240;
 const INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    pub json_output: bool,
+    pub follow: bool,
+    pub tail: usize,
+    pub message_chars: usize,
+    pub message_tail: bool,
+}
+
+fn message_text(text: &str, limit: usize, keep_tail: bool) -> (String, bool) {
+    if !keep_tail {
+        return bounded(text, limit);
+    }
+    let safe = exchange::sanitize(text);
+    let total = safe.chars().count();
+    if total <= limit {
+        return (safe, false);
+    }
+    let tail: String = safe.chars().skip(total - limit).collect();
+    (format!("… [earlier text elided]\n{tail}"), true)
+}
 
 fn bounded(text: &str, limit: usize) -> (String, bool) {
     let safe = exchange::sanitize(text);
@@ -50,11 +72,12 @@ fn emit(out: &mut impl Write, json_output: bool, handle: &str, mut row: Value) -
     Ok(())
 }
 
-fn entry_record(entry: &Entry) -> Value {
+fn entry_record(entry: &Entry, options: Options) -> Value {
     let timestamp = entry.ts.map(|ts| ts.to_rfc3339());
     let mut row = match &entry.body {
         Body::Message(message) => {
-            let (mut text, clipped) = bounded(&message.text, CONTENT_CHARS);
+            let (mut text, clipped) =
+                message_text(&message.text, options.message_chars, options.message_tail);
             let elided = clipped || message.omitted_chars > 0;
             if message.omitted_chars > 0 && !clipped {
                 text.push_str("… [elided]");
@@ -69,7 +92,7 @@ fn entry_record(entry: &Entry) -> Value {
             let name = label(&tool.name);
             let input = label(&tool.input);
             let result = tool.result.as_ref().map(|result| {
-                let (text, elided) = bounded(&result.text, CONTENT_CHARS);
+                let (text, elided) = bounded(&result.text, TOOL_CONTENT_CHARS);
                 json!({"text":text,"error":result.error,"elided":elided})
             });
             let action = ToolAction {
@@ -101,36 +124,42 @@ fn terminal(paths: &RunPaths) -> Result<bool> {
 }
 
 /// Print a snapshot or incrementally follow a run without claiming or collecting it.
-pub fn run(
-    store: &RunStore,
-    handle: &str,
-    json_output: bool,
-    follow: bool,
-    tail: usize,
-    out: &mut impl Write,
-) -> Result<i32> {
-    run_inner(store, handle, json_output, follow, tail, out)
+pub fn run(store: &RunStore, handle: &str, options: Options, out: &mut impl Write) -> Result<i32> {
+    run_inner(store, handle, options, out)
         .map_err(|error| anyhow::anyhow!("{}", label(&format!("{error:#}"))))
 }
 
 fn run_inner(
     store: &RunStore,
     handle: &str,
-    json_output: bool,
-    follow: bool,
-    tail: usize,
+    options: Options,
     out: &mut impl Write,
 ) -> Result<i32> {
+    let Options {
+        json_output,
+        follow,
+        tail,
+        message_chars,
+        message_tail,
+    } = options;
     anyhow::ensure!(
         (1..=2000).contains(&tail),
         "tail must be between 1 and 2000"
+    );
+    anyhow::ensure!(
+        (1..=51200).contains(&message_chars),
+        "message chars must be between 1 and 51200"
     );
     let paths = store.paths(handle)?;
     let meta = paths.read_meta()?;
     let stores = Stores::from_env();
     let limits = Limits {
         tail,
-        message_chars: CONTENT_CHARS,
+        message_chars: if message_tail {
+            usize::MAX
+        } else {
+            message_chars
+        },
     };
     let monitor = follow
         .then(|| {
@@ -165,11 +194,13 @@ fn run_inner(
             read = stores.read_run(&paths, limits);
         }
         let availability;
+        let mut earlier = None;
         let mut entries = Vec::new();
         let mut notes = Vec::new();
         let mut absence = None;
         match read {
             Ok(exchange) => {
+                earlier = Some(exchange.earlier);
                 available = true;
                 estimated = Some(exchange.estimated);
                 availability = "available";
@@ -216,7 +247,7 @@ fn run_inner(
         }
         let metadata = json!({
             "kind":"metadata", "backend":label(&meta.backend),"availability":availability,
-            "estimated":estimated, "terminal":ended, "tail":tail,
+            "estimated":estimated, "terminal":ended, "tail":tail, "message_chars":message_chars, "message_tail":message_tail, "earlier":earlier,
             "reader":if !follow { "snapshot" } else if fallback { "snapshot-fallback" } else { "incremental" },
             "rendered":format!("exchange · {} · {availability}{}", label(&meta.backend), if estimated == Some(true) { " · estimated attribution" } else { "" })
         });
@@ -245,7 +276,7 @@ fn run_inner(
         let mut current_entries = BTreeMap::new();
         for entry in entries {
             if !fallback || previous_entries.get(&entry.id) != Some(&entry) {
-                emit(out, json_output, handle, entry_record(&entry))?;
+                emit(out, json_output, handle, entry_record(&entry, options))?;
             }
             if fallback {
                 current_entries.insert(entry.id.clone(), entry);

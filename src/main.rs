@@ -487,6 +487,12 @@ struct ExchangeArgs {
     /// Maximum normalized turns retained per read, before tool pairing.
     #[arg(long, value_name = "N", default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..=2000))]
     tail: u32,
+    /// Maximum characters per message; tool summaries keep their compact bounds.
+    #[arg(long, value_name = "N", default_value_t = 2000, value_parser = clap::value_parser!(u32).range(1..=51200))]
+    message_chars: u32,
+    /// Keep the newest characters when a message exceeds its selected bound.
+    #[arg(long)]
+    message_tail: bool,
 }
 
 #[derive(Debug, Args)]
@@ -761,9 +767,13 @@ fn run_cli() -> Result<Option<i32>> {
             agent_delegate::exchange_cli::run(
                 &store,
                 &args.handle,
-                args.json,
-                args.follow,
-                args.tail as usize,
+                agent_delegate::exchange_cli::Options {
+                    json_output: args.json,
+                    follow: args.follow,
+                    tail: args.tail as usize,
+                    message_chars: args.message_chars as usize,
+                    message_tail: args.message_tail,
+                },
                 &mut io::stdout().lock(),
             )
             .map(Some)

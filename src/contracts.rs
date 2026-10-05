@@ -71,7 +71,7 @@ opening each run's exchange and report, with background reads and independent
 pane scroll positions. Missing spans use an exclusive session or an estimated
 window of recorded run times. Action checks run in the background with a
 half-second deadline; pending reads and checks keep quit keys and signals live.
-exchange HANDLE [--json] [--follow] [--tail N] reads the same run-scoped
+exchange HANDLE [--json] [--follow] [--tail N] [--message-chars N] [--message-tail] reads the same run-scoped
 operator/assistant messages and compact paired tools for adapter viewers.
 It never acknowledges a consumer, holds a follow claim, repairs lifecycle
 artifacts or changes run state. --follow advances through complete records,
@@ -85,7 +85,7 @@ Captured file reads decode at most 4 MiB per batch and reject records over
 JSON lines use agent-delegate-exchange/1. Every record has schema, kind,
 handle and sanitized rendered plain text. metadata carries backend,
 availability (available|pending|absent|failed), estimated (boolean|null),
-terminal, tail and reader (snapshot|incremental|snapshot-fallback).
+terminal, tail, message_chars, message_tail, earlier and reader (snapshot|incremental|snapshot-fallback).
 estimated is true for shared legacy time windows, false for captured spans
 or exclusive legacy sessions, and null until attribution is known.
 absence carries reason; note carries text. Missing recordings say
@@ -98,12 +98,18 @@ one read: later results are separate tool/name=result entries with their own
 id and timestamp, not updates to previously emitted calls. Snapshot fallback
 may emit changed entries under the same id; callers upsert those ids.
 All JSON string content and human text is sanitized, including terminal and
-bidirectional controls. Message/result text retains at most 2000 sanitized
-characters, and names, inputs, notes and reasons at most 240, plus an elision
-marker. rendered includes the time/role header or shared compact tool rendering.
+bidirectional controls. Message text retains at most message_chars sanitized
+characters; tool results retain at most 2000. Names, inputs, notes and reasons
+retain at most 240, plus an elision marker. rendered includes the time/role header or shared compact tool rendering.
 omitted_chars counts source message clipping; elided also covers sanitized
 content clipping. Notes describe omitted turns and bytes. Raw recording bytes,
 shared-session usage and shared-session cost are not projected.
+Message text defaults to 2000 Unicode characters; --message-chars permits
+1..51200 for result consumers. Tool summaries keep their compact bounds, and
+metadata records message_chars. Larger message bounds preserve the same
+source byte limits, run attribution, and read-only behavior. --message-tail
+keeps the newest message characters with a leading elision marker. earlier
+counts normalized turns before the read window, or is null when unknown.
 Harness adapters surface runs with native tasks:
   agent-delegate attach --caller-session SESSION --consumer NAME [--follow]
   agent-delegate follow HANDLE [--consumer NAME] [--json]

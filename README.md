@@ -980,12 +980,25 @@ and native lineage scans can traverse earlier records; follow cursors avoid
 redecoding consumed history. Notes describe clipped bytes and omitted turns.
 These bounds can exclude older tool calls from a result's read window.
 
+`--message-chars N` bounds each operator or assistant message, default 2000,
+range 1–51200 Unicode characters. Result consumers can request a larger bound
+while native viewers retain the compact default. Metadata records the selected
+bound, and message records retain `elided` and `omitted_chars`. Tool/result
+summaries retain their compact bounds. Larger messages do not change the
+source byte limit, run attribution, tail selection, or read-only lifecycle.
+`--message-tail` keeps the newest characters of an oversized message rather
+than its beginning and prefixes an elision marker. Result consumers can use
+this to preserve a closing recommendation within their output budget.
+
+`earlier` counts normalized turns before the selected read window when known,
+and is null when no read establishes the count.
+
 Every JSON line is an `agent-delegate-exchange/1` object with `schema`, `kind`,
 `handle` and sanitized `rendered` text. Callers accept unknown future fields.
 
 | `kind` | Fields |
 | --- | --- |
-| `metadata` | `backend`, `availability`, `estimated`, `terminal`, `tail`, `reader` |
+| `metadata` | `backend`, `availability`, `estimated`, `terminal`, `tail`, `message_chars`, `message_tail`, `earlier`, `reader` |
 | `absence` | `reason` |
 | `note` | `text` |
 | `message` | `id`, `timestamp`, `role`, `text`, `elided`, `omitted_chars` |
@@ -1012,8 +1025,8 @@ inferred from the opaque ids.
 
 All JSON string content is sanitized as human text is: terminal controls and
 bidirectional formatting controls become visible, and tabs expand to spaces.
-Message and result text retain at most 2000 sanitized characters plus an elision
-marker; names, inputs, notes and absence reasons retain at most 240 plus a
+Message text retains at most the selected message_chars bound plus an elision
+marker; tool results retain at most 2000 sanitized characters plus a marker; names, inputs, notes and absence reasons retain at most 240 plus a
 marker. `rendered` includes a message's time and role header or a compact shared
 tool rendering. `omitted_chars` counts message characters omitted by the source
 read, while `elided` also covers clipping after sanitization. Raw recording

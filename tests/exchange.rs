@@ -612,3 +612,64 @@ fn oversized_source_records_fail_with_bounded_diagnostics() {
     }
     assert_eq!(tree(&fixture.paths("run").dir), before);
 }
+
+#[test]
+fn result_consumers_can_read_long_final_messages_without_expanding_viewer_defaults() {
+    for harness in ["claude", "codex", "pi"] {
+        let fixture = Fixture::new(harness);
+        let final_answer = "é".repeat(5900) + "\nClosing recommendation.";
+        fixture.append(&fixture.message("prior", "assistant", "Intermediate narration"));
+        fixture.append(&fixture.message("final", "assistant", &final_answer));
+        fixture.add_run("run", fixture.header.len() as u64, None, true);
+        fixture.end("run");
+        let before = tree(&fixture.paths("run").dir);
+        let default = output_rows(&fixture.output("run", &["--json"]));
+        assert!(content(&default).last().unwrap()["elided"]
+            .as_bool()
+            .unwrap());
+        let result = output_rows(&fixture.output(
+            "run",
+            &["--json", "--message-chars", "51200", "--tail", "20"],
+        ));
+        let last = *content(&result).last().unwrap();
+        assert_eq!(last["text"], final_answer);
+        assert_eq!(last["elided"], false);
+        assert_eq!(result[0]["message_chars"], 51200);
+        assert_eq!(before, tree(&fixture.paths("run").dir));
+        for invalid in ["0", "51201"] {
+            assert!(!fixture
+                .output("run", &["--message-chars", invalid])
+                .status
+                .success());
+        }
+    }
+}
+
+#[test]
+fn tail_biased_message_bounds_preserve_closing_text_and_disclose_elision() {
+    let fixture = Fixture::new("pi");
+    fixture.append(&fixture.message(
+        "long",
+        "assistant",
+        &("old text ".repeat(7000) + "Closing recommendation."),
+    ));
+    fixture.add_run("run", fixture.header.len() as u64, None, true);
+    fixture.end("run");
+    let before = tree(&fixture.paths("run").dir);
+    let result = output_rows(&fixture.output(
+        "run",
+        &["--json", "--message-tail", "--message-chars", "51200"],
+    ));
+    let last = *content(&result).last().unwrap();
+    assert!(last["text"]
+        .as_str()
+        .unwrap()
+        .ends_with("Closing recommendation."));
+    assert!(last["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("… [earlier text elided]"));
+    assert_eq!(last["elided"], true);
+    assert_eq!(result[0]["message_tail"], true);
+    assert_eq!(before, tree(&fixture.paths("run").dir));
+}
