@@ -136,6 +136,20 @@ impl std::fmt::Display for PendingTurn {
 }
 impl std::error::Error for PendingTurn {}
 
+#[derive(Debug)]
+struct IncrementalUnsupported;
+impl std::fmt::Display for IncrementalUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("exchange has no incremental file source")
+    }
+}
+impl std::error::Error for IncrementalUnsupported {}
+
+/// This store supports snapshots, but cannot advance by a recording byte cursor.
+pub fn is_incremental_unsupported(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<IncrementalUnsupported>().is_some()
+}
+
 /// Absence or a native turn whose recording has not caught up yet.
 pub fn is_pending(error: &anyhow::Error) -> bool {
     is_unrecorded(error) || error.downcast_ref::<PendingTurn>().is_some()
@@ -549,6 +563,9 @@ impl Stores {
                         .find(|backend| backend.harness() == meta.backend)
                         .ok_or(NoExchangeRecorded)?;
                     let session = locate_run_session(backend.as_ref(), &meta)?;
+                    if meta.backend == "opencode" {
+                        return Err(IncrementalUnsupported.into());
+                    }
                     let path = session
                         .source
                         .location
@@ -578,7 +595,7 @@ impl Stores {
                     let exchange =
                         self.read_legacy_run_from(paths, &meta, limits, Some(&mut estimated));
                     cursor.legacy_estimated = Some(estimated);
-                    cursor.legacy_start = crate::events::read(paths)
+                    cursor.legacy_start = crate::events::read_recorded(paths)
                         .ok()
                         .and_then(|events| {
                             events.into_iter().find(|event| event.kind == "dispatched")
@@ -632,7 +649,9 @@ impl Stores {
             "run exchange boundary belongs to another session"
         );
         if boundary.record_mode {
-            anyhow::ensure!(cursor.is_none(), "exchange has no incremental file source");
+            if cursor.is_some() {
+                return Err(IncrementalUnsupported.into());
+            }
             return self.read_record_span(
                 paths,
                 &meta,
@@ -687,7 +706,7 @@ impl Stores {
         }
         let ended_at = boundary
             .ended_at
-            .or(paths.read_exit()?.map(|exit| exit.end_timestamp));
+            .or(paths.read_exit_unchecked()?.map(|exit| exit.end_timestamp));
         let store = crate::RunStore::new(
             paths
                 .dir
@@ -989,7 +1008,7 @@ impl Stores {
             }
             return Ok(exchange);
         }
-        let events = crate::events::read(paths).ok();
+        let events = crate::events::read_recorded(paths).ok();
         let start = events
             .as_ref()
             .and_then(|events| events.iter().find(|event| event.kind == "dispatched"))
@@ -1003,7 +1022,7 @@ impl Stores {
             })
             .map(|event| event.ts)
             .or(paths
-                .read_exit()
+                .read_exit_unchecked()
                 .ok()
                 .flatten()
                 .map(|exit| exit.end_timestamp))
@@ -1079,7 +1098,7 @@ impl Stores {
         }
         let ended_at = boundary
             .ended_at
-            .or(paths.read_exit()?.map(|exit| exit.end_timestamp));
+            .or(paths.read_exit_unchecked()?.map(|exit| exit.end_timestamp));
         let mut turns = std::collections::VecDeque::new();
         let mut found = boundary.after_record.is_none();
         let mut started = found;
@@ -1752,7 +1771,7 @@ pub fn fit(text: &str, width: usize) -> String {
     kept
 }
 
-fn tool_line(action: &ToolAction) -> String {
+pub(crate) fn tool_line(action: &ToolAction) -> String {
     let mut line = format!("⚙ {}", action.name);
     if !action.input.is_empty() {
         line.push(' ');

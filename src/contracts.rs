@@ -71,6 +71,39 @@ opening each run's exchange and report, with background reads and independent
 pane scroll positions. Missing spans use an exclusive session or an estimated
 window of recorded run times. Action checks run in the background with a
 half-second deadline; pending reads and checks keep quit keys and signals live.
+exchange HANDLE [--json] [--follow] [--tail N] reads the same run-scoped
+operator/assistant messages and compact paired tools for adapter viewers.
+It never acknowledges a consumer, holds a follow claim, repairs lifecycle
+artifacts or changes run state. --follow advances through complete records,
+drains available terminal exchange and exits 0, including normal absence;
+read failures exit 1 independently of the backend's status. Unsupported file
+cursors fall back to bounded snapshots and emit new or changed entries.
+--tail retains the last N normalized backend turns before pairing and omission,
+default 200, range 1-2000, separately per snapshot and incremental follow batch.
+Captured file reads decode at most 4 MiB per batch and reject records over
+4 MiB; attribution and native lineage scans can traverse earlier records.
+JSON lines use agent-delegate-exchange/1. Every record has schema, kind,
+handle and sanitized rendered plain text. metadata carries backend,
+availability (available|pending|absent|failed), estimated (boolean|null),
+terminal, tail and reader (snapshot|incremental|snapshot-fallback).
+estimated is true for shared legacy time windows, false for captured spans
+or exclusive legacy sessions, and null until attribution is known.
+absence carries reason; note carries text. Missing recordings say
+no exchange recorded for this run yet. Pending confirmed turns name their
+missing recording; metadata distinguishes normal absence from failure.
+message carries stable opaque id, nullable RFC 3339 timestamp, role
+(operator|assistant), text, elided and omitted_chars. tool carries id,
+timestamp, name, input and result=null|{text,error,elided}. Pairing is within
+one read: later results are separate tool/name=result entries with their own
+id and timestamp, not updates to previously emitted calls. Snapshot fallback
+may emit changed entries under the same id; callers upsert those ids.
+All JSON string content and human text is sanitized, including terminal and
+bidirectional controls. Message/result text retains at most 2000 sanitized
+characters, and names, inputs, notes and reasons at most 240, plus an elision
+marker. rendered includes the time/role header or shared compact tool rendering.
+omitted_chars counts source message clipping; elided also covers sanitized
+content clipping. Notes describe omitted turns and bytes. Raw recording bytes,
+shared-session usage and shared-session cost are not projected.
 Harness adapters surface runs with native tasks:
   agent-delegate attach --caller-session SESSION --consumer NAME [--follow]
   agent-delegate follow HANDLE [--consumer NAME] [--json]

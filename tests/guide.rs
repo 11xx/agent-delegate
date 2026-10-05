@@ -18,6 +18,9 @@ fn guide_names_native_tasks_for_adapters_and_the_follow_up_shapes() {
     for required in [
         "agent-delegate attach --caller-session SESSION --consumer NAME --follow",
         "agent-delegate follow HANDLE --consumer NAME",
+        "exchange HANDLE [--json] [--follow] [--tail N]",
+        "JSON lines use agent-delegate-exchange/1",
+        "It never acknowledges a consumer, holds a follow claim",
         "agent-delegate watch <HANDLE> --notify <SESSION-ID>",
         "agent-tapes-discovery at arm time",
         "incomplete discovery fail before arming",

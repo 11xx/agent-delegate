@@ -8,6 +8,7 @@ mod cu;
 pub mod dash;
 pub mod events;
 pub mod exchange;
+pub mod exchange_cli;
 pub mod follow;
 mod invocation;
 pub mod memory;

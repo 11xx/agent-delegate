@@ -87,6 +87,11 @@ enum Command {
     Log(LogArgs),
     /// Watch delegated runs in a terminal dashboard.
     Dash(DashArgs),
+    /// Read a run's sanitized exchange without consuming its completion.
+    #[command(
+        after_help = "--json emits agent-delegate-exchange/1 JSON lines, including availability metadata, notes, messages and compact tools with rendered plain text. --tail bounds normalized source turns (default 200, maximum 2000), separately for the snapshot and each incremental follow batch. --follow exits 0 after terminal exchange drains, or 1 on a read failure; it never acknowledges a consumer or holds a follow claim."
+    )]
+    Exchange(ExchangeArgs),
     /// Surface one run as a native task with progress and assistant messages.
     #[command(
         after_help = "Harness adapters discover runs with attach and register follow as a native task. While live, follow interleaves sanitized assistant messages from the run-scoped exchange with lifecycle progress. Each message has a time and role header and at most 12 text lines or 2000 characters, plus an elision marker. Exchange reads advance through complete records, including legacy live sessions. Missing sessions and pending turns print no failure notice; a failed exchange produces one bounded, sanitized reason while lifecycle progress continues. Lifecycle lines use source timestamps, and the event log drains after exchange reads before messages print. First output appears once before the first assistant message or when output activity is observed. Tool counts remain coalesced at most once per 10 seconds and flush before turn end when permitted; throttled counts for closed turns stay in the summary. --json emits agent-delegate-follow/1 lines, including message kind, time, role and bounded text. follow holds a consumer claim, prints the terminal summary, acknowledges the consumer and exits with the run status."
@@ -471,6 +476,20 @@ struct NativeFollowArgs {
 }
 
 #[derive(Debug, Args)]
+struct ExchangeArgs {
+    handle: String,
+    /// Emit versioned JSON lines with sanitized strings and rendered text.
+    #[arg(long)]
+    json: bool,
+    /// Advance through complete records until terminal exchange is drained.
+    #[arg(long)]
+    follow: bool,
+    /// Maximum normalized turns retained per read, before tool pairing.
+    #[arg(long, value_name = "N", default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..=2000))]
+    tail: u32,
+}
+
+#[derive(Debug, Args)]
 struct AttachArgs {
     /// Discover eligible runs dispatched by this caller session.
     #[arg(long, value_name = "SESSION")]
@@ -736,6 +755,18 @@ fn run_cli() -> Result<Option<i32>> {
         Command::Dash(args) => {
             command_dash(args)?;
             Ok(None)
+        }
+        Command::Exchange(args) => {
+            let store = RunStore::from_env()?;
+            agent_delegate::exchange_cli::run(
+                &store,
+                &args.handle,
+                args.json,
+                args.follow,
+                args.tail as usize,
+                &mut io::stdout().lock(),
+            )
+            .map(Some)
         }
         Command::Follow(args) => {
             let store = RunStore::from_env()?;

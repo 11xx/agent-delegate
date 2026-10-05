@@ -836,6 +836,15 @@ pub fn read(paths: &RunPaths) -> Result<Vec<RunEvent>> {
     read_with_deadline(paths, None)
 }
 
+/// Observe complete retained events without repairing snapshots or backfilling.
+pub(crate) fn read_recorded(paths: &RunPaths) -> Result<Vec<RunEvent>> {
+    if paths.events.exists() {
+        Ok(read_complete(paths)?.0)
+    } else {
+        legacy(paths)
+    }
+}
+
 /// Read current events without waiting past `deadline` for an owner lock.
 pub(crate) fn read_until(paths: &RunPaths, deadline: Instant) -> Result<Vec<RunEvent>> {
     read_with_deadline(paths, Some(deadline))

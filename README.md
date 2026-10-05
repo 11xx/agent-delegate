@@ -944,6 +944,81 @@ on stdin and stdout; `--once` instead prints one plain-text snapshot, one
 line per run as `label handle backend model#effort arc-change elapsed
 activity` with the text labels and no escapes, then exits 0.
 
+### `exchange`
+
+Read a retained run's operator messages, assistant messages and compact tools:
+
+```sh
+agent-delegate exchange HANDLE --json --tail 200
+agent-delegate exchange HANDLE --json --follow
+```
+
+Without `--json`, the command prints the same records' `rendered` plain text.
+Snapshot and follow reads never acknowledge a consumer, hold a follow claim,
+repair lifecycle artifacts or change run state. They exit 0 on a successful
+read, including unavailable recordings; read failures exit 1 independently of
+the backend's exit status. Invalid arguments or unreadable run metadata fail
+on stderr. A follow subscribes before observing terminal state, advances
+through complete recording lines and drains the available terminal span before
+exiting. Stores without a file cursor use bounded snapshots, emitting new or
+changed entries. Viewers can use this interface without parsing native files.
+
+Captured source boundaries isolate resumed and forked runs before applying the
+tail. Legacy runs use an exclusive session or an estimated window of retained
+run times. Missing sessions, empty exchanges and pending confirmed turns are
+normal absence. Missing recordings say `no exchange recorded for this run yet`;
+pending native turns name what remains unrecorded.
+
+`--tail N` retains the last N normalized backend **turns before tool pairing
+and omission**, default 200, range 1–2000. In follow mode it applies separately
+to the initial read and each batch of newly completed records; it is not a
+lifetime record count. A call and its result can occupy two turns but render
+as one entry; folded reasoning or notices can occupy turns without producing
+entries. Reads can produce fewer entries than N. Captured file reads decode
+at most 4 MiB per batch and reject individual records over 4 MiB. Attribution
+and native lineage scans can traverse earlier records; follow cursors avoid
+redecoding consumed history. Notes describe clipped bytes and omitted turns.
+These bounds can exclude older tool calls from a result's read window.
+
+Every JSON line is an `agent-delegate-exchange/1` object with `schema`, `kind`,
+`handle` and sanitized `rendered` text. Callers accept unknown future fields.
+
+| `kind` | Fields |
+| --- | --- |
+| `metadata` | `backend`, `availability`, `estimated`, `terminal`, `tail`, `reader` |
+| `absence` | `reason` |
+| `note` | `text` |
+| `message` | `id`, `timestamp`, `role`, `text`, `elided`, `omitted_chars` |
+| `tool` | `id`, `timestamp`, `name`, `input`, `result` |
+
+Each snapshot starts with metadata; follows emit it when availability or
+terminal state changes. `availability` is `available`, `pending` (live absence),
+`absent` (terminal absence), or `failed` (read error). `estimated` is true for a
+shared legacy time window, false for a captured span or exclusive legacy
+session, and null until attribution is known. `reader` is `snapshot`,
+`incremental`, or `snapshot-fallback`. `absence` accompanies unavailable reads;
+use metadata to distinguish absence from failure.
+
+Messages and tools carry an opaque stable source `id` and a nullable RFC 3339
+`timestamp`. Message roles are `operator` or `assistant`. A tool's summarized
+`input` accompanies `result: null` while unanswered, or
+`result: {"text": "...", "error": false, "elided": false}`. The shared reader
+pairs calls and results within one read. A result arriving in a later follow
+batch is a separate tool entry with `name: "result"`, empty input and its own
+source id and timestamp; it does not resolve a previously emitted call entry.
+Snapshot fallback can emit a changed entry with the same id: callers upsert by
+id, replacing its prior rendering. No ordering or call correlation should be
+inferred from the opaque ids.
+
+All JSON string content is sanitized as human text is: terminal controls and
+bidirectional formatting controls become visible, and tabs expand to spaces.
+Message and result text retain at most 2000 sanitized characters plus an elision
+marker; names, inputs, notes and absence reasons retain at most 240 plus a
+marker. `rendered` includes a message's time and role header or a compact shared
+tool rendering. `omitted_chars` counts message characters omitted by the source
+read, while `elided` also covers clipping after sanitization. Raw recording
+bytes, shared-session usage and shared-session cost are not projected.
+
 ### `follow` and `attach`
 
 Harness adapters surface delegated runs as native background tasks or extension
