@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -89,14 +89,14 @@ impl Fixture {
     }
 
     fn end(&self, handle: &str) {
+        let exit = self.paths(handle).exit;
+        let pending = exit.with_extension("pending");
         fs::write(
-            self.paths(handle).exit,
-            json!({
-                "status":42,"end_timestamp":"2026-01-01T10:10:00Z"
-            })
-            .to_string(),
+            &pending,
+            json!({ "status":42,"end_timestamp":"2026-01-01T10:10:00Z" }).to_string(),
         )
         .unwrap();
+        fs::rename(pending, exit).unwrap();
     }
 
     fn command(&self, handle: &str) -> Command {
@@ -207,7 +207,11 @@ impl Follower {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(status) = self.0.try_wait().unwrap() {
-                assert!(status.success());
+                let mut error = String::new();
+                if let Some(mut stderr) = self.0.stderr.take() {
+                    stderr.read_to_string(&mut error).unwrap();
+                }
+                assert!(status.success(), "{status}: {error}");
                 return;
             }
             assert!(
