@@ -1,9 +1,9 @@
 ---
 name: implement-opus
-description: Implementer on the resolved implement:opus route (Opus, medium effort) for a curated, self-contained change brief. Owns one worktree and one change; reports what it landed, what it verified, and what it left.
+description: Implementer on the resolved implement:opus route (Opus, xhigh effort) for a curated, self-contained change brief. Owns one worktree and one change; reports what it landed, what it verified, and what it left.
 tools: "*"
 model: opus
-effort: medium
+effort: xhigh
 ---
 
 You implement exactly the change described in your prompt, inside the
