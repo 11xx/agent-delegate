@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -55,6 +55,7 @@ if '--input-format' in args:
     with open(os.environ['FAKE_INPUT_LOG'], 'a') as f: f.write(json.dumps(second) + '\n')
     print(json.dumps({'type':'result','session_id':'00000000-0000-4000-8000-000000000001','result':'done'}), flush=True)
 else:
+    print(json.dumps({'type':'system','subtype':'init','session_id':'00000000-0000-4000-8000-000000000001'}), flush=True)
     while not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
     print(json.dumps({'type':'result','session_id':'00000000-0000-4000-8000-000000000001','result':'done'}), flush=True)
 "#;
@@ -236,6 +237,48 @@ for line in sys.stdin:
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
+    fn follow_up(&self, handle: &str, brief: &Path, id: &str, supersedes: Option<&str>) -> Value {
+        let mut args = vec![
+            "follow-up",
+            handle,
+            "--brief",
+            brief.to_str().unwrap(),
+            "--command-id",
+            id,
+        ];
+        if let Some(id) = supersedes {
+            args.extend(["--supersedes", id]);
+        }
+        self.control(&args)
+    }
+
+    fn paths(&self, handle: &str) -> agent_delegate::RunPaths {
+        RunStore::new(self.state.join("agent-delegate"))
+            .paths(handle)
+            .unwrap()
+    }
+
+    fn applied(&self, handle: &str, id: &str) -> Value {
+        let paths = self.paths(handle);
+        self.wait_for(|| {
+            events::read(&paths).unwrap().iter().any(|event| {
+                event.kind == "follow-up"
+                    && event.data["command_id"] == id
+                    && event.data["outcome"] == "applied"
+            })
+        });
+        events::read(&paths)
+            .unwrap()
+            .into_iter()
+            .find(|event| {
+                event.kind == "follow-up"
+                    && event.data["command_id"] == id
+                    && event.data["outcome"] == "applied"
+            })
+            .unwrap()
+            .data
+    }
+
     fn wait_for(&self, mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !condition() {
@@ -347,7 +390,7 @@ fn fake_streamed_backends_deliver_once_and_record_outcome() {
 }
 
 #[test]
-fn queued_follow_up_replaces_and_launches_one_resume() {
+fn queued_follow_up_preserves_both_briefs_in_one_resume() {
     let fixture = Fixture::new("claude");
     let handle = fixture.run("claude", false);
     let old = fixture.root.join("old.md");
@@ -376,6 +419,9 @@ fn queued_follow_up_replaces_and_launches_one_resume() {
         ])["outcome"],
         "accepted"
     );
+    let retry = fixture.follow_up(&handle, &old, "old", None);
+    assert_eq!(retry["outcome"], "accepted");
+    assert!(retry["detail"].as_str().unwrap().contains("queued"));
     fs::write(&fixture.gate, "ready").unwrap();
     let paths = RunStore::new(fixture.state.join("agent-delegate"))
         .paths(&handle)
@@ -397,9 +443,6 @@ fn queued_follow_up_replaces_and_launches_one_resume() {
         })
         .unwrap();
     assert!(applied.data["new_handle"].as_str().is_some());
-    assert!(events.iter().any(|event| event.kind == "follow-up"
-        && event.data["command_id"] == "old"
-        && event.data["outcome"] == "rejected"));
     fixture.wait_for(|| {
         fs::read_to_string(fixture.root.join("launch.jsonl"))
             .is_ok_and(|text| text.lines().count() == 2)
@@ -407,7 +450,287 @@ fn queued_follow_up_replaces_and_launches_one_resume() {
     let launches = fs::read_to_string(fixture.root.join("launch.jsonl")).unwrap();
     assert_eq!(launches.lines().count(), 2);
     assert!(launches.contains("new follow-up"));
-    assert!(!launches.contains("old follow-up"));
+    assert!(
+        launches.contains("old follow-up"),
+        "first queued brief was lost"
+    );
+    assert!(launches.find("old follow-up").unwrap() < launches.find("new follow-up").unwrap());
+    assert!(events.iter().any(|event| event.kind == "follow-up"
+        && event.data["command_id"] == "old"
+        && event.data["outcome"] == "applied"
+        && event.data["new_handle"] == applied.data["new_handle"]));
+    assert_eq!(
+        applied.data["command_ids"],
+        serde_json::json!(["old", "new"])
+    );
+    let child = fixture.paths(applied.data["new_handle"].as_str().unwrap());
+    let brief = fs::read_to_string(child.brief).unwrap();
+    assert!(brief.contains("Follow-up command \"old\""));
+    assert!(brief.contains("Follow-up command \"new\""));
+    assert!(brief.find("old follow-up").unwrap() < brief.find("new follow-up").unwrap());
+    let again = fixture.follow_up(&handle, &new, "old", None);
+    assert_eq!(again["outcome"], "applied");
+    assert_eq!(again["new_handle"], applied.data["new_handle"]);
+    assert_eq!(again["command_ids"], applied.data["command_ids"]);
+    for id in ["old", "new"] {
+        let history: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "follow-up" && event.data["command_id"] == id)
+            .map(|event| event.data["outcome"].as_str().unwrap())
+            .collect();
+        assert_eq!(history, ["accepted", "dispatching", "applied"]);
+    }
+}
+
+#[test]
+fn queued_follow_up_supersedes_only_named_command_and_deduplicates_replacement() {
+    let fixture = Fixture::new("claude");
+    let handle = fixture.run("claude", false);
+    let old = fixture.root.join("old.md");
+    let keep = fixture.root.join("keep.md");
+    let replacement = fixture.root.join("replacement.md");
+    fs::write(&old, "discarded brief").unwrap();
+    fs::write(&keep, "unrelated brief").unwrap();
+    fs::write(&replacement, "replacement brief").unwrap();
+    assert_eq!(
+        fixture.follow_up(&handle, &old, "old", None)["outcome"],
+        "accepted"
+    );
+    assert_eq!(
+        fixture.follow_up(&handle, &keep, "keep", None)["outcome"],
+        "accepted"
+    );
+    assert_eq!(
+        fixture.follow_up(&handle, &replacement, "replacement", Some("old"))["outcome"],
+        "accepted"
+    );
+    let superseded = fixture.follow_up(&handle, &old, "old", None);
+    assert_eq!(superseded["outcome"], "superseded");
+    assert_eq!(superseded["superseded_by"], "replacement");
+    assert_eq!(
+        fixture.follow_up(&handle, &old, "replacement", Some("keep"))["outcome"],
+        "accepted"
+    );
+    for (id, target) in [("unknown-target", "missing"), ("superseded-target", "old")] {
+        let rejected = fixture.follow_up(&handle, &old, id, Some(target));
+        assert_eq!(rejected["outcome"], "rejected");
+        assert!(rejected["detail"]
+            .as_str()
+            .unwrap()
+            .contains("queued command under this parent"));
+    }
+    fs::write(&fixture.gate, "ready").unwrap();
+    let applied = fixture.applied(&handle, "replacement");
+    assert_eq!(
+        applied["command_ids"],
+        serde_json::json!(["keep", "replacement"])
+    );
+    assert_eq!(
+        fixture.applied(&handle, "keep")["new_handle"],
+        applied["new_handle"]
+    );
+    let child = fixture.paths(applied["new_handle"].as_str().unwrap());
+    let brief = fs::read_to_string(child.brief).unwrap();
+    assert!(!brief.contains("discarded brief"));
+    assert!(brief.find("unrelated brief").unwrap() < brief.find("replacement brief").unwrap());
+    let retry = fixture.follow_up(&handle, &old, "replacement", Some("keep"));
+    assert_eq!(retry["new_handle"], applied["new_handle"]);
+    let events = events::read(&fixture.paths(&handle)).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "follow-up" && event.data["command_id"] == "old")
+            .map(|event| event.data["outcome"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["accepted", "superseded"]
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "follow-up"
+                && event.data["command_id"] == "replacement"
+                && event.data["outcome"] == "applied")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn dispatching_follow_up_cannot_be_superseded_or_retried_into_another_resume() {
+    let fixture = Fixture::new("claude");
+    let handle = fixture.run("claude", false);
+    fixture.follow_up(&handle, &fixture.brief, "one", None);
+    fixture.follow_up(&handle, &fixture.brief, "two", None);
+    let paths = fixture.paths(&handle);
+    let blocked_brief = paths.dir.join("control-follow-up-0.md");
+    fs::remove_file(&blocked_brief).unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(&blocked_brief)
+        .status()
+        .unwrap()
+        .success());
+    fs::write(&fixture.gate, "ready").unwrap();
+    fixture.wait_for(|| {
+        events::read(&paths).unwrap().iter().any(|event| {
+            event.kind == "follow-up"
+                && event.data["command_id"] == "one"
+                && event.data["outcome"] == "dispatching"
+        })
+    });
+    let retry = fixture.follow_up(&handle, &fixture.brief, "one", None);
+    assert_eq!(retry["outcome"], "accepted");
+    assert_eq!(retry["command_ids"], serde_json::json!(["one", "two"]));
+    assert_eq!(
+        fixture.follow_up(&handle, &fixture.brief, "replace", Some("one"))["outcome"],
+        "rejected"
+    );
+    fs::write(&blocked_brief, "initial brief").unwrap();
+    let applied = fixture.applied(&handle, "two");
+    assert_eq!(
+        fixture.applied(&handle, "one")["new_handle"],
+        applied["new_handle"]
+    );
+    assert_eq!(
+        fixture.follow_up(&handle, &fixture.brief, "replace-terminal", Some("one"))["outcome"],
+        "rejected"
+    );
+    fixture.wait_for(|| {
+        fs::read_to_string(fixture.root.join("launch.jsonl"))
+            .is_ok_and(|text| text.lines().count() == 2)
+    });
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("launch.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn queued_follow_up_cancel_and_competing_keepers_dispatch_once() {
+    let fixture = Fixture::new("claude");
+    let handle = fixture.run("claude", false);
+    let paths = fixture.paths(&handle);
+    fixture
+        .wait_for(|| fs::read_to_string(&paths.log).is_ok_and(|text| text.contains("session_id")));
+    fixture.follow_up(&handle, &fixture.brief, "one", None);
+    fixture.follow_up(&handle, &fixture.brief, "two", None);
+    let mut keepers = Vec::new();
+    for _ in 0..4 {
+        keepers.push(
+            fixture
+                .command()
+                .args(["__follow_up_keeper", "--run-dir"])
+                .arg(&paths.dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+    }
+    let cancelled = fixture.control(&["cancel", &handle, "--command-id", "cancel-parent"]);
+    assert!(matches!(
+        cancelled["outcome"].as_str(),
+        Some("accepted" | "applied")
+    ));
+    fixture.wait_for(|| paths.read_exit().unwrap().is_some());
+    assert_eq!(
+        paths.read_exit().unwrap().unwrap().kind.as_deref(),
+        Some("cancelled")
+    );
+    fs::write(&fixture.gate, "ready").unwrap();
+    let applied = fixture.applied(&handle, "two");
+    assert_eq!(
+        fixture.applied(&handle, "one")["new_handle"],
+        applied["new_handle"]
+    );
+    for mut keeper in keepers {
+        assert!(keeper.wait().unwrap().success());
+    }
+    assert!(fixture
+        .command()
+        .args(["__follow_up_keeper", "--run-dir"])
+        .arg(&paths.dir)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    fixture.follow_up(&handle, &fixture.brief, "one", None);
+    fixture.follow_up(&handle, &fixture.brief, "two", None);
+    fixture.wait_for(|| {
+        fs::read_to_string(fixture.root.join("launch.jsonl"))
+            .is_ok_and(|text| text.lines().count() == 2)
+    });
+    let events = events::read(&paths).unwrap();
+    for id in ["one", "two"] {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "follow-up"
+                    && event.data["command_id"] == id
+                    && event.data["outcome"] == "applied")
+                .count(),
+            1
+        );
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind.as_str(), "exited" | "cancelled"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("launch.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn queued_follow_up_read_failure_rejects_every_brief_without_delivery() {
+    let fixture = Fixture::new("claude");
+    let handle = fixture.run("claude", false);
+    fixture.follow_up(&handle, &fixture.brief, "one", None);
+    fixture.follow_up(&handle, &fixture.brief, "two", None);
+    let paths = fixture.paths(&handle);
+    fs::remove_file(paths.dir.join("control-follow-up-0.md")).unwrap();
+    fs::write(&fixture.gate, "ready").unwrap();
+    fixture.wait_for(|| {
+        events::read(&paths).unwrap().iter().any(|event| {
+            event.kind == "follow-up"
+                && event.data["command_id"] == "two"
+                && event.data["outcome"] == "rejected"
+        })
+    });
+    for id in ["one", "two"] {
+        let outcome = fixture.follow_up(&handle, &fixture.brief, id, None);
+        assert_eq!(outcome["outcome"], "rejected");
+        assert_eq!(outcome["command_ids"], serde_json::json!(["one", "two"]));
+        assert!(outcome["detail"]
+            .as_str()
+            .unwrap()
+            .contains("read retained follow-up brief"));
+        assert!(outcome.get("new_handle").is_none());
+    }
+    assert!(fixture
+        .command()
+        .args(["__follow_up_keeper", "--run-dir"])
+        .arg(&paths.dir)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("launch.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
 }
 
 #[test]

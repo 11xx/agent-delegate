@@ -179,10 +179,24 @@ carries command_id and confirmed_by with its exit fields. executor-lost
 carries the recorded supervisor and child identities as evidence.
 steer HANDLE (--message TEXT | --brief FILE) [--command-id ID] [--json]
 delivers to a running --steerable Codex, Claude or Pi run. A terminal run
-rejects it and names resume. follow-up HANDLE --brief FILE [--command-id ID] [--json]
-queues one resume while a run is active, replacing an earlier queued brief;
-on a terminal run it launches the resume immediately. Both commands dedupe
-by command id and record their outcomes as run events.
+rejects it and names resume.
+follow-up HANDLE --brief FILE [--command-id ID] [--supersedes COMMAND-ID] [--json]
+retains queued briefs in submission order while a run is active. After the run
+ends and host cleanup finishes, one resumed child receives all pending briefs,
+each labeled with its command id. On a terminal run it dispatches immediately,
+including any still-pending briefs. --supersedes replaces only its named queued
+command under that parent; an unknown, dispatched or terminal command is rejected.
+The replacement takes its own submission position in the queue.
+Both commands dedupe by command id and record outcomes as run events. Retrying
+an id returns its retained outcome without another delivery or replacement.
+For follow-up, accepted means queued or dispatching; applied means the brief
+was delivered to a launched resume, with new_handle and the ordered command_ids
+of every brief that child received. It does not confirm the worker acted on them.
+Each command has its own queue, dispatch and delivery events. A rejected command
+names the failure; an explicitly superseded command has outcome superseded and
+superseded_by. Cancelling the parent ends its run; queued briefs still resume
+after exit and cleanup. This command-id queue is distinct from computer-use
+resume/fork --supersedes, which names a queued round's handle.
 --tools LIST on run, resume, fork and rerun launches Pi or Claude with that
 exact allowlist; other backends refuse it. Pi accepts {PI_TOOLS}; Claude
 accepts {CLAUDE_TOOLS}, and refuses any other canonical name.

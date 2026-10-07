@@ -614,6 +614,9 @@ struct FollowUpControlArgs {
     brief: PathBuf,
     #[arg(long)]
     command_id: Option<String>,
+    /// Explicitly replace one queued command under this parent.
+    #[arg(long, value_name = "COMMAND-ID")]
+    supersedes: Option<String>,
     #[arg(long)]
     json: bool,
 }
@@ -1918,6 +1921,15 @@ fn print_control_outcome(
         if let Some(handle) = &outcome.new_handle {
             println!("new handle: {handle}");
         }
+        if !outcome.command_ids.is_empty() {
+            println!(
+                "command ids: {}",
+                serde_json::to_string(&outcome.command_ids)?
+            );
+        }
+        if let Some(id) = &outcome.superseded_by {
+            println!("superseded by: {id}");
+        }
     }
     Ok(())
 }
@@ -1953,7 +1965,12 @@ fn command_follow_up_control(args: FollowUpControlArgs) -> Result<()> {
         .command_id
         .unwrap_or_else(|| control_command_id("follow-up"));
     print_control_outcome(
-        &agent_delegate::control::request_follow_up(&paths, &id, &brief)?,
+        &agent_delegate::control::request_follow_up_superseding(
+            &paths,
+            &id,
+            &brief,
+            args.supersedes.as_deref(),
+        )?,
         args.json,
     )
 }

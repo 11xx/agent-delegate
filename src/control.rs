@@ -24,6 +24,10 @@ pub struct ControlOutcome {
     pub detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_handle: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub command_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +45,12 @@ struct ControlCommand {
     new_handle: Option<String>,
     #[serde(default)]
     sent_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    command_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supersedes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    superseded_by: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -49,8 +59,6 @@ struct Controls {
     steer: Vec<ControlCommand>,
     #[serde(default)]
     follow_up: Vec<ControlCommand>,
-    #[serde(default)]
-    queued_follow_up: Option<String>,
     #[serde(default)]
     input_closed: bool,
     #[serde(default)]
@@ -142,6 +150,8 @@ fn result(paths: &RunPaths, command: &ControlCommand) -> ControlOutcome {
         },
         detail: command.detail.clone(),
         new_handle: command.new_handle.clone(),
+        command_ids: command.command_ids.clone(),
+        superseded_by: command.superseded_by.clone(),
     }
 }
 
@@ -155,6 +165,15 @@ fn event(paths: &RunPaths, kind: &str, command: &ControlCommand) {
     data[key] = json!(command.digest);
     if let Some(handle) = &command.new_handle {
         data["new_handle"] = json!(handle);
+    }
+    if !command.command_ids.is_empty() {
+        data["command_ids"] = json!(command.command_ids);
+    }
+    if let Some(id) = &command.supersedes {
+        data["supersedes"] = json!(id);
+    }
+    if let Some(id) = &command.superseded_by {
+        data["superseded_by"] = json!(id);
     }
     emit_best_effort(paths, kind, data);
 }
@@ -240,6 +259,9 @@ pub fn request_steer(paths: &RunPaths, command_id: &str, text: &str) -> Result<C
             brief_path: None,
             new_handle: None,
             sent_at: None,
+            command_ids: Vec::new(),
+            supersedes: None,
+            superseded_by: None,
         };
         controls.steer.push(command.clone());
         write_controls(paths, &controls)?;
@@ -586,80 +608,107 @@ pub fn request_follow_up(
     command_id: &str,
     brief: &str,
 ) -> Result<ControlOutcome> {
+    request_follow_up_superseding(paths, command_id, brief, None)
+}
+
+pub fn request_follow_up_superseding(
+    paths: &RunPaths,
+    command_id: &str,
+    brief: &str,
+    supersedes: Option<&str>,
+) -> Result<ControlOutcome> {
     if command_id.trim().is_empty() {
         bail!("command id must not be empty");
     }
     let hash = digest(brief)?;
     let (requester, _) = capture_caller(None, None);
-    let response = paths.with_cancel_lock(|| {
+    let (queued, selected) = paths.with_cancel_lock(|| {
         let mut controls = read_controls(paths)?;
-        if let Some(existing) = controls
+        if controls
             .follow_up
             .iter()
-            .find(|entry| entry.command_id == command_id)
+            .any(|entry| entry.command_id == command_id)
         {
-            return Ok((result(paths, existing), false, false));
+            return Ok((false, Vec::new()));
         }
         let terminal = paths.read_exit()?.is_some();
+        let predecessor = supersedes.and_then(|id| {
+            controls
+                .follow_up
+                .iter()
+                .position(|entry| entry.command_id == id && entry.outcome == "accepted")
+        });
+        let rejection = (supersedes.is_some() && predecessor.is_none())
+            .then(|| "--supersedes must name a queued command under this parent".to_owned());
         let index = controls.follow_up.len();
         let brief_path = paths.dir.join(format!("control-follow-up-{index}.md"));
         fs::write(&brief_path, brief)?;
-        let mut displaced = None;
-        if let Some(old_id) = controls.queued_follow_up.take() {
-            if let Some(old) = controls
-                .follow_up
-                .iter_mut()
-                .find(|entry| entry.command_id == old_id)
-            {
-                old.outcome = "rejected".into();
-                old.detail = Some(format!("replaced by command {command_id}"));
-                displaced = Some(old.clone());
-            }
-        }
+        let displaced = predecessor.map(|index| {
+            let old = &mut controls.follow_up[index];
+            old.outcome = "superseded".into();
+            old.detail = Some(format!("explicitly superseded by command {command_id}"));
+            old.superseded_by = Some(command_id.into());
+            old.clone()
+        });
         let command = ControlCommand {
             command_id: command_id.into(),
             requester,
             digest: hash,
-            outcome: if terminal { "dispatching" } else { "accepted" }.into(),
-            detail: (!terminal).then(|| "queued until run ends".into()),
+            outcome: if rejection.is_some() {
+                "rejected"
+            } else {
+                "accepted"
+            }
+            .into(),
+            detail: rejection
+                .clone()
+                .or_else(|| Some("queued for resume after run ends".into())),
             text: None,
             brief_path: Some(brief_path),
             new_handle: None,
             sent_at: None,
+            command_ids: Vec::new(),
+            supersedes: supersedes.map(str::to_owned),
+            superseded_by: None,
         };
         controls.follow_up.push(command.clone());
-        if !terminal {
-            controls.queued_follow_up = Some(command_id.into());
-        }
         write_controls(paths, &controls)?;
         if let Some(old) = displaced {
             event(paths, "follow-up", &old);
         }
-        if !terminal {
-            event(paths, "follow-up", &command);
-        }
-        Ok((result(paths, &command), !terminal, terminal))
+        event(paths, "follow-up", &command);
+        let selected = if terminal && rejection.is_none() {
+            claim_follow_ups(paths, &mut controls)?
+        } else {
+            Vec::new()
+        };
+        Ok((!terminal && rejection.is_none(), selected))
     })?;
-    if response.1 {
-        let program = std::env::current_exe()?;
-        let mut keeper = Command::new(program);
-        keeper
-            .arg("__follow_up_keeper")
-            .arg("--run-dir")
-            .arg(&paths.dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Err(error) = keeper.spawn() {
-            reject_follow_up(
+    if queued {
+        let started = (|| {
+            Command::new(std::env::current_exe()?)
+                .arg("__follow_up_keeper")
+                .arg("--run-dir")
+                .arg(&paths.dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .context("start follow-up keeper")
+        })();
+        if let Err(error) = started {
+            update_follow_ups(
                 paths,
-                command_id,
-                format!("start follow-up keeper: {error}"),
+                &[command_id.into()],
+                "accepted",
+                "rejected",
+                &format!("start follow-up keeper: {error:#}"),
+                None,
             )?;
         }
     }
-    if response.2 {
-        dispatch_follow_up(paths, command_id)?;
+    if !selected.is_empty() {
+        dispatch_follow_ups(paths, &selected)?;
     }
     let controls = read_controls(paths)?;
     let command = controls
@@ -670,86 +719,141 @@ pub fn request_follow_up(
     Ok(result(paths, command))
 }
 
-fn reject_follow_up(paths: &RunPaths, command_id: &str, detail: String) -> Result<()> {
+fn claim_follow_ups(paths: &RunPaths, controls: &mut Controls) -> Result<Vec<String>> {
+    let ids: Vec<_> = controls
+        .follow_up
+        .iter()
+        .filter(|command| command.outcome == "accepted")
+        .map(|command| command.command_id.clone())
+        .collect();
+    if ids.is_empty() {
+        return Ok(ids);
+    }
+    let mut claimed = Vec::new();
+    for command in controls
+        .follow_up
+        .iter_mut()
+        .filter(|command| command.outcome == "accepted")
+    {
+        command.outcome = "dispatching".into();
+        command.detail = Some("dispatching queued briefs in order".into());
+        command.command_ids = ids.clone();
+        claimed.push(command.clone());
+    }
+    write_controls(paths, controls)?;
+    for command in claimed {
+        event(paths, "follow-up", &command);
+    }
+    Ok(ids)
+}
+
+fn update_follow_ups(
+    paths: &RunPaths,
+    ids: &[String],
+    expected: &str,
+    outcome: &str,
+    detail: &str,
+    new_handle: Option<&str>,
+) -> Result<()> {
     paths.with_cancel_lock(|| {
         let mut controls = read_controls(paths)?;
-        let command = controls
-            .follow_up
-            .iter_mut()
-            .find(|entry| entry.command_id == command_id)
-            .context("follow-up command disappeared")?;
-        command.outcome = "rejected".into();
-        command.detail = Some(detail);
-        let event_command = command.clone();
-        if controls.queued_follow_up.as_deref() == Some(command_id) {
-            controls.queued_follow_up = None;
+        let mut changed = Vec::new();
+        for id in ids {
+            let command = controls
+                .follow_up
+                .iter_mut()
+                .find(|entry| &entry.command_id == id)
+                .context("follow-up command disappeared")?;
+            if command.outcome == expected {
+                command.outcome = outcome.into();
+                command.detail = Some(detail.into());
+                command.new_handle = new_handle.map(str::to_owned);
+                changed.push(command.clone());
+            }
         }
         write_controls(paths, &controls)?;
-        event(paths, "follow-up", &event_command);
+        for command in changed {
+            event(paths, "follow-up", &command);
+        }
         Ok(())
     })
 }
 
-fn dispatch_follow_up(paths: &RunPaths, command_id: &str) -> Result<()> {
-    while paths
-        .read_meta()?
-        .lifecycle
-        .as_ref()
-        .is_some_and(crate::host_cleanup_pending)
-    {
-        thread::sleep(Duration::from_millis(100));
-    }
-    let controls = read_controls(paths)?;
-    let command = controls
-        .follow_up
-        .iter()
-        .find(|entry| entry.command_id == command_id)
-        .context("follow-up command disappeared")?;
-    let brief_path = command
-        .brief_path
-        .as_ref()
-        .context("follow-up has no retained brief")?;
-    let program = std::env::current_exe()?;
-    let output = Command::new(program)
-        .arg("resume")
-        .arg(&paths.handle)
-        .arg("--brief")
-        .arg(brief_path)
-        .stdin(Stdio::null())
-        .output()
-        .context("launch follow-up resume")?;
-    if !output.status.success() {
-        return reject_follow_up(
-            paths,
-            command_id,
-            format!(
+fn dispatch_follow_ups(paths: &RunPaths, ids: &[String]) -> Result<()> {
+    let launched = (|| -> Result<String> {
+        while paths
+            .read_meta()?
+            .lifecycle
+            .as_ref()
+            .is_some_and(crate::host_cleanup_pending)
+        {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let controls = read_controls(paths)?;
+        let mut brief = String::new();
+        let mut first_index = None;
+        for id in ids {
+            let (index, command) = controls
+                .follow_up
+                .iter()
+                .enumerate()
+                .find(|(_, entry)| &entry.command_id == id)
+                .context("follow-up command disappeared")?;
+            first_index.get_or_insert(index);
+            let path = command
+                .brief_path
+                .as_ref()
+                .context("follow-up has no retained brief")?;
+            brief.push_str(&format!(
+                "## Follow-up command {}\n\n",
+                serde_json::to_string(id)?
+            ));
+            brief.push_str(&fs::read_to_string(path).context("read retained follow-up brief")?);
+            brief.push_str("\n\n");
+        }
+        let brief_path = paths.dir.join(format!(
+            "control-follow-up-batch-{}.md",
+            first_index.context("follow-up batch is empty")?
+        ));
+        fs::write(&brief_path, brief).context("retain follow-up batch brief")?;
+        let output = Command::new(std::env::current_exe()?)
+            .arg("resume")
+            .arg(&paths.handle)
+            .arg("--brief")
+            .arg(brief_path)
+            .stdin(Stdio::null())
+            .output()
+            .context("launch follow-up resume")?;
+        if !output.status.success() {
+            bail!(
                 "resume failed: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        );
+            );
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("handle: "))
+            .map(str::to_owned)
+            .context("resume returned no handle")
+    })();
+    match launched {
+        Ok(handle) => update_follow_ups(
+            paths,
+            ids,
+            "dispatching",
+            "applied",
+            "brief delivered to resumed child",
+            Some(&handle),
+        ),
+        Err(error) => update_follow_ups(
+            paths,
+            ids,
+            "dispatching",
+            "rejected",
+            &format!("{error:#}"),
+            None,
+        ),
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let Some(handle) = stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("handle: "))
-    else {
-        return reject_follow_up(paths, command_id, "resume returned no handle".into());
-    };
-    paths.with_cancel_lock(|| {
-        let mut controls = read_controls(paths)?;
-        let command = controls
-            .follow_up
-            .iter_mut()
-            .find(|entry| entry.command_id == command_id)
-            .context("follow-up command disappeared")?;
-        command.outcome = "applied".into();
-        command.detail = Some("resume launched".into());
-        command.new_handle = Some(handle.into());
-        let event_command = command.clone();
-        write_controls(paths, &controls)?;
-        event(paths, "follow-up", &event_command);
-        Ok(())
-    })
 }
 
 pub fn run_follow_up_keeper(run_dir: &Path) -> Result<()> {
@@ -772,24 +876,10 @@ pub fn run_follow_up_keeper(run_dir: &Path) -> Result<()> {
     }
     let selected = paths.with_cancel_lock(|| {
         let mut controls = read_controls(&paths)?;
-        let Some(id) = controls.queued_follow_up.take() else {
-            return Ok(None);
-        };
-        if let Some(command) = controls
-            .follow_up
-            .iter_mut()
-            .find(|entry| entry.command_id == id)
-        {
-            if command.outcome != "accepted" {
-                return Ok(None);
-            }
-            command.outcome = "dispatching".into();
-        }
-        write_controls(&paths, &controls)?;
-        Ok(Some(id))
+        claim_follow_ups(&paths, &mut controls)
     })?;
-    if let Some(id) = selected {
-        dispatch_follow_up(&paths, &id)?;
+    if !selected.is_empty() {
+        dispatch_follow_ups(&paths, &selected)?;
     }
     Ok(())
 }
