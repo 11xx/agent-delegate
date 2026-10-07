@@ -992,6 +992,16 @@ pub struct ExitRecord {
     pub reason: Option<String>,
 }
 
+impl ExitRecord {
+    /// Process exit for follow, wait-any and wait; retained child status is unchanged.
+    pub fn caller_status(&self) -> i32 {
+        match self.kind.as_deref() {
+            None | Some("exited") => self.status,
+            Some(_) => 126,
+        }
+    }
+}
+
 /// The durable state of a completion notification watcher. There is no
 /// delivery receipt channel, so `Queued` is the terminal success state: it
 /// records that the Codex CLI accepted the message, never that the parent

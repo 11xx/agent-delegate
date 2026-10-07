@@ -402,7 +402,7 @@ fn summary(
             "report_path": report, "arc_change": arc, "warnings": warnings, "pending_background_work": pending, "remaining_tool_calls": progress.calls}),
         &text,
     )?;
-    Ok(exit.status)
+    Ok(exit.caller_status())
 }
 
 /// Run the process a harness owns as a native background task for one handle.

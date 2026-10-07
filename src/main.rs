@@ -67,13 +67,17 @@ enum Command {
     Close(CloseArgs),
     /// Wait for a delegated task.
     ///
-    /// The exit status is the child's own status once the run finishes, 124
+    /// The exit status is the child's own status for terminal kind exited
+    /// (including legacy kindless records), or 126 for every other terminal
+    /// kind, including cancelled, executor-lost and launch-failed. Retained
+    /// status and JSON status remain the child's status. It returns 124
     /// when `--timeout` expires, 125 when no first artifact appears by the
     /// first-output deadline under `--on-stall report`, and 3 when a verified
     /// live completion watch for this Codex session refuses redundant waiting.
-    /// Under `--on-stall kill`, the first-artifact deadline returns the killed
-    /// child's status. A tool-call stall prints an advisory and does not end
-    /// the wait. Once a first artifact exists, a run stalled for good can keep
+    /// Under `--on-stall kill`, the first-artifact deadline collects the killed
+    /// run using the same terminal-kind mapping. A tool-call stall prints an
+    /// advisory and does not end the wait. Once a first artifact exists, a run
+    /// stalled for good can keep
     /// `wait` waiting indefinitely because coding runs have no supervisor
     /// round timeout; callers that need a bound pass `--timeout`. The refusal
     /// is typed by its final stderr JSON object, and a child may also exit 3.
@@ -94,7 +98,7 @@ enum Command {
     Exchange(ExchangeArgs),
     /// Surface one run as a native task with progress and assistant messages.
     #[command(
-        after_help = "Harness adapters discover runs with attach and register follow as a native task. While live, follow interleaves sanitized assistant messages from the run-scoped exchange with lifecycle progress. Each message has a time and role header and at most 12 text lines or 2000 characters, plus an elision marker. Exchange reads advance through complete records, including legacy live sessions. Missing sessions and pending turns print no failure notice; a failed exchange produces one bounded, sanitized reason while lifecycle progress continues. Lifecycle lines use source timestamps, and the event log drains after exchange reads before messages print. First output appears once before the first assistant message or when output activity is observed. Tool counts remain coalesced at most once per 10 seconds and flush before turn end when permitted; throttled counts for closed turns stay in the summary. --json emits agent-delegate-follow/1 lines, including message kind, time, role and bounded text. follow holds a consumer claim, prints the terminal summary, acknowledges the consumer and exits with the run status."
+        after_help = "Harness adapters discover runs with attach and register follow as a native task. While live, follow interleaves sanitized assistant messages from the run-scoped exchange with lifecycle progress. Each message has a time and role header and at most 12 text lines or 2000 characters, plus an elision marker. Exchange reads advance through complete records, including legacy live sessions. Missing sessions and pending turns print no failure notice; a failed exchange produces one bounded, sanitized reason while lifecycle progress continues. Lifecycle lines use source timestamps, and the event log drains after exchange reads before messages print. First output appears once before the first assistant message or when output activity is observed. Tool counts remain coalesced at most once per 10 seconds and flush before turn end when permitted; throttled counts for closed turns stay in the summary. --json emits agent-delegate-follow/1 lines, including message kind, time, role and bounded text. follow holds a consumer claim, prints the terminal summary and acknowledges the consumer. It exits with the child's status for terminal kind exited (including legacy kindless records), or 126 for every other terminal kind, including cancelled, executor-lost and launch-failed. Summary and JSON status remain the child's status."
     )]
     Follow(NativeFollowArgs),
     /// Discover live and pending terminal runs needing native harness tasks.
@@ -108,7 +112,10 @@ enum Command {
     Ack(AckArgs),
     /// Wait for whichever selected run finishes next and collect it.
     ///
-    /// The exit status is the collected run's own status, or 124 when
+    /// The exit status is the child's status for terminal kind exited
+    /// (including legacy kindless records), or 126 for every other terminal
+    /// kind, including cancelled, executor-lost and launch-failed. JSON status
+    /// remains the child's status. It returns 124 when
     /// `--timeout` expires first.
     WaitAny(WaitAnyArgs),
     /// Harness hook entry points; they always exit 0.
@@ -2301,7 +2308,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
             }
             maybe_record_arc_end(&paths, &exit);
             collect_wait_result(&paths, &exit, args.follow, args.json)?;
-            return Ok(Some(exit.status));
+            return Ok(Some(exit.caller_status()));
         }
         let first_artifact_observed = if computer_use {
             true
@@ -2335,7 +2342,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
                     let exit = kill_stalled_run(&paths, &meta)?;
                     maybe_record_arc_end(&paths, &exit);
                     collect_wait_result(&paths, &exit, args.follow, args.json)?;
-                    return Ok(Some(exit.status));
+                    return Ok(Some(exit.caller_status()));
                 }
             }
         }
@@ -2688,7 +2695,7 @@ fn command_wait_any(args: WaitAnyArgs) -> Result<Option<i32>> {
             } else {
                 println!("{}", terminal.handle);
             }
-            return Ok(Some(exit.status));
+            return Ok(Some(exit.caller_status()));
         }
         if monitor.wait_until(deadline)?.is_none() {
             if args.json {

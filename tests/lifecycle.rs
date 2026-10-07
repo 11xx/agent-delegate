@@ -1456,7 +1456,7 @@ fn ordinary_cancel_is_terminal_and_command_ids_are_idempotent() {
         .args(["wait", &paths.handle])
         .output()
         .unwrap();
-    assert_eq!(waited.status.code(), Some(143));
+    assert_eq!(waited.status.code(), Some(126));
 }
 
 #[test]
@@ -1509,6 +1509,106 @@ fn graceful_term_exit_is_cancelled_with_its_real_status() {
     assert_eq!(exit.kind.as_deref(), Some("cancelled"));
     assert_eq!(exit.status, 0);
     assert_eq!(exit.signal, None);
+}
+
+#[test]
+fn graceful_cancellation_returns_unsuccessful_caller_exits() {
+    let fixture = StoreFixture::new();
+    let paths = fixture.launch_command(
+        "/bin/sh",
+        vec![
+            "-c".into(),
+            "trap 'exit 0' TERM; printf 'ready\\n'; while :; do sleep 0.05; done".into(),
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fs::read_to_string(&paths.log)
+        .unwrap_or_default()
+        .contains("ready")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "child did not install its TERM trap"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let cancelled = fixture
+        .command()
+        .args(["cancel", &paths.handle, "--json"])
+        .output()
+        .unwrap();
+    assert!(cancelled.status.success());
+    let retained = paths.read_exit().unwrap().unwrap();
+    assert_eq!(retained.kind.as_deref(), Some("cancelled"));
+    assert_eq!(retained.status, 0);
+    assert_eq!(retained.signal, None);
+
+    let mut caller_exits = Vec::new();
+    for json in [false, true] {
+        for command in ["follow", "wait-any", "wait"] {
+            let consumer = format!("{command}-{json}");
+            let mut caller = fixture.command();
+            caller.arg(command);
+            if command == "wait-any" {
+                caller.arg("--run");
+            }
+            caller.arg(&paths.handle);
+            if command != "wait" {
+                caller.args(["--consumer", &consumer]);
+            }
+            if command != "follow" {
+                caller.args(["--timeout", "0"]);
+            }
+            if json {
+                caller.arg("--json");
+            }
+            let output = caller.output().unwrap();
+            if json {
+                let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(value["terminal"], "cancelled", "{command}");
+                assert_eq!(value["status"], 0, "{command}");
+                assert_eq!(
+                    value["schema"],
+                    if command == "follow" {
+                        "agent-delegate-follow/1"
+                    } else {
+                        "agent-delegate-wait/1"
+                    }
+                );
+            } else if command == "follow" {
+                let text = String::from_utf8(output.stdout).unwrap();
+                assert!(text.contains("cancelled · status: 0"), "{text}");
+            } else if command == "wait-any" {
+                assert_eq!(
+                    String::from_utf8(output.stdout).unwrap().trim(),
+                    paths.handle
+                );
+            }
+            caller_exits.push((command, json, output.status.code()));
+            let consumer = if command == "wait" {
+                "collect"
+            } else {
+                &consumer
+            };
+            assert!(agent_delegate::events::pending(&paths, consumer)
+                .unwrap()
+                .is_none());
+        }
+    }
+    let status = fixture
+        .command()
+        .args(["status", &paths.handle, "--json"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["state"]["terminal"], "cancelled");
+    assert_eq!(status["state"]["exit"]["status"], 0);
+    assert_eq!(paths.read_exit().unwrap().unwrap(), retained);
+    assert!(
+        caller_exits.iter().all(|(_, _, code)| *code == Some(126)),
+        "cancelled callers must exit 126: {caller_exits:?}"
+    );
 }
 
 #[test]
@@ -1898,7 +1998,7 @@ fn wait_hangup_cancels_on_term_and_kill_but_normal_return_preserves_run() {
         .args(["wait", &paths.handle, "--cancel-on-hangup"])
         .output()
         .unwrap();
-    assert_eq!(terminal.status.code(), Some(143));
+    assert_eq!(terminal.status.code(), Some(126));
     assert!(guardian_pids_for(&paths.dir).is_empty());
 }
 
@@ -1946,7 +2046,7 @@ fn guardian_exits_on_terminal_run_while_waiter_is_stopped() {
         serde_json::from_slice::<serde_json::Value>(&cancelled.stdout).unwrap()["outcome"],
         "applied"
     );
-    assert_eq!(waited.code(), Some(143));
+    assert_eq!(waited.code(), Some(126));
     assert!(gone);
 }
 

@@ -485,7 +485,10 @@ caller-scoped wait includes runs dispatched while it waits. It blocks on the
 same file-change monitor `events --follow` uses until at least one selected run
 is pending for `--consumer` (default `collect`), then acknowledges the one
 whose terminal event has the earliest `ts` and prints its handle, or with
-`--json` the object `wait --json` prints. The exit status is that run's status.
+`--json` the object `wait --json` prints. Terminal kind `exited` returns the
+child's status; every other terminal kind, including `cancelled`,
+`executor-lost` and `launch-failed`, returns `126`. Legacy exit records without
+a kind use `exited`. JSON `status` preserves the child's status.
 When `--timeout` expires first it exits `124` and prints nothing, or
 `{"outcome":"timeout"}` with `--json`. Runs already collected by `wait` or an
 earlier `wait-any` are not returned again.
@@ -734,12 +737,17 @@ with its lifecycle reason. `wait --timeout` remains a caller-side observation
 deadline and does not cancel either kind of run.
 
 The exit status separates the outcomes a poller must act on differently: the
-child's own status once the run finishes, `124` when `--timeout` expires while
+child's own status for terminal kind `exited` (including legacy kindless
+records), `126` for every other terminal kind, including `cancelled`,
+`executor-lost` and `launch-failed`, `124` when `--timeout` expires while
 the run continues or a finished computer-use run's host cleanup is still
 pending, `125` when the run produced no first artifact by its
 deadline under `--on-stall report`, and `3` when a live completion watch for
 the current Codex session causes a typed refusal. Under `--on-stall kill`, the
-first-artifact deadline returns the killed child's status. The refusal's final
+first-artifact deadline collects the killed run using the same terminal-kind
+mapping. Retained records, event data and summaries preserve the child's status
+and signal. A child can itself exit `124`, `125` or `126`; read
+`terminal`/`outcome` and `status` to distinguish the results. The refusal's final
 stderr JSON object has schema `agent-delegate-wait-refusal/2`, because a child
 may itself exit 3. A tool-call stall prints an advisory and does not end the
 wait. Once a first artifact exists, a run stalled for good can keep `wait`
@@ -753,8 +761,9 @@ or model-capacity failure to `stopped` with the error as its note, and another n
 
 `--json` changes only the output, never the exit status. A terminal result
 prints one `agent-delegate-wait/1` object with `handle`, `terminal` (the
-terminal event kind), `status`, `reason`, `report_path`, and `report`, the
-report text or null. A timeout prints `{"schema":"agent-delegate-wait/1",
+terminal event kind), `status` (the retained child status, not the caller exit),
+`reason`, `report_path`, and `report`, the report text or null. A timeout prints
+`{"schema":"agent-delegate-wait/1",
 "handle":…, "outcome":"timeout"}`, and a first-output stall prints
 `"outcome":"stall"` with its `evidence`. The watch refusal keeps its stderr
 object.
@@ -1089,7 +1098,10 @@ sanitized, bounded reason; lifecycle progress continues. A run that terminates
 without recorded messages reports that absence.
 
 At termination, the follower acknowledges the consumer exactly as `wait-any`
-does and exits with the run's status. An already terminal run prints only its
+does. Terminal kind `exited` returns the child's status; every other terminal
+kind, including `cancelled`, `executor-lost` and `launch-failed`, returns `126`.
+Legacy exit records without a kind use `exited`. Summary and JSON `status`
+preserve the child's status. An already terminal run prints only its
 summary, acknowledges and exits immediately. `--json` emits versioned
 `agent-delegate-follow/1` objects, one per line, with `kind` equal to `header`,
 `lifecycle`, `message`, `exchange-unavailable`, `tools` or `summary`.

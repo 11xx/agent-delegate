@@ -50,6 +50,15 @@ background-task lifecycle signal. Readers accept stored version 1 events;
 new events and folded state use version 2.
 first-output and activity have no guaranteed relative order; seq records
 append order.
+
+follow, wait-any and wait use the retained terminal kind for their process exit:
+exited returns the child's status; every other terminal kind, including
+cancelled, executor-lost and launch-failed, returns 126. Legacy exit records
+without a kind use exited. Retained records, event data, JSON status and
+summaries preserve the child's status and signal. JSON status is the retained
+child status, not the caller exit. A child can itself exit 124, 125 or 126;
+read terminal/outcome and status to distinguish the results.
+
 acknowledged {consumer, through_seq} records that a consumer took a run's
 terminal result; a run is pending for a consumer until then. wait records
 consumer collect when it returns a terminal result. Runs without an event log
@@ -65,7 +74,7 @@ run finishes next:
   agent-delegate wait-any (--run HANDLE... | --caller-session SESSION)
       [--consumer NAME] [--timeout SECS] [--json]
 It blocks until a selected run is pending, acknowledges the earliest finished
-one, prints it, and exits with its status (124 on timeout).
+one, prints it, and exits using the terminal-kind mapping (124 on timeout).
 dash [--caller-session SESSION | --all] [--once] shows runs live for an operator,
 opening each run's exchange and report, with background reads and independent
 pane scroll positions. Missing spans use an exclusive session or an estimated
@@ -138,8 +147,8 @@ turn end when permitted; throttled counts for closed turns stay in the summary. 
 label, model#effort, backend, Arc change
 and repo; the terminal summary carries status, duration, report, warnings
 and pending background work. It acknowledges the named consumer (default
-collect) and exits with the run status. An already terminal run prints only
-the summary. --json emits agent-delegate-follow/1 JSON lines; message rows
+collect) and exits using the terminal-kind mapping. An already terminal run
+prints only the summary. --json emits agent-delegate-follow/1 JSON lines; message rows
 carry kind=message, time, role and sanitized bounded text. The time is an
 RFC 3339 timestamp or null when unrecorded. Exchange absence has
 kind=exchange-unavailable with reason and text. Lifecycle timestamp uses source
@@ -210,7 +219,8 @@ The completion-friendly order is:
   3. Register each emitted argv as a native background or extension task:
        agent-delegate follow HANDLE --consumer NAME
   4. Yield the supervising turn. The native task exposes progress and its
-     terminal summary; follow acknowledges the result and exits with its status.
+     terminal summary; follow acknowledges the result and exits using the
+     terminal-kind mapping.
      Inspect retained observations with agent-delegate status HANDLE.
 
 Claude Code runs follow as a backgrounded Bash call per run. Codex, pi and
@@ -232,10 +242,10 @@ installed as a UserPromptSubmit hook in ~/.codex/hooks.json:
 Without the hook, run the command the wake line names. A caller explicitly
 collecting a retained result can use agent-delegate wait <HANDLE>.
 
-Wait returns the child's status when terminal, 124 on `--timeout`, 125 when no
+Wait returns the terminal-kind mapped status, 124 on `--timeout`, 125 when no
 first artifact appears under `--on-stall report`, or 3 for a typed watch
-refusal; `--on-stall kill` returns the killed child's status. A tool-call stall
-prints one advisory per episode and does not end the wait. Without `--timeout`,
+refusal; `--on-stall kill` collects the killed run using the same mapping. A
+tool-call stall prints one advisory per episode and does not end the wait. Without `--timeout`,
 a coding run stalled for good after its first artifact can keep the wait
 indefinitely because coding runs have no supervisor round timeout, so callers
 that need a bound pass `--timeout`. After an ordinary run has produced its
