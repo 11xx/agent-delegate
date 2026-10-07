@@ -60,6 +60,31 @@ fn stdout_of(args: &[&str]) -> String {
 }
 
 #[test]
+fn collection_guide_and_help_document_caller_exits_and_retained_status() {
+    let guide = guide();
+    assert!(guide.contains("follow, wait-any and wait use the retained terminal kind"));
+    assert!(guide.contains("cancelled, executor-lost and launch-failed, returns 126"));
+    assert!(guide.contains("Legacy exit records without a kind use exited"));
+    assert!(guide.contains("JSON status is the retained child status, not the caller exit"));
+    for command in ["follow", "wait-any", "wait"] {
+        let help = stdout_of(&[command, "--help"]);
+        assert!(
+            help.contains("126 for every other terminal kind"),
+            "{command}: {help}"
+        );
+        assert!(
+            help.contains("cancelled, executor-lost and launch-failed"),
+            "{command}: {help}"
+        );
+        assert!(
+            help.contains("legacy kindless records"),
+            "{command}: {help}"
+        );
+        assert!(help.contains("JSON status remain"), "{command}: {help}");
+    }
+}
+
+#[test]
 fn computer_use_guide_describes_awaiting_context_as_the_queued_state() {
     let guide = stdout_of(&["computer-use"]);
     assert!(

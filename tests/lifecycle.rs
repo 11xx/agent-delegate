@@ -1532,6 +1532,25 @@ fn graceful_cancellation_returns_unsuccessful_caller_exits() {
         );
         thread::sleep(Duration::from_millis(10));
     }
+    let follow_output = fixture.root.join("live-follow.jsonl");
+    let mut follower = fixture
+        .command()
+        .args(["follow", &paths.handle, "--consumer", "live", "--json"])
+        .stdout(fs::File::create(&follow_output).unwrap())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fs::read_to_string(&follow_output)
+        .unwrap()
+        .contains("\"kind\":\"header\"")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "follower did not observe a live run"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
     let cancelled = fixture
         .command()
         .args(["cancel", &paths.handle, "--json"])
@@ -1542,7 +1561,33 @@ fn graceful_cancellation_returns_unsuccessful_caller_exits() {
     assert_eq!(retained.kind.as_deref(), Some("cancelled"));
     assert_eq!(retained.status, 0);
     assert_eq!(retained.signal, None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let followed = loop {
+        if let Some(status) = follower.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "follower did not finish");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(followed.code(), Some(126));
+    let rows: Vec<serde_json::Value> = fs::read_to_string(&follow_output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let summary = rows.last().unwrap();
+    assert_eq!(summary["kind"], "summary");
+    assert_eq!(summary["terminal"], "cancelled");
+    assert_eq!(summary["status"], 0);
+    assert!(agent_delegate::events::pending(&paths, "live")
+        .unwrap()
+        .is_none());
+    assert_terminal_callers(&fixture, &paths, 126);
+}
 
+fn assert_terminal_callers(fixture: &StoreFixture, paths: &RunPaths, expected: i32) {
+    let retained = paths.read_exit().unwrap().unwrap();
+    let terminal = retained.kind.as_deref().unwrap_or("exited");
     let mut caller_exits = Vec::new();
     for json in [false, true] {
         for command in ["follow", "wait-any", "wait"] {
@@ -1565,8 +1610,12 @@ fn graceful_cancellation_returns_unsuccessful_caller_exits() {
             let output = caller.output().unwrap();
             if json {
                 let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-                assert_eq!(value["terminal"], "cancelled", "{command}");
-                assert_eq!(value["status"], 0, "{command}");
+                assert_eq!(value["terminal"], terminal, "{command}");
+                assert_eq!(value["status"], retained.status, "{command}");
+                assert_eq!(value["reason"], serde_json::json!(retained.reason));
+                if command == "follow" {
+                    assert_eq!(value["signal"], serde_json::json!(retained.signal));
+                }
                 assert_eq!(
                     value["schema"],
                     if command == "follow" {
@@ -1577,7 +1626,10 @@ fn graceful_cancellation_returns_unsuccessful_caller_exits() {
                 );
             } else if command == "follow" {
                 let text = String::from_utf8(output.stdout).unwrap();
-                assert!(text.contains("cancelled · status: 0"), "{text}");
+                assert!(
+                    text.contains(&format!("{terminal} · status: {}", retained.status)),
+                    "{text}"
+                );
             } else if command == "wait-any" {
                 assert_eq!(
                     String::from_utf8(output.stdout).unwrap().trim(),
@@ -1590,7 +1642,7 @@ fn graceful_cancellation_returns_unsuccessful_caller_exits() {
             } else {
                 &consumer
             };
-            assert!(agent_delegate::events::pending(&paths, consumer)
+            assert!(agent_delegate::events::pending(paths, consumer)
                 .unwrap()
                 .is_none());
         }
@@ -1602,13 +1654,54 @@ fn graceful_cancellation_returns_unsuccessful_caller_exits() {
         .unwrap();
     assert!(status.status.success());
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    assert_eq!(status["state"]["terminal"], "cancelled");
-    assert_eq!(status["state"]["exit"]["status"], 0);
+    assert_eq!(status["state"]["terminal"], terminal);
+    assert_eq!(status["state"]["exit"]["status"], retained.status);
+    assert_eq!(
+        status["state"]["exit"]["signal"],
+        serde_json::json!(retained.signal)
+    );
     assert_eq!(paths.read_exit().unwrap().unwrap(), retained);
     assert!(
-        caller_exits.iter().all(|(_, _, code)| *code == Some(126)),
-        "cancelled callers must exit 126: {caller_exits:?}"
+        caller_exits
+            .iter()
+            .all(|(_, _, code)| *code == Some(expected)),
+        "{terminal} with child status {} must exit {expected}: {caller_exits:?}",
+        retained.status
     );
+}
+
+#[test]
+fn terminal_callers_preserve_exited_status_and_map_other_kinds() {
+    let fixture = StoreFixture::new();
+    for kind in [
+        None,
+        Some("exited"),
+        Some("cancelled"),
+        Some("executor-lost"),
+        Some("launch-failed"),
+    ] {
+        for status in [0, 7, 124, 125, 126, 143] {
+            let paths = fixture.record("terminal", Utc::now());
+            agent_delegate::events::dispatch(&paths, &paths.read_meta().unwrap()).unwrap();
+            let exit = ExitRecord {
+                kind: kind.map(str::to_owned),
+                signal: (status == 143).then_some(libc::SIGTERM),
+                status,
+                end_timestamp: Utc::now(),
+                reason: Some("fixture terminal result".into()),
+            };
+            if kind.is_none() {
+                fs::write(&paths.exit, serde_json::to_vec(&exit).unwrap()).unwrap();
+            } else {
+                paths.write_exit(&exit).unwrap();
+            }
+            let expected = match kind {
+                None | Some("exited") => status,
+                _ => 126,
+            };
+            assert_terminal_callers(&fixture, &paths, expected);
+        }
+    }
 }
 
 #[test]
