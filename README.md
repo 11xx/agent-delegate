@@ -462,13 +462,15 @@ It reads the Codex hook payload from stdin and uses its `session_id` as the
 thread. It selects runs whose caller session is that thread and that are
 pending for both consumer `codex-hook` and `collect`, so a run already
 collected with `wait` is not reported. For each, oldest terminal `ts` first, it
-prints a block naming the handle, terminal kind, status, the first 300
-characters of the reason, the report path, the first 1500 characters of the
-report, and the `wait` command that collects the full result, then
-acknowledges the run for `codex-hook`. Output stops before exceeding 8000
-characters and ends with an `N more finished runs` line naming the command
-that lists them; unprinted runs stay pending for the next invocation. With
-nothing pending it prints nothing. It always exits 0: malformed stdin, a
+emits one JSON object with `hookSpecificOutput.hookEventName` set to
+`UserPromptSubmit` and `hookSpecificOutput.additionalContext` containing a
+block naming the handle, terminal kind, status, the first 300 characters of
+the reason, the report path, the first 1500 characters of the report, and the
+`wait` command that collects the full result. After writing the object, it
+acknowledges those runs for `codex-hook`. Run blocks fit within 8000 UTF-8
+bytes; an `N more finished runs` line names the command that lists any
+remainder. Unprinted runs stay pending for the next invocation. With
+nothing pending it writes nothing to stdout. It always exits 0: malformed stdin, a
 missing `session_id`, or an unreadable store prints nothing on stdout and one
 diagnostic line on stderr.
 

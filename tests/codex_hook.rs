@@ -139,7 +139,7 @@ impl Fixture {
 
     fn hook_stdout(&self, thread: &str) -> String {
         let output = self.hook(&format!("{{\"session_id\":\"{thread}\"}}"));
-        String::from_utf8(output.stdout).unwrap()
+        hook_context(&output.stdout)
     }
 }
 
@@ -155,6 +155,69 @@ fn block_handles(output: &str) -> Vec<String> {
         .filter_map(|line| line.strip_prefix("[agent-delegate] run "))
         .map(|rest| rest.split(' ').next().unwrap().to_owned())
         .collect()
+}
+
+fn hook_context(stdout: &[u8]) -> String {
+    if stdout.is_empty() {
+        return String::new();
+    }
+    let payload: serde_json::Value = serde_json::from_slice(stdout).unwrap();
+    assert_eq!(
+        payload["hookSpecificOutput"]["hookEventName"],
+        "UserPromptSubmit"
+    );
+    payload["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn pending_result_uses_codex_user_prompt_json_context() {
+    let fixture = Fixture::new();
+    let handle = fixture.finished_run("T1");
+    let report = fixture.paths(&handle).report;
+    fs::write(report, "A quoted \"result\"\nand another line.\n").unwrap();
+    let output = fixture.hook("{\"session_id\":\"T1\"}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        json["hookSpecificOutput"]["hookEventName"],
+        "UserPromptSubmit"
+    );
+    let context = json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(context.contains(&format!("[agent-delegate] run {handle}")));
+    assert!(context.contains("A quoted \"result\"\nand another line."));
+}
+
+#[test]
+fn failed_stdout_write_keeps_the_result_pending() {
+    let fixture = Fixture::new();
+    let handle = fixture.finished_run("T1");
+    let mut child = fixture
+        .command()
+        .args(["hook", "codex"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"session_id\":\"T1\"}")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains("Broken pipe"));
+    assert!(events::pending(&fixture.paths(&handle), "codex-hook")
+        .unwrap()
+        .is_some());
 }
 
 #[test]
@@ -247,9 +310,6 @@ fn hook_skips_an_unreadable_log() {
     text.push_str("{not json}\n");
     fs::write(&log, text).unwrap();
     let output = fixture.hook("{\"session_id\":\"T1\"}");
-    assert_eq!(
-        block_handles(&String::from_utf8(output.stdout).unwrap()),
-        vec![healthy]
-    );
+    assert_eq!(block_handles(&hook_context(&output.stdout)), vec![healthy]);
     assert!(String::from_utf8(output.stderr).unwrap().contains(&broken));
 }

@@ -550,8 +550,8 @@ struct EventsArgs {
 
 #[derive(Debug, Subcommand)]
 enum HookCommand {
-    /// Codex `UserPromptSubmit` hook: print the finished, unreported runs of
-    /// the payload's `session_id` thread as context and mark them reported.
+    /// Codex `UserPromptSubmit` hook: emit finished, unreported runs of the
+    /// payload's `session_id` thread as JSON additionalContext and mark them reported.
     Codex,
 }
 
@@ -2598,27 +2598,40 @@ fn command_hook_codex() -> Result<()> {
     finished.sort_by_key(|(_, terminal)| terminal.ts);
 
     let mut output = String::new();
-    let mut printed = 0;
+    let mut delivered = Vec::new();
     for (paths, terminal) in &finished {
         let block = codex_hook_block(paths, terminal);
         if output.len() + block.len() > CODEX_HOOK_OUTPUT_LIMIT {
             break;
         }
         output.push_str(&block);
-        printed += 1;
-        agent_delegate::events::emit_best_effort(
-            paths,
-            "acknowledged",
-            serde_json::json!({"consumer": CODEX_HOOK_CONSUMER, "through_seq": terminal.seq}),
-        );
+        delivered.push((paths, terminal.seq));
     }
-    let remaining = finished.len() - printed;
+    let remaining = finished.len() - delivered.len();
     if remaining > 0 {
         output.push_str(&format!(
             "[agent-delegate] {remaining} more finished runs: agent-delegate events --pending --consumer {CODEX_HOOK_CONSUMER} --caller-session {thread}\n"
         ));
     }
-    print!("{output}");
+    if !output.is_empty() {
+        let payload = serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": output,
+            }
+        });
+        let mut stdout = io::stdout().lock();
+        serde_json::to_writer(&mut stdout, &payload)?;
+        writeln!(stdout)?;
+        stdout.flush()?;
+    }
+    for (paths, seq) in delivered {
+        agent_delegate::events::emit_best_effort(
+            paths,
+            "acknowledged",
+            serde_json::json!({"consumer": CODEX_HOOK_CONSUMER, "through_seq": seq}),
+        );
+    }
     Ok(())
 }
 

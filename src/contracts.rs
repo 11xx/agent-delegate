@@ -236,7 +236,8 @@ arm time. The watcher pins the canonical ID and harness without storing a
 store path or transcript content, then listens for the supervisor's exit
 record. Queue delivery supports Codex only; unsupported harnesses and
 incomplete discovery fail before arming. The wake is one fixed line.
-Results arrive as developer context from `agent-delegate hook codex`,
+Results arrive as `hookSpecificOutput.additionalContext` developer context
+from `agent-delegate hook codex`,
 installed as a UserPromptSubmit hook in ~/.codex/hooks.json:
   {"hooks":[{"command":"agent-delegate hook codex","timeout":5,"type":"command"}]}
 Without the hook, run the command the wake line names. A caller explicitly
