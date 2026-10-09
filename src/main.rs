@@ -3735,12 +3735,14 @@ fn rerun_sandbox(
     match explicit {
         Some(sandbox) => sandbox_for_backend(backend, profile, Some(sandbox)),
         None if backend == original_backend => recorded_sandbox(backend, original),
+        // Only an explicit flag chooses a Codex sandbox. Another backend's
+        // read-only was an instruction, and its write mode unfenced access.
+        None if backend == Backend::Codex => sandbox_for_backend(backend, profile, None),
         // A reroute to another backend derives access the way a fresh run
         // would, because carrying nothing across leaves a backend that
         // requires an access mode without one — discovered after the original
-        // has already been killed. It may not widen on the way, though: an
-        // operator who pinned a run read-only did not ask for unfenced access
-        // by changing backend.
+        // has already been killed. It may not widen on the way, though: a run
+        // an operator pinned read-only stays read-only on the new backend.
         None => Ok(narrower(
             sandbox_for_backend(backend, profile, None)?,
             recorded_sandbox(original_backend, original)?,
@@ -4299,9 +4301,8 @@ mod tests {
         assert_eq!(split_profile("review:opus"), ("review", Some("opus")));
         assert_eq!(split_profile("review"), ("review", None));
 
-        // A reroute derives access from the profile but may not widen: an
-        // operator who pinned a run read-only did not ask for unfenced access
-        // by changing backend.
+        // A reroute derives access from the profile but may not widen: a run
+        // an operator pinned read-only stays read-only on the new backend.
         assert_eq!(
             narrower(
                 Some(CodexSandbox::WorkspaceWrite),
@@ -4504,35 +4505,58 @@ mod tests {
     }
 
     #[test]
-    fn a_reroute_from_pi_never_widens_its_recorded_access() {
-        let read_only_tools = ["--tools", "read,grep,find,ls"];
+    fn a_reroute_carries_read_only_as_an_instruction_and_never_as_a_fence() {
+        let instruction = [
+            "--append-system-prompt",
+            agent_delegate::READ_ONLY_INSTRUCTION,
+        ];
         let pinned = pi_meta(
             "implement",
-            &["-p", read_only_tools[0], read_only_tools[1], "brief"],
+            &["-p", instruction[0], instruction[1], "brief"],
         );
-        let review = pi_meta(
-            "review",
-            &["-p", read_only_tools[0], read_only_tools[1], "brief"],
-        );
+        let review = pi_meta("review", &["-p", instruction[0], instruction[1], "brief"]);
+        let old_review = pi_meta("review", &["-p", "--tools", "read,grep,find,ls", "brief"]);
         let write = pi_meta("implement", &["-p", "brief"]);
+        let claude_review = recorded_meta(
+            Backend::Claude,
+            "review",
+            &["-p", "--permission-mode", "plan", "--", "brief"],
+        );
+        let claude_write = recorded_meta(
+            Backend::Claude,
+            "implement",
+            &[
+                "-p",
+                "--permission-mode",
+                "bypassPermissions",
+                "--",
+                "brief",
+            ],
+        );
+        let codex_read_only = recorded_meta(
+            Backend::Codex,
+            "implement",
+            &["exec", "-s", "read-only", "-C", "/repo", "-"],
+        );
 
-        // An implement run pinned read-only keeps read-only on Claude.
+        // An implement run pinned read-only keeps the instruction on Claude,
+        // and a Codex run an operator narrowed keeps it on Pi.
         assert_eq!(
             rerun_sandbox(None, Backend::Claude, "implement", &pinned).unwrap(),
             Some(CodexSandbox::ReadOnly)
         );
-        // A review run is read-only by profile; Codex's full-access default
-        // may not widen it.
         assert_eq!(
-            rerun_sandbox(None, Backend::Codex, "review", &review).unwrap(),
+            rerun_sandbox(None, Backend::Pi, "implement", &codex_read_only).unwrap(),
             Some(CodexSandbox::ReadOnly)
         );
-        // Pi's write mode is unfenced user access, the same fence Claude's
-        // bypassPermissions records.
-        assert_eq!(
-            rerun_sandbox(None, Backend::Codex, "implement", &write).unwrap(),
-            Some(CodexSandbox::WorkspaceWrite)
-        );
+        // Another backend's record never selects a Codex sandbox: read-only
+        // there was an instruction, and write mode is unfenced access.
+        for original in [&review, &old_review, &write, &claude_review, &claude_write] {
+            assert_eq!(
+                rerun_sandbox(None, Backend::Codex, "review", original).unwrap(),
+                Some(CodexSandbox::DangerFullAccess)
+            );
+        }
         // An explicit flag remains the operator's decision.
         assert_eq!(
             rerun_sandbox(
@@ -4543,6 +4567,10 @@ mod tests {
             )
             .unwrap(),
             Some(CodexSandbox::WorkspaceWrite)
+        );
+        assert_eq!(
+            rerun_sandbox(Some(SandboxArg::ReadOnly), Backend::Codex, "review", &write).unwrap(),
+            Some(CodexSandbox::ReadOnly)
         );
     }
 

@@ -544,7 +544,10 @@ rerouting
   restarted by this tool. `rerun <handle>` resolves its route afresh, keeps the
   stored brief, and records links to the original and new handles; it never
   selects a fallback route on its own. Without `--sandbox`, a reroute to
-  another backend never widens the access the original recorded.
+  another backend never widens the access the original recorded: a read-only
+  original rerouted to Claude or Pi carries the read-only instruction. A
+  reroute to Codex runs at its full-access default, because only an explicit
+  `--sandbox` chooses a Codex sandbox.
 
 preconditions
   Codex runs with full access unless `--sandbox read-only` or

@@ -778,9 +778,11 @@ whose route a caller named keeps that tuple and validates it again
 unless `--backend` or `--profile` asks for an explicit reroute. Without
 `--sandbox`, a retry on the same backend keeps the recorded access, and a
 reroute derives access for the new backend but never wider than the original
-recorded: a read-only Pi, Claude or Codex run stays read-only, and a write run
-reaches at most workspace-write. A run with any artifact is refused and is
-never restarted.
+recorded: a read-only Pi, Claude or Codex run rerouted to Claude or Pi carries
+the read-only instruction, and a write run reaches at most workspace-write. A
+reroute to Codex runs at its full-access default whatever the original
+recorded, because only an explicit `--sandbox` chooses a Codex sandbox. A run
+with any artifact is refused and is never restarted.
 
 ### `list`
 

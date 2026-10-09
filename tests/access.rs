@@ -382,3 +382,19 @@ fn an_old_read_only_pi_record_follows_up_with_the_instruction() {
     let rerouted = handle(&fixture.succeed(&["rerun", &original]));
     assert_unfenced_pi(&fixture.meta(&rerouted), true);
 }
+
+#[test]
+fn a_reroute_to_codex_inherits_no_fence_from_a_read_only_run() {
+    let fixture = AccessFixture::new();
+    for backend in ["claude", "pi"] {
+        let original = fixture.run("review", backend);
+        fixture.finish(&original);
+        let rerouted = handle(&fixture.succeed(&["rerun", &original, "--backend", "codex"]));
+        let argv = argv(&fixture.meta(&rerouted));
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair == ["-s", "danger-full-access"]),
+            "{backend}: {argv:?}"
+        );
+    }
+}
