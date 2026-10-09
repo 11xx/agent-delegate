@@ -4013,41 +4013,36 @@ fn pi_options(
     }
 }
 
-/// Read the access a recorded run was launched with. Pi's write mode is
-/// unfenced user access, which maps to the same workspace-write fence as
-/// Claude's bypassPermissions; OpenCode records none.
+/// Read the access a recorded run was launched with. A Claude run is
+/// read-only when it carries the read-only instruction or Claude's `plan`
+/// permission mode, which earlier records carry. Pi's write mode and Claude's
+/// other runs map to workspace-write; OpenCode records none.
 fn recorded_sandbox(backend: Backend, meta: &RunMeta) -> Result<Option<CodexSandbox>> {
-    if backend == Backend::Codex {
-        return agent_delegate::codex_sandbox(&meta.argv)
+    match backend {
+        Backend::Codex => agent_delegate::codex_sandbox(&meta.argv)
             .context("recorded codex run has no valid access mode")
-            .map(Some);
-    }
-    let (flag, read_only, write, label) = match backend {
-        Backend::Claude => ("--permission-mode", "plan", "bypassPermissions", "claude"),
-        Backend::Codex => ("-s", "read-only", "workspace-write", "codex"),
-        Backend::Pi => {
-            return Ok(Some(match recorded_pi_options(meta).mode {
-                PiMode::ReadOnly => CodexSandbox::ReadOnly,
-                PiMode::Write => CodexSandbox::WorkspaceWrite,
-            }))
-        }
-        Backend::OpenCode => return Ok(None),
-    };
-    let sandbox = meta
-        .argv
-        .windows(2)
-        .find(|pair| pair[0] == flag)
-        .and_then(|pair| match pair[1].as_str() {
-            value if value == read_only => Some(CodexSandbox::ReadOnly),
-            value if value == write => Some(CodexSandbox::WorkspaceWrite),
-            "danger-full-access" if backend == Backend::Codex => {
-                Some(CodexSandbox::DangerFullAccess)
+            .map(Some),
+        Backend::Claude => {
+            let permission_mode = meta
+                .argv
+                .windows(2)
+                .find(|pair| pair[0] == "--permission-mode")
+                .map(|pair| pair[1].as_str());
+            match permission_mode {
+                Some("plan") => Ok(Some(CodexSandbox::ReadOnly)),
+                Some("bypassPermissions") if agent_delegate::instructs_read_only(&meta.argv) => {
+                    Ok(Some(CodexSandbox::ReadOnly))
+                }
+                Some("bypassPermissions") => Ok(Some(CodexSandbox::WorkspaceWrite)),
+                _ => bail!("recorded claude run has no valid access mode"),
             }
-            _ => None,
-        });
-    sandbox
-        .with_context(|| format!("recorded {label} run has no valid access mode"))
-        .map(Some)
+        }
+        Backend::Pi => Ok(Some(match recorded_pi_options(meta).mode {
+            PiMode::ReadOnly => CodexSandbox::ReadOnly,
+            PiMode::Write => CodexSandbox::WorkspaceWrite,
+        })),
+        Backend::OpenCode => Ok(None),
+    }
 }
 
 fn recorded_pi_options(meta: &RunMeta) -> PiOperationOptions {
@@ -4334,20 +4329,24 @@ mod tests {
     }
 
     fn pi_meta(profile: &str, argv: &[&str]) -> RunMeta {
+        recorded_meta(Backend::Pi, profile, argv)
+    }
+
+    fn recorded_meta(backend: Backend, profile: &str, argv: &[&str]) -> RunMeta {
         let start_timestamp = Utc::now();
         RunMeta {
             memory: None,
             route: resolved_test_route(
                 profile,
-                "pi",
+                backend.as_str(),
                 &format!(
-                    r#"{{"backend":"pi","effort":"low","model":"model","profile":"{profile}",
+                    r#"{{"backend":"{backend}","effort":"low","model":"model","profile":"{profile}",
                         "provider":"provider","route_version":"v","stability":"stable"}}"#
                 ),
             ),
-            backend: "pi".to_owned(),
+            backend: backend.as_str().to_owned(),
             mode: RunMode::Run,
-            program: "pi".to_owned(),
+            program: backend.as_str().to_owned(),
             argv: argv.iter().map(|argument| (*argument).to_owned()).collect(),
             cwd: PathBuf::from("/repo"),
             repo: PathBuf::from("/repo"),
@@ -4378,6 +4377,75 @@ mod tests {
             arc: None,
             lifecycle: None,
         }
+    }
+
+    #[test]
+    fn recorded_claude_access_reads_the_instruction_and_old_plan_records() {
+        let read_only = format!(
+            "{} {}",
+            agent_delegate::CLAUDE_HEADLESS_INSTRUCTION,
+            agent_delegate::READ_ONLY_INSTRUCTION
+        );
+        for (argv, expected) in [
+            (
+                vec!["-p", "--permission-mode", "plan", "--", "brief"],
+                CodexSandbox::ReadOnly,
+            ),
+            (
+                vec![
+                    "-p",
+                    "--permission-mode",
+                    "plan",
+                    "--tools=Read,Grep",
+                    "--",
+                    "brief",
+                ],
+                CodexSandbox::ReadOnly,
+            ),
+            (
+                vec![
+                    "-p",
+                    "--permission-mode",
+                    "bypassPermissions",
+                    "--append-system-prompt",
+                    &read_only,
+                    "--",
+                    "brief",
+                ],
+                CodexSandbox::ReadOnly,
+            ),
+            (
+                vec![
+                    "-p",
+                    "--permission-mode",
+                    "bypassPermissions",
+                    "--append-system-prompt",
+                    agent_delegate::CLAUDE_HEADLESS_INSTRUCTION,
+                    "--",
+                    "brief",
+                ],
+                CodexSandbox::WorkspaceWrite,
+            ),
+            (
+                vec![
+                    "-p",
+                    "--permission-mode",
+                    "bypassPermissions",
+                    "--",
+                    "brief",
+                ],
+                CodexSandbox::WorkspaceWrite,
+            ),
+        ] {
+            let meta = recorded_meta(Backend::Claude, "review", &argv);
+            assert_eq!(
+                recorded_sandbox(Backend::Claude, &meta).unwrap(),
+                Some(expected),
+                "{argv:?}"
+            );
+        }
+        let unknown = recorded_meta(Backend::Claude, "review", &["-p", "--", "brief"]);
+        assert!(recorded_sandbox(Backend::Claude, &unknown).is_err());
     }
 
     #[test]

@@ -465,6 +465,17 @@ pub fn build_claude_invocation(
 /// silently abandoned.
 pub const CLAUDE_HEADLESS_INSTRUCTION: &str = "This session is non-interactive and ends when your turn ends; no notification or background task will resume it. Run every command in the foreground with a generous timeout, and never end a turn while waiting on background work.";
 
+/// System-prompt text a read-only run carries. Read-only is this sentence and
+/// nothing more: the run keeps full access, so it can still write the records
+/// its work owes.
+pub const READ_ONLY_INSTRUCTION: &str = "This run is read-only: change no repository or configuration file. Journal entries (`arc journal ...`), your own scratch directory, your report and the output of builds and tests you run are always fine to write.";
+
+/// Whether a recorded invocation appends the read-only instruction.
+pub fn instructs_read_only(argv: &[String]) -> bool {
+    argv.windows(2)
+        .any(|pair| pair[0] == "--append-system-prompt" && pair[1].contains(READ_ONLY_INSTRUCTION))
+}
+
 pub fn build_claude_invocation_with_steering(
     route: &Route,
     repo: &Path,
@@ -475,9 +486,11 @@ pub fn build_claude_invocation_with_steering(
 ) -> Result<Invocation> {
     ensure_backend(route, Backend::Claude)?;
     let prompt = prompt.into();
-    let permission_mode = match sandbox {
-        CodexSandbox::ReadOnly => "plan",
-        CodexSandbox::WorkspaceWrite => "bypassPermissions",
+    // Every run uses the one permission mode that never asks; read-only is a
+    // sentence in the appended system prompt, not a mode.
+    let system_prompt = match sandbox {
+        CodexSandbox::ReadOnly => format!("{CLAUDE_HEADLESS_INSTRUCTION} {READ_ONLY_INSTRUCTION}"),
+        CodexSandbox::WorkspaceWrite => CLAUDE_HEADLESS_INSTRUCTION.to_owned(),
         CodexSandbox::DangerFullAccess => bail!("danger-full-access is a Codex-specific mode"),
     };
     let mut args = vec![
@@ -494,9 +507,9 @@ pub fn build_claude_invocation_with_steering(
         "--disallowedTools".to_owned(),
         "Agent".to_owned(),
         "--permission-mode".to_owned(),
-        permission_mode.to_owned(),
+        "bypassPermissions".to_owned(),
         "--append-system-prompt".to_owned(),
-        CLAUDE_HEADLESS_INSTRUCTION.to_owned(),
+        system_prompt,
     ];
 
     match mode {
@@ -1032,11 +1045,8 @@ mod tests {
     }
 
     #[test]
-    fn claude_fresh_maps_access_to_permission_mode_and_keeps_one_prompt() {
-        for (sandbox, permission) in [
-            (CodexSandbox::ReadOnly, "plan"),
-            (CodexSandbox::WorkspaceWrite, "bypassPermissions"),
-        ] {
+    fn claude_fresh_runs_every_access_without_asking_and_keeps_one_prompt() {
+        for sandbox in [CodexSandbox::ReadOnly, CodexSandbox::WorkspaceWrite] {
             let invocation = build_claude_invocation(
                 &route("claude"),
                 Path::new("/repo"),
@@ -1051,7 +1061,7 @@ mod tests {
             assert!(invocation
                 .args
                 .windows(2)
-                .any(|pair| pair == ["--permission-mode", permission]));
+                .any(|pair| pair == ["--permission-mode", "bypassPermissions"]));
             assert!(invocation
                 .args
                 .windows(2)
@@ -1601,7 +1611,7 @@ mod tests {
                 .iter()
                 .position(|arg| arg == "--append-system-prompt")
                 .unwrap_or_else(|| panic!("{mode:?} lacks --append-system-prompt"));
-            assert_eq!(invocation.args[flag + 1], CLAUDE_HEADLESS_INSTRUCTION);
+            assert!(invocation.args[flag + 1].starts_with(CLAUDE_HEADLESS_INSTRUCTION));
             assert_eq!(
                 invocation
                     .args
@@ -1617,5 +1627,110 @@ mod tests {
                 assert_prompt(&invocation, "brief");
             }
         }
+    }
+
+    /// The appended system prompt a Claude invocation carries.
+    fn claude_system_prompt(invocation: &Invocation) -> &str {
+        let flag = invocation
+            .args
+            .iter()
+            .position(|arg| arg == "--append-system-prompt")
+            .expect("--append-system-prompt");
+        &invocation.args[flag + 1]
+    }
+
+    const PROFILES: [&str; 9] = [
+        "implement",
+        "execute",
+        "computer-use",
+        "extract",
+        "explore",
+        "plan",
+        "review",
+        "design",
+        "generate",
+    ];
+
+    #[test]
+    fn no_claude_profile_is_fenced_and_read_only_profiles_are_told_so() {
+        let modes = [
+            ClaudeMode::Fresh,
+            ClaudeMode::Resume {
+                session_id: "session".into(),
+            },
+            ClaudeMode::Fork {
+                session_id: "session".into(),
+            },
+        ];
+        for profile in PROFILES {
+            for mode in &modes {
+                for steerable in [false, true] {
+                    let invocation = build_claude_invocation_with_steering(
+                        &route("claude"),
+                        Path::new("/repo"),
+                        sandbox_for_profile(profile, None),
+                        mode.clone(),
+                        "brief",
+                        steerable,
+                    )
+                    .unwrap();
+                    let options = &invocation.args[..invocation
+                        .args
+                        .iter()
+                        .position(|arg| arg == "--")
+                        .unwrap_or(invocation.args.len())];
+                    assert!(!options.iter().any(|arg| arg == "plan"), "{profile}");
+                    assert!(
+                        !options.iter().any(|arg| arg.starts_with("--tools")),
+                        "{profile}"
+                    );
+                    assert!(options
+                        .windows(2)
+                        .any(|pair| pair == ["--permission-mode", "bypassPermissions"]));
+                    let expected = if profile_is_write_shaped(profile) {
+                        CLAUDE_HEADLESS_INSTRUCTION.to_owned()
+                    } else {
+                        format!("{CLAUDE_HEADLESS_INSTRUCTION} {READ_ONLY_INSTRUCTION}")
+                    };
+                    assert_eq!(claude_system_prompt(&invocation), expected, "{profile}");
+                    assert_eq!(
+                        instructs_read_only(&invocation.args),
+                        !profile_is_write_shaped(profile),
+                        "{profile}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_explicit_read_only_override_on_claude_selects_the_instruction() {
+        let invocation = build_claude_invocation(
+            &route("claude"),
+            Path::new("/repo"),
+            sandbox_for_profile("implement", Some(CodexSandbox::ReadOnly)),
+            ClaudeMode::Fresh,
+            "brief",
+        )
+        .unwrap();
+        assert!(invocation
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--permission-mode", "bypassPermissions"]));
+        assert!(claude_system_prompt(&invocation).ends_with(READ_ONLY_INSTRUCTION));
+        assert!(instructs_read_only(&invocation.args));
+    }
+
+    #[test]
+    fn the_read_only_instruction_keeps_records_writable() {
+        for writable in [
+            "arc journal",
+            "scratch directory",
+            "report",
+            "builds and tests",
+        ] {
+            assert!(READ_ONLY_INSTRUCTION.contains(writable), "{writable}");
+        }
+        assert!(READ_ONLY_INSTRUCTION.contains("change no repository or configuration file"));
     }
 }

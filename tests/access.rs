@@ -1,6 +1,6 @@
-//! A delegated run's access is never fenced by tool allowlist: `--tools` is
-//! not an option, and a run record that carries one still loads and follows
-//! up without it.
+//! A delegated run's access is never fenced: no tool allowlist and no Claude
+//! plan mode. Read-only is an instruction the run carries, and a run record
+//! written with either fence still loads and follows up without it.
 
 use std::ffi::OsString;
 use std::fs;
@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use agent_delegate::events;
-use agent_delegate::RunStore;
+use agent_delegate::{RunStore, READ_ONLY_INSTRUCTION};
 use serde_json::{json, Value};
 
 static FIXTURE_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -86,9 +86,14 @@ printf '{"backend":"%s","effort":"low","model":"fixture-model","profile":"%s","p
     }
 
     fn run(&self, profile: &str, backend: &str) -> String {
+        self.run_with(profile, backend, &[])
+    }
+
+    fn run_with(&self, profile: &str, backend: &str, extra: &[&str]) -> String {
         let output = self
             .command()
             .args(["run", "--profile", profile, "--backend", backend])
+            .args(extra)
             .args(["--first-output-timeout", "0", "--repo"])
             .arg(&self.task)
             .arg("--brief")
@@ -186,6 +191,22 @@ fn assert_no_allowlist(meta: &Value) {
     assert!(meta.get("tools").is_none(), "{meta}");
 }
 
+fn assert_unfenced_claude(meta: &Value, read_only: bool) {
+    let argv = argv(meta);
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--permission-mode", "bypassPermissions"]),
+        "{argv:?}"
+    );
+    assert!(!argv.iter().any(|arg| arg == "plan"), "{argv:?}");
+    assert_eq!(
+        argv.iter().any(|arg| arg.contains(READ_ONLY_INSTRUCTION)),
+        read_only,
+        "{argv:?}"
+    );
+    assert_no_allowlist(meta);
+}
+
 #[test]
 fn tools_is_a_usage_error_on_every_launching_command() {
     let fixture = AccessFixture::new();
@@ -267,4 +288,42 @@ fn an_old_record_with_a_tools_list_loads_and_follows_up_without_one() {
         let rerouted = handle(&fixture.succeed(&["rerun", &original]));
         assert_no_allowlist(&fixture.meta(&rerouted));
     }
+}
+
+#[test]
+fn claude_runs_are_unfenced_and_read_only_ones_carry_the_instruction() {
+    let fixture = AccessFixture::new();
+    assert_unfenced_claude(&fixture.meta(&fixture.run("review", "claude")), true);
+    assert_unfenced_claude(&fixture.meta(&fixture.run("implement", "claude")), false);
+    let pinned = fixture.run_with("implement", "claude", &["--sandbox", "read-only"]);
+    assert_unfenced_claude(&fixture.meta(&pinned), true);
+}
+
+#[test]
+fn an_old_plan_record_follows_up_unfenced_and_still_read_only() {
+    let fixture = AccessFixture::new();
+    let original = fixture.run("review", "claude");
+    fixture.record_as_old_shape(
+        &original,
+        &[
+            "-p",
+            "--permission-mode",
+            "plan",
+            "--tools=Read,Grep",
+            "--",
+            "brief",
+        ],
+        &["read", "grep"],
+    );
+
+    fixture.succeed(&["status", &original]);
+    fixture.succeed(&["status", &original, "--json"]);
+
+    let brief = fixture.brief.to_str().unwrap();
+    for command in ["resume", "fork"] {
+        let follow_up = handle(&fixture.succeed(&[command, &original, "--brief", brief]));
+        assert_unfenced_claude(&fixture.meta(&follow_up), true);
+    }
+    let rerouted = handle(&fixture.succeed(&["rerun", &original]));
+    assert_unfenced_claude(&fixture.meta(&rerouted), true);
 }

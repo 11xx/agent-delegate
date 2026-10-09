@@ -359,18 +359,22 @@ claude
   Fresh: claude -p --model <model> --effort <effort>
          --output-format stream-json --verbose --disable-slash-commands
          --no-chrome --disallowedTools Agent
-         --permission-mode <plan|bypassPermissions>
-         --append-system-prompt <headless-notice> -- <prompt>
-  Claude has no -C flag, so the child cwd is the repository. Read-only runs
-  use plan mode; implement, execute and computer-use use bypassPermissions and
-  therefore have unfenced user access. A write-capable run requires an explicit
-  --repo.
+         --permission-mode bypassPermissions
+         --append-system-prompt <headless-notice>[ <read-only-instruction>]
+         -- <prompt>
+  Claude has no -C flag, so the child cwd is the repository. Every run uses
+  bypassPermissions and has unfenced user access. A read-only profile, or an
+  explicit --sandbox read-only, appends the read-only instruction to the
+  system prompt; implement, execute and computer-use omit it, and a run
+  without it requires an explicit --repo. A record carrying Claude's plan
+  permission mode reads as read-only, and its follow-ups launch with
+  bypassPermissions and the instruction.
   The prompt is the final argument, preceded by the end-of-options marker so
   a brief opening with a Markdown list or frontmatter is not read as a flag,
   and child stdin is null. Resume uses --resume <id>; fork adds
   --fork-session. Slash commands, Chrome, and the Agent tool are disabled so
   an executor cannot delegate onward; bypassPermissions still leaves Bash,
-  which is what a write profile is for. Every launch, follow-ups included,
+  which builds, tests and journal writes need. Every launch, follow-ups included,
   appends a fixed system prompt saying the session is non-interactive and ends
   with its turn, so commands run in the foreground and a turn never ends on
   background work. Stream-json supplies the native
