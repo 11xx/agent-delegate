@@ -23,7 +23,8 @@ the gates that must pass, and how to report.
 - Commits: small and scoped, staged by named file, signed by the global git
   identity, message passed with `-F` or `-m` so no editor ever opens (set
   `GIT_EDITOR=true` and `GIT_SEQUENCE_EDITOR` for any rebase). End each
-  message with one `Assisted-by: <harness>:<model>#<effort> (implementer)`
-  line followed by one line per agent that shaped or gated the work, the
-  orchestrator and reviewer first among them. No `Co-Authored-By`, no session
-  URL, no other attribution trailer.
+  message with one `Implemented-by: <harness>:<model>#<effort>` line
+  followed by one line per agent that shaped or gated the work under its
+  role key (`Planned-by`, `Orchestrated-by`, `Reviewed-by`), as
+  `arc instructions git` defines them. No `Co-Authored-By`, no session URL,
+  no other attribution trailer.
