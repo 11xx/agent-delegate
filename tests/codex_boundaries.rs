@@ -284,7 +284,6 @@ impl Fixture {
                 report_path: None,
                 arc: None,
                 lifecycle: None,
-                tools: None,
             })
             .unwrap();
         paths

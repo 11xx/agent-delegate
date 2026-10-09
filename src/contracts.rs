@@ -1,14 +1,5 @@
-use crate::invocation::{claude_tool_names, pi_tool_names};
-
-/// Fill the per-backend `--tools` name placeholders from the allowlist table.
-fn with_tool_names(text: &str) -> String {
-    text.replace("{PI_TOOLS}", &pi_tool_names().join(","))
-        .replace("{CLAUDE_TOOLS}", &claude_tool_names().join(","))
-}
-
-pub fn cli_guide() -> String {
-    with_tool_names(
-        r#"agent-delegate workflow guide
+pub fn cli_guide() -> &'static str {
+    r#"agent-delegate workflow guide
 
 Use this tool for bounded backend dispatches. The caller chooses the profile,
 backend and follow-up shape; the retained handle is the authority for one run.
@@ -206,9 +197,6 @@ names the failure; an explicitly superseded command has outcome superseded and
 superseded_by. Cancelling the parent ends its run; queued briefs still resume
 after exit and cleanup. This command-id queue is distinct from computer-use
 resume/fork --supersedes, which names a queued round's handle.
---tools LIST on run, resume, fork and rerun launches Pi or Claude with that
-exact allowlist; other backends refuse it. Pi accepts {PI_TOOLS}; Claude
-accepts {CLAUDE_TOOLS}, and refuses any other canonical name.
 
 The completion-friendly order is:
 
@@ -310,13 +298,11 @@ network-bound harness burns no CPU, and a live process proves nothing about
 progress. Registry absence is evidence only for a harness known to report;
 Claude, Codex, and Pi report their non-interactive runs, and other backends
 have unknown reporting.
-"#,
-    )
+"#
 }
 
-pub fn backend_contracts() -> String {
-    with_tool_names(
-        r#"agent-delegate owns backend invocation mechanics only. The caller selects a
+pub fn backend_contracts() -> &'static str {
+    r#"agent-delegate owns backend invocation mechanics only. The caller selects a
 task profile and whether to start, resume, or fork; agent-routing owns route
 policy, agent-status owns registry observations, and tapes owns transcript
 recovery.
@@ -340,7 +326,6 @@ codex
   Inherited history is excluded independently of record timestamps. The process
   stays under the run's memory and cancellation supervision.
   Runs without --steerable use codex exec.
-  tools: unsupported
   follow-up: supported (supervised resume after exit)
   Fresh: codex exec -s <sandbox> -C <repo>
          [--add-dir <git-common-dir>] -m <model>
@@ -370,7 +355,6 @@ codex
 
 claude
   steer: supported with run --steerable (stream-json input)
-  tools: supported (accepts {CLAUDE_TOOLS})
   follow-up: supported (supervised resume after exit)
   Fresh: claude -p --model <model> --effort <effort>
          --output-format stream-json --verbose --disable-slash-commands
@@ -395,7 +379,6 @@ claude
 
 pi
   steer: supported with run --steerable (RPC input)
-  tools: supported (accepts {PI_TOOLS})
   follow-up: supported (supervised resume after exit)
   Fresh: pi -p --provider <provider> --model <model> --thinking <effort>
         --session-id <caller-minted-id> [isolation flags] -- <prompt>
@@ -412,7 +395,6 @@ pi
 
 opencode
   steer: unsupported (no verified live input channel)
-  tools: unsupported
   follow-up: supported (supervised resume after exit)
   Fresh: opencode2 run -m <provider>/<model> <prompt>
   OpenCode v2 has no --dir flag, so the child cwd is the repository. Its
@@ -575,8 +557,7 @@ terminal output
   Codex is checked in its final report and trailing error log; Claude, Pi, and
   OpenCode are checked in their trailing merged log. Reset information is retained when
   the backend prints it. No terminal error causes a retry or route switch.
-"#,
-    )
+"#
 }
 
 pub fn computer_use_contract() -> &'static str {

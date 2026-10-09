@@ -932,7 +932,6 @@ fn stored_codex_metadata_preserves_the_linked_worktree_root_for_followups() {
             report_path: None,
             arc: None,
             lifecycle: None,
-            tools: None,
         })
         .unwrap();
     let stored = paths.read_meta().unwrap();
@@ -1038,7 +1037,6 @@ fn detached_supervisor_runs_a_local_command_and_records_exit() {
             report_path: None,
             arc: None,
             lifecycle: None,
-            tools: None,
         })
         .unwrap();
 
@@ -1129,7 +1127,6 @@ impl StoreFixture {
                 report_path: None,
                 arc: None,
                 lifecycle: None,
-                tools: None,
             })
             .unwrap();
         paths

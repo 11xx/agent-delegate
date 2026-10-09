@@ -544,23 +544,6 @@ choice rather than drift. Resume and fork keep that tuple and validate it
 again before each launch, so a fence that moved refuses the follow-up instead
 of inheriting an old approval or resolving a different model.
 
-`--tools <list>` launches the run with an exact tool allowlist instead of the
-profile's default access. The list is comma-separated and uses only the
-canonical names `read`, `grep`, `find`, `ls`, `bash`, `edit` and `write`; an
-unknown name, an empty entry or a duplicate is refused before launch with the
-allowed names listed. Pi accepts all seven; Claude accepts all but `ls`. The
-workflow guide, `backends` and `run --help` print each backend's accepted names
-from the table the refusal reads. The list is stored in the run record and the
-`dispatched` event. `resume`, `fork` and `rerun` accept `--tools` too; without
-it they inherit the parent run's list.
-
-| Backend | Allowlist |
-| --- | --- |
-| Pi | `--tools <list>`, replacing the read-only default and also applied in write mode |
-| Claude | one `--tools=<Mapped>` argument: `read`→`Read`, `grep`→`Grep`, `find`→`Glob`, `bash`→`Bash`, `edit`→`Edit`, `write`→`Write`; `ls` is refused because Claude has no equivalent; the permission mode is unchanged |
-| Codex, OpenCode | refused: "backend <b> cannot restrict its tool set" |
-| computer-use | refused |
-
 It prints the handle, validated route, log and retained-brief paths, child PID,
 program, and exact argument vector. An Arc-enabled run also prints its dispatch
 event when Arc returns one. The brief is copied into the run directory before

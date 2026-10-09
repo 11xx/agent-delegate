@@ -866,9 +866,6 @@ pub struct RunMeta {
     /// Present only for the separately bounded computer-use lifecycle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<ComputerUseLifecycle>,
-    /// The exact canonical tool allowlist the run was launched with.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<String>>,
 }
 
 /// The on-disk run record. Route deserialization stays private so persisted
@@ -933,8 +930,6 @@ struct RunMetaJson {
     arc: Option<ArcMeta>,
     #[serde(default)]
     lifecycle: Option<ComputerUseLifecycle>,
-    #[serde(default)]
-    tools: Option<Vec<String>>,
 }
 
 impl From<RunMetaJson> for RunMeta {
@@ -974,7 +969,6 @@ impl From<RunMetaJson> for RunMeta {
             report_path: meta.report_path,
             arc: meta.arc,
             lifecycle: meta.lifecycle,
-            tools: meta.tools,
         }
     }
 }
@@ -1972,7 +1966,6 @@ mod tests {
             report_path: None,
             arc: None,
             lifecycle: None,
-            tools: None,
         };
         paths.write_meta(&meta).unwrap();
         assert_eq!(paths.read_meta().unwrap(), meta);
@@ -2022,7 +2015,6 @@ mod tests {
             report_path: None,
             arc: None,
             lifecycle: None,
-            tools: None,
         };
         original.write_meta(&meta).unwrap();
         rerouted

@@ -1,0 +1,270 @@
+//! A delegated run's access is never fenced by tool allowlist: `--tools` is
+//! not an option, and a run record that carries one still loads and follows
+//! up without it.
+
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use agent_delegate::events;
+use agent_delegate::RunStore;
+use serde_json::{json, Value};
+
+static FIXTURE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// A fake routing CLI that resolves any profile onto the requested backend,
+/// and silent fake backends that exit without output.
+struct AccessFixture {
+    bin: PathBuf,
+    state: PathBuf,
+    task: PathBuf,
+    brief: PathBuf,
+}
+
+impl AccessFixture {
+    fn new() -> Self {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/access-tests-{}-{}",
+            std::process::id(),
+            FIXTURE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let bin = root.join("bin");
+        let state = root.join("state");
+        let task = root.join("task");
+        for dir in [&bin, &state, &task] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(
+            bin.join("agent-routing"),
+            r#"#!/bin/sh
+set -eu
+profile=
+backend=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --profile) profile=$2; shift 2 ;;
+    --backend) backend=$2; shift 2 ;;
+    resolve) profile=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '{"backend":"%s","effort":"low","model":"fixture-model","profile":"%s","provider":"fixture-provider","route_version":"fixture","stability":"stable"}\n' "$backend" "$profile"
+"#,
+        )
+        .unwrap();
+        for name in ["pi", "codex", "claude"] {
+            fs::write(bin.join(name), "#!/bin/sh\ncat > /dev/null\nexit 0\n").unwrap();
+        }
+        for name in ["agent-routing", "pi", "codex", "claude"] {
+            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let brief = root.join("brief.md");
+        fs::write(&brief, "Do the access fixture task.\n").unwrap();
+        Self {
+            bin,
+            state,
+            task,
+            brief,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut path = OsString::from(&self.bin);
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-delegate"));
+        command
+            .env("PATH", path)
+            .env("XDG_STATE_HOME", &self.state)
+            .env_remove("AGENT_DELEGATE_WORKER_OWNER");
+        command
+    }
+
+    fn run(&self, profile: &str, backend: &str) -> String {
+        let output = self
+            .command()
+            .args(["run", "--profile", profile, "--backend", backend])
+            .args(["--first-output-timeout", "0", "--repo"])
+            .arg(&self.task)
+            .arg("--brief")
+            .arg(&self.brief)
+            .output()
+            .unwrap();
+        handle(&output)
+    }
+
+    /// Wait for the run's terminal event, after which nothing rewrites its
+    /// record.
+    fn finish(&self, handle: &str) {
+        let paths = RunStore::new(self.state.join("agent-delegate"))
+            .paths(handle)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !events::read(&paths)
+            .unwrap()
+            .iter()
+            .any(|event| events::is_terminal(&event.kind))
+        {
+            assert!(Instant::now() < deadline, "run {handle} did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn meta_path(&self, handle: &str) -> PathBuf {
+        RunStore::new(self.state.join("agent-delegate"))
+            .paths(handle)
+            .unwrap()
+            .meta
+    }
+
+    fn meta(&self, handle: &str) -> Value {
+        serde_json::from_str(&fs::read_to_string(self.meta_path(handle)).unwrap()).unwrap()
+    }
+
+    /// Rewrite a finished run's record into the shape an earlier release
+    /// stored: `argv` as given, and an exact tool allowlist beside it.
+    fn record_as_old_shape(&self, handle: &str, argv: &[&str], tools: &[&str]) {
+        self.finish(handle);
+        let mut meta = self.meta(handle);
+        meta["argv"] = json!(argv);
+        meta["tools"] = json!(tools);
+        meta["session_id"] = json!("00000000-0000-4000-8000-000000000001");
+        fs::write(self.meta_path(handle), meta.to_string()).unwrap();
+    }
+
+    fn succeed(&self, args: &[&str]) -> Output {
+        let output = self.command().args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    fn handles(&self) -> usize {
+        fs::read_dir(self.state.join("agent-delegate"))
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    }
+}
+
+fn handle(output: &Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: "))
+        .unwrap_or_else(|| {
+            panic!(
+                "no handle in {stdout}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+        .to_owned()
+}
+
+fn argv(meta: &Value) -> Vec<String> {
+    meta["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn assert_no_allowlist(meta: &Value) {
+    let argv = argv(meta);
+    assert!(
+        !argv.iter().any(|arg| arg.starts_with("--tools")),
+        "{argv:?}"
+    );
+    assert!(meta.get("tools").is_none(), "{meta}");
+}
+
+#[test]
+fn tools_is_a_usage_error_on_every_launching_command() {
+    let fixture = AccessFixture::new();
+    let brief = fixture.brief.to_str().unwrap();
+    let task = fixture.task.to_str().unwrap();
+    let run = [
+        "run",
+        "--profile",
+        "explore",
+        "--backend",
+        "pi",
+        "--repo",
+        task,
+        "--brief",
+        brief,
+    ];
+    let resume = ["resume", "missing-handle", "--brief", brief];
+    let fork = ["fork", "missing-handle", "--brief", brief];
+    let rerun = ["rerun", "missing-handle"];
+    for args in [&run[..], &resume, &fork, &rerun] {
+        let output = fixture
+            .command()
+            .args(args)
+            .args(["--tools", "read"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("unexpected argument '--tools'"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert_eq!(fixture.handles(), 0);
+}
+
+#[test]
+fn an_old_record_with_a_tools_list_loads_and_follows_up_without_one() {
+    let fixture = AccessFixture::new();
+    for (backend, old_argv) in [
+        (
+            "claude",
+            &[
+                "-p",
+                "--permission-mode",
+                "bypassPermissions",
+                "--tools=Read,Bash",
+                "--",
+                "brief",
+            ][..],
+        ),
+        (
+            "pi",
+            &[
+                "-p",
+                "--exclude-tools",
+                "subagent",
+                "--tools",
+                "read,bash",
+                "--",
+                "brief",
+            ][..],
+        ),
+    ] {
+        let original = fixture.run("implement", backend);
+        fixture.record_as_old_shape(&original, old_argv, &["read", "bash"]);
+
+        fixture.succeed(&["status", &original]);
+        fixture.succeed(&["status", &original, "--json"]);
+
+        let resumed = handle(&fixture.succeed(&[
+            "resume",
+            &original,
+            "--brief",
+            fixture.brief.to_str().unwrap(),
+        ]));
+        assert_no_allowlist(&fixture.meta(&resumed));
+
+        let rerouted = handle(&fixture.succeed(&["rerun", &original]));
+        assert_no_allowlist(&fixture.meta(&rerouted));
+    }
+}
