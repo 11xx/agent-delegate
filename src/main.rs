@@ -234,6 +234,9 @@ struct LaunchOptions {
     caller_session: Option<String>,
     #[arg(long)]
     repo: Option<PathBuf>,
+    /// Override the profile's access. Codex runs inside this OS sandbox; on
+    /// Claude and Pi, read-only adds the read-only instruction and
+    /// workspace-write omits it.
     #[arg(long)]
     sandbox: Option<SandboxArg>,
     #[arg(long)]
@@ -292,6 +295,9 @@ struct FollowOptions {
     backend: Option<Backend>,
     #[arg(long)]
     repo: Option<PathBuf>,
+    /// Override the profile's access. Codex runs inside this OS sandbox; on
+    /// Claude and Pi, read-only adds the read-only instruction and
+    /// workspace-write omits it.
     #[arg(long)]
     sandbox: Option<SandboxArg>,
     #[arg(long)]
@@ -424,6 +430,9 @@ struct RerunArgs {
     backend: Option<Backend>,
     #[arg(long)]
     profile: Option<String>,
+    /// Override the profile's access. Codex runs inside this OS sandbox; on
+    /// Claude and Pi, read-only adds the read-only instruction and
+    /// workspace-write omits it.
     #[arg(long)]
     sandbox: Option<SandboxArg>,
 }
@@ -3773,8 +3782,8 @@ fn sandbox_for_backend(
     }
     match backend {
         Backend::Claude | Backend::Pi => Ok(Some(sandbox_for_profile(profile, explicit))),
-        // Codex runs with the same unfenced user access the other backends'
-        // write runs have; an explicit read-only or workspace-write narrows it.
+        // Codex runs with the same unfenced user access every Claude and Pi
+        // run has; only an explicit read-only or workspace-write narrows it.
         Backend::Codex => Ok(Some(explicit.unwrap_or(CodexSandbox::DangerFullAccess))),
         Backend::OpenCode => Ok(explicit),
     }
@@ -3810,8 +3819,8 @@ fn sandbox_profile_mismatch(
         return None;
     }
 
-    // Keep both mismatch directions loud: Claude and Pi have no OS sandbox, so
-    // write mode is unfenced user access, and a silent default in either
+    // Keep both mismatch directions loud: on Claude and Pi the flag decides
+    // whether the run is told to stay read-only, and a silent change in either
     // direction is the failure this launcher exists to remove.
     let shape = if profile_is_write_shaped(profile) {
         "write-shaped"
@@ -4045,12 +4054,17 @@ fn recorded_sandbox(backend: Backend, meta: &RunMeta) -> Result<Option<CodexSand
     }
 }
 
+/// Read a recorded Pi run's options. A run is read-only when it carries the
+/// read-only instruction or, as earlier records do, a tool allowlist drawn
+/// only from the read-only tools.
 fn recorded_pi_options(meta: &RunMeta) -> PiOperationOptions {
-    let mode = if meta
-        .argv
-        .windows(2)
-        .any(|pair| pair == ["--tools", "read,grep,find,ls"])
-    {
+    let read_only_allowlist = meta.argv.windows(2).any(|pair| {
+        pair[0] == "--tools"
+            && pair[1]
+                .split(',')
+                .all(|tool| ["read", "grep", "find", "ls"].contains(&tool))
+    });
+    let mode = if read_only_allowlist || agent_delegate::instructs_read_only(&meta.argv) {
         PiMode::ReadOnly
     } else {
         PiMode::Write
@@ -4446,6 +4460,47 @@ mod tests {
         }
         let unknown = recorded_meta(Backend::Claude, "review", &["-p", "--", "brief"]);
         assert!(recorded_sandbox(Backend::Claude, &unknown).is_err());
+    }
+
+    #[test]
+    fn recorded_pi_access_reads_the_instruction_and_old_read_only_allowlists() {
+        for (argv, expected) in [
+            (
+                vec![
+                    "-p",
+                    "--append-system-prompt",
+                    agent_delegate::READ_ONLY_INSTRUCTION,
+                    "--",
+                    "brief",
+                ],
+                PiMode::ReadOnly,
+            ),
+            (
+                vec!["-p", "--tools", "read,grep,find,ls", "--", "brief"],
+                PiMode::ReadOnly,
+            ),
+            (
+                vec!["-p", "--tools", "read,ls", "--", "brief"],
+                PiMode::ReadOnly,
+            ),
+            (
+                vec!["-p", "--tools", "read,bash", "--", "brief"],
+                PiMode::Write,
+            ),
+            (vec!["-p", "--", "brief"], PiMode::Write),
+        ] {
+            let meta = pi_meta("review", &argv);
+            assert_eq!(recorded_pi_options(&meta).mode, expected, "{argv:?}");
+            let sandbox = match expected {
+                PiMode::ReadOnly => CodexSandbox::ReadOnly,
+                PiMode::Write => CodexSandbox::WorkspaceWrite,
+            };
+            assert_eq!(
+                recorded_sandbox(Backend::Pi, &meta).unwrap(),
+                Some(sandbox),
+                "{argv:?}"
+            );
+        }
     }
 
     #[test]

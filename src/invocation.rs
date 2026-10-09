@@ -250,12 +250,15 @@ impl CodexSandbox {
     }
 }
 
-/// Return whether a profile requires action-capable backend tools.
+/// Return whether a profile's work changes files. A write-shaped Claude or Pi
+/// run omits the read-only instruction and requires an explicit repository.
 pub fn profile_is_write_shaped(profile: &str) -> bool {
     matches!(profile, "implement" | "execute" | "computer-use")
 }
 
-/// Select the Pi access mode, honoring an explicit sandbox override.
+/// Select whether a Claude or Pi run is read-only, honoring an explicit
+/// override. The answer chooses the read-only instruction and the
+/// explicit-repository requirement, never a permission mode or tool list.
 pub fn sandbox_for_profile(profile: &str, explicit: Option<CodexSandbox>) -> CodexSandbox {
     explicit.unwrap_or_else(|| {
         if profile_is_write_shaped(profile) {
@@ -545,6 +548,8 @@ pub fn build_claude_invocation_with_steering(
     }
 }
 
+/// Whether a Pi run carries the read-only instruction. Both modes keep Pi's
+/// default tools and full user access.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum PiMode {
     ReadOnly,
@@ -672,7 +677,10 @@ pub fn build_pi_invocation_with_steering(
     // a mechanism.
     args.extend(["--exclude-tools".to_owned(), "subagent".to_owned()]);
     if options.mode == PiMode::ReadOnly {
-        args.extend(["--tools".to_owned(), "read,grep,find,ls".to_owned()]);
+        args.extend([
+            "--append-system-prompt".to_owned(),
+            READ_ONLY_INSTRUCTION.to_owned(),
+        ]);
     }
     if options.context == PiContext::CleanRoom {
         args.extend([
@@ -1184,42 +1192,59 @@ mod tests {
     }
 
     #[test]
-    fn pi_profile_shapes_select_default_access_and_sandbox_overrides_win() {
-        let profiles = [
-            ("implement", true),
-            ("execute", true),
-            ("computer-use", true),
-            ("extract", false),
-            ("explore", false),
-            ("plan", false),
-            ("review", false),
-            ("design", false),
-            ("generate", false),
+    fn no_pi_profile_passes_tools_and_read_only_profiles_carry_the_instruction() {
+        let operations = [
+            PiOperation::Fresh {
+                session_id: "profile-session".to_owned(),
+            },
+            PiOperation::Resume {
+                session_id: "resume-session".to_owned(),
+            },
+            PiOperation::Fork {
+                session_id: "fork-session".to_owned(),
+            },
         ];
-
-        for (profile, write_shaped) in profiles {
-            let invocation = build_pi_invocation(
-                &route("pi"),
-                Path::new("/repo"),
-                PiOperationOptions::for_profile(profile, None, false),
-                PiOperation::Fresh {
-                    session_id: "profile-session".to_owned(),
-                },
-                "profile brief",
-            )
-            .unwrap();
-            assert_eq!(
-                invocation.args.iter().any(|argument| argument == "--tools"),
-                !write_shaped,
-                "unexpected default access for profile {profile}"
-            );
+        for profile in PROFILES {
+            for operation in &operations {
+                for steerable in [false, true] {
+                    let invocation = build_pi_invocation_with_steering(
+                        &route("pi"),
+                        Path::new("/repo"),
+                        PiOperationOptions::for_profile(profile, None, false),
+                        operation.clone(),
+                        "profile brief",
+                        steerable,
+                    )
+                    .unwrap();
+                    assert!(
+                        !invocation.args.iter().any(|argument| argument == "--tools"),
+                        "{profile}"
+                    );
+                    assert!(invocation
+                        .args
+                        .windows(2)
+                        .any(|pair| pair == ["--exclude-tools", "subagent"]));
+                    assert_eq!(
+                        invocation
+                            .args
+                            .windows(2)
+                            .any(|pair| pair == ["--append-system-prompt", READ_ONLY_INSTRUCTION]),
+                        !profile_is_write_shaped(profile),
+                        "unexpected instruction for profile {profile}"
+                    );
+                    assert_eq!(
+                        instructs_read_only(&invocation.args),
+                        !profile_is_write_shaped(profile)
+                    );
+                }
+            }
         }
 
-        for (explicit_sandbox, expected_write) in [
-            (CodexSandbox::ReadOnly, false),
-            (CodexSandbox::WorkspaceWrite, true),
+        for (explicit_sandbox, read_only) in [
+            (CodexSandbox::ReadOnly, true),
+            (CodexSandbox::WorkspaceWrite, false),
         ] {
-            for (profile, _) in profiles {
+            for profile in PROFILES {
                 let invocation = build_pi_invocation(
                     &route("pi"),
                     Path::new("/repo"),
@@ -1230,9 +1255,10 @@ mod tests {
                     "override brief",
                 )
                 .unwrap();
+                assert!(!invocation.args.iter().any(|argument| argument == "--tools"));
                 assert_eq!(
-                    invocation.args.iter().any(|argument| argument == "--tools"),
-                    !expected_write,
+                    instructs_read_only(&invocation.args),
+                    read_only,
                     "sandbox override did not win for profile {profile}"
                 );
             }
@@ -1302,8 +1328,8 @@ mod tests {
                 "fixed-session-id",
                 "--exclude-tools",
                 "subagent",
-                "--tools",
-                "read,grep,find,ls",
+                "--append-system-prompt",
+                READ_ONLY_INSTRUCTION,
                 "--",
                 "brief"
             ]
@@ -1331,6 +1357,7 @@ mod tests {
         )
         .unwrap();
         assert!(!write.args.iter().any(|arg| arg == "--tools"));
+        assert!(!instructs_read_only(&write.args));
         assert!(write
             .args
             .windows(2)
@@ -1348,10 +1375,11 @@ mod tests {
             "clean brief",
         )
         .unwrap();
+        assert!(!clean.args.iter().any(|arg| arg == "--tools"));
         assert!(clean
             .args
             .windows(2)
-            .any(|pair| pair == ["--tools", "read,grep,find,ls"]));
+            .any(|pair| pair == ["--append-system-prompt", READ_ONLY_INSTRUCTION]));
         assert!(clean
             .args
             .windows(2)

@@ -207,6 +207,22 @@ fn assert_unfenced_claude(meta: &Value, read_only: bool) {
     assert_no_allowlist(meta);
 }
 
+fn assert_unfenced_pi(meta: &Value, read_only: bool) {
+    let argv = argv(meta);
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--exclude-tools", "subagent"]),
+        "{argv:?}"
+    );
+    assert_eq!(
+        argv.windows(2)
+            .any(|pair| pair == ["--append-system-prompt", READ_ONLY_INSTRUCTION]),
+        read_only,
+        "{argv:?}"
+    );
+    assert_no_allowlist(meta);
+}
+
 #[test]
 fn tools_is_a_usage_error_on_every_launching_command() {
     let fixture = AccessFixture::new();
@@ -326,4 +342,43 @@ fn an_old_plan_record_follows_up_unfenced_and_still_read_only() {
     }
     let rerouted = handle(&fixture.succeed(&["rerun", &original]));
     assert_unfenced_claude(&fixture.meta(&rerouted), true);
+}
+
+#[test]
+fn pi_runs_keep_their_tools_and_read_only_ones_carry_the_instruction() {
+    let fixture = AccessFixture::new();
+    assert_unfenced_pi(&fixture.meta(&fixture.run("review", "pi")), true);
+    assert_unfenced_pi(&fixture.meta(&fixture.run("implement", "pi")), false);
+    let pinned = fixture.run_with("implement", "pi", &["--sandbox", "read-only"]);
+    assert_unfenced_pi(&fixture.meta(&pinned), true);
+}
+
+#[test]
+fn an_old_read_only_pi_record_follows_up_with_the_instruction() {
+    let fixture = AccessFixture::new();
+    let original = fixture.run("review", "pi");
+    fixture.record_as_old_shape(
+        &original,
+        &[
+            "-p",
+            "--exclude-tools",
+            "subagent",
+            "--tools",
+            "read,grep,find,ls",
+            "--",
+            "brief",
+        ],
+        &[],
+    );
+
+    fixture.succeed(&["status", &original]);
+    fixture.succeed(&["status", &original, "--json"]);
+
+    let brief = fixture.brief.to_str().unwrap();
+    for command in ["resume", "fork"] {
+        let follow_up = handle(&fixture.succeed(&[command, &original, "--brief", brief]));
+        assert_unfenced_pi(&fixture.meta(&follow_up), true);
+    }
+    let rerouted = handle(&fixture.succeed(&["rerun", &original]));
+    assert_unfenced_pi(&fixture.meta(&rerouted), true);
 }

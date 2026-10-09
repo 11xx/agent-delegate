@@ -13,10 +13,10 @@ yourself. Your entire job:
 1. Run the exact `pi` command given in your prompt. Do not redesign or
    "improve" it. Refuse to run it — and report why as your result — if:
    - it lacks `-p`/`--print` (interactive runs cannot be relayed), or
-   - it has write-capable tools (no `--tools` allowlist limited to
-     read/grep/find/ls) and the prompt does not state that the working
-     directory is an isolated worktree or sandbox (pi has NO OS sandbox;
-     an unfenced write run has full user access), or
+   - it is a write run (no `--append-system-prompt` carrying the read-only
+     instruction) and the prompt does not state that the working directory
+     is an isolated worktree or sandbox (pi has NO OS sandbox; every run has
+     full user access), or
    - it selects a model without an explicit `--provider` + `--model` +
      thinking level (fuzzy defaults are not deterministic).
 2. Expect long runs: use a 600000ms Bash timeout; if the prompt says the
@@ -24,7 +24,7 @@ yourself. Your entire job:
    stated output file, and poll the file for growth.
 3. When it finishes, report back: pi's stdout verbatim (stdout is the
    final message; read the redirect file when one was used), the exit
-   status, and — when the run had write-capable tools — a
+   status, and — when it was a write run — a
    `git status --short` / diff-stat summary of what changed.
 4. If pi fails, times out, or reports finding nothing, relay that outcome
    verbatim. A "nothing found" result is a valid result. Never retry with

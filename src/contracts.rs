@@ -4,6 +4,16 @@ pub fn cli_guide() -> &'static str {
 Use this tool for bounded backend dispatches. The caller chooses the profile,
 backend and follow-up shape; the retained handle is the authority for one run.
 
+No run is fenced: Claude runs use bypassPermissions, Pi runs keep their
+default tools and Codex runs default to danger-full-access. Read-only is an
+instruction, not a mechanism. A Claude or Pi run on any profile other than
+implement, execute and computer-use carries the read-only instruction: change
+no repository or configuration file; journal entries (arc journal ...), the
+run's own scratch directory, its report and build and test output stay
+writable. --sandbox overrides the profile's shape: read-only adds the
+instruction on Claude and Pi and workspace-write omits it; on Codex it selects
+the OS sandbox, which no profile chooses.
+
 run, resume, fork and rerun accept --memory-max SIZE (bytes, K, M or G).
 Each backend runs in a user systemd scope with MemoryMax (default 6G),
 MemorySwapMax=0 and OOMPolicy=continue. agent-delegate.slice bounds all runs
@@ -330,8 +340,8 @@ codex
   Fresh: codex exec -s <sandbox> -C <repo>
          [--add-dir <git-common-dir>] -m <model>
          -c model_reasoning_effort="<effort>" [-o <report>] -
-  The sandbox defaults to danger-full-access, the unfenced user access the
-  other backends' write runs have. Full-access and read-only runs pass
+  The sandbox defaults to danger-full-access, the unfenced user access every
+  Claude and Pi run has. Full-access and read-only runs pass
   --skip-git-repo-check: full access is unfenced, so the trust check has no
   boundary to guard, and a read-only run cannot write to the task directory,
   so a repository boundary protects nothing. --sandbox read-only or
@@ -385,13 +395,17 @@ pi
   steer: supported with run --steerable (RPC input)
   follow-up: supported (supervised resume after exit)
   Fresh: pi -p --provider <provider> --model <model> --thinking <effort>
-        --session-id <caller-minted-id> [isolation flags] -- <prompt>
+        --session-id <caller-minted-id> [isolation flags]
+        [--append-system-prompt <read-only-instruction>] -- <prompt>
   Pi has no -C flag, so the child cwd is the repository. --provider is always
-  explicit because model names can be ambiguous across providers. When
-  --sandbox is omitted, implement, execute and computer-use use write mode; every other
-  profile uses --tools read,grep,find,ls. An explicit --sandbox override wins;
-  a mismatch is warned before launch. Write mode has full user access because
-  Pi has no OS sandbox. Clean-room mode is opt-in and adds --no-extensions,
+  explicit because model names can be ambiguous across providers. Every run
+  keeps Pi's default tools and has full user access, because Pi has no OS
+  sandbox. When --sandbox is omitted, implement, execute and computer-use use
+  write mode; every other profile passes the read-only instruction with
+  --append-system-prompt. An explicit --sandbox override wins; a mismatch is
+  warned before launch. A record carrying a tool allowlist drawn only from
+  read, grep, find and ls reads as read-only, and its follow-ups launch with
+  the instruction and no allowlist. Clean-room mode is opt-in and adds --no-extensions,
   --no-skills, and --no-context-files. Resume uses --session; fork uses
   --fork. Every invocation excludes the subagent tool with --exclude-tools
   subagent while default extensions remain loaded for registry reporting. The
@@ -536,9 +550,9 @@ preconditions
   Codex runs with full access unless `--sandbox read-only` or
   `workspace-write` narrows it, and a full-access run requires an explicit
   `--repo`. A workspace-write run requires its repository inside a Git work
-  tree. Claude and Pi derive access from the profile when `--sandbox` is
-  omitted; a write-capable run requires an explicit `--repo` because neither
-  has an OS sandbox. OpenCode refuses
+  tree. Claude and Pi take the profile's shape when `--sandbox` is omitted: a
+  read-only run carries the read-only instruction, and a write run requires an
+  explicit `--repo`. Neither backend has an OS sandbox. OpenCode refuses
   unless `opencode2 auth list` contains `OpenCode Go`, and its lack of an OS
   sandbox means `--sandbox` is not accepted.
 
