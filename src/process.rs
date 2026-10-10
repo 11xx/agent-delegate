@@ -614,11 +614,7 @@ fn prepare_queued_context(predecessor: &RunPaths, child_paths: &RunPaths) -> Res
     child_paths.write_context(&context)?;
     child_paths.write_brief(&rendered_brief)?;
     child_paths.modify_meta(|meta| {
-        if !meta.prompt_on_stdin {
-            if let Some(prompt) = meta.argv.last_mut() {
-                *prompt = rendered_brief.clone();
-            }
-        }
+        update_prompt_transport(meta, &rendered_brief);
         meta.child_pid = None;
         meta.first_output_deadline =
             crate::deadline_from(Utc::now(), meta.first_output_timeout_secs);
@@ -1149,6 +1145,17 @@ fn backend_command(
     Ok(command)
 }
 
+fn update_prompt_transport(meta: &mut RunMeta, brief: &str) {
+    if !meta.prompt_on_stdin && !meta.argv.is_empty() {
+        if crate::invocation::argument_prompt_needs_stdin(&meta.program, brief) {
+            meta.argv.pop();
+            meta.prompt_on_stdin = true;
+        } else {
+            *meta.argv.last_mut().unwrap() = brief.to_owned();
+        }
+    }
+}
+
 fn bind_reservation(paths: &RunPaths, reservation: &Reservation) -> Result<()> {
     let meta = paths.read_meta()?;
     let brief = cu::without_playground_runtime_context(&paths.read_brief()?);
@@ -1182,12 +1189,7 @@ fn bind_reservation(paths: &RunPaths, reservation: &Reservation) -> Result<()> {
         });
         lifecycle.cu_reservation_cleanup = Some(WorkerCleanupState::Pending);
         lifecycle.cu_reservation_error = None;
-        if !stored.prompt_on_stdin {
-            *stored
-                .argv
-                .last_mut()
-                .expect("validated computer-use invocation prompt") = runtime_brief.clone();
-        }
+        update_prompt_transport(stored, &runtime_brief);
     })?;
     paths.write_brief(&runtime_brief)
 }
@@ -1281,12 +1283,7 @@ fn bind_playground_runtime(paths: &RunPaths) -> Result<()> {
         bail!("computer-use invocation prompt does not match its retained brief");
     }
     paths.modify_meta(|stored| {
-        if !stored.prompt_on_stdin {
-            *stored
-                .argv
-                .last_mut()
-                .expect("validated computer-use invocation prompt") = runtime_brief.clone();
-        }
+        update_prompt_transport(stored, &runtime_brief);
     })?;
     paths.write_brief(&runtime_brief)
 }
@@ -3738,6 +3735,42 @@ mod tests {
             report_path: None,
             arc: None,
             lifecycle: Some(lifecycle),
+        }
+    }
+
+    #[test]
+    fn runtime_prompt_binding_moves_large_claude_and_pi_briefs_to_stdin() {
+        for backend in ["claude", "pi"] {
+            let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+                "target/runtime-prompt-{}-{backend}",
+                std::process::id()
+            ));
+            let store = crate::RunStore::new(&root);
+            let paths = store.create_run(Some("runtime-prompt"), backend).unwrap();
+            let mut meta = orphan_meta(0, "fixture-owner");
+            meta.backend = backend.into();
+            meta.program = backend.into();
+            let brief = "a".repeat(140_000);
+            meta.argv = vec!["--".into(), brief.clone()];
+            paths.write_meta(&meta).unwrap();
+            paths.write_brief(&brief).unwrap();
+            bind_reservation(
+                &paths,
+                &Reservation {
+                    session_id: "fixture-reservation".into(),
+                    owner_pid: std::process::id(),
+                    owner_tag: "fixture-owner".into(),
+                },
+            )
+            .unwrap();
+            let bound = paths.read_meta().unwrap();
+            assert!(
+                bound.prompt_on_stdin,
+                "{backend} runtime brief remains an argument"
+            );
+            assert_eq!(bound.argv, ["--"]);
+            assert!(paths.read_brief().unwrap().starts_with(&brief));
+            std::fs::remove_dir_all(root).unwrap();
         }
     }
 

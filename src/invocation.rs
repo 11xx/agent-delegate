@@ -23,6 +23,10 @@ pub enum StdinSource {
     StreamPrompt(String),
 }
 
+pub(crate) fn argument_prompt_needs_stdin(program: &str, prompt: &str) -> bool {
+    matches!(program, "claude" | "pi") && prompt.len() >= 64 * 1024
+}
+
 impl Invocation {
     fn from_stdin_prompt(
         program: impl Into<String>,
@@ -42,12 +46,17 @@ impl Invocation {
 
     fn from_argument_prompt(
         program: impl Into<String>,
-        args: Vec<String>,
+        mut args: Vec<String>,
         cwd: Option<PathBuf>,
         prompt: String,
     ) -> Result<Self> {
+        let program = program.into();
+        if argument_prompt_needs_stdin(&program, &prompt) {
+            args.pop();
+            return Self::from_stdin_prompt(program, args, cwd, prompt);
+        }
         let invocation = Self {
-            program: program.into(),
+            program,
             args,
             cwd,
             stdin: StdinSource::Null,
@@ -58,13 +67,15 @@ impl Invocation {
 
     /// Check that `prompt` reaches this invocation through one channel only.
     ///
-    /// A stdin prompt uses the final `-` marker accepted by Codex. An argument
-    /// prompt must be the final argument and must use a null child stdin.
+    /// Codex stdin prompts use a final `-`; Claude and Pi use `--` without a
+    /// prompt argument. Argument prompts are final and have null child stdin.
     pub fn validate_prompt_channel(&self, prompt: &str) -> Result<()> {
         match (&self.stdin, self.args.last()) {
             (StdinSource::Prompt(actual), Some(marker))
                 if actual == prompt
-                    && marker == "-"
+                    && ((self.program == "codex" && marker == "-")
+                        || (matches!(self.program.as_str(), "claude" | "pi")
+                            && marker == "--"))
                     && !self.args[..self.args.len() - 1]
                         .iter()
                         .any(|argument| argument == prompt) =>
@@ -452,7 +463,7 @@ pub enum ClaudeMode {
     Fork { session_id: String },
 }
 
-/// Build a first-party Claude invocation with one argument prompt.
+/// Build a first-party Claude invocation with one prompt channel.
 pub fn build_claude_invocation(
     route: &Route,
     repo: &Path,
@@ -1764,5 +1775,53 @@ mod tests {
             assert!(READ_ONLY_INSTRUCTION.contains(writable), "{writable}");
         }
         assert!(READ_ONLY_INSTRUCTION.contains("change no repository or configuration file"));
+    }
+    #[test]
+    fn large_claude_and_pi_prompts_use_stdin_for_fresh_resume_and_fork() {
+        let prompt = format!("---\n{}", "界".repeat(48_000));
+        for mode in [
+            ClaudeMode::Fresh,
+            ClaudeMode::Resume {
+                session_id: "fixture-session".into(),
+            },
+            ClaudeMode::Fork {
+                session_id: "fixture-session".into(),
+            },
+        ] {
+            let invocation = build_claude_invocation(
+                &route("claude"),
+                Path::new("/fixtures/project"),
+                CodexSandbox::WorkspaceWrite,
+                mode,
+                &prompt,
+            )
+            .unwrap();
+            invocation.validate_prompt_channel(&prompt).unwrap();
+            assert!(matches!(&invocation.stdin, StdinSource::Prompt(actual) if actual == &prompt));
+            assert!(!invocation.args.contains(&prompt));
+        }
+        for operation in [
+            PiOperation::Fresh {
+                session_id: "fixture-session".into(),
+            },
+            PiOperation::Resume {
+                session_id: "fixture-session".into(),
+            },
+            PiOperation::Fork {
+                session_id: "fixture-session".into(),
+            },
+        ] {
+            let invocation = build_pi_invocation(
+                &route("pi"),
+                Path::new("/fixtures/project"),
+                PiOperationOptions::read_only(),
+                operation,
+                &prompt,
+            )
+            .unwrap();
+            invocation.validate_prompt_channel(&prompt).unwrap();
+            assert!(matches!(&invocation.stdin, StdinSource::Prompt(actual) if actual == &prompt));
+            assert!(!invocation.args.contains(&prompt));
+        }
     }
 }

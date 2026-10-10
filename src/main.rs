@@ -45,6 +45,12 @@ struct Cli {
 
 const MEMORY_HELP: &str = "Memory: each backend runs in a user systemd scope (default 6G per run) under agent-delegate.slice (default 16G total), with swap disabled. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a user systemd memory controller, the run proceeds unbounded and records why.";
 
+const PROMPT_HELP: &str = "Claude and Pi prompts smaller than 64 KiB use one trailing argument; prompts of 64 KiB or more use plain-text stdin with no prompt argument, including ordered follow-up batches and computer-use runtime context. Steerable runs use their stream protocol.";
+
+fn launch_help() -> String {
+    format!("{MEMORY_HELP}\n\n{PROMPT_HELP}")
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Start a bounded task.
@@ -62,6 +68,7 @@ enum Command {
     /// Steer a live Codex, Claude, or Pi run started with --steerable.
     Steer(SteerArgs),
     /// Resume when a run ends, or resume a terminal run now.
+    #[command(after_help = PROMPT_HELP)]
     FollowUp(FollowUpControlArgs),
     /// Close one retained computer-use playground by its owned identity.
     Close(CloseArgs),
@@ -174,7 +181,7 @@ impl SandboxArg {
 }
 
 #[derive(Debug, Args)]
-#[command(after_help = MEMORY_HELP)]
+#[command(after_help = launch_help())]
 struct RunArgs {
     #[arg(long)]
     profile: String,
@@ -210,7 +217,7 @@ struct DirectedArgs {
 }
 
 #[derive(Debug, Args)]
-#[command(after_help = MEMORY_HELP)]
+#[command(after_help = launch_help())]
 struct FollowArgs {
     #[arg(value_name = "HANDLE|SESSION-ID")]
     target: String,
@@ -426,7 +433,7 @@ enum StallAction {
 }
 
 #[derive(Debug, Args)]
-#[command(after_help = MEMORY_HELP)]
+#[command(after_help = launch_help())]
 struct RerunArgs {
     /// Limit this run's memory (bytes, K, M, or G; default 6G).
     #[arg(long, value_name = "SIZE")]

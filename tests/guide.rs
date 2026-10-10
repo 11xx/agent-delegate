@@ -169,3 +169,27 @@ fn readme_and_guide_agree_on_follow_up_batching_and_explicit_supersession() {
     }
     assert!(!section.contains("A later follow-up replaces it"));
 }
+
+#[test]
+fn launch_help_and_guide_describe_large_prompt_transport() {
+    let guide = guide();
+    assert!(guide.contains(
+        "Claude and Pi batches of 64 KiB or more use plain-text stdin without a prompt argument"
+    ));
+    let backends = stdout_of(&["backends"]);
+    assert!(
+        backends.contains("Prompts of 64 KiB or more use plain-text stdin with no prompt argument")
+    );
+    assert!(backends.contains("The size is measured in UTF-8 bytes"));
+    for command in ["run", "resume", "fork", "rerun", "follow-up"] {
+        let help = stdout_of(&[command, "--help"]);
+        assert!(
+            help.contains("prompts of 64 KiB or more use plain-text stdin with no prompt argument"),
+            "{command}: {help}"
+        );
+        assert!(
+            help.contains("ordered follow-up batches and computer-use runtime context"),
+            "{command}: {help}"
+        );
+    }
+}

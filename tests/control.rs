@@ -1278,3 +1278,77 @@ fn codex_unconfirmed_forks_never_identify_the_requested_parent() {
             .any(|e| e.kind == "executor-identified"));
     }
 }
+
+fn assert_large_queued_batch(backend: &str) {
+    let fixture = Fixture::new(backend);
+    let worker = r#"#!/usr/bin/env python3
+import json, os, sys, time
+args = sys.argv[1:]
+text = args[-1] if args[-1] != '--' else sys.stdin.read()
+with open(os.environ['FAKE_LAUNCH_LOG'], 'a') as f: f.write(json.dumps({'args': args, 'prompt': text}) + '\n')
+sid = '00000000-0000-4000-8000-000000000001'
+if '--session-id' in args: sid = args[args.index('--session-id') + 1]
+if '--session' in args: sid = args[args.index('--session') + 1]
+print(json.dumps({'type':'system','subtype':'init','session_id':sid}), flush=True)
+while not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
+print(json.dumps({'type':'result','session_id':sid,'result':'done'}), flush=True)
+"#;
+    fs::write(fixture.bin.join(backend), worker).unwrap();
+    let handle = fixture.run(backend, false);
+    let first = fixture.root.join("first-large.md");
+    let second = fixture.root.join("second-large.md");
+    let first_text = format!("first queued work\n{}", "a".repeat(70_000));
+    let second_text = format!("second queued work\n{}", "b".repeat(70_000));
+    fs::write(&first, &first_text).unwrap();
+    fs::write(&second, &second_text).unwrap();
+    assert_eq!(
+        fixture.follow_up(&handle, &first, "first", None)["outcome"],
+        "accepted"
+    );
+    assert_eq!(
+        fixture.follow_up(&handle, &second, "second", None)["outcome"],
+        "accepted"
+    );
+    fs::write(&fixture.gate, "ready").unwrap();
+    let paths = fixture.paths(&handle);
+    fixture.wait_for(|| {
+        events::read(&paths).unwrap().iter().any(|event| {
+            event.kind == "follow-up"
+                && event.data["command_id"] == "second"
+                && matches!(event.data["outcome"].as_str(), Some("applied" | "rejected"))
+        })
+    });
+    let applied = fixture.follow_up(&handle, &second, "second", None);
+    assert_eq!(applied["outcome"], "applied", "{applied}");
+    let child = fixture.paths(applied["new_handle"].as_str().unwrap());
+    fixture.wait_for(|| child.read_exit().unwrap().is_some());
+    assert_eq!(child.read_exit().unwrap().unwrap().status, 0);
+    let first_result = fixture.follow_up(&handle, &first, "first", None);
+    assert_eq!(first_result["new_handle"], applied["new_handle"]);
+    assert_eq!(
+        applied["command_ids"],
+        serde_json::json!(["first", "second"])
+    );
+    let launches = fs::read_to_string(fixture.root.join("launch.jsonl")).unwrap();
+    let launches: Vec<Value> = launches
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(launches.len(), 2);
+    let prompt = launches[1]["prompt"].as_str().unwrap();
+    assert!(prompt.contains(&first_text));
+    assert!(prompt.contains(&second_text));
+    assert!(prompt.find(&first_text).unwrap() < prompt.find(&second_text).unwrap());
+    assert_eq!(prompt, fs::read_to_string(&child.brief).unwrap());
+    assert!(child.read_meta().unwrap().prompt_on_stdin);
+}
+
+#[test]
+fn large_queued_claude_briefs_reach_one_resumed_child_in_order() {
+    assert_large_queued_batch("claude");
+}
+
+#[test]
+fn large_queued_pi_briefs_reach_one_resumed_child_in_order() {
+    assert_large_queued_batch("pi");
+}

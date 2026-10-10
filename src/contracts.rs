@@ -196,7 +196,8 @@ rejects it and names resume.
 follow-up HANDLE --brief FILE [--command-id ID] [--supersedes COMMAND-ID] [--json]
 retains queued briefs in submission order while a run is active. After the run
 ends and host cleanup finishes, one resumed child receives all pending briefs,
-each labeled with its command id. On a terminal run it dispatches immediately,
+each labeled with its command id. Claude and Pi batches of 64 KiB or more use
+plain-text stdin without a prompt argument. On a terminal run it dispatches immediately,
 including any still-pending briefs. --supersedes replaces only its named queued
 command under that parent; an unknown, dispatched or terminal command is rejected.
 The replacement takes its own submission position in the queue.
@@ -398,9 +399,11 @@ claude
   without it requires an explicit --repo. A record carrying Claude's plan
   permission mode reads as read-only, and its follow-ups launch with
   bypassPermissions and the instruction.
-  The prompt is the final argument, preceded by the end-of-options marker so
-  a brief opening with a Markdown list or frontmatter is not read as a flag,
-  and child stdin is null. Resume uses --resume <id>; fork adds
+  Prompts smaller than 64 KiB are the final argument, preceded by -- so a
+  Markdown list or frontmatter is not read as a flag, with null child stdin.
+  Prompts of 64 KiB or more use plain-text stdin with no prompt argument.
+  The size is measured in UTF-8 bytes, including follow-up batches and
+  computer-use runtime context. Resume uses --resume <id>; fork adds
   --fork-session. Slash commands, Chrome, and the Agent tool are disabled so
   an executor cannot delegate onward; bypassPermissions still leaves Bash,
   which builds, tests and journal writes need. Every launch, follow-ups included,
@@ -416,6 +419,10 @@ pi
   Fresh: pi -p --provider <provider> --model <model> --thinking <effort>
         --session-id <caller-minted-id> [isolation flags]
         [--append-system-prompt <read-only-instruction>] -- <prompt>
+  Prompts smaller than 64 KiB use one trailing argument; prompts of 64 KiB
+  or more use plain-text stdin with no prompt argument, including ordered
+  follow-up batches and computer-use runtime context. The size is measured
+  in UTF-8 bytes. Steerable runs use RPC input.
   Pi has no -C flag, so the child cwd is the repository. --provider is always
   explicit because model names can be ambiguous across providers. Every run
   keeps Pi's default tools and has full user access, because Pi has no OS

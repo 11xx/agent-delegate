@@ -337,7 +337,8 @@ agent-delegate follow-up HANDLE --brief next-step.md \
 An active run retains follow-up briefs in submission order. After the run exits
 and host cleanup finishes, one resumed child receives an ordered batch, with
 each brief labeled by its command ID. A terminal run dispatches immediately,
-including any pending briefs.
+including any pending briefs. Claude and Pi batches of 64 KiB or more use
+plain-text stdin so the ordered batch fits the backend transport.
 
 Use `--supersedes COMMAND-ID` to withdraw one queued command under the same
 parent when submitting its replacement. The withdrawn command has outcome
@@ -1255,6 +1256,11 @@ remain available for later `status`, `wait`, `log`, `resume`, `fork`, and
 eligible `rerun` operations.
 
 ## Backend contract
+
+Claude and Pi prompts smaller than 64 KiB use one trailing argument. Prompts
+of 64 KiB or more use plain-text stdin with no prompt argument, including
+ordered follow-up batches and computer-use runtime context. Steerable runs
+use their stream protocol. The size is measured in UTF-8 bytes.
 
 | Backend | Fresh invocation | Repository and isolation | Follow-up and session facts |
 | --- | --- | --- | --- |
