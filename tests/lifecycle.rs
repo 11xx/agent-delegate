@@ -1134,7 +1134,11 @@ impl StoreFixture {
 
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-delegate"));
-        command.env("XDG_STATE_HOME", &self.root);
+        command
+            .env("XDG_STATE_HOME", &self.root)
+            .env("CLAUDE_CONFIG_DIR", self.root.join("claude"))
+            .env("CODEX_HOME", self.root.join("codex"))
+            .env("PI_CODING_AGENT_SESSION_DIR", self.root.join("pi/sessions"));
         command
     }
 
