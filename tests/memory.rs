@@ -247,6 +247,11 @@ impl Fixture {
         fs::create_dir_all(&bin).unwrap();
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(&repo).unwrap();
+        std::os::unix::fs::symlink(
+            env!("CARGO_BIN_EXE_agent-delegate"),
+            bin.join("agent-delegate"),
+        )
+        .unwrap();
         let brief = root.join("brief.md");
         fs::write(&brief, "memory fixture").unwrap();
         fs::write(

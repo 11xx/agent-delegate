@@ -293,7 +293,7 @@ pub fn spawn_detached(paths: &RunPaths) -> Result<u32> {
     spawn_detached_with_supervisor(&supervisor, paths)
 }
 
-/// Testable form of [`spawn_detached`] with an explicit supervisor executable.
+/// Spawn with an explicit supervisor executable or a name resolved through PATH.
 pub fn spawn_detached_with_supervisor(supervisor_program: &Path, paths: &RunPaths) -> Result<u32> {
     let mut supervisor_command = Command::new(supervisor_program);
     supervisor_command
@@ -499,7 +499,7 @@ pub fn run_queued_follow_up(run_dir: &Path) -> Result<()> {
                     }
                     let predecessor = queued_predecessor(&store, &parent_paths, follow_up.order)?;
                     prepare_queued_context(&predecessor, &paths)?;
-                    spawn_detached(&paths)?;
+                    spawn_detached_with_supervisor(Path::new("agent-delegate"), &paths)?;
                     Ok(None)
                 })?;
                 if let Some(replacement) = final_decision {
@@ -1100,14 +1100,13 @@ fn backend_command(
     let log_stderr = log.try_clone()?;
     let mut command = if let Some(unit) = scope {
         let mut command = Command::new("systemd-run");
-        let executable = std::env::current_exe()?;
         memory::scope_command(
             &mut command,
             meta.memory
                 .as_ref()
                 .context("scope needs memory settings")?,
             unit,
-            &executable,
+            Path::new("agent-delegate"),
             &paths.dir,
         );
         command
@@ -3736,6 +3735,30 @@ mod tests {
             arc: None,
             lifecycle: Some(lifecycle),
         }
+    }
+
+    #[test]
+    fn memory_scope_resolves_installed_helper_at_launch() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/scope-helper-{}", std::process::id()));
+        let paths = crate::RunStore::new(&root)
+            .create_run(Some("scope-helper"), "pi")
+            .unwrap();
+        let mut meta = orphan_meta(0, "fixture-owner");
+        meta.memory = Some(memory::MemoryLimit {
+            requested_bytes: 1024,
+            total_bytes: 2048,
+            applied: false,
+            unavailable_reason: None,
+            unit: None,
+            cgroup: None,
+            oom_kill: 0,
+        });
+        let command = backend_command(&paths, &meta, false, Some("fixture-scope")).unwrap();
+        let args: Vec<_> = command.get_args().collect();
+        let helper = args.iter().position(|arg| *arg == "__scope_exec").unwrap();
+        assert_eq!(args[helper - 1], "agent-delegate");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -220,6 +220,11 @@ exit 2
         for name in ["agent-routing", "pi", "cu"] {
             fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
         }
+        std::os::unix::fs::symlink(
+            env!("CARGO_BIN_EXE_agent-delegate"),
+            bin.join("agent-delegate"),
+        )
+        .unwrap();
         let brief = root.join("brief.md");
         fs::write(&brief, "A deterministic computer-use fixture round.\n").unwrap();
         Self {
@@ -2708,6 +2713,117 @@ fn computer_use_rounds_retain_verified_prefix_without_runtime_bindings() {
     let calls = fs::read_to_string(fixture.state.join("cu.log")).unwrap();
     assert_eq!(calls.matches("session begin").count(), 2);
     assert_eq!(calls.matches("session end").count(), 2);
+}
+
+fn assert_queued_reinstall(
+    replacement: &str,
+    worker_mode: &str,
+    expected_status: i32,
+    reason: Option<&str>,
+) {
+    let mut fixture = ComputerUseFixture::new();
+    let installed = fixture.bin.join("agent-delegate");
+    fs::remove_file(&installed).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_agent-delegate"), &installed).unwrap();
+    let parent = fixture.launch("loop", 30, 5);
+    let environment = fixture.command(worker_mode);
+    let mut command = Command::new(&installed);
+    for (key, value) in environment.get_envs() {
+        if let Some(value) = value {
+            command.env(key, value);
+        } else {
+            command.env_remove(key);
+        }
+    }
+    let marker = fixture.state.join("replacement-launch");
+    command
+        .env("PATH", format!("{}:/usr/bin:/bin", fixture.bin.display()))
+        .env("REPLACEMENT_MARKER", &marker)
+        .env("DELEGATE_TEST_BINARY", env!("CARGO_BIN_EXE_agent-delegate"))
+        .args(["resume", &parent, "--brief"])
+        .arg(&fixture.brief);
+    let child = fixture.adopt_handle(command.output().unwrap());
+    let paths = fixture.paths(&child);
+    assert!(paths.read_exit().unwrap().is_none());
+    assert!(paths.read_meta().unwrap().supervisor_pid.is_none());
+    fs::remove_file(&installed).unwrap();
+    fs::write(&installed, replacement).unwrap();
+    fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(fixture
+        .command("ignored")
+        .args(["cancel", &parent])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(
+        fixture.wait(&child, 10).status.code(),
+        Some(expected_status)
+    );
+    if let Some(reason) = reason {
+        let exit = paths.read_exit().unwrap().unwrap();
+        assert_eq!(exit.kind.as_deref(), Some("launch-failed"));
+        assert!(exit.reason.as_deref().unwrap().contains(reason), "{exit:?}");
+        assert!(
+            !exit.reason.as_deref().unwrap().contains("(deleted)"),
+            "{exit:?}"
+        );
+        let lifecycle = paths.read_meta().unwrap().lifecycle.unwrap();
+        assert!(lifecycle.state.is_terminal());
+        assert!(lifecycle.cu_session_id.is_none());
+        assert!(!agent_delegate::host_cleanup_pending(&lifecycle));
+    } else {
+        let exit = paths.read_exit().unwrap().unwrap();
+        assert_eq!(exit.kind.as_deref(), Some("exited"));
+        assert_eq!(exit.status, expected_status);
+        assert!(marker.is_file());
+        assert!(paths.read_meta().unwrap().child_pid.is_some());
+        let lifecycle = paths.read_meta().unwrap().lifecycle.unwrap();
+        assert!(lifecycle.state.is_terminal());
+        assert!(!agent_delegate::host_cleanup_pending(&lifecycle));
+    }
+}
+
+const REINSTALLED_SUPERVISOR: &str = "#!/bin/sh\nprintf '%s\\n' replacement > \"$REPLACEMENT_MARKER\"\nexec \"$DELEGATE_TEST_BINARY\" \"$@\"\n";
+
+#[test]
+fn computer_use_queued_reinstall_runs_child() {
+    assert_queued_reinstall(REINSTALLED_SUPERVISOR, "fast", 0, None);
+}
+
+#[test]
+fn computer_use_queued_reinstall_reports_backend_failure() {
+    assert_queued_reinstall(REINSTALLED_SUPERVISOR, "fail", 7, None);
+}
+
+#[test]
+fn computer_use_queued_reinstall_reports_spawn_failure() {
+    assert_queued_reinstall(
+        "#!/nonexistent-supervisor-interpreter\n",
+        "fast",
+        126,
+        Some("spawn supervisor"),
+    );
+}
+
+#[test]
+fn computer_use_queued_reinstall_reports_supervisor_refusal() {
+    assert_queued_reinstall(
+        "#!/bin/sh\nprintf 'supervisor-error: fixture refusal\\n'\n",
+        "fast",
+        126,
+        Some("fixture refusal"),
+    );
+}
+
+#[test]
+fn computer_use_queued_reinstall_reports_missing_announcement() {
+    assert_queued_reinstall(
+        "#!/bin/sh\nexit 0\n",
+        "fast",
+        126,
+        Some("without announcing a child pid"),
+    );
 }
 
 #[test]

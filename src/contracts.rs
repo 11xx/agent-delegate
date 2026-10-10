@@ -488,6 +488,7 @@ run lifecycle
   the brief, and returns a sortable handle immediately. State lives under
   `${XDG_STATE_HOME:-$HOME/.local/state}/agent-delegate/runs/<handle>/` with
   `meta.json`, `log`, `brief`, an optional Codex or Claude `report`, and `exit`.
+  Memory-scope helpers resolve agent-delegate through PATH at launch.
   A Rust supervisor owns the backend child; the child starts a new Unix session,
   inherits the recorded cwd, and has merged stdout/stderr appended to `log`.
   The first-artifact deadline defaults to 90 seconds for each supported backend
@@ -657,7 +658,10 @@ with relevant evidence and unchanged task, intent and stable-resource identity.
 Cancellation or interruption records uncertain in-flight effects that require
 fresh observation; it never replays them. A queued round continues from the
 latest earlier queued round that reached the desktop and was not superseded,
-else from the parent. A backend tool call is indivisible,
+else from the parent. Queued supervisors resolve agent-delegate through PATH
+at dispatch; PATH must contain the installed executable while runs are active.
+A supervisor launch failure records launch-failed and its reason; wait returns 126.
+A backend tool call is indivisible,
 so a correction is applied by a later round rather than interactive steering.
 
 Every computer-use dispatch declares a positive --round-timeout. The supervisor

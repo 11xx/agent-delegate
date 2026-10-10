@@ -207,6 +207,12 @@ recorded as `first-output-timeout`, while a started round that exceeds its
 declared budget is `task-timeout`. `cancel HANDLE` is the explicit user
 cancellation path.
 
+Queued computer-use supervisors and memory-scope helpers resolve
+`agent-delegate` through `PATH` at launch, so that path must contain the
+installed executable while runs are active. A queued supervisor launch
+failure records a terminal `launch-failed` result and its reason; `wait`
+returns 126.
+
 Computer-use metadata records `awaiting-context` (a queued follow-up),
 `created`, `running-round`, `stopping`, `completed`, `failed`, or `aborted`
 lifecycle states and the current round state. Terminal records distinguish first-output timeout, user cancellation,
