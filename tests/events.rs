@@ -1529,6 +1529,66 @@ fn missing_structured_source_does_not_delay_exit() {
 }
 
 #[test]
+fn populated_native_store_miss_does_not_delay_exit() {
+    let fixture = Fixture::new();
+    let sessions = fixture.state.join("pi/sessions/project");
+    fs::create_dir_all(&sessions).unwrap();
+    for index in 0..800 {
+        let id = format!("synthetic-{index:05}");
+        let mut recording = format!("{{\"type\":\"session\",\"version\":3,\"id\":\"{id}\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/repo\"}}\n");
+        {
+            recording.push_str("{\"type\":\"message\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"");
+            recording.push_str(&"x".repeat(128));
+            recording.push_str("\"}]}}\n");
+        }
+        fs::write(
+            sessions.join(format!("2026-01-01T00-00-00_{id}.jsonl")),
+            recording,
+        )
+        .unwrap();
+    }
+    let native = agent_tapes_discovery::NativeStore::pi(fixture.state.join("pi/sessions"));
+    assert!(native.locate_exact("synthetic-00000").unwrap().is_some());
+    let candidates = native.candidates(1000);
+    assert!(candidates.complete);
+    assert!(candidates.failures.is_empty());
+    assert_eq!(candidates.records.len(), 800);
+    let paths = fixture.manual_run("exit 0", None);
+    paths
+        .modify_meta(|meta| {
+            meta.backend = "pi".into();
+            meta.session_id = Some("absent-synthetic".into());
+        })
+        .unwrap();
+    let stderr = fixture.root.join("native-supervisor.stderr");
+    let started = Instant::now();
+    let mut supervisor = fixture
+        .command()
+        .args(["__supervise", "--run-dir"])
+        .arg(&paths.dir)
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while paths.read_exit().unwrap().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let completed = paths.read_exit().unwrap().is_some();
+    if !completed {
+        supervisor.kill().unwrap();
+    }
+    let status = supervisor.wait().unwrap();
+    assert!(completed, "native-store miss exceeded terminal deadline");
+    assert!(
+        status.success(),
+        "{status}: {}",
+        fs::read_to_string(&stderr).unwrap()
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
 fn usage_is_coalesced_once_per_turn() {
     let fixture = Fixture::new();
     let paths = fixture.manual_run("exit 0", None);

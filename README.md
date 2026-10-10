@@ -1012,6 +1012,12 @@ activity` with the text labels and no escapes, then exits 0.
 Legacy handles resolve an unambiguous session-ID prefix and retain that canonical
 session while streaming. Boundary capture and status lookup use the same native-store
 resolution: exact IDs take precedence and ambiguous prefixes are unavailable.
+Supervisor activity and first-artifact probes share background native lookups,
+wait at most 50 ms per probe, and reuse completed observations for one second.
+Pending lookups are unavailable, distinct from absence; store failures retain
+their diagnostics. Terminal discovery refreshes completed observations and
+allows at most one second for cache access and resolution before draining the
+available source.
 
 Read a retained run's operator messages, assistant messages and compact tools:
 

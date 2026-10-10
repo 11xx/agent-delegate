@@ -516,7 +516,7 @@ pub fn observe_first_artifact(store: &RunStore, handle: &str) -> Result<Option<F
         }
     }
     let harness = query_harness_status(&meta);
-    let session_file = locate_session_file(&meta);
+    let session_file = locate_session_file_bounded(&meta);
     let detected =
         detect_first_artifact_since(&paths, Some(meta.start_timestamp), &harness, &session_file);
     Ok(remember_first_artifact(&paths, &meta, &detected)?.first_artifact)
@@ -712,6 +712,58 @@ fn harness_state(state: String, matched_by: RegistryMatch) -> HarnessObservation
         "working" | "running" => HarnessObservation::Working { matched_by },
         "idle" => HarnessObservation::Idle { matched_by },
         _ => HarnessObservation::Reported { state, matched_by },
+    }
+}
+
+/// Supervisor probes share in-flight native resolution and wait at most 50 ms.
+/// Completed observations expire after one second so late recordings are visible.
+pub(crate) fn locate_session_file_bounded(meta: &RunMeta) -> SessionFileObservation {
+    locate_session_file_cached(meta, false)
+}
+
+/// Terminal discovery refreshes completed probes and waits at most one second.
+pub(crate) fn locate_session_file_for_drain(meta: &RunMeta) -> SessionFileObservation {
+    locate_session_file_cached(meta, true)
+}
+
+fn locate_session_file_cached(meta: &RunMeta, fresh: bool) -> SessionFileObservation {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<crate::native_lookup::LookupCache>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let lock_deadline = Instant::now() + Duration::from_millis(if fresh { 500 } else { 0 });
+    let mut cache = loop {
+        match cache.try_lock() {
+            Ok(cache) => break cache,
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return crate::native_lookup::unavailable("native lookup cache unavailable");
+            }
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < lock_deadline => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return crate::native_lookup::unavailable("native lookup pending"),
+        }
+    };
+    let roots: Vec<_> = [
+        "HOME",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "PI_CODING_AGENT_DIR",
+        "PI_CODING_AGENT_SESSION_DIR",
+    ]
+    .into_iter()
+    .map(std::env::var_os)
+    .collect();
+    let key = format!("{:?}", (&meta.backend, &meta.session_id, &meta.cwd, roots));
+    let meta = meta.clone();
+    let load = move || locate_session_file(&meta);
+    let observation = if fresh {
+        cache.observe_fresh(key, load)
+    } else {
+        cache.observe(key, load)
+    };
+    match observation {
+        SessionFileObservation::Found { path, .. } => found_session_file(path),
+        other => other,
     }
 }
 

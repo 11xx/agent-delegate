@@ -12,6 +12,7 @@ pub mod exchange_cli;
 pub mod follow;
 mod invocation;
 pub mod memory;
+mod native_lookup;
 mod process;
 mod route;
 mod status;

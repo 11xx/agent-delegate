@@ -501,6 +501,10 @@ run lifecycle
   Registry matches are typed: a session-ID match is reliable identity and a
   cwd match is only a guess. The supervisor records bounded Claude, Codex,
   and Pi structured activity; OpenCode has no structured activity source.
+  Supervisor native discovery shares background lookups with a 50 ms probe wait
+  and one-second result cache. Pending lookups are unavailable, not absence;
+  terminal discovery refreshes completed observations and allows at most one
+  second for cache access and resolution before draining the available source.
   `run --stall-after SECS` sets the unanswered-tool-call threshold (default
   600). An unanswered call appears beside other status signals.
   `wait --on-stall report` is the default;

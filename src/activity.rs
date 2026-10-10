@@ -8,7 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::status::{locate_session_file, SessionFileObservation};
+use crate::status::{
+    locate_session_file, locate_session_file_bounded, locate_session_file_for_drain,
+    SessionFileObservation,
+};
 use crate::{extract_codex_session_id, RunPaths};
 
 pub const DEFAULT_STALL_AFTER: u64 = 600;
@@ -315,6 +318,7 @@ pub struct Tailer {
     stopping: Option<Arc<AtomicBool>>,
     codex_boundary: Option<CodexActivityBoundary>,
     codex_in_turn: bool,
+    finishing: bool,
 }
 
 impl Tailer {
@@ -335,6 +339,7 @@ impl Tailer {
             stopping: None,
             codex_boundary: None,
             codex_in_turn: false,
+            finishing: false,
         }
     }
 
@@ -392,7 +397,12 @@ impl Tailer {
             }
             meta.session_id = self.session_id.clone();
         }
-        match locate_session_file(&meta) {
+        let observation = if self.finishing {
+            locate_session_file_for_drain(&meta)
+        } else {
+            locate_session_file_bounded(&meta)
+        };
+        match observation {
             SessionFileObservation::Found { path, .. } => Some(path),
             _ => None,
         }
@@ -489,6 +499,7 @@ impl Tailer {
     }
 
     pub fn finish(&mut self, paths: &RunPaths) {
+        self.finishing = true;
         self.next_discovery = Instant::now();
         loop {
             let before = self.offset;
@@ -503,6 +514,7 @@ impl Tailer {
             }
         }
         self.flush_usage(paths);
+        self.finishing = false;
     }
 
     fn flush_usage(&mut self, paths: &RunPaths) {
