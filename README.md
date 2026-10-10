@@ -334,14 +334,25 @@ agent-delegate follow-up HANDLE --brief next-step.md \
   --command-id next-step-1 --json
 ```
 
-An active run retains one follow-up brief. A later follow-up replaces it and
-records the displaced command as `rejected`. After the run exits and any
-computer-use cleanup finishes, a keeper launches one `resume` from the
-retained brief. A terminal run launches the resume immediately. The
-`follow-up` event records the new handle when dispatch succeeds; `accepted`
-while queued means the brief is retained, and `applied` means the resume was
-launched. The command ID makes a retry return the recorded outcome without
-launching a second resume.
+An active run retains follow-up briefs in submission order. After the run exits
+and host cleanup finishes, one resumed child receives an ordered batch, with
+each brief labeled by its command ID. A terminal run dispatches immediately,
+including any pending briefs.
+
+Use `--supersedes COMMAND-ID` to withdraw one queued command under the same
+parent when submitting its replacement. The withdrawn command has outcome
+`superseded` and names its replacement in `superseded_by`; the replacement takes
+its own submission position. An unknown, dispatching or terminal target is
+`rejected`. Other queued commands keep their positions and are delivered.
+
+`accepted` means the brief is retained or dispatching. `applied` means it was
+delivered to a launched resume, with `new_handle` and the ordered `command_ids`
+that child received; it does not confirm the worker acted on the briefs.
+Each command records its own queue, dispatch and delivery events. A retry with
+the same command ID returns the retained outcome without another delivery or
+supersession. Cancelling the parent still delivers queued briefs after exit and
+cleanup. This command-ID queue is distinct from computer-use
+`resume`/`fork --supersedes HANDLE`, which names a queued round's handle.
 
 ### `events`
 

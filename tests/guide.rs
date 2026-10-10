@@ -129,3 +129,43 @@ fn the_guide_and_help_state_read_only_as_an_instruction_not_a_fence() {
         );
     }
 }
+
+#[test]
+fn readme_and_guide_agree_on_follow_up_batching_and_explicit_supersession() {
+    let guide = guide();
+    let readme = include_str!("../README.md");
+    let section = readme
+        .split("### `follow-up`")
+        .nth(1)
+        .unwrap()
+        .split("### `events`")
+        .next()
+        .unwrap();
+    let section = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    for required in [
+        "submission order",
+        "--supersedes",
+        "command ID",
+        "superseded",
+        "superseded_by",
+        "command_ids",
+        "accepted",
+        "applied",
+        "rejected",
+    ] {
+        assert!(
+            section.contains(required),
+            "README follow-up section is missing {required:?}"
+        );
+    }
+    for required in [
+        "submission order",
+        "--supersedes replaces only its named queued command",
+        "outcome superseded",
+        "superseded_by",
+        "ordered command_ids",
+    ] {
+        assert!(guide.contains(required), "guide is missing {required:?}");
+    }
+    assert!(!section.contains("A later follow-up replaces it"));
+}
