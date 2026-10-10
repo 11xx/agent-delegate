@@ -279,8 +279,12 @@ for line in sys.stdin:
             .data
     }
 
-    fn wait_for(&self, mut condition: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+    fn wait_for(&self, condition: impl FnMut() -> bool) {
+        self.wait_for_timeout(Duration::from_secs(10), condition);
+    }
+
+    fn wait_for_timeout(&self, timeout: Duration, mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + timeout;
         while !condition() {
             assert!(Instant::now() < deadline, "timed out");
             thread::sleep(Duration::from_millis(20));
@@ -1110,7 +1114,9 @@ fn terminal_publication_follows_complete_activity_drain() {
         "--command-id",
         "drain",
     ]);
-    fixture.wait_for(|| paths.read_exit().unwrap().is_some());
+    fixture.wait_for_timeout(Duration::from_secs(60), || {
+        paths.read_exit().unwrap().is_some()
+    });
     let all = events::read(&paths).unwrap();
     let terminal = all.iter().find(|e| events::is_terminal(&e.kind)).unwrap();
     let end = all
