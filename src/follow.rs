@@ -413,6 +413,24 @@ pub fn follow(
     json_output: bool,
     out: &mut impl Write,
 ) -> Result<i32> {
+    follow_with_stores(
+        store,
+        handle,
+        consumer,
+        json_output,
+        out,
+        &Stores::from_env(),
+    )
+}
+
+fn follow_with_stores(
+    store: &RunStore,
+    handle: &str,
+    consumer: &str,
+    json_output: bool,
+    out: &mut impl Write,
+    stores: &Stores,
+) -> Result<i32> {
     let paths = store.paths(handle)?;
     let _claim = claim(&paths, consumer)?;
     let monitor = EventMonitor::new(&store.runs_dir())?;
@@ -446,7 +464,6 @@ pub fn follow(
         ),
     )?;
     let mut cursor = Cursor::default();
-    let stores = Stores::from_env();
     let mut messages = Messages::default();
     let mut first_tools = None;
     loop {
@@ -455,7 +472,7 @@ pub fn follow(
         if paths.exit.exists() {
             events::read(&paths)?;
         }
-        let mut entries = messages.read(&stores, &paths, out, json_output)?;
+        let mut entries = messages.read(stores, &paths, out, json_output)?;
         entries.sort_by_key(|entry| entry.ts);
         let mut batch = Vec::new();
         if paths.events.exists() {
@@ -489,6 +506,12 @@ pub fn follow(
             }
             if events::is_terminal(&event.kind) {
                 for entry in entries {
+                    progress.first_output(out, json_output, handle, entry.ts, None)?;
+                    message(out, json_output, handle, &entry)?;
+                }
+                let mut final_entries = messages.read(stores, &paths, out, json_output)?;
+                final_entries.sort_by_key(|entry| entry.ts);
+                for entry in final_entries {
                     progress.first_output(out, json_output, handle, entry.ts, None)?;
                     message(out, json_output, handle, &entry)?;
                 }
@@ -683,5 +706,148 @@ mod tests {
             progress.calls,
             BTreeMap::from([(1, BTreeMap::from([("read".into(), 1)]))])
         );
+    }
+}
+
+#[cfg(test)]
+mod final_drain_tests {
+    use super::*;
+    use agent_tapes_core::{backend, model};
+    use std::cell::Cell;
+    use std::path::PathBuf;
+
+    struct FinishingRecording {
+        backend: backend::claude::ClaudeBackend,
+        paths: RunPaths,
+        recording: PathBuf,
+        finished: Cell<bool>,
+    }
+
+    impl backend::Backend for FinishingRecording {
+        fn harness(&self) -> &'static str {
+            "claude"
+        }
+        fn available(&self) -> bool {
+            self.backend.available()
+        }
+        fn list(&self, query: &backend::Query) -> Result<backend::Listing> {
+            self.backend.list(query)
+        }
+        fn locate(&self, id: &str) -> Result<Option<model::Session>> {
+            self.backend.locate(id)
+        }
+        fn kinds(&self) -> model::KindDeclaration {
+            self.backend.kinds()
+        }
+        fn transcript(&self, session: &model::Session, tail: usize) -> Result<model::Transcript> {
+            let snapshot = self.backend.transcript(session, tail)?;
+            if !self.finished.replace(true) {
+                OpenOptions::new()
+                    .append(true)
+                    .open(&self.recording)?
+                    .write_all(record("final assistant message").as_bytes())?;
+                self.paths.write_exit(&crate::ExitRecord {
+                    kind: Some("exited".into()),
+                    signal: None,
+                    status: 0,
+                    end_timestamp: chrono::Utc::now(),
+                    reason: None,
+                })?;
+                events::read(&self.paths)?;
+            }
+            Ok(snapshot)
+        }
+    }
+
+    fn record(text: &str) -> String {
+        format!(
+            "{}\n",
+            json!({"type":"assistant","sessionId":"fixture-session","uuid":text,
+            "timestamp":chrono::Utc::now(),"cwd":"/fixtures/project",
+            "message":{"role":"assistant","content":[{"type":"text","text":text}]}})
+        )
+    }
+
+    fn assert_final_drain(json_output: bool) {
+        {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+                "target/follow-final-drain-{}-{json_output}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let store = RunStore::new(root.join("state"));
+            let paths = store.create_run(Some("final-drain"), "claude").unwrap();
+            let project = root.join("recordings/project");
+            fs::create_dir_all(&project).unwrap();
+            let recording = project.join("fixture-session.jsonl");
+            fs::write(&recording, record("initial assistant message")).unwrap();
+            let time = chrono::Utc::now();
+            fs::write(&paths.meta, json!({
+                "route":{"backend":"claude","model":"fixture-model","provider":"fixture","profile":"implement","effort":"low","route_version":"fixture","stability":"stable"},
+                "backend":"claude","mode":"resume","program":"claude","argv":[],"cwd":"/fixtures/project",
+                "brief_path":paths.brief,"brief_source":"fixture","label":"final-drain","session_id":"fixture-session",
+                "pid":std::process::id(),"start_timestamp":time,"first_output_deadline":time
+            }).to_string()).unwrap();
+            events::append(&paths, "dispatched", json!({})).unwrap();
+            let stores = Stores::with_backend(Box::new(FinishingRecording {
+                backend: backend::claude::ClaudeBackend::new(root.join("recordings")),
+                paths: paths.clone(),
+                recording,
+                finished: Cell::new(false),
+            }));
+            let mut output = Vec::new();
+            assert_eq!(
+                follow_with_stores(
+                    &store,
+                    &paths.handle,
+                    "fixture-consumer",
+                    json_output,
+                    &mut output,
+                    &stores
+                )
+                .unwrap(),
+                0
+            );
+            let output = String::from_utf8(output).unwrap();
+            assert!(output.contains("final assistant message"), "{output}");
+            if json_output {
+                let rows: Vec<Value> = output
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                let messages: Vec<_> = rows
+                    .iter()
+                    .filter(|row| row["kind"] == "message")
+                    .map(|row| row["text"].as_str().unwrap())
+                    .collect();
+                assert_eq!(
+                    messages,
+                    ["initial assistant message", "final assistant message"]
+                );
+                assert_eq!(rows.last().unwrap()["kind"], "summary");
+            } else {
+                assert!(
+                    output.find("initial assistant message").unwrap()
+                        < output.find("final assistant message").unwrap()
+                );
+                assert!(
+                    output.find("final assistant message").unwrap()
+                        < output.find("status:").unwrap()
+                );
+            }
+            assert!(events::pending(&paths, "fixture-consumer")
+                .unwrap()
+                .is_none());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+    #[test]
+    fn terminal_after_exchange_snapshot_drains_text_before_summary_and_ack() {
+        assert_final_drain(false);
+    }
+
+    #[test]
+    fn terminal_after_exchange_snapshot_drains_json_before_summary_and_ack() {
+        assert_final_drain(true);
     }
 }

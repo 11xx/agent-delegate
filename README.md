@@ -1099,7 +1099,8 @@ First output appears once, before the first assistant message or when output
 activity is observed. Tool counts by name are coalesced into at most one line
 per ten seconds, with counts grouped by turn. Counts flush before turn end
 when the interval permits; throttled counts for closed turns stay in the
-terminal summary. The terminal summary shows
+terminal summary. Observing termination triggers a final exchange read before
+the summary and consumer acknowledgement. The terminal summary shows
 terminal kind, exit status, duration, report path, Arc change, warnings and
 pending background work. Counts waiting behind the ten-second limit appear
 in the summary.

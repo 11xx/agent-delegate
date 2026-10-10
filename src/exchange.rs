@@ -60,6 +60,12 @@ pub struct Stores {
 }
 
 impl Stores {
+    #[cfg(test)]
+    pub(crate) fn with_backend(backend: Box<dyn Backend>) -> Self {
+        Self {
+            backends: vec![backend],
+        }
+    }
     /// Every harness store tapes discovers from the environment.
     pub fn from_env() -> Self {
         Self {

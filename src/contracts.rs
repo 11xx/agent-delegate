@@ -148,7 +148,8 @@ assistant message or when output activity is observed.
 Tool calls are coalesced at most once per 10 seconds. Counts flush before
 turn end when permitted; throttled counts for closed turns stay in the summary. Its header carries
 label, model#effort, backend, Arc change
-and repo; the terminal summary carries status, duration, report, warnings
+and repo. Observing termination drains the final exchange before the summary
+and consumer acknowledgement. The terminal summary carries status, duration, report, warnings
 and pending background work. It acknowledges the named consumer (default
 collect) and exits using the terminal-kind mapping. An already terminal run
 prints only the summary. --json emits agent-delegate-follow/1 JSON lines; message rows
