@@ -64,6 +64,7 @@ fn main() {
 
     fn cargo(&self, command: &str) -> Output {
         Command::new(env!("CARGO"))
+            .env("RUSTC", Path::new(env!("CARGO")).with_file_name("rustc"))
             .args([
                 command,
                 "--quiet",

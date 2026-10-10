@@ -1325,4 +1325,5 @@ renamed into place, including for binary fixtures. Resolver fixtures make at mos
 100 exec attempts, sleeping 10 ms between `ETXTBSY` failures, and return the last
 error when that bound is exhausted. Live fixture state is published by rename.
 Watcher assertions observe recorded terminal notification state; dashboard input
-assertions observe a frame produced after each key.
+assertions observe a frame produced after each key. Compile probes use the compiler
+beside their Cargo binary so scratch crates retain the suite's toolchain.
