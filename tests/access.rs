@@ -2,9 +2,11 @@
 //! plan mode. Read-only is an instruction the run carries, and a run record
 //! written with either fence still loads and follows up without it.
 
+#[path = "common/executable.rs"]
+mod executable;
+
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,8 +41,8 @@ impl AccessFixture {
         for dir in [&bin, &state, &task] {
             fs::create_dir_all(dir).unwrap();
         }
-        fs::write(
-            bin.join("agent-routing"),
+        executable::write_executable(
+            &bin.join("agent-routing"),
             r#"#!/bin/sh
 set -eu
 profile=
@@ -55,13 +57,9 @@ while [ "$#" -gt 0 ]; do
 done
 printf '{"backend":"%s","effort":"low","model":"fixture-model","profile":"%s","provider":"fixture-provider","route_version":"fixture","stability":"stable"}\n' "$backend" "$profile"
 "#,
-        )
-        .unwrap();
+        );
         for name in ["pi", "codex", "claude"] {
-            fs::write(bin.join(name), "#!/bin/sh\ncat > /dev/null\nexit 0\n").unwrap();
-        }
-        for name in ["agent-routing", "pi", "codex", "claude"] {
-            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+            executable::write_executable(&bin.join(name), "#!/bin/sh\ncat > /dev/null\nexit 0\n");
         }
         let brief = root.join("brief.md");
         fs::write(&brief, "Do the access fixture task.\n").unwrap();
