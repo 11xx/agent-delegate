@@ -275,11 +275,28 @@ pub fn run_completion_watcher(run_dir: &Path, attempt: u32) -> Result<()> {
         }
     };
 
+    let follow_up = match completion_follow_up_outcomes(&paths, attempt) {
+        Ok(Some(outcomes)) => outcomes,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            record_watch_failure(
+                &paths,
+                attempt,
+                &format!("read follow-up outcomes: {error:#}"),
+                DeliveryOutcome::NothingSent,
+            )?;
+            return Err(error);
+        }
+    };
     let notify_target = match begin_notification(&paths, attempt, &exit)? {
         Some(target) => target,
         None => return Ok(()),
     };
-    let message = completion_notification_message(&notify_target.session_id);
+    let mut message = completion_notification_message(&notify_target.session_id);
+    if !follow_up.is_empty() {
+        message.push('\n');
+        message.push_str(&crate::control::render_follow_up_outcomes(&follow_up));
+    }
     if let Err(error) = ensure_codex_target(&notify_target) {
         record_watch_failure(
             &paths,
@@ -303,6 +320,18 @@ pub fn run_completion_watcher(run_dir: &Path, attempt: u32) -> Result<()> {
             Err(error)
         }
     }
+}
+
+/// Observe delivery without launching backend work or outliving the watch attempt.
+fn completion_follow_up_outcomes(
+    paths: &RunPaths,
+    attempt: u32,
+) -> Result<Option<Vec<crate::control::ControlOutcome>>> {
+    crate::control::wait_for_follow_up_outcomes(paths, || {
+        Ok(paths
+            .read_completion_watch()?
+            .is_some_and(|watch| watch_authorizes_attempt(paths, &watch, attempt)))
+    })
 }
 
 /// Render the persisted state without implying that an accepted queue call

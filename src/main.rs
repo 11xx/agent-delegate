@@ -67,7 +67,9 @@ enum Command {
     Cancel(CancelArgs),
     /// Steer a live Codex, Claude, or Pi run started with --steerable.
     Steer(SteerArgs),
-    /// Resume when a run ends, or resume a terminal run now.
+    /// Resume when a run ends, or resume a terminal run immediately.
+    /// The resume executable is resolved from PATH at dispatch. Status and
+    /// completion notices report retained follow-up outcomes and rejection reasons.
     #[command(after_help = PROMPT_HELP)]
     FollowUp(FollowUpControlArgs),
     /// Close one retained computer-use playground by its owned identity.
@@ -88,9 +90,13 @@ enum Command {
     /// `wait` waiting indefinitely because coding runs have no supervisor
     /// round timeout; callers that need a bound pass `--timeout`. The refusal
     /// is typed by its final stderr JSON object, and a child may also exit 3.
+    /// Terminal collection waits for queued automatic follow-up launch attempts
+    /// and includes their outcomes and rejection reasons.
     /// The report outcome and `--timeout` leave the child running.
     Wait(WaitArgs),
     /// Queue completion for a resolved native session (Codex delivery only).
+    /// Notices wait for queued automatic follow-up launch attempts and include
+    /// their retained outcomes and rejection reasons.
     Watch(WatchArgs),
     /// List delegated tasks.
     List(ListArgs),
@@ -105,7 +111,7 @@ enum Command {
     Exchange(ExchangeArgs),
     /// Surface one run as a native task with progress and assistant messages.
     #[command(
-        after_help = "Harness adapters discover runs with attach and register follow as a native task. While live, follow interleaves sanitized assistant messages from the run-scoped exchange with lifecycle progress. Each message has a time and role header and at most 12 text lines or 2000 characters, plus an elision marker. Exchange reads advance through complete records, including legacy live sessions with unambiguous session-ID prefixes. Missing sessions and pending turns print no failure notice; a failed exchange produces one bounded, sanitized reason while lifecycle progress continues. Lifecycle lines use source timestamps, and the event log drains after exchange reads before messages print. First output appears once before the first assistant message or when output activity is observed. Tool counts remain coalesced at most once per 10 seconds and flush before turn end when permitted; throttled counts for closed turns stay in the summary. --json emits agent-delegate-follow/1 lines, including message kind, time, role and bounded text. follow holds a consumer claim, drains the final exchange after observing termination, prints the terminal summary and acknowledges the consumer. It exits with the child's status for terminal kind exited (including legacy kindless records), or 126 for every other terminal kind, including cancelled, executor-lost and launch-failed. Summary and JSON status remain the child's status."
+        after_help = "Harness adapters discover runs with attach and register follow as a native task. While live, follow interleaves sanitized assistant messages from the run-scoped exchange with lifecycle progress. Each message has a time and role header and at most 12 text lines or 2000 characters, plus an elision marker. Exchange reads advance through complete records, including legacy live sessions with unambiguous session-ID prefixes. Missing sessions and pending turns print no failure notice; a failed exchange produces one bounded, sanitized reason while lifecycle progress continues. Lifecycle lines use source timestamps, and the event log drains after exchange reads before messages print. First output appears once before the first assistant message or when output activity is observed. Tool counts remain coalesced at most once per 10 seconds and flush before turn end when permitted; throttled counts for closed turns stay in the summary. --json emits agent-delegate-follow/1 lines, including message kind, time, role and bounded text. follow holds a consumer claim, drains the final exchange after observing termination, waits for queued automatic follow-up launch attempts, prints their outcomes and rejection reasons in the terminal summary, and acknowledges the consumer. It exits with the child's status for terminal kind exited (including legacy kindless records), or 126 for every other terminal kind, including cancelled, executor-lost and launch-failed. Summary and JSON status remain the child's status."
     )]
     Follow(NativeFollowArgs),
     /// Discover live and pending terminal runs needing native harness tasks.
@@ -359,7 +365,8 @@ struct FollowOptions {
 struct StatusArgs {
     #[arg(value_name = "HANDLE")]
     handle: Option<String>,
-    /// Print the run's signals, its structured backend session file, and its
+    /// Print retained follow-up outcomes, including rejection reasons, and the
+    /// run's signals, its structured backend session file, and its
     /// folded event state as one agent-delegate-status/3 JSON object.
     #[arg(long, requires = "handle")]
     json: bool,
@@ -391,8 +398,8 @@ struct WaitArgs {
     cancel_on_hangup: bool,
     #[arg(long)]
     follow: bool,
-    /// Stop waiting after this many seconds and exit 124 without killing the
-    /// child.
+    /// Stop waiting for the parent exit after this many seconds and exit 124
+    /// without killing the child. Follow-up launch collection can take longer.
     #[arg(long, value_name = "SECS")]
     timeout: Option<u64>,
     #[arg(long, value_name = "SECS")]
@@ -571,6 +578,7 @@ struct EventsArgs {
 
 #[derive(Debug, Subcommand)]
 enum HookCommand {
+    /// Include retained automatic follow-up outcomes and rejection reasons.
     /// Codex `UserPromptSubmit` hook: emit finished, unreported runs of the
     /// payload's `session_id` thread as JSON additionalContext and mark them reported.
     Codex,
@@ -599,10 +607,12 @@ struct WaitAnyArgs {
     caller_session: Option<String>,
     #[arg(long, value_name = "NAME", default_value = agent_delegate::events::COLLECT_CONSUMER)]
     consumer: String,
-    /// Stop waiting after this many seconds and exit 124.
+    /// Stop waiting for a parent exit after this many seconds and exit 124.
+    /// Follow-up launch collection can take longer.
     #[arg(long, value_name = "SECS")]
     timeout: Option<u64>,
-    /// Print the collected run as `wait --json` does.
+    /// Terminal collection waits for queued automatic follow-up launch attempts.
+    /// Print the collected run and follow-up outcomes as `wait --json` does.
     #[arg(long)]
     json: bool,
 }
@@ -2483,6 +2493,7 @@ fn collect_wait_result(
     log_followed: bool,
     json: bool,
 ) -> Result<()> {
+    agent_delegate::control::wait_for_follow_up_outcomes(paths, || Ok(true))?;
     if json {
         println!("{}", serde_json::to_string(&wait_json(paths, exit)?)?);
     } else {
@@ -2510,6 +2521,7 @@ fn wait_json(paths: &RunPaths, exit: &ExitRecord) -> Result<serde_json::Value> {
     };
     Ok(serde_json::json!({
         "schema": "agent-delegate-wait/1",
+        "follow_up": agent_delegate::control::follow_up_outcomes(paths)?,
         "handle": paths.handle,
         "terminal": terminal,
         "status": exit.status,
@@ -2670,6 +2682,11 @@ fn codex_hook_block(paths: &RunPaths, terminal: &agent_delegate::events::RunEven
         terminal.kind,
         report_path.display()
     );
+    if let Ok(outcomes) = agent_delegate::control::follow_up_outcomes(paths) {
+        block.push_str(&agent_delegate::control::render_follow_up_outcomes(
+            &outcomes,
+        ));
+    }
     if let Ok(report) = fs::read_to_string(&report_path) {
         let excerpt: String = report.chars().take(1500).collect();
         if !excerpt.is_empty() {
@@ -2713,11 +2730,18 @@ fn command_wait_any(args: WaitAnyArgs) -> Result<Option<i32>> {
             let exit = paths.read_exit()?.with_context(|| {
                 format!("run {} has a terminal event but no exit", paths.handle)
             })?;
+            let follow_up =
+                agent_delegate::control::wait_for_follow_up_outcomes(&paths, || Ok(true))?
+                    .unwrap_or_default();
             agent_delegate::events::acknowledge(&paths, &args.consumer)?;
             if args.json {
                 println!("{}", serde_json::to_string(&wait_json(&paths, &exit)?)?);
             } else {
                 println!("{}", terminal.handle);
+                print!(
+                    "{}",
+                    agent_delegate::control::render_follow_up_outcomes(&follow_up)
+                );
             }
             return Ok(Some(exit.caller_status()));
         }
@@ -2731,6 +2755,12 @@ fn command_wait_any(args: WaitAnyArgs) -> Result<Option<i32>> {
 }
 
 fn print_final_output(paths: &RunPaths, exit: &ExitRecord, log_followed: bool) -> Result<()> {
+    print!(
+        "{}",
+        agent_delegate::control::render_follow_up_outcomes(
+            &agent_delegate::control::follow_up_outcomes(paths)?
+        )
+    );
     if let Some(reason) = &exit.reason {
         eprintln!("terminal error: {reason}");
     }

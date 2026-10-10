@@ -16,7 +16,7 @@ use crate::{RunMeta, RunPaths};
 
 const POLL: Duration = Duration::from_millis(50);
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct ControlOutcome {
     pub handle: String,
     pub command_id: String,
@@ -92,6 +92,51 @@ fn read_controls(paths: &RunPaths) -> Result<Controls> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Controls::default()),
         Err(error) => Err(error).context("read run controls"),
     }
+}
+
+/// Retained automatic follow-up outcomes, in submission order.
+pub fn follow_up_outcomes(paths: &RunPaths) -> Result<Vec<ControlOutcome>> {
+    Ok(read_controls(paths)?
+        .follow_up
+        .iter()
+        .map(|command| result(paths, command))
+        .collect())
+}
+
+/// Wait for queued launch attempts while the caller still authorizes observation.
+pub fn wait_for_follow_up_outcomes(
+    paths: &RunPaths,
+    mut authorized: impl FnMut() -> Result<bool>,
+) -> Result<Option<Vec<ControlOutcome>>> {
+    loop {
+        if !authorized()? {
+            return Ok(None);
+        }
+        let outcomes = follow_up_outcomes(paths)?;
+        if !outcomes.iter().any(|command| command.outcome == "accepted") {
+            return Ok(Some(outcomes));
+        }
+        thread::sleep(POLL);
+    }
+}
+
+pub fn render_follow_up_outcomes(outcomes: &[ControlOutcome]) -> String {
+    outcomes
+        .iter()
+        .map(|command| {
+            format!(
+                "follow-up {} {}: {}{}\n",
+                command.command_id,
+                command.outcome,
+                command.detail.as_deref().unwrap_or("no detail recorded"),
+                command
+                    .new_handle
+                    .as_ref()
+                    .map(|handle| format!("; child={handle}"))
+                    .unwrap_or_default()
+            )
+        })
+        .collect()
 }
 
 fn write_controls(paths: &RunPaths, controls: &Controls) -> Result<()> {
@@ -706,17 +751,15 @@ pub fn request_follow_up_with_author(
         Ok((!terminal && rejection.is_none(), selected))
     })?;
     if queued {
-        let started = (|| {
-            Command::new(std::env::current_exe()?)
-                .arg("__follow_up_keeper")
-                .arg("--run-dir")
-                .arg(&paths.dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .context("start follow-up keeper")
-        })();
+        let started = Command::new("agent-delegate")
+            .arg("__follow_up_keeper")
+            .arg("--run-dir")
+            .arg(&paths.dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("start follow-up keeper");
         if let Err(error) = started {
             update_follow_ups(
                 paths,
@@ -837,7 +880,7 @@ fn dispatch_follow_ups(paths: &RunPaths, ids: &[String]) -> Result<()> {
             first_index.context("follow-up batch is empty")?
         ));
         fs::write(&brief_path, brief).context("retain follow-up batch brief")?;
-        let mut command = Command::new(std::env::current_exe()?);
+        let mut command = Command::new("agent-delegate");
         command.arg("resume");
         if let Some(author) = controls
             .follow_up

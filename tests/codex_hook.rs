@@ -313,3 +313,18 @@ fn hook_skips_an_unreadable_log() {
     assert_eq!(block_handles(&hook_context(&output.stdout)), vec![healthy]);
     assert!(String::from_utf8(output.stderr).unwrap().contains(&broken));
 }
+
+#[test]
+fn hook_context_includes_rejected_automatic_follow_up() {
+    let fixture = Fixture::new();
+    let handle = fixture.finished_run("T1");
+    let paths = fixture.paths(&handle);
+    fs::write(paths.dir.join("controls.json"), serde_json::json!({
+        "follow_up": [{"command_id": "rejected-brief", "requester": null, "digest": "fixture", "outcome": "rejected", "detail": "fixture launch refused"}]
+    }).to_string()).unwrap();
+    let context = fixture.hook_stdout("T1");
+    assert!(
+        context.contains("follow-up rejected-brief rejected: fixture launch refused"),
+        "{context}"
+    );
+}

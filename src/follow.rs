@@ -369,6 +369,8 @@ fn summary(
     let exit = paths
         .read_exit()?
         .context("terminal event has no exit record")?;
+    let follow_up =
+        crate::control::wait_for_follow_up_outcomes(paths, || Ok(true))?.unwrap_or_default();
     let all = events::read(paths)?;
     let data = all
         .iter()
@@ -390,16 +392,20 @@ fn summary(
         .get("pending_background_work")
         .cloned()
         .unwrap_or_else(|| json!([]));
-    let text = format!("{} · status: {} · duration: {:.1}s\nreport: {}\nArc change: {}\nwarnings: {}\npending background work: {}{}",
+    let mut text = format!("{} · status: {} · duration: {:.1}s\nreport: {}\nArc change: {}\nwarnings: {}\npending background work: {}{}",
         terminal.kind, exit.status, duration, report.as_str().unwrap_or("none"), arc.unwrap_or("none"), warnings, pending,
         if progress.calls.is_empty() { String::new() } else { format!("\ntool calls: {}", json!(progress.calls)) });
+    if !follow_up.is_empty() {
+        text.push('\n');
+        text.push_str(&crate::control::render_follow_up_outcomes(&follow_up));
+    }
     emit(
         out,
         json_output,
         "summary",
         &paths.handle,
         json!({"terminal": terminal.kind, "status": exit.status, "signal": exit.signal, "reason": exit.reason, "duration_secs": duration,
-            "report_path": report, "arc_change": arc, "warnings": warnings, "pending_background_work": pending, "remaining_tool_calls": progress.calls}),
+            "report_path": report, "arc_change": arc, "warnings": warnings, "pending_background_work": pending, "remaining_tool_calls": progress.calls, "follow_up": follow_up}),
         &text,
     )?;
     Ok(exit.caller_status())

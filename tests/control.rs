@@ -79,6 +79,11 @@ print(json.dumps({'type':'agent_settled'}), flush=True)
         let codex = r#"#!/usr/bin/env python3
 import json, os, sys, time, datetime, threading, shutil
 with open(os.environ['FAKE_LAUNCH_LOG'], 'a') as f: f.write(json.dumps(sys.argv[1:]) + '\n')
+if 'queue' in sys.argv:
+    if '--help' in sys.argv: print('--thread --message')
+    else:
+        with open(os.path.join(os.environ['HOME'], 'notice'), 'w') as f: f.write(sys.argv[sys.argv.index('--message') + 1])
+    sys.exit(0)
 if 'app-server' not in sys.argv:
     while not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
     print('session id: 00000000-0000-4000-8000-000000000002', flush=True)
@@ -163,6 +168,11 @@ for line in sys.stdin:
         for name in ["agent-routing", "claude", "pi", "codex"] {
             fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
         }
+        std::os::unix::fs::symlink(
+            env!("CARGO_BIN_EXE_agent-delegate"),
+            bin.join("agent-delegate"),
+        )
+        .unwrap();
         Self {
             root,
             bin,
@@ -1357,4 +1367,185 @@ fn large_queued_claude_briefs_reach_one_resumed_child_in_order() {
 #[test]
 fn large_queued_pi_briefs_reach_one_resumed_child_in_order() {
     assert_large_queued_batch("pi");
+}
+
+#[test]
+fn queued_follow_up_uses_reinstalled_binary() {
+    let fixture = Fixture::new("claude");
+    let installed = fixture.bin.join("agent-delegate");
+    fs::remove_file(&installed).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_agent-delegate"), &installed).unwrap();
+    let handle = fixture.run("claude", false);
+    let environment = fixture.command();
+    let mut copied = Command::new(&installed);
+    copied
+        .envs(
+            environment
+                .get_envs()
+                .filter_map(|(key, value)| value.map(|value| (key, value))),
+        )
+        .args(["follow-up", &handle, "--brief"])
+        .arg(&fixture.brief)
+        .args(["--command-id", "replace"]);
+    for (key, value) in environment.get_envs() {
+        if value.is_none() {
+            copied.env_remove(key);
+        }
+    }
+    assert!(copied.output().unwrap().status.success());
+    fs::remove_file(&installed).unwrap();
+    fs::write(
+        &installed,
+        "#!/bin/sh\nprintf 'handle: replacement-child\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(&fixture.gate, "ready").unwrap();
+    let outcome = fixture.applied(&handle, "replace");
+    assert_eq!(outcome["new_handle"], "replacement-child");
+}
+
+fn rejected_fixture() -> (Fixture, String) {
+    let fixture = Fixture::new("claude");
+    let handle = fixture.run("claude", false);
+    fixture.follow_up(&handle, &fixture.brief, "reject-launch", None);
+    fs::remove_file(fixture.paths(&handle).dir.join("control-follow-up-0.md")).unwrap();
+    (fixture, handle)
+}
+
+#[test]
+fn queued_follow_up_rejection_is_visible_in_status() {
+    let (fixture, handle) = rejected_fixture();
+    fs::write(&fixture.gate, "ready").unwrap();
+    let paths = fixture.paths(&handle);
+    fixture.wait_for(|| {
+        events::read(&paths)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "follow-up" && event.data["outcome"] == "rejected")
+    });
+    let output = fixture
+        .command()
+        .args(["status", &handle])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("follow-up reject-launch rejected"), "{text}");
+    assert!(text.contains("read retained follow-up brief"), "{text}");
+    let output = fixture
+        .command()
+        .args(["status", &handle, "--json"])
+        .output()
+        .unwrap();
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        status["signals"]["follow_up"][0]["command_id"],
+        "reject-launch"
+    );
+    assert_eq!(status["signals"]["follow_up"][0]["outcome"], "rejected");
+    assert!(status["signals"]["follow_up"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("read retained follow-up brief"));
+    for command in ["wait", "follow"] {
+        let output = fixture
+            .command()
+            .args([command, &handle, "--json"])
+            .output()
+            .unwrap();
+        let rows: Vec<Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let outcome = &rows.last().unwrap()["follow_up"][0];
+        assert_eq!(outcome["outcome"], "rejected", "{command}: {rows:?}");
+        assert!(outcome["detail"]
+            .as_str()
+            .unwrap()
+            .contains("read retained follow-up brief"));
+    }
+}
+
+#[test]
+fn queued_follow_up_rejection_is_visible_in_completion_notice() {
+    let (fixture, handle) = rejected_fixture();
+    fs::write(
+        fixture.paths(&handle).dir.join("control-follow-up-0.md"),
+        "follow-up brief",
+    )
+    .unwrap();
+    let installed = fixture.bin.join("agent-delegate");
+    fs::remove_file(&installed).unwrap();
+    fs::write(
+        &installed,
+        r#"#!/usr/bin/env python3
+import os, sys, time
+root = os.environ['HOME']
+open(os.path.join(root, 'resume-started'), 'w').close()
+while not os.path.exists(os.path.join(root, 'resume-release')): time.sleep(.02)
+print('fixture resume rejection', file=sys.stderr)
+sys.exit(1)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+    let sessions = fixture.root.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(sessions.join("rollout-2026-01-01T00-00-00-00000000-0000-4000-8000-000000000009.jsonl"), serde_json::json!({
+        "type": "session_meta", "payload": {"id": "00000000-0000-4000-8000-000000000009", "cwd": fixture.repo, "timestamp": chrono::Utc::now()}
+    }).to_string() + "\n").unwrap();
+    let output = fixture
+        .command()
+        .args([
+            "watch",
+            &handle,
+            "--notify",
+            "00000000-0000-4000-8000-000000000009",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::write(&fixture.gate, "ready").unwrap();
+    fixture.wait_for(|| fixture.root.join("resume-started").exists());
+    assert!(
+        !fixture.root.join("notice").exists(),
+        "notice raced unfinished follow-up dispatch"
+    );
+    fs::write(fixture.root.join("resume-release"), "ready").unwrap();
+    let notice = fixture.root.join("notice");
+    fixture.wait_for(|| notice.exists());
+    let text = fs::read_to_string(notice).unwrap();
+    assert!(text.contains("follow-up reject-launch rejected"), "{text}");
+    assert!(text.contains("fixture resume rejection"), "{text}");
+}
+
+#[test]
+fn terminal_follow_up_reports_installed_resume_rejection() {
+    let fixture = Fixture::new("claude");
+    fs::write(&fixture.gate, "ready").unwrap();
+    let handle = fixture.run("claude", false);
+    fixture.wait_for(|| fixture.paths(&handle).read_exit().unwrap().is_some());
+    let installed = fixture.bin.join("agent-delegate");
+    fs::remove_file(&installed).unwrap();
+    fs::write(
+        &installed,
+        "#!/bin/sh\necho 'fixture launch refused' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+    let outcome = fixture.follow_up(&handle, &fixture.brief, "terminal-rejection", None);
+    assert_eq!(outcome["outcome"], "rejected");
+    assert!(outcome["detail"]
+        .as_str()
+        .unwrap()
+        .contains("fixture launch refused"));
+    assert_eq!(
+        fixture.follow_up(&handle, &fixture.brief, "terminal-rejection", None),
+        outcome
+    );
 }

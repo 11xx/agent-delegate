@@ -12,6 +12,11 @@ fn resolver() -> PathBuf {
         COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     fs::create_dir_all(&root).unwrap();
+    std::os::unix::fs::symlink(
+        env!("CARGO_BIN_EXE_agent-delegate"),
+        root.join("agent-delegate"),
+    )
+    .unwrap();
     let path = root.join("agent-routing");
     executable::write_executable(
         &path,

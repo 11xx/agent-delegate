@@ -101,6 +101,7 @@ pub struct StatusSignals {
     pub exit: String,
     pub stall: Option<String>,
     pub completion_watch: Option<String>,
+    pub follow_up: Vec<crate::control::ControlOutcome>,
     pub lifecycle: Option<String>,
 }
 
@@ -195,6 +196,9 @@ pub fn render_status(signals: &StatusSignals) -> String {
     if let Some(completion_watch) = &signals.completion_watch {
         report.push_str(&format!("completion watch: {completion_watch}\n"));
     }
+    report.push_str(&crate::control::render_follow_up_outcomes(
+        &signals.follow_up,
+    ));
     if let Some(lifecycle) = &signals.lifecycle {
         report.push_str(&format!("lifecycle: {lifecycle}\n"));
     }
@@ -284,6 +288,7 @@ fn build_status_signals(
             )
         }),
         completion_watch,
+        follow_up: crate::control::follow_up_outcomes(paths)?,
         lifecycle: meta.lifecycle.as_ref().map(|lifecycle| {
             format!(
                 "state={} round={} deadline={} outcome={} cleanup={} cu-session={} cu-reservation-cleanup={}{}{}{}",

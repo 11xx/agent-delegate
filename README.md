@@ -65,16 +65,21 @@ directory. The watcher subscribes before rechecking the supervisor's
 atomically published exit record, and a watcher that cannot subscribe makes
 the arm fail instead of reporting a watch nothing is behind. A failed arm
 revokes its attempt, so a watcher that acknowledges after the arm deadline
-exits instead of waiting for the run to end. It watches only that terminal
-record: it does not query backend process state, agent-status, cwd
+exits instead of waiting for the run to end. After the terminal record, it
+observes queued automatic follow-up outcomes until their launch attempts finish.
+It does not query backend process state, agent-status, cwd
 fallbacks, logs, or prompts. The arm and the wait guard do inspect the
 detached watcher itself through its versioned readiness identity. Both Codex
 calls run under a deadline, so a hung CLI is reported rather than waited on.
 
-The notification is one fixed line per thread, carrying no run details, so a
-repeated wake is harmless:
+The notification starts with a fixed wake line per thread:
 
     [agent-delegate] delegated work finished. Results for this thread are attached as context; if none are, run: agent-delegate events --pending --consumer codex-hook --caller-session THREAD --ack
+
+Automatic follow-up outcomes follow the wake line, including command IDs,
+rejection reasons and resumed child handles. The watcher waits for queued
+automatic follow-up launch attempts to finish before sending the notice.
+Notification does not confirm that the resumed worker acted on a brief.
 
 The queue is the only unsolicited wake Codex offers. The run details reach the
 thread through [`hook codex`](#hook-codex), installed in the
@@ -334,9 +339,13 @@ agent-delegate follow-up HANDLE --brief next-step.md \
   --command-id next-step-1 --json
 ```
 
-An active run retains follow-up briefs in submission order. After the run exits
-and host cleanup finishes, one resumed child receives an ordered batch, with
-each brief labeled by its command ID. A terminal run dispatches immediately,
+An active run retains follow-up briefs in submission order. The keeper resolves
+`agent-delegate` from `PATH` when launching `resume`, so replacing the installed
+executable during the parent run does not pin delivery to its starting binary.
+`status` and completion notices report each retained follow-up outcome,
+including rejection reasons. After the run exits and host cleanup finishes, one
+resumed child receives an ordered batch, with each brief labeled by its command
+ID. A terminal run dispatches immediately,
 including any pending briefs. Claude and Pi batches of 64 KiB or more use
 plain-text stdin so the ordered batch fits the backend transport.
 
@@ -633,9 +642,10 @@ agent-delegate status implement-20260828T120000Z-01ab
 ```
 
 It prints process, log, first-artifact, `harness-status`, backend-session-file,
-and exit observations separately. A live unanswered tool call past its
-threshold adds a stall line with its tool and age; clearing the stall removes
-that line. A harness match says whether it matched by
+and exit observations separately. Retained automatic follow-up outcomes include
+command IDs, rejection reasons and resumed child handles. A live unanswered
+tool call past its threshold adds a stall line with its tool and age; clearing
+the stall removes that line. A harness match says whether it matched by
 session ID or by cwd; a cwd match is weaker evidence. The three harness
 answers are explicit: `unavailable` means the command was missing or failed,
 a matched state reports the authority's state, and `not registered` means the
@@ -644,8 +654,9 @@ the backend reports, does not report, or has an unknown reporting expectation.
 
 `status HANDLE --json` prints one object with schema
 `agent-delegate-status/3`, the same observations under `signals`, the
-backend session file under `backend_session_file`, and the run's folded event
-state under `state`. `backend_session_file.state` is `found` with `path` and
+backend session file under `backend_session_file`, retained follow-up outcomes
+under `signals.follow_up`, and the run's folded event state under `state`.
+`backend_session_file.state` is `found` with `path` and
 `age_secs` (seconds since its last write, or null when unreadable), `missing`
 with the `expected` path, `unavailable` with a `detail`, or `not-applicable`.
 Read the path from this object; the `signals` strings are rendered prose. A run without an event log folds its
@@ -790,7 +801,12 @@ or model-capacity failure to `stopped` with the error as its note, and another n
 `--json` changes only the output, never the exit status. A terminal result
 prints one `agent-delegate-wait/1` object with `handle`, `terminal` (the
 terminal event kind), `status` (the retained child status, not the caller exit),
-`reason`, `report_path`, and `report`, the report text or null. A timeout prints
+`reason`, `report_path`, `report` (the report text or null), and `follow_up`
+(the retained automatic follow-up outcomes). Terminal collection waits for
+queued automatic follow-up launch attempts and includes rejection reasons in
+text output. `--timeout` bounds waiting for the parent exit; collecting its
+follow-up launch outcomes can take longer. `wait-any` uses the same collection
+rule. A timeout prints
 `{"schema":"agent-delegate-wait/1",
 "handle":…, "outcome":"timeout"}`, and a first-output stall prints
 `"outcome":"stall"` with its `evidence`. The watch refusal keeps its stderr
@@ -1114,7 +1130,9 @@ when the interval permits; throttled counts for closed turns stay in the
 terminal summary. Observing termination triggers a final exchange read before
 the summary and consumer acknowledgement. The terminal summary shows
 terminal kind, exit status, duration, report path, Arc change, warnings and
-pending background work. Counts waiting behind the ten-second limit appear
+pending background work and retained automatic follow-up outcomes, including
+rejection reasons. Terminal summaries wait for queued follow-up launch attempts
+to finish. Counts waiting behind the ten-second limit appear
 in the summary.
 
 Assistant messages from this run's shared exchange reader appear between
@@ -1136,7 +1154,8 @@ does. Terminal kind `exited` returns the child's status; every other terminal
 kind, including `cancelled`, `executor-lost` and `launch-failed`, returns `126`.
 Legacy exit records without a kind use `exited`. Summary and JSON `status`
 preserve the child's status. An already terminal run prints only its
-summary, acknowledges and exits immediately. `--json` emits versioned
+summary after queued automatic follow-up launch attempts finish, acknowledges
+and exits. `--json` emits versioned
 `agent-delegate-follow/1` objects, one per line, with `kind` equal to `header`,
 `lifecycle`, `message`, `exchange-unavailable`, `tools` or `summary`.
 Message fields are `time` (RFC 3339 or null when unrecorded), `role` and
@@ -1146,7 +1165,8 @@ a message has `seq: null`; event-backed lifecycle rows retain their event
 sequence. Exchange failures carry `reason` and `text`.
 Summary fields include `terminal`, `status`,
 `signal`, `reason`, `duration_secs`, `report_path`, `arc_change`, `warnings`,
-`pending_background_work` and `remaining_tool_calls`. `tools` carries counts
+`pending_background_work`, `remaining_tool_calls` and `follow_up` (retained
+automatic follow-up outcomes). `tools` carries counts
 in `turns`, keyed by turn and then tool name. Stopping a follower releases its
 claim without cancelling the backend or acknowledging unfinished work.
 

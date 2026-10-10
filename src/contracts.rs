@@ -68,7 +68,8 @@ are never pending.
 Harness adapters read JSON: status HANDLE --json, wait --json, watch --json,
 list --caller-session SESSION, and list --summary [--consumer NAME] --json for
 running, ready and stalled counts. status --json (agent-delegate-status/3)
-carries backend_session_file {state, path, age_secs} beside the rendered
+carries retained automatic follow-up outcomes under signals.follow_up, including
+rejection reasons, and backend_session_file {state, path, age_secs} beside the rendered
 signals; read the session path there, never from signal prose. ack --consumer NAME and events --pending
 --consumer NAME [--ack] consume each finished run once. To collect whichever
 run finishes next:
@@ -150,7 +151,9 @@ turn end when permitted; throttled counts for closed turns stay in the summary. 
 label, model#effort, backend, Arc change
 and repo. Observing termination drains the final exchange before the summary
 and consumer acknowledgement. The terminal summary carries status, duration, report, warnings
-and pending background work. It acknowledges the named consumer (default
+and pending background work, plus retained automatic follow-up outcomes and
+rejection reasons. Terminal collection waits for queued automatic follow-up
+launch attempts. It acknowledges the named consumer (default
 collect) and exits using the terminal-kind mapping. An already terminal run
 prints only the summary. --json emits agent-delegate-follow/1 JSON lines; message rows
 carry kind=message, time, role and sanitized bounded text. The time is an
@@ -237,7 +240,9 @@ The full ID or unambiguous prefix resolves through agent-tapes-discovery at
 arm time. The watcher pins the canonical ID and harness without storing a
 store path or transcript content, then listens for the supervisor's exit
 record. Queue delivery supports Codex only; unsupported harnesses and
-incomplete discovery fail before arming. The wake is one fixed line.
+incomplete discovery fail before arming. The wake starts with a fixed line,
+followed by retained automatic follow-up outcomes and rejection reasons.
+Notification waits for queued automatic follow-up launch attempts to finish.
 Results arrive as `hookSpecificOutput.additionalContext` developer context
 from `agent-delegate hook codex`,
 installed as a UserPromptSubmit hook in ~/.codex/hooks.json:
@@ -251,7 +256,8 @@ refusal; `--on-stall kill` collects the killed run using the same mapping. A
 tool-call stall prints one advisory per episode and does not end the wait. Without `--timeout`,
 a coding run stalled for good after its first artifact can keep the wait
 indefinitely because coding runs have no supervisor round timeout, so callers
-that need a bound pass `--timeout`. After an ordinary run has produced its
+that need a bound on the parent exit pass `--timeout`. Terminal collection
+waits for queued follow-up launch attempts, which can take longer. After an ordinary run has produced its
 first artifact, wait refuses to block when a positively verified live watch
 has harness `codex` and its canonical session ID matches the current
 CODEX_THREAD_ID. End the
