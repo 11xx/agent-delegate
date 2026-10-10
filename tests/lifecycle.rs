@@ -240,6 +240,13 @@ exit 2
         command
             .env("PATH", path)
             .env("XDG_STATE_HOME", &self.state)
+            .env("CLAUDE_CONFIG_DIR", self.state.join("claude"))
+            .env("CODEX_HOME", self.state.join("codex"))
+            .env("PI_CODING_AGENT_DIR", self.state.join("pi"))
+            .env(
+                "PI_CODING_AGENT_SESSION_DIR",
+                self.state.join("pi/sessions"),
+            )
             .env("FAKE_WORKER_MODE", mode)
             .env("P06_CU_STATE", self.state.join("reservations"))
             .env("P06_CU_LOG", self.state.join("cu.log"))
@@ -1016,7 +1023,7 @@ fn detached_supervisor_runs_a_local_command_and_records_exit() {
             label: "local".to_owned(),
             caller: None,
             caller_candidates: Vec::new(),
-            session_id: Some("local-test-session".to_owned()),
+            session_id: None,
             child_pid: None,
             child_start_time_ticks: None,
             supervisor_pid: None,
@@ -1103,7 +1110,7 @@ impl StoreFixture {
                 label: label.to_owned(),
                 caller: None,
                 caller_candidates: Vec::new(),
-                session_id: Some(format!("{label}-session")),
+                session_id: None,
                 child_pid: None,
                 child_start_time_ticks: None,
                 supervisor_pid: None,
@@ -1151,6 +1158,7 @@ impl StoreFixture {
         let meta = paths
             .modify_meta(|meta| {
                 meta.program = program.into();
+                meta.session_id = None;
                 meta.argv = argv;
             })
             .unwrap();
@@ -5471,6 +5479,13 @@ impl ChildEnvironmentFixture {
         command
             .env("PATH", path)
             .env("XDG_STATE_HOME", &self.state)
+            .env("CLAUDE_CONFIG_DIR", self.state.join("claude"))
+            .env("CODEX_HOME", self.state.join("codex"))
+            .env("PI_CODING_AGENT_DIR", self.state.join("pi"))
+            .env(
+                "PI_CODING_AGENT_SESSION_DIR",
+                self.state.join("pi/sessions"),
+            )
             .env("CHILD_ENVIRONMENT_LOG", &self.observed);
         for name in CALLER_PRIVATE_ENV {
             command.env_remove(name);

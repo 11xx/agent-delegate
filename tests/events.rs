@@ -59,7 +59,16 @@ impl Fixture {
         path.push(":");
         path.push(std::env::var_os("PATH").unwrap());
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-delegate"));
-        command.env("PATH", path).env("XDG_STATE_HOME", &self.state);
+        command
+            .env("PATH", path)
+            .env("XDG_STATE_HOME", &self.state)
+            .env("CLAUDE_CONFIG_DIR", self.state.join("claude"))
+            .env("CODEX_HOME", self.state.join("codex"))
+            .env("PI_CODING_AGENT_DIR", self.state.join("pi"))
+            .env(
+                "PI_CODING_AGENT_SESSION_DIR",
+                self.state.join("pi/sessions"),
+            );
         for name in [
             "CLAUDE_CODE_SESSION_ID",
             "CODEX_THREAD_ID",
@@ -1501,7 +1510,13 @@ fn missing_structured_source_does_not_delay_exit() {
         })
         .unwrap();
     let started = Instant::now();
-    spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
+    let mut supervisor = fixture
+        .command()
+        .args(["__supervise", "--run-dir"])
+        .arg(&paths.dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     while paths.read_exit().unwrap().is_none() {
@@ -1509,6 +1524,7 @@ fn missing_structured_source_does_not_delay_exit() {
         thread::sleep(Duration::from_millis(10));
     }
     assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(supervisor.wait().unwrap().success());
     assert_eq!(fixture.events(&paths.handle).last().unwrap().kind, "exited");
 }
 

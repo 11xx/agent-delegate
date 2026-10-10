@@ -131,6 +131,13 @@ impl Fixture {
         command
             .env("PATH", path)
             .env("XDG_STATE_HOME", &self.state)
+            .env("CLAUDE_CONFIG_DIR", self.state.join("claude"))
+            .env("CODEX_HOME", self.state.join("codex"))
+            .env("PI_CODING_AGENT_DIR", self.state.join("pi"))
+            .env(
+                "PI_CODING_AGENT_SESSION_DIR",
+                self.state.join("pi/sessions"),
+            )
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("HOME", &self.root)
             .env("GIT_CEILING_DIRECTORIES", &self.root)

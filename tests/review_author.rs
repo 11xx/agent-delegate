@@ -86,6 +86,10 @@ fn command(resolver: &std::path::Path) -> std::process::Command {
     command
         .env("PATH", path)
         .env("XDG_STATE_HOME", root.join("state"))
+        .env("CLAUDE_CONFIG_DIR", root.join("claude"))
+        .env("CODEX_HOME", root.join("codex"))
+        .env("PI_CODING_AGENT_DIR", root.join("pi"))
+        .env("PI_CODING_AGENT_SESSION_DIR", root.join("pi/sessions"))
         .env_remove("AGENT_DELEGATE_WORKER_OWNER");
     command
 }

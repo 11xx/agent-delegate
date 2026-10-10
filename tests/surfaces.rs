@@ -55,7 +55,16 @@ impl Fixture {
         path.push(":");
         path.push(std::env::var_os("PATH").unwrap());
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-delegate"));
-        command.env("PATH", path).env("XDG_STATE_HOME", &self.state);
+        command
+            .env("PATH", path)
+            .env("XDG_STATE_HOME", &self.state)
+            .env("CLAUDE_CONFIG_DIR", self.state.join("claude"))
+            .env("CODEX_HOME", self.state.join("codex"))
+            .env("PI_CODING_AGENT_DIR", self.state.join("pi"))
+            .env(
+                "PI_CODING_AGENT_SESSION_DIR",
+                self.state.join("pi/sessions"),
+            );
         for name in [
             "CLAUDE_CODE_SESSION_ID",
             "CODEX_THREAD_ID",

@@ -1002,7 +1002,8 @@ activity` with the text labels and no escapes, then exits 0.
 ### `exchange`
 
 Legacy handles resolve an unambiguous session-ID prefix and retain that canonical
-session while streaming.
+session while streaming. Boundary capture and status lookup use the same native-store
+resolution: exact IDs take precedence and ambiguous prefixes are unavailable.
 
 Read a retained run's operator messages, assistant messages and compact tools:
 

@@ -62,6 +62,9 @@ enum Command {
     /// Reroute a retained task that never produced a first artifact.
     Rerun(RerunArgs),
     /// Show delegated-task liveness.
+    #[command(
+        after_help = "Backend session files resolve exact IDs or unambiguous legacy prefixes using the native store. Ambiguous prefixes report unavailable."
+    )]
     Status(StatusArgs),
     /// Cancel a delegated run by its retained handle.
     Cancel(CancelArgs),

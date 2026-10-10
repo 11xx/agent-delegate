@@ -714,11 +714,49 @@ pub(crate) fn locate_session_file(meta: &RunMeta) -> SessionFileObservation {
         };
     };
 
-    match meta.backend.as_str() {
-        "claude" => locate_claude_session(&home, meta, session_id),
-        "pi" => locate_pi_session(&home, meta, session_id),
-        "codex" => locate_codex_session(&home, session_id),
-        _ => SessionFileObservation::NotApplicable,
+    if !matches!(meta.backend.as_str(), "claude" | "pi" | "codex") {
+        return SessionFileObservation::NotApplicable;
+    }
+    let backends: Vec<_> = agent_tapes_core::backend::backends()
+        .into_iter()
+        .filter(|backend| backend.harness() == meta.backend)
+        .collect();
+    match agent_tapes_core::resolve_session(&backends, session_id) {
+        Ok(resolved) => {
+            if let Some(location) = resolved.session.source.location {
+                let path = PathBuf::from(location.locator);
+                if path.is_file() {
+                    return found_session_file(path);
+                }
+            }
+            SessionFileObservation::Unavailable {
+                detail: "session has no recording file".into(),
+            }
+        }
+        Err(agent_tapes_core::ResolveError::NotFound {
+            truncated: false, ..
+        }) => {
+            if meta.backend == "claude" {
+                return locate_claude_session(&home, meta, session_id);
+            }
+            let discovery = agent_tapes_discovery::Discovery::from_env();
+            let root = discovery
+                .stores()
+                .iter()
+                .find(|store| store.harness().as_str() == meta.backend)
+                .and_then(|store| store.root())
+                .unwrap_or(&home);
+            SessionFileObservation::Missing {
+                expected: root.join(if meta.backend == "pi" {
+                    format!("<project>/<timestamp>_{session_id}.jsonl")
+                } else {
+                    format!("<YYYY>/<MM>/<DD>/rollout-<timestamp>-{session_id}.jsonl")
+                }),
+            }
+        }
+        Err(error) => SessionFileObservation::Unavailable {
+            detail: error.to_string(),
+        },
     }
 }
 
@@ -787,73 +825,6 @@ fn locate_claude_session(home: &Path, meta: &RunMeta, session_id: &str) -> Sessi
     }
 }
 
-fn locate_pi_session(home: &Path, meta: &RunMeta, session_id: &str) -> SessionFileObservation {
-    let directory = home
-        .join(".pi/agent/sessions")
-        .join(pi_project_slug(&meta.cwd));
-    let expected = directory.join(format!("<timestamp>_{session_id}.jsonl"));
-    let entries = match fs::read_dir(&directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return SessionFileObservation::Missing { expected }
-        }
-        Err(error) => {
-            return SessionFileObservation::Unavailable {
-                detail: format!("cannot read {}: {error}", directory.display()),
-            }
-        }
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file()
-            && path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with(&format!("_{session_id}.jsonl")))
-        {
-            return found_session_file(path);
-        }
-    }
-    SessionFileObservation::Missing { expected }
-}
-
-fn locate_codex_session(home: &Path, session_id: &str) -> SessionFileObservation {
-    let root = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".codex"))
-        .join("sessions");
-    let expected = root.join("<YYYY>/<MM>/<DD>/rollout-<timestamp>-<session-id>.jsonl");
-    let mut found = None;
-    find_codex_file(&root, session_id, &mut found);
-    match found {
-        Some(path) => found_session_file(path),
-        None => SessionFileObservation::Missing { expected },
-    }
-}
-
-fn find_codex_file(directory: &Path, session_id: &str, found: &mut Option<PathBuf>) {
-    let Ok(entries) = fs::read_dir(directory) else {
-        return;
-    };
-    let suffix = format!("-{session_id}.jsonl");
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            find_codex_file(&path, session_id, found);
-        } else if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.ends_with(&suffix))
-        {
-            *found = Some(path);
-            return;
-        }
-        if found.is_some() {
-            return;
-        }
-    }
-}
-
 fn found_session_file(path: PathBuf) -> SessionFileObservation {
     let age_secs = fs::metadata(&path)
         .and_then(|metadata| metadata.modified())
@@ -865,11 +836,6 @@ fn found_session_file(path: PathBuf) -> SessionFileObservation {
                 .as_secs()
         });
     SessionFileObservation::Found { path, age_secs }
-}
-
-fn pi_project_slug(cwd: &Path) -> String {
-    let body = cwd.to_string_lossy().trim_matches('/').replace('/', "-");
-    format!("--{body}--")
 }
 
 pub fn is_process_alive(pid: u32) -> bool {

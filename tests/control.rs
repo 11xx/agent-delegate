@@ -71,7 +71,8 @@ with open(os.environ['FAKE_INPUT_LOG'], 'a') as f: f.write(json.dumps(second) + 
 slug = '--' + os.getcwd().strip('/').replace('/', '-') + '--'
 directory = os.path.join(os.environ['HOME'], '.pi', 'agent', 'sessions', slug)
 os.makedirs(directory, exist_ok=True)
-with open(os.path.join(directory, 'fixture_' + sid + '.jsonl'), 'w') as f:
+with open(os.path.join(directory, '2026-01-01T10-00-00_' + sid + '.jsonl'), 'w') as f:
+    f.write(json.dumps({'type':'session','version':3,'id':sid,'timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),'cwd':os.getcwd()}) + '\n')
     f.write(json.dumps({'type':'message','timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),'message':{'role':'user','content':[{'type':'text','text':second['message']}]}}) + '\n')
 print(json.dumps({'type':'response','id':second['id'],'command':'steer','success':True}), flush=True)
 print(json.dumps({'type':'agent_settled'}), flush=True)
@@ -92,7 +93,12 @@ def emit(v): print(json.dumps(v), flush=True)
 scenario = open(os.environ['FAKE_SCENARIO']).read() if os.path.exists(os.environ['FAKE_SCENARIO']) else ''
 directory = os.path.join(os.environ['CODEX_HOME'], 'sessions', '2026', '01', '01')
 os.makedirs(directory, exist_ok=True)
-rollout = os.path.join(directory, 'rollout-fixture-00000000-0000-4000-8000-000000000002.jsonl')
+rollout = os.path.join(directory, 'rollout-2026-01-01T10-00-00-00000000-0000-4000-8000-000000000002.jsonl')
+def canonicalize(path, sid):
+    with open(path) as f: records = f.readlines()
+    with open(path, 'w') as f:
+        f.write(json.dumps({'type':'session_meta','timestamp':'2026-01-01T10:00:00Z','payload':{'id':sid,'cwd':os.getcwd()}}) + '\n')
+        f.writelines(record for record in records if json.loads(record).get('type') != 'session_meta')
 def native(kind, payload):
     timestamp = '2020-01-01T00:00:00Z' if scenario in ['active-parent', 'delayed-history'] and sid != '00000000-0000-4000-8000-000000000002' else datetime.datetime.now(datetime.timezone.utc).isoformat()
     with open(rollout, 'a') as f: f.write(json.dumps({'type':kind,'payload':payload,'timestamp':timestamp}) + '\n')
@@ -120,20 +126,26 @@ for line in sys.stdin:
         sid = {'thread/start':'00000000-0000-4000-8000-000000000002', 'thread/resume':'00000000-0000-4000-8000-000000000003', 'thread/fork':'00000000-0000-4000-8000-000000000004'}[method]
         if method in ['thread/fork', 'thread/resume']:
             time.sleep(.4)
-        rollout = os.path.join(directory, 'rollout-fixture-' + sid + '.jsonl')
+        rollout = os.path.join(directory, 'rollout-2026-01-01T10-00-00-' + sid + '.jsonl')
         if method in ['thread/fork', 'thread/resume']:
             with open(rollout, 'w') as f: f.write(json.dumps({'type':'event_msg','payload':{'type':'task_started'},'timestamp':'2020-01-01T00:00:00Z'}) + '\n')
         if method == 'thread/fork' and scenario in ['active-parent', 'delayed-history']:
-            parent_rollout = os.path.join(directory, 'rollout-fixture-' + r['params']['threadId'] + '.jsonl')
+            parent_rollout = os.path.join(directory, 'rollout-2026-01-01T10-00-00-' + r['params']['threadId'] + '.jsonl')
             if scenario == 'active-parent': shutil.copyfile(parent_rollout, rollout)
             else: os.unlink(rollout)
+        if os.path.exists(rollout): canonicalize(rollout, sid)
+        elif method == 'thread/start':
+            open(rollout, 'w').close()
+            canonicalize(rollout, sid)
         tid = 'turn-1' if sid.endswith('002') else 'turn-' + sid[-1]
         result = {'thread':{'id':sid}}
     elif method == 'turn/start':
         if scenario == 'idle':
             while not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
         if scenario == 'disconnect': sys.exit(0)
-        if scenario == 'delayed-history' and sid.endswith('004'): shutil.copyfile(parent_rollout, rollout)
+        if scenario == 'delayed-history' and sid.endswith('004'):
+            shutil.copyfile(parent_rollout, rollout)
+            canonicalize(rollout, sid)
         native('event_msg', {'type':'task_started','turn_id':tid})
         if scenario in ['active-parent', 'delayed-history'] and sid.endswith('002'):
             threading.Thread(target=parent_activity, daemon=True).start()
@@ -833,7 +845,7 @@ fn fake_codex_app_server_delivers_mid_turn_and_retains_report() {
     assert!(fixture
         .root
         .join(
-            ".codex/sessions/2026/01/01/rollout-fixture-00000000-0000-4000-8000-000000000002.jsonl"
+            ".codex/sessions/2026/01/01/rollout-2026-01-01T10-00-00-00000000-0000-4000-8000-000000000002.jsonl"
         )
         .exists());
     let input = fs::read_to_string(fixture.root.join("input.jsonl")).unwrap();
@@ -1211,7 +1223,7 @@ fn codex_active_parent_fork_excludes_inherited_records_without_clock_assumptions
             .iter()
             .any(|e| e.kind == "activity" && e.data["type"] == "turn-end"));
         let child_rollout = fixture.root.join(
-            ".codex/sessions/2026/01/01/rollout-fixture-00000000-0000-4000-8000-000000000004.jsonl",
+            ".codex/sessions/2026/01/01/rollout-2026-01-01T10-00-00-00000000-0000-4000-8000-000000000004.jsonl",
         );
         let inherited: Vec<Value> = fs::read_to_string(child_rollout)
             .unwrap()

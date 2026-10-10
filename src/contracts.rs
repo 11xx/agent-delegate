@@ -98,7 +98,9 @@ handle and sanitized rendered plain text. metadata carries backend,
 availability (available|pending|absent|failed), estimated (boolean|null),
 terminal, tail, message_chars, message_tail, earlier and reader (snapshot|incremental|snapshot-fallback).
 Legacy handles resolve an unambiguous session-ID prefix and cache the canonical
-session for incremental reads.
+session for incremental reads. Boundary capture and status lookup use the same
+native-store resolution: exact IDs take precedence and ambiguous prefixes are
+unavailable.
 estimated is true for shared legacy time windows, false for captured spans
 or exclusive legacy sessions, and null until attribution is known.
 absence carries reason; note carries text. Missing recordings say

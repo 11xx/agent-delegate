@@ -157,6 +157,13 @@ exit 0
         command
             .env("PATH", path)
             .env("XDG_STATE_HOME", &self.state)
+            .env("CLAUDE_CONFIG_DIR", self.state.join("claude"))
+            .env("CODEX_HOME", self.state.join("codex"))
+            .env("PI_CODING_AGENT_DIR", self.state.join("pi"))
+            .env(
+                "PI_CODING_AGENT_SESSION_DIR",
+                self.state.join("pi/sessions"),
+            )
             .env("ROUTING_CALLS", &self.routing_calls)
             .env("ROUTING_POLICY_CHANGE", &self.policy_change)
             .env("CODEX_CALLS", &self.backend_calls)

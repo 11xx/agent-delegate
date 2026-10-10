@@ -89,30 +89,46 @@ impl Stores {
 
     /// The selected recording's file, resolved by the same store as reads.
     pub fn session_file(&self, harness: &str, session: &str) -> Option<PathBuf> {
-        let backend = self
-            .backends
-            .iter()
-            .find(|backend| backend.harness() == harness)?;
         if harness == "opencode" {
             return None;
         }
-        let session = backend.locate(session).ok()??;
+        let session = self.resolve_session(harness, session).ok()?.session;
         let path = PathBuf::from(session.source.location?.locator);
         path.is_file().then_some(path)
     }
 
-    /// Read the exchange of `session` as recorded by `harness`.
-    pub fn read(&self, harness: &str, session: &str, limits: Limits) -> Result<Exchange> {
-        let index = self
+    fn harness_backends(&self, harness: &str) -> &[Box<dyn Backend>] {
+        let start = self
             .backends
             .iter()
-            .position(|backend| backend.harness() == harness)
-            .ok_or_else(|| anyhow!("no {harness} session store is available"))?;
-        let transcript = agent_tapes_core::show_with_backends(
-            &self.backends[index..=index],
-            Selection::Id(session),
-            limits.tail,
-        )?;
+            .position(|backend| backend.harness() == harness);
+        start.map_or(&self.backends[0..0], |start| {
+            let count = self.backends[start..]
+                .iter()
+                .take_while(|backend| backend.harness() == harness)
+                .count();
+            &self.backends[start..start + count]
+        })
+    }
+
+    fn resolve_session(
+        &self,
+        harness: &str,
+        query: &str,
+    ) -> std::result::Result<agent_tapes_core::ResolvedSession, agent_tapes_core::ResolveError>
+    {
+        agent_tapes_core::resolve_session(self.harness_backends(harness), query)
+    }
+
+    /// Read the exchange of `session` as recorded by `harness`.
+    pub fn read(&self, harness: &str, session: &str, limits: Limits) -> Result<Exchange> {
+        let backends = self.harness_backends(harness);
+        anyhow::ensure!(
+            !backends.is_empty(),
+            "no {harness} session store is available"
+        );
+        let transcript =
+            agent_tapes_core::show_with_backends(backends, Selection::Id(session), limits.tail)?;
         Ok(Exchange::from_transcript(transcript, limits))
     }
 }
@@ -424,36 +440,44 @@ impl Stores {
                 })
                 .map(|pair| pair[1].clone())
         });
-        let path = requested
-            .as_deref()
-            .and_then(|session| self.session_file(&meta.backend, session));
+        let resolved = match requested.as_deref() {
+            Some(query) => match self.resolve_session(&meta.backend, query) {
+                Ok(resolved) => Some(resolved),
+                Err(agent_tapes_core::ResolveError::NotFound { .. }) => None,
+                Err(error) => return Err(error.into()),
+            },
+            None => None,
+        };
+        let record_mode = meta.backend == "opencode";
+        let path = resolved
+            .as_ref()
+            .filter(|_| !record_mode)
+            .and_then(|resolved| resolved.session.source.location.as_ref())
+            .map(|location| PathBuf::from(&location.locator))
+            .filter(|path| path.is_file());
         let offset = path
             .as_ref()
             .map(std::fs::metadata)
             .transpose()?
             .map_or(0, |file| file.len());
+        let session_id = resolved
+            .as_ref()
+            .map(|resolved| resolved.session.id.clone())
+            .or(requested);
         let mut after_record = None;
         let mut missing_record_identity = false;
-        let record_mode = meta.backend == "opencode";
         let mut source_found = path.is_some();
         if meta.mode == crate::RunMode::Fork || record_mode {
-            if let Some(session) = requested.as_deref() {
-                let backend = self
-                    .backends
-                    .iter()
-                    .find(|backend| backend.harness() == meta.backend);
-                if let Some(backend) = backend {
-                    if let Some(session) = backend.locate(session)? {
-                        source_found = true;
-                        let transcript = backend.transcript(&session, 1)?;
-                        after_record = transcript
-                            .turns
-                            .last()
-                            .and_then(|turn| turn.native_id.clone());
-                        missing_record_identity =
-                            record_mode && !transcript.turns.is_empty() && after_record.is_none();
-                    }
-                }
+            if let Some(resolved) = resolved {
+                let backend = &self.harness_backends(&meta.backend)[resolved.backend_index];
+                source_found = true;
+                let transcript = backend.transcript(&resolved.session, 1)?;
+                after_record = transcript
+                    .turns
+                    .last()
+                    .and_then(|turn| turn.native_id.clone());
+                missing_record_identity =
+                    record_mode && !transcript.turns.is_empty() && after_record.is_none();
             }
         }
         let unavailable = if missing_record_identity {
@@ -466,7 +490,7 @@ impl Stores {
         let boundary = RunBoundary {
             schema: BOUNDARY_SCHEMA.into(),
             backend: meta.backend,
-            session_id: requested,
+            session_id,
             path,
             offset,
             after_record,
@@ -490,18 +514,17 @@ impl Stores {
         };
         if let Some(session) = meta.session_id.as_deref() {
             if boundary.record_mode {
-                if let Some(backend) = self
-                    .backends
-                    .iter()
-                    .find(|backend| backend.harness() == meta.backend)
-                {
-                    if let Some(session) = backend.locate(session)? {
+                match self.resolve_session(&meta.backend, session) {
+                    Ok(resolved) => {
+                        let backend = &self.harness_backends(&meta.backend)[resolved.backend_index];
                         boundary.end_record = backend
-                            .transcript(&session, 1)?
+                            .transcript(&resolved.session, 1)?
                             .turns
                             .last()
                             .and_then(|turn| turn.native_id.clone());
                     }
+                    Err(agent_tapes_core::ResolveError::NotFound { .. }) => {}
+                    Err(error) => return Err(error.into()),
                 }
             }
             if let Some(path) = self.session_file(&meta.backend, session) {
@@ -661,7 +684,7 @@ impl Stores {
             boundary
                 .session_id
                 .as_deref()
-                .is_none_or(|session| session == id)
+                .is_none_or(|boundary_id| boundary_id == id || boundary_id == session.id)
                 || (meta.mode == crate::RunMode::Fork && boundary.after_record.is_some()),
             "run exchange boundary belongs to another session"
         );

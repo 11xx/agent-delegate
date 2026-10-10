@@ -100,9 +100,13 @@ impl Fixture {
     }
 
     fn command(&self, handle: &str) -> Command {
+        self.command_for("exchange", handle)
+    }
+
+    fn command_for(&self, subcommand: &str, handle: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-delegate"));
         command
-            .args(["exchange", handle])
+            .args([subcommand, handle])
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("XDG_DATA_HOME", self.root.join("data"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
@@ -730,6 +734,158 @@ fn legacy_prefix_streams_initial_and_appended_messages_for_every_file_backend() 
                     .unwrap()
             ),
             ["appended prefix message"]
+        );
+    }
+}
+
+#[test]
+fn legacy_prefix_captures_resume_and_fork_boundaries_for_every_file_backend() {
+    use agent_delegate::exchange::Stores;
+    for harness in ["claude", "codex", "pi"] {
+        for mode in [
+            agent_delegate::RunMode::Resume,
+            agent_delegate::RunMode::Fork,
+        ] {
+            let fixture = Fixture::new(harness);
+            fixture.append(&fixture.message("inherited", "assistant", "inherited message"));
+            fixture.add_run("boundary", 0, None, false);
+            let paths = fixture.paths("boundary");
+            paths
+                .modify_meta(|meta| {
+                    meta.mode = mode;
+                    meta.session_id = Some(SESSION[..28].into());
+                })
+                .unwrap();
+            let root = fixture
+                .recording
+                .ancestors()
+                .find(|path| {
+                    path.file_name().is_some_and(|name| {
+                        name == if harness == "claude" {
+                            "projects"
+                        } else {
+                            "sessions"
+                        }
+                    })
+                })
+                .unwrap();
+            Stores::rooted(harness, root)
+                .unwrap()
+                .record_start(&paths)
+                .unwrap();
+            let boundary: Value = serde_json::from_slice(
+                &fs::read(paths.dir.join("exchange-boundary.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                boundary["path"],
+                fixture.recording.to_str().unwrap(),
+                "{harness} {mode:?}"
+            );
+            assert_eq!(
+                boundary["offset"],
+                fs::metadata(&fixture.recording).unwrap().len()
+            );
+            assert!(boundary["unavailable"].is_null());
+            assert_eq!(boundary["session_id"], SESSION);
+            paths
+                .modify_meta(|meta| meta.session_id = Some(SESSION.into()))
+                .unwrap();
+            fixture.append(&fixture.message("endpoint", "assistant", "run message"));
+            Stores::rooted(harness, root)
+                .unwrap()
+                .record_end(&paths, chrono::Utc::now())
+                .unwrap();
+            let endpoint: Value = serde_json::from_slice(
+                &fs::read(paths.dir.join("exchange-boundary.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                endpoint["end"],
+                fs::metadata(&fixture.recording).unwrap().len()
+            );
+            assert_eq!(endpoint["end_path"], fixture.recording.to_str().unwrap());
+            let exchange = Stores::rooted(harness, root)
+                .unwrap()
+                .read_run(&paths, Default::default())
+                .unwrap();
+            let messages: Vec<_> = exchange
+                .entries
+                .iter()
+                .filter_map(|entry| {
+                    if let agent_delegate::exchange::Body::Message(message) = &entry.body {
+                        Some(message.text.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(messages, ["run message"]);
+
+            if mode == agent_delegate::RunMode::Fork {
+                assert_eq!(boundary["after_record"], "inherited");
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_prefix_status_resolves_and_refuses_ambiguity_for_every_file_backend() {
+    for harness in ["claude", "codex", "pi"] {
+        let fixture = Fixture::new(harness);
+        fixture.append(&fixture.message("first", "assistant", "fixture message"));
+        fixture.add_run("status", 0, None, false);
+        let paths = fixture.paths("status");
+        paths
+            .modify_meta(|meta| meta.session_id = Some(SESSION[..28].into()))
+            .unwrap();
+        let status = || {
+            let output = fixture
+                .command_for("status", "status")
+                .arg("--json")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        };
+        assert_eq!(
+            status()["backend_session_file"]["state"],
+            "found",
+            "{harness}"
+        );
+        let other = SESSION.replace("000000000001", "000000000002");
+        let second = fixture.recording.with_file_name(
+            fixture
+                .recording
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace(SESSION, &other),
+        );
+        fs::write(
+            second,
+            fs::read_to_string(&fixture.recording)
+                .unwrap()
+                .replace(SESSION, &other),
+        )
+        .unwrap();
+        assert_eq!(
+            status()["backend_session_file"]["state"],
+            "unavailable",
+            "{harness}"
+        );
+        paths
+            .modify_meta(|meta| meta.session_id = Some(SESSION.into()))
+            .unwrap();
+        assert_eq!(
+            status()["backend_session_file"]["state"],
+            "found",
+            "{harness}"
         );
     }
 }
