@@ -181,8 +181,10 @@ fn launch_help_and_guide_describe_large_prompt_transport() {
         backends.contains("Prompts of 64 KiB or more use plain-text stdin with no prompt argument")
     );
     assert!(backends.contains("The size is measured in UTF-8 bytes"));
+    assert!(backends.contains("Argument prompts must be smaller than 64 KiB"));
     for command in ["run", "resume", "fork", "rerun", "follow-up"] {
         let help = stdout_of(&[command, "--help"]);
+        assert!(help.contains("OpenCode argument prompts must be smaller than 64 KiB"));
         assert!(
             help.contains("prompts of 64 KiB or more use plain-text stdin with no prompt argument"),
             "{command}: {help}"

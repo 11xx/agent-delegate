@@ -744,6 +744,9 @@ pub fn build_opencode_invocation(
         )
     }
     let prompt = prompt.into();
+    if prompt.len() >= 64 * 1024 {
+        bail!("refused: OpenCode argument prompts must be smaller than 64 KiB (65536 UTF-8 bytes)");
+    }
     let mut args = vec![
         "run".to_owned(),
         "-m".to_owned(),
@@ -1494,6 +1497,43 @@ mod tests {
             .windows(3)
             .any(|window| window == ["--session", "fork-session", "--fork"]));
         assert_prompt(&fork, "fork brief");
+    }
+
+    #[test]
+    fn opencode_refuses_prompts_at_the_argument_limit_in_every_mode() {
+        for bytes in [64 * 1024 - 1, 64 * 1024, 128 * 1024] {
+            for mode in [
+                OpenCodeMode::Fresh,
+                OpenCodeMode::Resume {
+                    session_id: "fixture".into(),
+                },
+                OpenCodeMode::Fork {
+                    session_id: "fixture".into(),
+                },
+            ] {
+                let result = build_opencode_invocation(
+                    &opencode_route("default"),
+                    Path::new("/repo"),
+                    mode,
+                    "x".repeat(bytes),
+                );
+                if bytes < 64 * 1024 {
+                    assert!(result.is_ok());
+                } else {
+                    assert!(result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("smaller than 64 KiB"));
+                }
+            }
+        }
+        assert!(build_opencode_invocation(
+            &opencode_route("default"),
+            Path::new("/repo"),
+            OpenCodeMode::Fresh,
+            "é".repeat(32 * 1024)
+        )
+        .is_err());
     }
 
     #[test]

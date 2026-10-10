@@ -1281,7 +1281,8 @@ eligible `rerun` operations.
 Claude and Pi prompts smaller than 64 KiB use one trailing argument. Prompts
 of 64 KiB or more use plain-text stdin with no prompt argument, including
 ordered follow-up batches and computer-use runtime context. Steerable runs
-use their stream protocol. The size is measured in UTF-8 bytes.
+use their stream protocol. OpenCode argument prompts must be smaller than
+64 KiB; larger prompts are refused before launch. The size is measured in UTF-8 bytes.
 
 | Backend | Fresh invocation | Repository and isolation | Follow-up and session facts |
 | --- | --- | --- | --- |
