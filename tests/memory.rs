@@ -1,10 +1,11 @@
+#[path = "common/executable.rs"]
+mod executable;
 use agent_delegate::RunStore;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -254,27 +255,15 @@ impl Fixture {
         .unwrap();
         let brief = root.join("brief.md");
         fs::write(&brief, "memory fixture").unwrap();
-        fs::write(
-            bin.join("agent-routing"),
-            "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"pi\",\"effort\":\"low\",\"model\":\"fixture\",\"profile\":\"extract\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n",
-        ).unwrap();
-        fs::write(
-            bin.join("pi"),
-            "#!/usr/bin/env python3\nimport os, signal, sys, time\nmode=os.environ['MEMORY_FIXTURE_MODE']\nif mode=='oom':\n    chunks=[]\n    while True: chunks.append(bytearray(4*1024*1024))\nelif mode=='descendant':\n    pid=os.fork()\n    if pid==0:\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    while True: time.sleep(1)\nelif mode=='descendant-exit':\n    pid=os.fork()\n    if pid==0:\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    cgroup='/sys/fs/cgroup'+open('/proc/self/cgroup').read().split('::',1)[1].strip()\n    events=os.open(cgroup+'/memory.events', os.O_RDONLY)\n    while True:\n        os.lseek(events, 0, 0)\n        if b'oom_kill 0' not in os.read(events, 256):\n            os._exit(0)\nelif mode=='descendant-cancel-exit':\n    go_r, go_w = os.pipe()\n    ready_r, ready_w = os.pipe()\n    pid=os.fork()\n    if pid==0:\n        os.close(go_w); os.close(ready_r)\n        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n        os.write(ready_w, b'r')\n        os.close(ready_w)\n        os.read(go_r, 1)\n        os.close(go_r)\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    os.close(go_r); os.close(ready_w)\n    os.read(ready_r, 1)\n    os.close(ready_r)\n    cancelled=[False]\n    def on_term(signum, frame):\n        cancelled[0]=True\n    signal.signal(signal.SIGTERM, on_term)\n    with open(os.environ['MEMORY_FIXTURE_CHILD'], 'w') as file: file.write(str(pid))\n    while not cancelled[0]:\n        time.sleep(0.005)\n    os.write(go_w, b'x')\n    os.close(go_w)\n    cgroup='/sys/fs/cgroup'+open('/proc/self/cgroup').read().split('::',1)[1].strip()\n    events=os.open(cgroup+'/memory.events', os.O_RDONLY)\n    while True:\n        os.lseek(events, 0, 0)\n        if b'oom_kill 0' not in os.read(events, 256):\n            os._exit(0)\nelif mode=='wait':\n    pid=os.fork()\n    if pid==0:\n        while True: time.sleep(1)\n    with open(os.environ['MEMORY_FIXTURE_CHILD'], 'w') as file: file.write(str(pid))\n    print('ready',flush=True)\n    while True: time.sleep(1)\nelse:\n    print('complete',flush=True)\n",
-        ).unwrap();
+        executable::write_executable(&bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"pi\",\"effort\":\"low\",\"model\":\"fixture\",\"profile\":\"extract\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n");
+        executable::write_executable(&bin.join("pi"), "#!/usr/bin/env python3\nimport os, signal, sys, time\nmode=os.environ['MEMORY_FIXTURE_MODE']\nif mode=='oom':\n    chunks=[]\n    while True: chunks.append(bytearray(4*1024*1024))\nelif mode=='descendant':\n    pid=os.fork()\n    if pid==0:\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    while True: time.sleep(1)\nelif mode=='descendant-exit':\n    pid=os.fork()\n    if pid==0:\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    cgroup='/sys/fs/cgroup'+open('/proc/self/cgroup').read().split('::',1)[1].strip()\n    events=os.open(cgroup+'/memory.events', os.O_RDONLY)\n    while True:\n        os.lseek(events, 0, 0)\n        if b'oom_kill 0' not in os.read(events, 256):\n            os._exit(0)\nelif mode=='descendant-cancel-exit':\n    go_r, go_w = os.pipe()\n    ready_r, ready_w = os.pipe()\n    pid=os.fork()\n    if pid==0:\n        os.close(go_w); os.close(ready_r)\n        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n        os.write(ready_w, b'r')\n        os.close(ready_w)\n        os.read(go_r, 1)\n        os.close(go_r)\n        chunks=[]\n        while True: chunks.append(bytearray(4*1024*1024))\n    os.close(go_r); os.close(ready_w)\n    os.read(ready_r, 1)\n    os.close(ready_r)\n    cancelled=[False]\n    def on_term(signum, frame):\n        cancelled[0]=True\n    signal.signal(signal.SIGTERM, on_term)\n    with open(os.environ['MEMORY_FIXTURE_CHILD'], 'w') as file: file.write(str(pid))\n    while not cancelled[0]:\n        time.sleep(0.005)\n    os.write(go_w, b'x')\n    os.close(go_w)\n    cgroup='/sys/fs/cgroup'+open('/proc/self/cgroup').read().split('::',1)[1].strip()\n    events=os.open(cgroup+'/memory.events', os.O_RDONLY)\n    while True:\n        os.lseek(events, 0, 0)\n        if b'oom_kill 0' not in os.read(events, 256):\n            os._exit(0)\nelif mode=='wait':\n    pid=os.fork()\n    if pid==0:\n        while True: time.sleep(1)\n    with open(os.environ['MEMORY_FIXTURE_CHILD'], 'w') as file: file.write(str(pid))\n    print('ready',flush=True)\n    while True: time.sleep(1)\nelse:\n    print('complete',flush=True)\n");
         if fake_manager {
-            fs::write(
-                bin.join("systemctl"),
+            executable::write_executable(
+                &bin.join("systemctl"),
                 "#!/bin/sh\necho 'manager unavailable' >&2\nexit 1\n",
-            )
-            .unwrap();
+            );
         }
-        for name in ["agent-routing", "pi"] {
-            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        if fake_manager {
-            fs::set_permissions(bin.join("systemctl"), fs::Permissions::from_mode(0o755)).unwrap();
-        }
+
         Self {
             root,
             bin,

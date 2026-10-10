@@ -12,11 +12,11 @@ static TEMPORARY_COUNTER: AtomicUsize = AtomicUsize::new(0);
 /// The bytes go to a sibling temporary name that is renamed into place, so a
 /// reader or `execve` at `path` never meets a half-written or not-yet-
 /// executable file.
-pub fn write_executable(path: &Path, contents: &str) {
+pub fn write_executable(path: &Path, contents: impl AsRef<[u8]>) {
     publish_executable(path, contents, || {});
 }
 
-fn publish_executable(path: &Path, contents: &str, before_publish: impl FnOnce()) {
+fn publish_executable(path: &Path, contents: impl AsRef<[u8]>, before_publish: impl FnOnce()) {
     let name = path.file_name().unwrap().to_string_lossy();
     let temporary = path.with_file_name(format!(
         ".{name}.{}-{}.tmp",
@@ -39,7 +39,7 @@ fn publish_executable(path: &Path, contents: &str, before_publish: impl FnOnce()
         .stdin
         .take()
         .unwrap()
-        .write_all(contents.as_bytes())
+        .write_all(contents.as_ref())
         .unwrap();
     assert!(publisher.wait().unwrap().success());
     before_publish();

@@ -1,3 +1,5 @@
+#[path = "common/executable.rs"]
+mod executable;
 use agent_delegate::dash::{
     self, Action, DashState, Detail, ExchangeView, Indicator, Key, Mode, Pane, Row, Scope, Scroll,
     SteerSupport, Theme,
@@ -8,7 +10,6 @@ use agent_delegate::RunStore;
 use chrono::{Duration as Span, Utc};
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -56,12 +57,10 @@ impl Fixture {
         }
         let brief = root.join("brief.md");
         fs::write(&brief, "A bounded fixture run.\n").unwrap();
-        fs::write(bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"claude\",\"effort\":\"low\",\"model\":\"fixture-model\",\"profile\":\"implement\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n").unwrap();
-        fs::write(bin.join("claude"), "#!/bin/sh\nif [ -n \"${EVENT_GATE:-}\" ]; then while [ ! -e \"$EVENT_GATE\" ]; do sleep 0.02; done; fi\nprintf '%s\\n' '{\"type\":\"result\",\"session_id\":\"00000000-0000-4000-8000-000000000001\",\"result\":\"done\"}'\n").unwrap();
-        fs::write(bin.join("arc"), "#!/bin/sh\nexit 0\n").unwrap();
-        for name in ["agent-routing", "claude", "arc"] {
-            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        executable::write_executable(&bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"claude\",\"effort\":\"low\",\"model\":\"fixture-model\",\"profile\":\"implement\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n");
+        executable::write_executable(&bin.join("claude"), "#!/bin/sh\nif [ -n \"${EVENT_GATE:-}\" ]; then while [ ! -e \"$EVENT_GATE\" ]; do sleep 0.02; done; fi\nprintf '%s\\n' '{\"type\":\"result\",\"session_id\":\"00000000-0000-4000-8000-000000000001\",\"result\":\"done\"}'\n");
+        executable::write_executable(&bin.join("arc"), "#!/bin/sh\nexit 0\n");
+
         Self {
             root,
             bin,
@@ -1722,12 +1721,8 @@ fn contended_owner_exit(keys: &[u8], signal: Option<i32>, control_change: bool, 
     let handle = fixture.launch_with("locked", Some(&gate), &["--steerable"]);
     let paths = fixture.paths(&handle);
     release.1 = Some(paths.clone());
-    fs::write(fixture.bin.join("editor"), "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(
-        fixture.bin.join("editor"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    executable::write_executable(&fixture.bin.join("editor"), "#!/bin/sh\nexit 0\n");
+
     let mut pty = Pty::start(&fixture);
     pty.wait_text("s steer");
     let lock = owner_lock(&paths, lock_name);
@@ -1833,16 +1828,8 @@ fn regression_editor_message_file_read_is_bounded() {
     let mut release = ReleaseGate(gate.clone(), None);
     let handle = fixture.launch_with("message-fifo", Some(&gate), &["--steerable"]);
     release.1 = Some(fixture.paths(&handle));
-    fs::write(
-        fixture.bin.join("editor"),
-        "#!/bin/sh\npython3 -c 'import os, sys; os.unlink(sys.argv[1]); os.mkfifo(sys.argv[1])' \"$1\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(
-        fixture.bin.join("editor"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    executable::write_executable(&fixture.bin.join("editor"), "#!/bin/sh\npython3 -c 'import os, sys; os.unlink(sys.argv[1]); os.mkfifo(sys.argv[1])' \"$1\"\n");
+
     let mut pty = Pty::start(&fixture);
     pty.wait_text("s steer");
     pty.send(b"s");
@@ -1861,16 +1848,11 @@ fn regression_owner_lock_admission_is_pending_then_refuses_and_recovers() {
     let paths = fixture.paths(&handle);
     release.1 = Some(paths.clone());
     let calls = fixture.root.join("editor-calls");
-    fs::write(
-        fixture.bin.join("editor"),
+    executable::write_executable(
+        &fixture.bin.join("editor"),
         format!("#!/bin/sh\nprintf 'call\\n' >> '{}'\n", calls.display()),
-    )
-    .unwrap();
-    fs::set_permissions(
-        fixture.bin.join("editor"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    );
+
     let mut pty = Pty::start(&fixture);
     pty.wait_text("s steer");
     let lock = owner_lock(&paths, ".lifecycle.lock");
@@ -2199,7 +2181,7 @@ fn regression_busy_run_never_opens_a_second_editor() {
     release.1 = Some(fixture.paths(&handle));
     let calls = fixture.root.join("editor-calls");
     let editor = fixture.bin.join("editor");
-    fs::write(
+    executable::write_executable(
         &editor,
         format!(
             r#"#!/bin/sh
@@ -2208,9 +2190,8 @@ python3 -c 'import sys; open(sys.argv[1], "w").write("x" * 60000)' "$1"
 "#,
             calls.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
+    );
+
     let mut pty = Pty::start(&fixture);
     pty.wait_text("s steer");
     pty.send(b"s");

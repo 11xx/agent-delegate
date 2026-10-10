@@ -1,3 +1,6 @@
+#[cfg(test)]
+#[path = "../tests/common/executable.rs"]
+mod executable;
 use anyhow::{bail, Context, Result};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -3651,7 +3654,6 @@ mod tests {
     use crate::store::RunMode;
     use chrono::Duration as ChronoDuration;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static PLAYGROUND_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -3844,12 +3846,7 @@ mod tests {
         let bin = root.join("bin");
         fs::create_dir_all(&bin).unwrap();
         let program = bin.join("cu");
-        fs::write(
-            &program,
-            "#!/bin/sh\nprintf '%s\\n' '{\"url\":\"http://127.0.0.1:43123/\",\"suite\":\"native\",\"fixture\":\"cu-native-playground/1\",\"extension_required\":false,\"lifecycle\":\"foreground-until-interrupted\"}'\nwhile :; do sleep 30; done\n",
-        )
-        .unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        executable::write_executable(&program, "#!/bin/sh\nprintf '%s\\n' '{\"url\":\"http://127.0.0.1:43123/\",\"suite\":\"native\",\"fixture\":\"cu-native-playground/1\",\"extension_required\":false,\"lifecycle\":\"foreground-until-interrupted\"}'\nwhile :; do sleep 30; done\n");
 
         let store = RunStore::new(&root);
         let paths = store.create_run(Some("parent"), "pi").unwrap();

@@ -1,9 +1,10 @@
+#[path = "common/executable.rs"]
+mod executable;
 use agent_delegate::events::{self, COLLECT_CONSUMER};
 use agent_delegate::{RunPaths, RunStore};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -35,11 +36,9 @@ impl Fixture {
         fs::create_dir_all(&repo).unwrap();
         let brief = root.join("brief.md");
         fs::write(&brief, "A bounded fixture run.\n").unwrap();
-        fs::write(bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"claude\",\"effort\":\"low\",\"model\":\"fixture-model\",\"profile\":\"implement\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n").unwrap();
-        fs::write(bin.join("claude"), "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"session_id\":\"00000000-0000-4000-8000-000000000001\",\"result\":\"done\"}'\n").unwrap();
-        for name in ["agent-routing", "claude"] {
-            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        executable::write_executable(&bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"claude\",\"effort\":\"low\",\"model\":\"fixture-model\",\"profile\":\"implement\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n");
+        executable::write_executable(&bin.join("claude"), "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"session_id\":\"00000000-0000-4000-8000-000000000001\",\"result\":\"done\"}'\n");
+
         Self {
             root,
             bin,

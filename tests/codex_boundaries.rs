@@ -1,11 +1,11 @@
 mod common;
+use common::executable;
 
 use agent_delegate::activity::DEFAULT_STALL_AFTER;
 use agent_delegate::{deadline_from, RunMeta, RunMode, RunStore};
 use chrono::Utc;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -80,29 +80,14 @@ impl Fixture {
 
         let codex_route = r#"{"backend":"codex","effort":"low","model":"fixture-model","profile":"implement","provider":"fixture","route_version":"fixture","stability":"stable"}"#;
         let pi_route = r#"{"backend":"pi","effort":"low","model":"fixture-model","profile":"implement","provider":"fixture","route_version":"fixture","stability":"stable"}"#;
-        fs::write(
-            bin.join("agent-routing"),
-            format!(
+        executable::write_executable(&bin.join("agent-routing"), format!(
                 "#!/bin/sh\nbackend=codex\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--backend\" ]; then backend=$2; fi\n  shift\ndone\ncase \"$backend\" in\n  pi) printf '%s\\n' '{pi_route}' ;;\n  *) printf '%s\\n' '{codex_route}' ;;\nesac\n"
-            ),
-        )
-        .unwrap();
-        fs::write(
-            bin.join("codex"),
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_CODEX_LOG\"\nprintf 'session id: 00000000-0000-4000-8000-000000000002\\n'\n",
-        )
-        .unwrap();
-        fs::write(
-            bin.join("pi"),
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_PI_LOG\"\nprintf 'fixture run complete\\n'\n",
-        )
-        .unwrap();
+            ));
+        executable::write_executable(&bin.join("codex"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_CODEX_LOG\"\nprintf 'session id: 00000000-0000-4000-8000-000000000002\\n'\n");
+        executable::write_executable(&bin.join("pi"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_PI_LOG\"\nprintf 'fixture run complete\\n'\n");
         // First artifact detection consults agent-status; keeping it failing
         // makes stored runs hermetic rather than dependent on the host registry.
-        fs::write(bin.join("agent-status"), "#!/bin/sh\nexit 1\n").unwrap();
-        for name in ["agent-routing", "codex", "pi", "agent-status"] {
-            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        executable::write_executable(&bin.join("agent-status"), "#!/bin/sh\nexit 1\n");
 
         let codex_log = state.join("codex.log");
         let pi_log = state.join("pi.log");

@@ -1,9 +1,10 @@
+#[path = "common/executable.rs"]
+mod executable;
 use agent_delegate::events;
 use agent_delegate::RunStore;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -38,11 +39,10 @@ impl Fixture {
         fs::write(&brief, "initial brief").unwrap();
         let gate = root.join("gate");
         let route = format!("{{\"backend\":\"{backend}\",\"effort\":\"low\",\"model\":\"fixture-model\",\"profile\":\"extract\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}}");
-        fs::write(
-            bin.join("agent-routing"),
+        executable::write_executable(
+            &bin.join("agent-routing"),
             format!("#!/bin/sh\nprintf '%s\\n' '{route}'\n"),
-        )
-        .unwrap();
+        );
         let claude = r#"#!/usr/bin/env python3
 import json, os, sys, time
 args = sys.argv[1:]
@@ -174,12 +174,10 @@ for line in sys.stdin:
     else: raise Exception(method)
     emit({'id':r['id'],'result':result})
 "#;
-        fs::write(bin.join("claude"), claude).unwrap();
-        fs::write(bin.join("pi"), pi).unwrap();
-        fs::write(bin.join("codex"), codex).unwrap();
-        for name in ["agent-routing", "claude", "pi", "codex"] {
-            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        executable::write_executable(&bin.join("claude"), claude);
+        executable::write_executable(&bin.join("pi"), pi);
+        executable::write_executable(&bin.join("codex"), codex);
+
         std::os::unix::fs::symlink(
             env!("CARGO_BIN_EXE_agent-delegate"),
             bin.join("agent-delegate"),
@@ -1252,16 +1250,11 @@ fn codex_unconfirmed_forks_never_identify_the_requested_parent() {
                 .is_ok_and(|s| s.contains("turn-1"))
         });
         let registry = serde_json::json!({"threads":[{"id":"00000000-0000-4000-8000-000000000002","harness":"codex","state":"running","cwd":parent_paths.read_meta().unwrap().cwd}]});
-        fs::write(
-            fixture.bin.join("agent-status"),
+        executable::write_executable(
+            &fixture.bin.join("agent-status"),
             format!("#!/bin/sh\ncat <<'REGISTRY'\n{registry}\nREGISTRY\n"),
-        )
-        .unwrap();
-        fs::set_permissions(
-            fixture.bin.join("agent-status"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        );
+
         fs::write(fixture.root.join("scenario"), scenario).unwrap();
         let output = fixture
             .command()
@@ -1321,7 +1314,7 @@ print(json.dumps({'type':'system','subtype':'init','session_id':sid}), flush=Tru
 while not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
 print(json.dumps({'type':'result','session_id':sid,'result':'done'}), flush=True)
 "#;
-    fs::write(fixture.bin.join(backend), worker).unwrap();
+    executable::write_executable(&fixture.bin.join(backend), worker);
     let handle = fixture.run(backend, false);
     let first = fixture.root.join("first-large.md");
     let second = fixture.root.join("second-large.md");
@@ -1386,7 +1379,10 @@ fn queued_follow_up_uses_reinstalled_binary() {
     let fixture = Fixture::new("claude");
     let installed = fixture.bin.join("agent-delegate");
     fs::remove_file(&installed).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_agent-delegate"), &installed).unwrap();
+    executable::write_executable(
+        &installed,
+        fs::read(env!("CARGO_BIN_EXE_agent-delegate")).unwrap(),
+    );
     let handle = fixture.run("claude", false);
     let environment = fixture.command();
     let mut copied = Command::new(&installed);
@@ -1406,12 +1402,11 @@ fn queued_follow_up_uses_reinstalled_binary() {
     }
     assert!(copied.output().unwrap().status.success());
     fs::remove_file(&installed).unwrap();
-    fs::write(
+    executable::write_executable(
         &installed,
         "#!/bin/sh\nprintf 'handle: replacement-child\n'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+    );
+
     fs::write(&fixture.gate, "ready").unwrap();
     let outcome = fixture.applied(&handle, "replace");
     assert_eq!(outcome["new_handle"], "replacement-child");
@@ -1489,7 +1484,7 @@ fn queued_follow_up_rejection_is_visible_in_completion_notice() {
     .unwrap();
     let installed = fixture.bin.join("agent-delegate");
     fs::remove_file(&installed).unwrap();
-    fs::write(
+    executable::write_executable(
         &installed,
         r#"#!/usr/bin/env python3
 import os, sys, time
@@ -1499,9 +1494,8 @@ while not os.path.exists(os.path.join(root, 'resume-release')): time.sleep(.02)
 print('fixture resume rejection', file=sys.stderr)
 sys.exit(1)
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+    );
+
     let sessions = fixture.root.join(".codex/sessions");
     fs::create_dir_all(&sessions).unwrap();
     fs::write(sessions.join("rollout-2026-01-01T00-00-00-00000000-0000-4000-8000-000000000009.jsonl"), serde_json::json!({
@@ -1544,12 +1538,11 @@ fn terminal_follow_up_reports_installed_resume_rejection() {
     fixture.wait_for(|| fixture.paths(&handle).read_exit().unwrap().is_some());
     let installed = fixture.bin.join("agent-delegate");
     fs::remove_file(&installed).unwrap();
-    fs::write(
+    executable::write_executable(
         &installed,
         "#!/bin/sh\necho 'fixture launch refused' >&2\nexit 1\n",
-    )
-    .unwrap();
-    fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+    );
+
     let outcome = fixture.follow_up(&handle, &fixture.brief, "terminal-rejection", None);
     assert_eq!(outcome["outcome"], "rejected");
     assert!(outcome["detail"]

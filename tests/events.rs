@@ -1,3 +1,5 @@
+#[path = "common/executable.rs"]
+mod executable;
 use agent_delegate::events::{self, RunEvent, RunState};
 use agent_delegate::{
     record_supervisor_failure, spawn_detached_with_supervisor, ExitRecord, FirstArtifact,
@@ -40,11 +42,9 @@ impl Fixture {
         fs::create_dir_all(&repo).unwrap();
         let brief = root.join("brief.md");
         fs::write(&brief, "A bounded fixture run.\n").unwrap();
-        fs::write(bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"claude\",\"effort\":\"low\",\"model\":\"fixture-model\",\"profile\":\"implement\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n").unwrap();
-        fs::write(bin.join("claude"), "#!/bin/sh\nif [ -n \"${EVENT_GATE:-}\" ]; then while [ ! -e \"$EVENT_GATE\" ]; do sleep 0.02; done; fi\nprintf '%s\\n' '{\"type\":\"result\",\"session_id\":\"00000000-0000-4000-8000-000000000001\",\"result\":\"done\"}'\n").unwrap();
-        for name in ["agent-routing", "claude"] {
-            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        executable::write_executable(&bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"claude\",\"effort\":\"low\",\"model\":\"fixture-model\",\"profile\":\"implement\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n");
+        executable::write_executable(&bin.join("claude"), "#!/bin/sh\nif [ -n \"${EVENT_GATE:-}\" ]; then while [ ! -e \"$EVENT_GATE\" ]; do sleep 0.02; done; fi\nprintf '%s\\n' '{\"type\":\"result\",\"session_id\":\"00000000-0000-4000-8000-000000000001\",\"result\":\"done\"}'\n");
+
         Self {
             root,
             bin,
@@ -174,8 +174,8 @@ impl Fixture {
 
     fn arm_live_watch(&self, paths: &RunPaths, session_id: &str) -> Child {
         let codex = self.bin.join("codex");
-        fs::write(&codex, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+        executable::write_executable(&codex, "#!/bin/sh\nexit 0\n");
+
         let mut watch = agent_delegate::CompletionWatch {
             version: agent_delegate::COMPLETION_WATCH_VERSION,
             handle: paths.handle.clone(),

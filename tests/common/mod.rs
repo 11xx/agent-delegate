@@ -1,4 +1,4 @@
-mod executable;
+pub mod executable;
 
 pub use executable::write_executable;
 
@@ -32,17 +32,59 @@ pub fn resolved_route(profile: &str, backend: &str, json: &str) -> Route {
     );
 
     let request = RouteRequest::new(profile, backend);
-    let result = loop {
-        match resolve_route_from(&resolver, &request) {
-            // Another test thread can fork while the stub's write descriptor
-            // is still open, and `execve` refuses the file until that child
-            // has exec'd. Renaming does not end the window, so wait it out.
-            Err(error) if format!("{error:#}").contains("Text file busy") => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            other => break other,
-        }
-    };
+    let result = retry_text_file_busy(|| resolve_route_from(&resolver, &request));
     let _ = fs::remove_dir_all(root);
     result.unwrap()
+}
+
+fn retry_text_file_busy<T>(mut operation: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    for attempt in 1..=100 {
+        match operation() {
+            Err(error) if attempt < 100 && format!("{error:#}").contains("Text file busy") => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+    unreachable!("the final attempt returns its result")
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn busy_retry_stops_after_one_hundred_attempts() {
+        let mut attempts = 0;
+        let result = retry_text_file_busy(|| {
+            attempts += 1;
+            if attempts <= 100 {
+                Err(anyhow::anyhow!("Text file busy"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_err(), "persistent exec failure must be returned");
+        assert_eq!(attempts, 100);
+    }
+
+    #[test]
+    fn busy_retry_recovers_and_preserves_other_errors() {
+        let mut attempts = 0;
+        assert_eq!(
+            retry_text_file_busy(|| {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(anyhow::anyhow!("Text file busy"))
+                } else {
+                    Ok(42)
+                }
+            })
+            .unwrap(),
+            42
+        );
+        let error =
+            retry_text_file_busy::<()>(|| Err(anyhow::anyhow!("permission denied"))).unwrap_err();
+        assert_eq!(error.to_string(), "permission denied");
+    }
 }

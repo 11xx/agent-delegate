@@ -6,9 +6,11 @@
 //! its fake `codex` records the argv it received and writes the report file it
 //! was handed. Nothing here names a roster model, so the tests do not pin one.
 
+#[path = "common/executable.rs"]
+mod executable;
+
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -48,8 +50,8 @@ impl DirectedFixture {
         let routing_calls = root.join("routing-calls");
         let backend_calls = root.join("backend-calls");
         let policy_change = root.join("policy-change");
-        fs::write(
-            bin.join("agent-routing"),
+        executable::write_executable(
+            &bin.join("agent-routing"),
             r#"#!/bin/sh
 set -eu
 printf '%s\n' "$*" >> "$ROUTING_CALLS"
@@ -106,10 +108,9 @@ esac
 [ "$experimental" = 1 ] || refuse stability "operator-directed selection of 'directed-model-1' is unrostered/experimental; pass --allow-experimental to opt in"
 printf '%s\n' "{\"backend\":\"$backend\",\"backend_model\":\"directed-model-1\",\"base_profile\":\"$profile\",\"canonical_model\":\"directed-model-1\",\"effort\":\"$effort\",\"model\":\"directed-model-1\",\"profile\":\"$profile\",\"provider\":\"$provider\",\"reason\":\"$reason\",\"rostered\":false,\"route_version\":\"fixture-direct\",\"selection_kind\":\"operator-directed\",\"stability\":\"experimental\"}"
 "#,
-        )
-        .unwrap();
-        fs::write(
-            bin.join("codex"),
+        );
+        executable::write_executable(
+            &bin.join("codex"),
             format!(
                 r#"#!/bin/sh
 cat > /dev/null
@@ -126,11 +127,7 @@ done
 exit 0
 "#
             ),
-        )
-        .unwrap();
-        for name in ["agent-routing", "codex"] {
-            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
 
         let brief = root.join("brief.md");
         fs::write(&brief, "Do the directed fixture task.\n").unwrap();

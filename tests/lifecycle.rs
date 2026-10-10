@@ -1,4 +1,5 @@
 mod common;
+use common::executable;
 
 use agent_delegate::{
     build_codex_invocation, cancel_computer_use_run, classify_watcher_identity,
@@ -13,7 +14,6 @@ use chrono::Utc;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -43,18 +43,10 @@ impl ComputerUseFixture {
         fs::create_dir_all(&bin).unwrap();
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(&task).unwrap();
-        fs::write(
-            bin.join("agent-routing"),
-            "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"pi\",\"effort\":\"low\",\"model\":\"computer-use-fake\",\"profile\":\"computer-use\",\"provider\":\"local\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n",
-        )
-        .unwrap();
-        fs::write(
-            bin.join("pi"),
-            "#!/bin/sh\nprintf 'CU_SESSION=%s ARGV=%s\\n' \"${CU_SESSION-<unset>}\" \"$*\" >> \"${P06_WORKER_LOG:?}\"\ncase \"${FAKE_WORKER_MODE:-loop}\" in\n  fast) printf 'completed fake round\\n'; exit 0 ;;\n  why) cu click --why 'clicking Save' >/dev/null; printf 'clicked with a reason\\n'; exit 0 ;;\n  gate) while [ ! -e \"${FAKE_WORKER_GATE:?}\" ]; do printf 'waiting at the gate\\n'; sleep 0.05; done; printf 'completed after the gate\\n'; exit 0 ;;\n  fail) printf 'partial fake round\\n'; exit 7 ;;\n  silent) sleep 30 ;;\n  *) counter=0; while :; do counter=$((counter + 1)); printf 'active fake output %s\\n' \"$counter\"; sleep 0.05; done ;;\nesac\n",
-        )
-        .unwrap();
-        fs::write(
-            bin.join("cu"),
+        executable::write_executable(&bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"pi\",\"effort\":\"low\",\"model\":\"computer-use-fake\",\"profile\":\"computer-use\",\"provider\":\"local\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n");
+        executable::write_executable(&bin.join("pi"), "#!/bin/sh\nprintf 'CU_SESSION=%s ARGV=%s\\n' \"${CU_SESSION-<unset>}\" \"$*\" >> \"${P06_WORKER_LOG:?}\"\ncase \"${FAKE_WORKER_MODE:-loop}\" in\n  fast) printf 'completed fake round\\n'; exit 0 ;;\n  why) cu click --why 'clicking Save' >/dev/null; printf 'clicked with a reason\\n'; exit 0 ;;\n  gate) while [ ! -e \"${FAKE_WORKER_GATE:?}\" ]; do printf 'waiting at the gate\\n'; sleep 0.05; done; printf 'completed after the gate\\n'; exit 0 ;;\n  fail) printf 'partial fake round\\n'; exit 7 ;;\n  silent) sleep 30 ;;\n  *) counter=0; while :; do counter=$((counter + 1)); printf 'active fake output %s\\n' \"$counter\"; sleep 0.05; done ;;\nesac\n");
+        executable::write_executable(
+            &bin.join("cu"),
             r#"#!/bin/sh
 set -eu
 state=${P06_CU_STATE:?}
@@ -215,11 +207,8 @@ fi
 printf '%s\n' 'unexpected fake cu command' >&2
 exit 2
 "#,
-        )
-        .unwrap();
-        for name in ["agent-routing", "pi", "cu"] {
-            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
+
         std::os::unix::fs::symlink(
             env!("CARGO_BIN_EXE_agent-delegate"),
             bin.join("agent-delegate"),
@@ -2724,7 +2713,10 @@ fn assert_queued_reinstall(
     let mut fixture = ComputerUseFixture::new();
     let installed = fixture.bin.join("agent-delegate");
     fs::remove_file(&installed).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_agent-delegate"), &installed).unwrap();
+    executable::write_executable(
+        &installed,
+        fs::read(env!("CARGO_BIN_EXE_agent-delegate")).unwrap(),
+    );
     let parent = fixture.launch("loop", 30, 5);
     let environment = fixture.command(worker_mode);
     let mut command = Command::new(&installed);
@@ -2747,8 +2739,8 @@ fn assert_queued_reinstall(
     assert!(paths.read_exit().unwrap().is_none());
     assert!(paths.read_meta().unwrap().supervisor_pid.is_none());
     fs::remove_file(&installed).unwrap();
-    fs::write(&installed, replacement).unwrap();
-    fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+    executable::write_executable(&installed, replacement);
+
     assert!(fixture
         .command("ignored")
         .args(["cancel", &parent])
@@ -3789,7 +3781,7 @@ fn fake_codex_for_watch(fixture: &StoreFixture) -> PathBuf {
     let bin = fixture.root.join("watch-bin");
     fs::create_dir_all(&bin).unwrap();
     let codex = bin.join("codex");
-    fs::write(
+    executable::write_executable(
         &codex,
         r#"#!/bin/sh
 set -eu
@@ -3811,9 +3803,8 @@ if [ "$1" = queue ]; then
 fi
 exit 2
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    );
+
     bin
 }
 
@@ -3875,14 +3866,9 @@ fn write_opencode_native_session(fixture: &StoreFixture, bin: &Path, session_id:
     fs::create_dir_all(&data).unwrap();
     fs::write(data.join("opencode-next.db"), b"SQLite format 3\0").unwrap();
     let opencode = bin.join("opencode2");
-    fs::write(
-        &opencode,
-        format!(
+    executable::write_executable(&opencode, format!(
             "#!/bin/sh\nset -eu\ncase \"$4\" in\n  '/api/session?order=desc&limit=1000') printf '%s\\n' '{{\"data\":[{{\"id\":\"{session_id}\"}}]}}' ;;\n  '/api/session/{session_id}') printf '%s\\n' '{{\"data\":{{\"id\":\"{session_id}\"}}}}' ;;\n  *) printf '%s\\n' '{{\"data\":null}}' ;;\nesac\n"
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&opencode, fs::Permissions::from_mode(0o755)).unwrap();
+        ));
 }
 
 fn watch_command_unseeded(
@@ -3932,7 +3918,8 @@ fn watch_command(
 }
 
 fn wait_for_watch(paths: &RunPaths) -> agent_delegate::CompletionWatch {
-    for _ in 0..200 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
         if let Some(watch) = paths.read_completion_watch().unwrap() {
             if matches!(
                 watch.state,
@@ -4064,11 +4051,13 @@ fn finish_live_watch(paths: &RunPaths, status: i32) {
 }
 
 fn write_watch(paths: &RunPaths, watch: &agent_delegate::CompletionWatch) {
+    let pending = paths.completion_watch.with_extension("pending");
     fs::write(
-        &paths.completion_watch,
+        &pending,
         serde_json::to_vec(watch).expect("serialize completion watch fixture"),
     )
     .unwrap();
+    fs::rename(pending, &paths.completion_watch).unwrap();
 }
 
 fn armed_watch(
@@ -5543,15 +5532,11 @@ impl ChildEnvironmentFixture {
         fs::create_dir_all(&bin).unwrap();
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(&task).unwrap();
-        fs::write(
-            bin.join("agent-routing"),
-            "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"pi\",\"effort\":\"low\",\"model\":\"environment-model\",\"profile\":\"implement\",\"provider\":\"fixture-provider\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n",
-        )
-        .unwrap();
+        executable::write_executable(&bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"pi\",\"effort\":\"low\",\"model\":\"environment-model\",\"profile\":\"implement\",\"provider\":\"fixture-provider\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n");
         let observed = root.join("child-environment");
         let names = CALLER_PRIVATE_ENV.join(" ");
-        fs::write(
-            bin.join("pi"),
+        executable::write_executable(
+            &bin.join("pi"),
             format!(
                 concat!(
                     "#!/bin/sh\n",
@@ -5566,11 +5551,8 @@ impl ChildEnvironmentFixture {
                 ),
                 names
             ),
-        )
-        .unwrap();
-        for name in ["agent-routing", "pi"] {
-            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
+
         let brief = root.join("brief.md");
         fs::write(
             &brief,
@@ -5691,4 +5673,16 @@ fn a_backend_child_does_not_inherit_the_callers_private_environment() {
             "the child inherited {name}: {observed}"
         );
     }
+}
+
+#[test]
+fn watcher_survives_fixture_record_republication() {
+    let fixture = StoreFixture::new();
+    let (paths, mut watcher) =
+        arm_direct_live_watch(&fixture, "republished-watch", "fixture-thread");
+    let watch = paths.read_completion_watch().unwrap().unwrap();
+    for _ in 0..2000 {
+        write_watch(&paths, &watch);
+    }
+    finish_direct_live_watch(&paths, &mut watcher, 0);
 }

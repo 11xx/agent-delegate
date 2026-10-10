@@ -1314,3 +1314,12 @@ recipe engine, or express an opinion about which model should do the work.
 The ordered queue exists only to serialize explicitly requested computer-use
 follow-ups behind an active round. Model selection belongs to the caller or
 the sibling tool that owns it.
+
+## Fixture publication
+
+Test executables are published through `tests/common/executable.rs`. A separate
+publisher process owns every writable descriptor and exits before the file is
+renamed into place, including for binary fixtures. Resolver fixtures make at most
+100 exec attempts, sleeping 10 ms between `ETXTBSY` failures, and return the last
+error when that bound is exhausted. Watcher fixtures publish complete state by
+rename and synchronize assertions with the recorded terminal notification state.

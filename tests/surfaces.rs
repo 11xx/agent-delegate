@@ -1,10 +1,11 @@
+#[path = "common/executable.rs"]
+mod executable;
 use agent_delegate::events::{self, RunEvent};
 use agent_delegate::RunStore;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,11 +37,9 @@ impl Fixture {
         fs::create_dir_all(&repo).unwrap();
         let brief = root.join("brief.md");
         fs::write(&brief, "A bounded fixture run.\n").unwrap();
-        fs::write(bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"claude\",\"effort\":\"low\",\"model\":\"fixture-model\",\"profile\":\"implement\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n").unwrap();
-        fs::write(bin.join("claude"), "#!/bin/sh\nif [ -n \"${EVENT_GATE:-}\" ]; then while [ ! -e \"$EVENT_GATE\" ]; do sleep 0.02; done; fi\nprintf '%s\\n' '{\"type\":\"result\",\"session_id\":\"00000000-0000-4000-8000-000000000001\",\"result\":\"done\"}'\n").unwrap();
-        for name in ["agent-routing", "claude"] {
-            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        executable::write_executable(&bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"claude\",\"effort\":\"low\",\"model\":\"fixture-model\",\"profile\":\"implement\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n");
+        executable::write_executable(&bin.join("claude"), "#!/bin/sh\nif [ -n \"${EVENT_GATE:-}\" ]; then while [ ! -e \"$EVENT_GATE\" ]; do sleep 0.02; done; fi\nprintf '%s\\n' '{\"type\":\"result\",\"session_id\":\"00000000-0000-4000-8000-000000000001\",\"result\":\"done\"}'\n");
+
         Self {
             root,
             bin,
@@ -249,11 +248,10 @@ fn claude_background_warning_reaches_terminal_events_and_status() {
         (String::new(), false),
     ] {
         let fixture = Fixture::new();
-        fs::write(
-            fixture.bin.join("claude"),
+        executable::write_executable(
+            &fixture.bin.join("claude"),
             format!("#!/bin/sh\ncat <<'STREAM'\n{stream}\nSTREAM\n"),
-        )
-        .unwrap();
+        );
         let handle = fixture.launch(&[], None);
         fixture.finish(&handle);
         let output = run(&fixture, &["status", &handle, "--json"]);
@@ -585,7 +583,7 @@ fn await_text(path: &Path, needle: &str) {
 #[test]
 fn native_follow_progress_status_and_collection() {
     let fixture = Fixture::new();
-    fs::write(fixture.bin.join("claude"), "#!/bin/sh\nwhile [ ! -e \"$EVENT_GATE\" ]; do sleep 0.02; done\nprintf '%s\\n' '{\"type\":\"result\",\"result\":\"private backend prose\"}'\nexit 7\n").unwrap();
+    executable::write_executable(&fixture.bin.join("claude"), "#!/bin/sh\nwhile [ ! -e \"$EVENT_GATE\" ]; do sleep 0.02; done\nprintf '%s\\n' '{\"type\":\"result\",\"result\":\"private backend prose\"}'\nexit 7\n");
     let gate = fixture.root.join("follow-gate");
     let handle = fixture.launch(
         &[
@@ -662,11 +660,10 @@ fn native_follow_progress_status_and_collection() {
 fn native_follow_terminal_json_is_immediate_and_versioned() {
     let fixture = Fixture::new();
     let background = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"pending-call","name":"Bash","input":{"run_in_background":true,"command":"sleep 10"}}]}});
-    fs::write(
-        fixture.bin.join("claude"),
+    executable::write_executable(
+        &fixture.bin.join("claude"),
         format!("#!/bin/sh\ncat <<'STREAM'\n{background}\nSTREAM\n"),
-    )
-    .unwrap();
+    );
     let handle = fixture.launch(&[], None);
     fixture.finish(&handle);
     let paths = fixture.paths(&handle);
