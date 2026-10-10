@@ -968,3 +968,69 @@ fn boundary_capture_on_large_prefix_candidates_stays_within_three_seconds() {
         }
     }
 }
+
+#[test]
+fn resume_capture_and_reader_reject_conflicting_claude_tail_identity() {
+    use agent_delegate::exchange::Stores;
+    let fixture = Fixture::new("claude");
+    fixture.append(&fixture.message("opening", "assistant", "opening message"));
+    fixture.append(&fixture.message("padding", "assistant", &"x".repeat(2 * 1024 * 1024)));
+    let conflicting = fixture
+        .message("conflicting", "assistant", "conflicting message")
+        .replace(SESSION, "00000000-0000-4000-8000-000000000002");
+    fixture.append(&conflicting);
+    fixture.add_run("conflicting-tail", 0, None, false);
+    let stores = Stores::rooted("claude", fixture.root.join("claude/projects")).unwrap();
+    let reader = stores
+        .read("claude", SESSION, Default::default())
+        .unwrap_err();
+    assert!(format!("{reader:#}").contains("native session ID"));
+    let capture = stores
+        .record_start(&fixture.paths("conflicting-tail"))
+        .unwrap_err();
+    assert!(format!("{capture:#}").contains("native session ID"));
+    assert!(!fixture
+        .paths("conflicting-tail")
+        .dir
+        .join("exchange-boundary.json")
+        .exists());
+}
+
+#[test]
+fn fork_capture_for_header_identity_decodes_only_selected_large_recording() {
+    use agent_delegate::exchange::Stores;
+    let fixture = Fixture::new("claude");
+    let content = fixture.message("opening", "assistant", "opening message")
+        + &fixture.message("history", "assistant", &"x".repeat(4 * 1024 * 1024 - 2048));
+    fs::write(&fixture.recording, &content).unwrap();
+    for index in 2..=257 {
+        let id = format!("00000000-0000-4000-8000-{index:012}");
+        fs::write(
+            fixture.recording.with_file_name(format!("{id}.jsonl")),
+            content.replace(SESSION, &id),
+        )
+        .unwrap();
+    }
+    let alias = fixture.recording.with_file_name("alias.jsonl");
+    fs::rename(&fixture.recording, &alias).unwrap();
+    fixture.add_run("alias-fork", 0, None, false);
+    let paths = fixture.paths("alias-fork");
+    paths
+        .modify_meta(|meta| meta.mode = agent_delegate::RunMode::Fork)
+        .unwrap();
+    let stores = Stores::rooted("claude", fixture.root.join("claude/projects")).unwrap();
+    let started = Instant::now();
+    stores.record_start(&paths).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    let boundary: Value =
+        serde_json::from_slice(&fs::read(paths.dir.join("exchange-boundary.json")).unwrap())
+            .unwrap();
+    assert_eq!(boundary["path"], alias.to_str().unwrap());
+    assert_eq!(boundary["session_id"], SESSION);
+    assert_eq!(boundary["after_record"], "history");
+    assert!(boundary["unavailable"].is_null());
+}
