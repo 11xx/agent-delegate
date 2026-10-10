@@ -1003,7 +1003,7 @@ fn fork_capture_for_header_identity_decodes_only_selected_large_recording() {
     let content = fixture.message("opening", "assistant", "opening message")
         + &fixture.message("history", "assistant", &"x".repeat(4 * 1024 * 1024 - 2048));
     fs::write(&fixture.recording, &content).unwrap();
-    for index in 2..=257 {
+    for index in 2..=65 {
         let id = format!("00000000-0000-4000-8000-{index:012}");
         fs::write(
             fixture.recording.with_file_name(format!("{id}.jsonl")),
@@ -1019,13 +1019,21 @@ fn fork_capture_for_header_identity_decodes_only_selected_large_recording() {
         .modify_meta(|meta| meta.mode = agent_delegate::RunMode::Fork)
         .unwrap();
     let stores = Stores::rooted("claude", fixture.root.join("claude/projects")).unwrap();
+    let reads = RecordingReads::new(alias.parent().unwrap());
     let started = Instant::now();
     stores.record_start(&paths).unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "{:?}",
-        started.elapsed()
-    );
+    let elapsed = started.elapsed();
+    let counts = reads.counts();
+    assert!(counts[&alias] > 1, "the selected transcript must be read");
+    for (path, count) in counts.iter().filter(|(path, _)| **path != alias) {
+        assert_eq!(
+            *count,
+            1,
+            "only the discovery header may be read: {}",
+            path.display()
+        );
+    }
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
     let boundary: Value =
         serde_json::from_slice(&fs::read(paths.dir.join("exchange-boundary.json")).unwrap())
             .unwrap();
@@ -1033,4 +1041,107 @@ fn fork_capture_for_header_identity_decodes_only_selected_large_recording() {
     assert_eq!(boundary["session_id"], SESSION);
     assert_eq!(boundary["after_record"], "history");
     assert!(boundary["unavailable"].is_null());
+}
+
+fn conflicting_fork_header(harness: &str) {
+    use agent_delegate::exchange::Stores;
+    let fixture = Fixture::new(harness);
+    fixture.append(&fixture.message("padding", "assistant", &"x".repeat(2 * 1024 * 1024)));
+    fixture.append(
+        &fixture
+            .header
+            .replace(SESSION, "00000000-0000-4000-8000-000000000002"),
+    );
+    fixture.append(&fixture.message("last", "assistant", "last message"));
+    fixture.add_run("conflicting-fork", 0, None, false);
+    let paths = fixture.paths("conflicting-fork");
+    paths
+        .modify_meta(|meta| meta.mode = agent_delegate::RunMode::Fork)
+        .unwrap();
+    let stores = Stores::rooted(harness, fixture.root.join(format!("{harness}/sessions"))).unwrap();
+    assert!(
+        fs::metadata(&fixture.recording).unwrap().len()
+            < agent_tapes_core::backend::DEFAULT_READ_BYTES
+    );
+    let reader = stores
+        .read(harness, SESSION, Default::default())
+        .unwrap_err();
+    assert!(
+        format!("{reader:#}").contains("identity"),
+        "{harness}: {reader:#}"
+    );
+    let capture = stores.record_start(&paths).unwrap_err();
+    assert!(
+        format!("{capture:#}").contains("identity"),
+        "{harness}: {capture:#}"
+    );
+    assert!(
+        !paths.dir.join("exchange-boundary.json").exists(),
+        "{harness}"
+    );
+}
+
+#[test]
+fn fork_capture_rejects_conflicting_codex_headers() {
+    conflicting_fork_header("codex");
+}
+
+#[test]
+fn fork_capture_rejects_conflicting_pi_headers() {
+    conflicting_fork_header("pi");
+}
+
+// IN_OPEN and IN_CLOSE_NOWRITE alternate, preventing coalesced open events.
+struct RecordingReads {
+    events: fs::File,
+    paths: BTreeMap<i32, PathBuf>,
+}
+
+impl RecordingReads {
+    fn new(directory: &Path) -> Self {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        let events = unsafe { fs::File::from_raw_fd(fd) };
+        let mut paths = BTreeMap::new();
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            let watch = unsafe {
+                libc::inotify_add_watch(fd, name.as_ptr(), libc::IN_OPEN | libc::IN_CLOSE_NOWRITE)
+            };
+            assert!(watch >= 0, "{}", std::io::Error::last_os_error());
+            paths.insert(watch, path);
+        }
+        Self { events, paths }
+    }
+
+    fn counts(mut self) -> BTreeMap<PathBuf, usize> {
+        let mut counts: BTreeMap<_, _> =
+            self.paths.values().cloned().map(|path| (path, 0)).collect();
+        let mut bytes = [0u8; 64 * 1024];
+        loop {
+            let length = match self.events.read(&mut bytes) {
+                Ok(length) => length,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("{error}"),
+            };
+            assert!(length > 0);
+            let mut offset = 0;
+            while offset < length {
+                let event = unsafe {
+                    std::ptr::read_unaligned(
+                        bytes.as_ptr().add(offset).cast::<libc::inotify_event>(),
+                    )
+                };
+                assert_eq!(event.mask & libc::IN_Q_OVERFLOW, 0);
+                if event.mask & libc::IN_OPEN != 0 {
+                    *counts.get_mut(&self.paths[&event.wd]).unwrap() += 1;
+                }
+                offset += std::mem::size_of::<libc::inotify_event>() + event.len as usize;
+            }
+        }
+        counts
+    }
 }

@@ -175,55 +175,59 @@ impl Stores {
     }
 }
 
-// Claude records repeat session identity beyond the discovery header. Check
-// the selected recording's bounded opening and tail before capturing a run.
-fn validate_claude_identity(path: &std::path::Path, id: &str) -> Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
-    let before = file.metadata()?;
-    let length = before.len();
-    let mut seen = false;
-    let tail_start = length.saturating_sub(backend::DEFAULT_READ_BYTES);
-    for (start, bound) in [(0, 1024 * 1024), (tail_start, backend::DEFAULT_READ_BYTES)] {
-        let partial = if start > 0 {
-            file.seek(SeekFrom::Start(start - 1))?;
-            let mut preceding = [0];
-            file.read_exact(&mut preceding)?;
-            preceding[0] != b'\n'
-        } else {
-            false
-        };
-        file.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::new();
-        (&mut file).take(bound).read_to_end(&mut bytes)?;
-        let mut lines = bytes.split(|byte| *byte == b'\n');
-        if partial {
-            // A bounded tail can begin inside a record.
-            lines.next();
-        }
-        for line in lines {
-            let Ok(value) = serde_json::from_slice::<Value>(line) else {
-                continue;
-            };
-            if let Some(recorded) = value.get("sessionId") {
-                seen = true;
-                anyhow::ensure!(
-                    recorded.as_str() == Some(id),
-                    "Claude record contains a different or invalid native session ID"
-                );
-            }
-        }
+// A one-recording store lets tapes validate and normalize a discovered locator
+// through its native backend without inspecting other candidate transcripts.
+fn read_selected_recording(
+    paths: &crate::RunPaths,
+    harness: &str,
+    id: &str,
+    path: &std::path::Path,
+    inherited: bool,
+) -> Result<Option<Transcript>> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let root = paths.dir.join(format!(
+        ".exchange-selection-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&root)?;
+    let scratch = SelectedRecordingStore(root);
+    let project = scratch.0.join("project");
+    std::fs::create_dir(&project)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("recording has no filename"))?;
+    std::os::unix::fs::symlink(std::fs::canonicalize(path)?, project.join(name))?;
+    let stores = Stores::rooted(harness, &scratch.0)?;
+    let backend = &stores.backends[0];
+    let mut query = backend::Query::unscoped(1);
+    query.ceiling = 1;
+    let mut listing = backend.list(&query)?;
+    anyhow::ensure!(
+        listing.unavailable.is_empty(),
+        "{}",
+        listing.unavailable.join("; ")
+    );
+    let session = listing
+        .sessions
+        .pop()
+        .ok_or_else(|| anyhow!("selected recording has no session"))?;
+    anyhow::ensure!(
+        session.id == id,
+        "selected recording identity changed during capture"
+    );
+    // The normalized session owns the scratch locator until this read finishes.
+    inherited
+        .then(|| backend.transcript(&session, 1))
+        .transpose()
+}
+
+struct SelectedRecordingStore(PathBuf);
+impl Drop for SelectedRecordingStore {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
-    let after = file.metadata()?;
-    anyhow::ensure!(
-        before.len() == after.len() && before.modified()? == after.modified()?,
-        "recording source changed during the read; restart without a cursor"
-    );
-    anyhow::ensure!(
-        seen || path.file_stem().and_then(|stem| stem.to_str()) == Some(id),
-        "Claude recording has no native session identity evidence"
-    );
-    Ok(())
 }
 
 /// Plain absence wording shared by terminal and native task surfaces.
@@ -547,11 +551,6 @@ impl Stores {
             .filter(|_| !record_mode)
             .and_then(|(_, path)| path.clone())
             .filter(|path| path.is_file());
-        if meta.backend == "claude" {
-            if let Some((id, Some(path))) = resolved.as_ref() {
-                validate_claude_identity(path, id)?;
-            }
-        }
         let offset = path
             .as_ref()
             .map(std::fs::metadata)
@@ -561,27 +560,24 @@ impl Stores {
         let mut after_record = None;
         let mut missing_record_identity = false;
         let mut source_found = path.is_some();
-        if meta.mode == crate::RunMode::Fork || record_mode {
-            if let Some((id, locator)) = resolved {
-                let backends = self.harness_backends(&meta.backend);
-                let (backend, session) = if let Some(path) = locator.filter(|_| !record_mode) {
-                    let backend = backends
-                        .first()
-                        .ok_or_else(|| anyhow!("no {} session store is available", meta.backend))?;
-                    let session = serde_json::from_value(serde_json::json!({
-                        "id": id,
-                        "source": agent_tapes_core::model::SourceDescriptor::installed(
-                            &meta.backend, path.to_string_lossy().into_owned()
-                        ),
-                        "start_uncertain": false
-                    }))?;
-                    (backend, session)
-                } else {
-                    let resolved = self.resolve_session(&meta.backend, &id)?;
-                    (&backends[resolved.backend_index], resolved.session)
-                };
+        if let Some((id, locator)) = resolved {
+            let transcript = if let Some(path) = locator.filter(|_| !record_mode) {
+                read_selected_recording(
+                    paths,
+                    &meta.backend,
+                    &id,
+                    &path,
+                    meta.mode == crate::RunMode::Fork,
+                )?
+            } else if meta.mode == crate::RunMode::Fork || record_mode {
+                let resolved = self.resolve_session(&meta.backend, &id)?;
+                let backend = &self.harness_backends(&meta.backend)[resolved.backend_index];
+                Some(backend.transcript(&resolved.session, 1)?)
+            } else {
+                None
+            };
+            if let Some(transcript) = transcript {
                 source_found = true;
-                let transcript = backend.transcript(&session, 1)?;
                 after_record = transcript
                     .turns
                     .last()

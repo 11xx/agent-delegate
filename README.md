@@ -1012,10 +1012,11 @@ activity` with the text labels and no escapes, then exits 0.
 Legacy handles resolve an unambiguous session-ID prefix and retain that canonical
 session while streaming. Boundary capture resolves native identity and recording
 locations without decoding unrelated candidate transcripts; exact IDs take precedence
-and ambiguous prefixes are unavailable. Claude capture validates session identities
-in the selected recording's bounded opening and tail. Fork boundaries read the last
-inherited turn directly from the selected locator, including recordings whose header
-identity differs from their filename. Status lookup uses native-store identity rules.
+and ambiguous prefixes are unavailable. Claude, Codex and Pi capture validate the
+selected recording through tapes' native backend using a temporary store containing
+only that recording. Fork boundaries read the last inherited turn from the validated
+session, including recordings whose header identity differs from their filename.
+Status lookup uses native-store identity rules.
 Supervisor activity and first-artifact probes share background native lookups,
 wait at most 50 ms per probe, and reuse completed observations for one second.
 Pending lookups are unavailable, distinct from absence; store failures retain
