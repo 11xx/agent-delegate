@@ -148,6 +148,21 @@ impl Fixture {
         }
     }
 
+    fn await_event(&self, handle: &str, kind: &str) -> RunEvent {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(event) = self
+                .events(handle)
+                .into_iter()
+                .find(|event| event.kind == kind)
+            {
+                return event;
+            }
+            assert!(Instant::now() < deadline, "run did not publish {kind}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn follow(&self, args: &[&str]) -> Child {
         self.command()
             .arg("events")
@@ -341,6 +356,7 @@ fn ordinary_run_has_ordered_events_and_a_folded_snapshot() {
     let handle = fixture.launch(&[], None);
     fixture.finish(&handle);
     let path = fixture.paths(&handle);
+    fixture.await_event(&handle, "acknowledged");
     let events = fixture.events(&handle);
     let mut observed_kinds = kinds(&events);
     observed_kinds.sort_unstable();
@@ -595,35 +611,70 @@ fn run_follow_and_until_terminal_wait_for_the_terminal_event() {
         &["--caller-harness", "pi", "--caller-session", "fixed"],
         Some(&gate),
     );
-    fixture.await_events(&handle, 2);
-    let mut run_follow = fixture.follow(&["--run", &handle, "--follow"]);
-    let mut caller_follow =
-        fixture.follow(&["--caller-session", "fixed", "--follow", "--until-terminal"]);
-    thread::sleep(Duration::from_millis(100));
-    assert!(run_follow.try_wait().unwrap().is_none());
-    assert!(caller_follow.try_wait().unwrap().is_none());
-    fs::write(gate, "go").unwrap();
-    fixture.finish(&handle);
-    let run_output = run_follow.wait_with_output().unwrap();
-    let caller_output = caller_follow.wait_with_output().unwrap();
-    assert!(run_output.status.success());
-    assert!(caller_output.status.success());
-    for output in [run_output, caller_output] {
-        let lines: Vec<Value> = output
-            .stdout
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(|line| serde_json::from_slice(line).unwrap())
-            .collect();
-        assert_eq!(lines.last().unwrap()["kind"], "exited");
-        let through_terminal = fixture
-            .events(&handle)
-            .iter()
-            .position(|event| events::is_terminal(&event.kind))
-            .unwrap()
-            + 1;
-        assert_eq!(lines.len(), through_terminal);
+    fixture.await_event(&handle, "started");
+    let follow = |args: &[&str]| {
+        let mut child = ChildGuard::new(fixture.follow(args));
+        let stdout = child.child.stdout.take().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut observed = Vec::new();
+            for line in BufReader::new(stdout).lines() {
+                let event: RunEvent = serde_json::from_str(&line.unwrap()).unwrap();
+                sender.send(event.clone()).unwrap();
+                observed.push(event);
+            }
+            observed
+        });
+        (child, receiver, reader)
+    };
+    let await_stream_event = |receiver: &std::sync::mpsc::Receiver<RunEvent>, kind: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let event = receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "follower did not publish {kind}: {error}; stored kinds: {:?}",
+                        kinds(&fixture.events(&handle))
+                    )
+                });
+            assert_eq!(event.handle, handle);
+            if event.kind == kind {
+                break;
+            }
+        }
+    };
+    let mut run_follow = follow(&["--run", &handle, "--follow"]);
+    let mut caller_follow = follow(&["--caller-session", "fixed", "--follow", "--until-terminal"]);
+    for (child, receiver, _) in [&mut run_follow, &mut caller_follow] {
+        await_stream_event(receiver, "started");
+        assert!(child.child.try_wait().unwrap().is_none());
     }
+    fs::write(gate, "go").unwrap();
+    let terminal = fixture.await_event(&handle, "exited");
+    assert!(!fixture
+        .events(&handle)
+        .iter()
+        .any(|event| event.kind == "acknowledged"));
+    for (mut child, receiver, reader) in [run_follow, caller_follow] {
+        await_stream_event(&receiver, "exited");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.child.try_wait().unwrap().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "follower did not exit after its terminal event"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(child.wait().unwrap().success());
+        let observed = reader.join().unwrap();
+        assert_eq!(observed.last().unwrap(), &terminal);
+        assert_eq!(observed, fixture.events(&handle));
+    }
+    // Collection follows both readers so its acknowledgment is outside their span.
+    fixture.finish(&handle);
+    let acknowledged = fixture.await_event(&handle, "acknowledged");
+    assert!(terminal.seq < acknowledged.seq);
 }
 
 #[test]
