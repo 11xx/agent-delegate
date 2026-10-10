@@ -1323,5 +1323,6 @@ Test executables are published through `tests/common/executable.rs`. A separate
 publisher process owns every writable descriptor and exits before the file is
 renamed into place, including for binary fixtures. Resolver fixtures make at most
 100 exec attempts, sleeping 10 ms between `ETXTBSY` failures, and return the last
-error when that bound is exhausted. Watcher fixtures publish complete state by
-rename and synchronize assertions with the recorded terminal notification state.
+error when that bound is exhausted. Live fixture state is published by rename.
+Watcher assertions observe recorded terminal notification state; dashboard input
+assertions observe a frame produced after each key.

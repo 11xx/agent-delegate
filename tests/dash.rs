@@ -2175,10 +2175,33 @@ impl Drop for ReleaseGate {
 #[test]
 fn regression_busy_run_never_opens_a_second_editor() {
     let fixture = Fixture::new();
+    executable::write_executable(&fixture.bin.join("systemctl"), "#!/bin/sh\nexit 1\n");
     let gate = fixture.root.join("gate");
     let mut release = ReleaseGate(gate.clone(), None);
+    let ready = fixture.root.join("backend-ready");
+    executable::write_executable(
+        &fixture.bin.join("claude"),
+        format!(
+            r#"#!/usr/bin/env python3
+import fcntl, json, os, time
+fcntl.fcntl(0, fcntl.F_SETPIPE_SZ, 4096)
+open({ready:?}, "w").close()
+while not os.path.exists(os.environ["EVENT_GATE"]): time.sleep(.02)
+print(json.dumps({{"type": "result", "result": "done"}}), flush=True)
+"#,
+            ready = ready.to_str().unwrap()
+        ),
+    );
     let handle = fixture.launch_with("s", Some(&gate), &["--steerable"]);
     release.1 = Some(fixture.paths(&handle));
+    let deadline = Instant::now() + EVENT_WAIT;
+    while !ready.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "backend did not publish pipe readiness"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
     let calls = fixture.root.join("editor-calls");
     let editor = fixture.bin.join("editor");
     executable::write_executable(
@@ -2198,7 +2221,7 @@ python3 -c 'import sys; open(sys.argv[1], "w").write("x" * 60000)' "$1"
     pty.wait_text(&format!("steer {handle}…"));
     let control_path = fixture.paths(&handle).dir.join("controls.json");
     let deadline = Instant::now() + EVENT_WAIT;
-    let mut controls = loop {
+    let controls = loop {
         let controls = fs::read(&control_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
@@ -2211,14 +2234,35 @@ python3 -c 'import sys; open(sys.argv[1], "w").write("x" * 60000)' "$1"
         thread::sleep(Duration::from_millis(5));
     };
     for key in [b"s".as_slice(), b"f".as_slice()] {
+        pty.send(b"x");
+        let deadline = Instant::now() + EVENT_WAIT;
+        loop {
+            pty.read();
+            let frame = pty.output.rsplit("\x1b[H").next().unwrap();
+            if frame.contains(&format!("steer {handle}…")) && !frame.contains("action pending") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "pending notice was not cleared");
+            thread::sleep(Duration::from_millis(5));
+        }
+        pty.output.clear();
         pty.send(key);
         pty.wait_text(&format!("action pending for {handle}"));
     }
     assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 1);
     assert_eq!(controls["steer"].as_array().unwrap().len(), 1);
-    controls["steer"][0]["outcome"] = "applied".into();
-    fs::write(control_path, serde_json::to_vec(&controls).unwrap()).unwrap();
-    pty.send(b"x");
+    fixture
+        .paths(&handle)
+        .with_cancel_lock(|| {
+            let mut controls: serde_json::Value =
+                serde_json::from_slice(&fs::read(&control_path)?)?;
+            controls["steer"][0]["outcome"] = "applied".into();
+            let pending = control_path.with_extension("pending");
+            fs::write(&pending, serde_json::to_vec(&controls)?)?;
+            fs::rename(pending, &control_path)?;
+            Ok(())
+        })
+        .unwrap();
     pty.wait_text(&format!("steer {handle}: applied"));
     pty.send(b"q");
     assert!(pty.exited_within(EVENT_WAIT));
