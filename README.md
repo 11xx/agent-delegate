@@ -274,8 +274,10 @@ the resulting facts.
 
 Claude, Codex, and Pi report non-interactive runs to `agent-status`; other
 backends are unknown, so registry absence is evidence only for reporting
-backends. The watchdog measures first-artifact appearance—log bytes,
-a backend session file, or a registry entry matched by exact session ID, never
+backends. Registry attribution prefers an exact ID, then a unique prefix among
+entries not attributed to another backend. An ambiguous prefix is unavailable
+and cannot fall back to a same-directory thread. The watchdog measures first-artifact appearance—log bytes,
+a backend session file, or a registry entry matched by exact session ID or a unique ID prefix, never
 by cwd alone—because process state and CPU time
 do not indicate progress; the documented default deadline is 90 seconds and
 `--first-output-timeout` overrides it. A run with no artifact by its deadline

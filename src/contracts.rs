@@ -475,7 +475,7 @@ cross-cutting
   CPU time and process state are not liveness signals because healthy
   network-bound runs can idle;
   the first artifact is any log bytes, backend session file, or agent-status
-  registry entry matched by exact session ID; a cwd match is not one. Logs
+  registry entry matched by exact session ID or unique prefix; a cwd match is not one. Logs
   and scratch belong under $HOME, never /tmp, which is a shared 16 GiB tmpfs.
 
 registry reporting
@@ -496,6 +496,8 @@ run lifecycle
   log, first-artifact, harness-status, backend-session, stall, and exit signals
   separately, including the first artifact and its observation time or the
   silence against the deadline. A live process is not proof of progress.
+  Registry attribution prefers exact IDs, then unique compatible prefixes;
+  ambiguous prefixes are unavailable without a cwd fallback.
   Registry matches are typed: a session-ID match is reliable identity and a
   cwd match is only a guess. The supervisor records bounded Claude, Codex,
   and Pi structured activity; OpenCode has no structured activity source.

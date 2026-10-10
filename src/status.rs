@@ -389,8 +389,8 @@ impl HarnessObservation {
         }
     }
 
-    /// Whether an entry was identified by the run's exact session ID.
-    pub fn is_exact_registry_entry(&self) -> bool {
+    /// Whether an entry was identified by the run's session ID or unique prefix.
+    pub fn is_session_registry_entry(&self) -> bool {
         self.registry_match() == Some(RegistryMatch::SessionId)
     }
 
@@ -482,7 +482,7 @@ fn detect_first_artifact_since(
             ));
         }
     }
-    if harness.is_exact_registry_entry() {
+    if harness.is_session_registry_entry() {
         candidates.push((FirstArtifactKind::RegistryEntry, now));
     }
 
@@ -655,6 +655,19 @@ fn parse_harness_status_for_backend_with_cwd(
             .iter()
             .find(|thread| thread.id == session_id && !declares_other_backend(thread, backend))
         {
+            return harness_state(thread.state.clone(), RegistryMatch::SessionId);
+        }
+        let mut candidates = snapshot.threads.iter().filter(|thread| {
+            !session_id.is_empty()
+                && thread.id.starts_with(session_id)
+                && !declares_other_backend(thread, backend)
+        });
+        if let Some(thread) = candidates.next() {
+            if candidates.next().is_some() {
+                return HarnessObservation::Unavailable {
+                    detail: "session id prefix matches multiple registry entries".into(),
+                };
+            }
             return harness_state(thread.state.clone(), RegistryMatch::SessionId);
         }
     }
@@ -1212,6 +1225,46 @@ mod tests {
         );
         assert_eq!(detected, FirstArtifactObservation::None);
         fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn registry_prefix_prefers_identity_and_refuses_ambiguity() {
+        let raw = r#"{"threads":[
+            {"id":"unrelated","harness":"pi","state":"idle","cwd":"/repo"},
+            {"id":"legacy-full","harness":"pi","state":"working","cwd":"/repo"}
+        ]}"#;
+        assert_eq!(
+            parse_harness_status_for_backend(raw, "pi", Some("legacy-"), Path::new("/repo")),
+            HarnessObservation::Working {
+                matched_by: RegistryMatch::SessionId
+            }
+        );
+        let ambiguous = raw.replace("unrelated", "legacy-other");
+        assert!(matches!(
+            parse_harness_status_for_backend(&ambiguous, "pi", Some("legacy-"), Path::new("/repo")),
+            HarnessObservation::Unavailable { .. }
+        ));
+        assert_eq!(
+            parse_harness_status_for_backend(
+                &ambiguous,
+                "pi",
+                Some("legacy-full"),
+                Path::new("/repo")
+            ),
+            HarnessObservation::Working {
+                matched_by: RegistryMatch::SessionId
+            }
+        );
+        let foreign = raw.replace(
+            "\"id\":\"legacy-full\",\"harness\":\"pi\"",
+            "\"id\":\"legacy-full\",\"harness\":\"codex\"",
+        );
+        assert!(matches!(
+            parse_harness_status_for_backend(&foreign, "pi", Some("legacy-"), Path::new("/repo")),
+            HarnessObservation::Idle {
+                matched_by: RegistryMatch::Cwd
+            }
+        ));
     }
 
     #[test]
