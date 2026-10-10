@@ -1404,24 +1404,27 @@ fn legacy_claude_dot_directory_uses_status_recording() {
         let fixture = Fixture::new();
         let home = fixture.root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "legacy_claude_dot_directory_uses_status_recording",
-                "--nocapture",
-            ])
-            .env("EXCHANGE_DOT_DIRECTORY_CHILD", "1")
-            .env("HOME", &home)
-            .env("CLAUDE_CONFIG_DIR", fixture.root.join("observer-config"))
-            .env("XDG_STATE_HOME", &fixture.state)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            stdout(&output),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        for prefix in [false, true] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "legacy_claude_dot_directory_uses_status_recording",
+                    "--nocapture",
+                ])
+                .env("EXCHANGE_DOT_DIRECTORY_CHILD", "1")
+                .env("EXCHANGE_PREFIX_CHILD", if prefix { "1" } else { "0" })
+                .env("HOME", &home)
+                .env("CLAUDE_CONFIG_DIR", fixture.root.join("observer-config"))
+                .env("XDG_STATE_HOME", &fixture.state)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                stdout(&output),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         return;
     }
     let fixture = Fixture::new();
@@ -1443,7 +1446,14 @@ fn legacy_claude_dot_directory_uses_status_recording() {
         .modify_meta(|meta| {
             meta.cwd = PathBuf::from("/fixtures/.worktrees/project");
             meta.repo = meta.cwd.clone();
-            meta.session_id = Some(id.into());
+            meta.session_id = Some(
+                if std::env::var("EXCHANGE_PREFIX_CHILD").unwrap() == "1" {
+                    &id[..28]
+                } else {
+                    id
+                }
+                .into(),
+            );
         })
         .unwrap();
     fs::remove_file(paths.dir.join("exchange-boundary.json")).unwrap();

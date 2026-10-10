@@ -677,3 +677,59 @@ fn tail_biased_message_bounds_preserve_closing_text_and_disclose_elision() {
     assert_eq!(result[0]["message_tail"], true);
     assert_eq!(before, tree(&fixture.paths("run").dir));
 }
+
+#[test]
+fn legacy_prefix_streams_initial_and_appended_messages_for_every_file_backend() {
+    use agent_delegate::exchange::{Body, Limits, RunCursor, Stores};
+    for harness in ["claude", "codex", "pi"] {
+        let fixture = Fixture::new(harness);
+        fixture.append(&fixture.message("first", "assistant", "initial prefix message"));
+        fixture.add_run("prefix-run", 0, None, false);
+        let paths = fixture.paths("prefix-run");
+        paths
+            .modify_meta(|meta| meta.session_id = Some(SESSION[..28].into()))
+            .unwrap();
+        let root = fixture.root.join(match harness {
+            "claude" => "claude/projects",
+            "codex" => "codex/sessions",
+            "pi" => "pi/sessions",
+            _ => unreachable!(),
+        });
+        let stores = Stores::rooted(harness, &root).unwrap();
+        let texts = |exchange: agent_delegate::exchange::Exchange| {
+            exchange
+                .entries
+                .into_iter()
+                .filter_map(|entry| {
+                    if let Body::Message(message) = entry.body {
+                        Some(message.text)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            texts(stores.read_run(&paths, Limits::default()).unwrap()),
+            ["initial prefix message"]
+        );
+        let mut cursor = RunCursor::default();
+        assert_eq!(
+            texts(
+                stores
+                    .read_updates(&paths, Limits::default(), &mut cursor)
+                    .unwrap()
+            ),
+            ["initial prefix message"]
+        );
+        fixture.append(&fixture.message("second", "assistant", "appended prefix message"));
+        assert_eq!(
+            texts(
+                stores
+                    .read_updates(&paths, Limits::default(), &mut cursor)
+                    .unwrap()
+            ),
+            ["appended prefix message"]
+        );
+    }
+}

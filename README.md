@@ -973,6 +973,9 @@ activity` with the text labels and no escapes, then exits 0.
 
 ### `exchange`
 
+Legacy handles resolve an unambiguous session-ID prefix and retain that canonical
+session while streaming.
+
 Read a retained run's operator messages, assistant messages and compact tools:
 
 ```sh

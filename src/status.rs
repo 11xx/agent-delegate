@@ -737,7 +737,48 @@ fn locate_claude_session(home: &Path, meta: &RunMeta, session_id: &str) -> Sessi
     if expected.is_file() {
         found_session_file(expected)
     } else {
-        SessionFileObservation::Missing { expected }
+        let directory = expected.parent().unwrap();
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return SessionFileObservation::Missing { expected }
+            }
+            Err(error) => {
+                return SessionFileObservation::Unavailable {
+                    detail: format!("cannot read {}: {error}", directory.display()),
+                }
+            }
+        };
+        let mut found = None;
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    return SessionFileObservation::Unavailable {
+                        detail: format!("cannot read session entry: {error}"),
+                    }
+                }
+            };
+            let path = entry.path();
+            if path.is_file()
+                && path.extension().is_some_and(|ext| ext == "jsonl")
+                && path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| stem.starts_with(session_id))
+            {
+                if found.is_some() {
+                    return SessionFileObservation::Unavailable {
+                        detail: "session prefix is ambiguous".into(),
+                    };
+                }
+                found = Some(path);
+            }
+        }
+        found.map_or(
+            SessionFileObservation::Missing { expected },
+            found_session_file,
+        )
     }
 }
 

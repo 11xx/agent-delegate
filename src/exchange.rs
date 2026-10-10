@@ -166,12 +166,14 @@ impl std::error::Error for ExecutorMismatch {}
 
 /// A run's native recording remains readable across observer store overrides.
 fn locate_run_session(
-    backend: &dyn Backend,
+    backends: &[Box<dyn Backend>],
     meta: &crate::RunMeta,
 ) -> Result<agent_tapes_core::model::Session> {
     let id = meta.session_id.as_deref().ok_or(NoExchangeRecorded)?;
-    if let Ok(Some(session)) = backend.locate(id) {
-        return Ok(session);
+    match agent_tapes_core::resolve_session(backends, id) {
+        Ok(resolved) => return Ok(resolved.session),
+        Err(error @ agent_tapes_core::ResolveError::Ambiguous { .. }) => return Err(error.into()),
+        Err(_) => {}
     }
     if meta.backend == "claude" {
         if let crate::status::SessionFileObservation::Found { path, .. } =
@@ -181,8 +183,12 @@ fn locate_run_session(
                 .parent()
                 .and_then(std::path::Path::parent)
                 .ok_or(NoExchangeRecorded)?;
+            let canonical = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .ok_or(NoExchangeRecorded)?;
             return backend::claude::ClaudeBackend::new(root)
-                .locate(id)
+                .locate(canonical)
                 .map_err(|_| NoExchangeRecorded)?
                 .ok_or_else(|| NoExchangeRecorded.into());
         }
@@ -562,7 +568,7 @@ impl Stores {
                         .iter()
                         .find(|backend| backend.harness() == meta.backend)
                         .ok_or(NoExchangeRecorded)?;
-                    let session = locate_run_session(backend.as_ref(), &meta)?;
+                    let session = locate_run_session(std::slice::from_ref(backend), &meta)?;
                     if meta.backend == "opencode" {
                         return Err(IncrementalUnsupported.into());
                     }
@@ -592,8 +598,13 @@ impl Stores {
                             length.saturating_sub(tail.len() as u64) + last as u64 + 1
                         });
                     let mut estimated = false;
-                    let exchange =
-                        self.read_legacy_run_from(paths, &meta, limits, Some(&mut estimated));
+                    let exchange = self.read_legacy_run_from(
+                        paths,
+                        &meta,
+                        limits,
+                        Some(&mut estimated),
+                        cursor.session.as_ref(),
+                    );
                     cursor.legacy_estimated = Some(estimated);
                     cursor.legacy_start = crate::events::read_recorded(paths)
                         .ok()
@@ -633,7 +644,7 @@ impl Stores {
             if let Some(cached) = cursor.as_ref().and_then(|cursor| cursor.session.as_ref()) {
                 cached.clone()
             } else {
-                let session = locate_run_session(backend.as_ref(), &meta)?;
+                let session = locate_run_session(std::slice::from_ref(backend), &meta)?;
                 if let Some(cursor) = cursor.as_deref_mut() {
                     cursor.session = Some(session.clone());
                     cursor.requested = Some((meta.backend.clone(), id.to_owned()));
@@ -937,7 +948,7 @@ impl Stores {
         meta: &crate::RunMeta,
         limits: Limits,
     ) -> Result<Exchange> {
-        self.read_legacy_run_from(paths, meta, limits, None)
+        self.read_legacy_run_from(paths, meta, limits, None, None)
     }
 
     fn read_legacy_run_from(
@@ -946,6 +957,7 @@ impl Stores {
         meta: &crate::RunMeta,
         limits: Limits,
         estimated: Option<&mut bool>,
+        cached: Option<&agent_tapes_core::model::Session>,
     ) -> Result<Exchange> {
         let id = meta.session_id.as_deref().ok_or(NoExchangeRecorded)?;
         let index = self
@@ -955,9 +967,10 @@ impl Stores {
             .ok_or(NoExchangeRecorded)?;
         let backends = &self.backends[index..=index];
         let backend = backends[0].as_ref();
-        let session = agent_tapes_core::resolve_session(backends, id)
-            .map(|resolved| resolved.session)
-            .or_else(|_| locate_run_session(backend, meta))?;
+        let session = match cached {
+            Some(session) => session.clone(),
+            None => locate_run_session(backends, meta)?,
+        };
         let store = crate::RunStore::new(
             paths
                 .dir
