@@ -222,6 +222,11 @@ struct FollowArgs {
 
 #[derive(Debug, Args, Clone)]
 struct LaunchOptions {
+    /// Diff author model#effort for review profiles and variants. Without it,
+    /// review independence is unverified. Cannot accompany a directed tuple.
+    #[arg(long, value_name = "MODEL#EFFORT")]
+    author: Option<String>,
+
     /// Limit this run's memory (bytes, K, M, or G; default 6G).
     #[arg(long, value_name = "SIZE")]
     memory_max: Option<String>,
@@ -277,6 +282,12 @@ struct LaunchOptions {
 
 #[derive(Debug, Args, Clone)]
 struct FollowOptions {
+    /// Diff author model#effort for review profiles and variants. Raw sessions
+    /// without it have unverified independence; retained handles reuse their
+    /// recorded result. Cannot accompany a directed tuple.
+    #[arg(long, value_name = "MODEL#EFFORT")]
+    author: Option<String>,
+
     /// Limit this run's memory (bytes, K, M, or G; default 6G).
     #[arg(long, value_name = "SIZE")]
     memory_max: Option<String>,
@@ -618,6 +629,12 @@ struct SteerArgs {
 
 #[derive(Debug, Args)]
 struct FollowUpControlArgs {
+    /// Diff author model#effort for a retained review profile or variant.
+    /// Without it, reuse the recorded result (unverified when no author was
+    /// checked). Cannot accompany a directed tuple.
+    #[arg(long, value_name = "MODEL#EFFORT")]
+    author: Option<String>,
+
     #[arg(value_name = "HANDLE")]
     handle: String,
     #[arg(long, value_name = "FILE")]
@@ -976,7 +993,16 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     {
         follow_up_route(&original_meta.route)?
     } else {
-        resolve_requested_route(profile, backend, variant, false, false)?
+        resolve_requested_route(
+            profile,
+            backend,
+            variant,
+            false,
+            false,
+            (profile == "review")
+                .then_some(original_meta.route.author.as_deref())
+                .flatten(),
+        )?
     };
     let brief = original_paths.read_brief()?;
 
@@ -1125,6 +1151,9 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         true,
         recorded_clean_room(&parent),
     )?;
+    if direct_selection && args.options.author.is_some() {
+        bail!("refused: --author cannot accompany a directed tuple");
+    }
     let route = if direct_selection {
         let profile = parent
             .route
@@ -1138,7 +1167,10 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
             args.options.variant.as_deref(),
             args.options.allow_experimental,
             args.options.allow_cross_pool,
+            args.options.author.as_deref(),
         )?
+    } else if let Some(author) = args.options.author.as_deref() {
+        parent.route.resolve_review_author(author)?
     } else {
         follow_up_route(&parent.route)?
     };
@@ -1268,6 +1300,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         args.options.variant.as_deref(),
         args.options.allow_experimental,
         args.options.allow_cross_pool,
+        args.options.author.as_deref(),
     )?;
     let round_timeout_secs = selected_round_timeout(&route, args.options.round_timeout, None)?;
     let playground = selected_playground_plan(
@@ -1942,11 +1975,12 @@ fn command_follow_up_control(args: FollowUpControlArgs) -> Result<()> {
         .command_id
         .unwrap_or_else(|| control_command_id("follow-up"));
     print_control_outcome(
-        &agent_delegate::control::request_follow_up_superseding(
+        &agent_delegate::control::request_follow_up_with_author(
             &paths,
             &id,
             &brief,
             args.supersedes.as_deref(),
+            args.author.as_deref(),
         )?,
         args.json,
     )
@@ -3462,8 +3496,12 @@ fn resolve_requested_route(
     variant: Option<String>,
     allow_experimental: bool,
     allow_cross_pool: bool,
+    author: Option<&str>,
 ) -> Result<Route> {
+    let (profile, qualified_variant) = split_profile(profile);
     let mut request = RouteRequest::new(profile, backend.as_str());
+    request.author = author.map(str::to_owned);
+    let variant = variant.or_else(|| qualified_variant.map(str::to_owned));
     request.variant = variant;
     request.allow_experimental = allow_experimental;
     request.allow_cross_pool = allow_cross_pool;
@@ -3488,6 +3526,7 @@ fn requested_route(args: &RunArgs) -> Result<Route> {
         args.options.variant.as_deref(),
         args.options.allow_experimental,
         args.options.allow_cross_pool,
+        args.options.author.as_deref(),
     )
 }
 
@@ -3500,6 +3539,7 @@ fn requested_follow_route(
     variant: Option<&str>,
     allow_experimental: bool,
     allow_cross_pool: bool,
+    author: Option<&str>,
 ) -> Result<Route> {
     let Some(mut request) = directed_request(profile, backend, directed, variant)? else {
         return resolve_requested_route(
@@ -3508,8 +3548,12 @@ fn requested_follow_route(
             variant.map(str::to_owned),
             allow_experimental,
             allow_cross_pool,
+            author,
         );
     };
+    if author.is_some() {
+        bail!("refused: --author requires a resolved review profile, not a directed tuple");
+    }
     request.allow_experimental = allow_experimental;
     request.allow_cross_pool = allow_cross_pool;
     validate_directed_route(&request, backend)

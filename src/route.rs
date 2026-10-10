@@ -52,6 +52,12 @@ impl SelectionKind {
 /// something the routing CLI returned, never something a caller asserts.
 #[derive(Debug, Clone, Serialize, Eq, PartialEq)]
 pub struct Route {
+    /// The author coordinate supplied by the caller, before resolver canonicalization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// The resolver's review constraints and independence outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<serde_json::Value>,
     /// Present so a `Route` cannot be built outside this crate. Every other
     /// field is public to read, and a caller that could also write them could
     /// hand a model of its choosing straight to an invocation builder — which
@@ -105,6 +111,10 @@ pub struct Route {
 /// shape retained in a stored run record.
 #[derive(Debug, Deserialize)]
 pub(crate) struct RouteJson {
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    review: Option<serde_json::Value>,
     backend: String,
     effort: String,
     model: String,
@@ -134,6 +144,8 @@ impl From<RouteJson> for Route {
     fn from(route: RouteJson) -> Self {
         Self {
             validated: Validated,
+            author: route.author,
+            review: route.review,
             selection_kind: route.selection_kind,
             backend: route.backend,
             effort: route.effort,
@@ -185,6 +197,8 @@ impl From<SelectionJson> for Route {
     fn from(selection: SelectionJson) -> Self {
         Self {
             validated: Validated,
+            author: None,
+            review: None,
             // Validation names a directed kind; a resolved kind here would let
             // a caller's tuple pass for a profile's own route.
             selection_kind: if selection.selection_kind.is_directed() {
@@ -215,6 +229,8 @@ impl From<SelectionJson> for Route {
 /// Inputs for one invocation of the central route resolver.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct RouteRequest {
+    /// Diff author coordinate; valid only for review resolution.
+    pub author: Option<String>,
     pub profile: String,
     pub backend: String,
     pub variant: Option<String>,
@@ -227,6 +243,7 @@ impl RouteRequest {
         Self {
             profile: profile.into(),
             backend: backend.into(),
+            author: None,
             variant: None,
             allow_experimental: false,
             allow_cross_pool: false,
@@ -243,6 +260,9 @@ pub fn route_command_args(request: &RouteRequest) -> Vec<String> {
         request.backend.clone(),
     ];
 
+    if let Some(author) = &request.author {
+        args.extend(["--author".to_owned(), author.clone()]);
+    }
     if let Some(variant) = &request.variant {
         args.extend(["--variant".to_owned(), variant.clone()]);
     }
@@ -295,6 +315,29 @@ impl DirectedRequest {
 }
 
 impl Route {
+    /// Check an author against the retained review route without switching its tuple.
+    pub fn resolve_review_author(&self, author: &str) -> Result<Route> {
+        if self.selection_kind.is_directed() {
+            bail!("refused: --author cannot accompany a directed tuple");
+        }
+        let (profile, variant) = self
+            .profile
+            .split_once(':')
+            .map_or((self.profile.as_str(), None), |(p, v)| (p, Some(v)));
+        let mut request = RouteRequest::new(profile, &self.backend);
+        request.variant = variant.map(str::to_owned);
+        request.author = Some(author.to_owned());
+        let route = resolve_route(&request)?;
+        if route.backend != self.backend
+            || route.model != self.model
+            || route.effort != self.effort
+            || route.provider != self.provider
+        {
+            bail!("refused: author-aware follow-up would change the retained route; start a fresh run");
+        }
+        Ok(route)
+    }
+
     /// Reproduce the request that validates this route's explicit tuple.
     ///
     /// Present only for an operator-directed route: a resolved route has no
@@ -565,6 +608,9 @@ pub fn resolve_route(request: &RouteRequest) -> Result<Route> {
 /// caller; `program` only says which process to ask, so a caller that must
 /// not depend on the process-wide `PATH` can name the resolver directly.
 pub fn resolve_route_from(program: impl AsRef<OsStr>, request: &RouteRequest) -> Result<Route> {
+    if request.author.is_some() && request.profile != "review" {
+        bail!("refused: --author requires --profile review (or a review variant)");
+    }
     let output = Command::new(program)
         .args(route_command_args(request))
         .stdin(Stdio::null())
@@ -591,7 +637,9 @@ pub fn resolve_route_from(program: impl AsRef<OsStr>, request: &RouteRequest) ->
 
     let stdout =
         String::from_utf8(output.stdout).context("agent-routing returned non-UTF-8 JSON")?;
-    parse_route(&stdout)
+    let mut route = parse_route(&stdout)?;
+    route.author = request.author.clone();
+    Ok(route)
 }
 
 /// Validate an explicit model selection through `agent-routing validate`.
@@ -757,6 +805,7 @@ mod tests {
             "a resolver request must not carry a model or provider: {rendered}"
         );
         let RouteRequest {
+            author: _,
             profile: _,
             backend: _,
             variant: _,

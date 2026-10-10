@@ -278,6 +278,22 @@ Automatic wakeup requires an installed CLI that exposes codex queue --thread
 
 Delegation and session liveness
 
+Independent review dispatch uses run --profile review --author '<model>#<effort>'.
+Review variants accept the same author flag. The resolver checks the author's
+family and tier; an independence refusal stops dispatch before launch. Without
+--author, review dispatch works with review.independence: "unverified". The
+supplied author and the resolver's full review result are retained in the route
+metadata and shown by status (under signals in JSON).
+
+resume and fork accept --author for raw review sessions and retained review
+handles. follow-up accepts it for a retained review handle, checks before
+queuing, and checks again through resume at launch. A retained handle's tuple
+must remain the same; a different eligible tuple requires a fresh run. Commands
+batched into one follow-up must name the same author; --supersedes replaces a
+pending command. Omitting --author retains the recorded review result.
+--author cannot accompany a directed tuple. --reason belongs to the complete
+--model/--effort/--provider/--reason tuple, not to resolved review dispatch.
+
 agent-delegate owns dispatch mechanics; agent-routing owns route policy. The
 caller picks the profile, and the resolver names the model, unless the caller
 names one directly. Directed mode keeps --profile and --backend as the

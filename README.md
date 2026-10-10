@@ -527,6 +527,27 @@ OS sandbox, which no profile chooses.
 `--arc` is opt-in on `run`, `resume`, and `fork`; `--change` and
 `--on-behalf-of` are accepted only with it.
 
+For independent review, pass `--author '<model>#<effort>'` to `run` with
+`--profile review` or a review variant. The resolver checks family exclusion
+and the reviewer tier against that author and refuses before launch when
+independence cannot be established. Without `--author`, review dispatch still
+works and records `review.independence: "unverified"`.
+
+`resume` and `fork` accept `--author` for raw review sessions and retained
+review handles. `follow-up HANDLE --author '<model>#<effort>'` checks the author
+before queuing and passes it to the eventual resume for another check at
+launch. Retained handles keep their model, effort, provider and backend; an
+author check that would select a different tuple refuses and requires a fresh
+run. Queued commands combined into one brief must name the same author;
+`--supersedes` can replace a pending command. A follow-up without `--author`
+retains its recorded review result. The supplied author and full resolver
+`review` result are stored with the route in `meta.json`; `status` shows the
+author and independence, and `status --json` includes them under `signals`.
+
+`--author` is restricted to resolved review profiles. It cannot accompany an
+operator-directed tuple, whose independence needs a separate check. `--reason`
+belongs to a complete directed tuple; it does not establish review independence.
+
 A caller that already knows which model to use names it instead of resolving
 one. `--profile` and `--backend` still supply the execution shape, permissions
 and lifecycle, while `--model`, `--effort`, `--provider` and `--reason` are

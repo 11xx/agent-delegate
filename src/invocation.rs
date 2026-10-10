@@ -765,6 +765,8 @@ mod tests {
     fn route(backend: &str) -> Route {
         Route {
             validated: Default::default(),
+            author: None,
+            review: None,
             selection_kind: crate::SelectionKind::Resolved,
             backend: backend.to_owned(),
             effort: "high".to_owned(),
@@ -1509,6 +1511,8 @@ mod tests {
     fn opencode_route(effort: &str) -> Route {
         Route {
             validated: crate::route::Validated,
+            author: None,
+            review: None,
             selection_kind: crate::SelectionKind::Resolved,
             backend: "opencode".to_owned(),
             effort: effort.to_owned(),

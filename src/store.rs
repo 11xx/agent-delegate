@@ -1863,6 +1863,8 @@ mod tests {
     fn route() -> Route {
         Route {
             validated: Default::default(),
+            author: None,
+            review: None,
             selection_kind: crate::SelectionKind::Resolved,
             backend: "pi".to_owned(),
             effort: "low".to_owned(),

@@ -84,6 +84,10 @@ pub enum FirstArtifactObservation {
 /// for progress, and an unregistered harness session cannot stand in for death.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct StatusSignals {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<serde_json::Value>,
     pub handle: String,
     pub process: String,
     pub log: String,
@@ -174,6 +178,17 @@ pub fn render_status(signals: &StatusSignals) -> String {
         signals.backend_session_file,
         signals.exit,
     );
+    if let Some(review) = &signals.review {
+        report.push_str(&format!(
+            "review: author={} independence={}\n",
+            signals
+                .author
+                .as_deref()
+                .or_else(|| review["author"].as_str())
+                .unwrap_or("unspecified"),
+            review["independence"].as_str().unwrap_or("unverified")
+        ));
+    }
     if let Some(stall) = &signals.stall {
         report.push_str(&format!("stall: {stall}\n"));
     }
@@ -252,6 +267,8 @@ fn build_status_signals(
         .map(crate::watch::render_completion_watch);
 
     Ok(StatusSignals {
+        author: meta.route.author.clone(),
+        review: meta.route.review.clone(),
         handle: paths.handle.clone(),
         process,
         log,
@@ -912,6 +929,8 @@ mod tests {
                 memory: None,
                 route: Route {
                     validated: Default::default(),
+                    author: None,
+                    review: None,
                     selection_kind: crate::SelectionKind::Resolved,
                     backend: "pi".to_owned(),
                     effort: "low".to_owned(),

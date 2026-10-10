@@ -32,6 +32,8 @@ pub struct ControlOutcome {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ControlCommand {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    author: Option<String>,
     command_id: String,
     requester: Option<Caller>,
     digest: String,
@@ -245,6 +247,7 @@ pub fn request_steer(paths: &RunPaths, command_id: &str, text: &str) -> Result<C
         let meta = paths.read_meta()?;
         let reason = steer_reason(paths, &meta, &controls)?;
         let command = ControlCommand {
+            author: None,
             command_id: command_id.into(),
             requester,
             digest: hash,
@@ -617,6 +620,19 @@ pub fn request_follow_up_superseding(
     brief: &str,
     supersedes: Option<&str>,
 ) -> Result<ControlOutcome> {
+    request_follow_up_with_author(paths, command_id, brief, supersedes, None)
+}
+
+pub fn request_follow_up_with_author(
+    paths: &RunPaths,
+    command_id: &str,
+    brief: &str,
+    supersedes: Option<&str>,
+    author: Option<&str>,
+) -> Result<ControlOutcome> {
+    if let Some(author) = author {
+        paths.read_meta()?.route.resolve_review_author(author)?;
+    }
     if command_id.trim().is_empty() {
         bail!("command id must not be empty");
     }
@@ -630,6 +646,10 @@ pub fn request_follow_up_superseding(
             .any(|entry| entry.command_id == command_id)
         {
             return Ok((false, Vec::new()));
+        }
+        if controls.follow_up.iter().any(|entry| entry.outcome == "accepted"
+            && Some(entry.command_id.as_str()) != supersedes && entry.author.as_deref() != author) {
+            bail!("refused: queued follow-ups must name the same --author; use --supersedes to replace the pending command");
         }
         let terminal = paths.read_exit()?.is_some();
         let predecessor = supersedes.and_then(|id| {
@@ -651,6 +671,7 @@ pub fn request_follow_up_superseding(
             old.clone()
         });
         let command = ControlCommand {
+            author: author.map(str::to_owned),
             command_id: command_id.into(),
             requester,
             digest: hash,
@@ -816,8 +837,17 @@ fn dispatch_follow_ups(paths: &RunPaths, ids: &[String]) -> Result<()> {
             first_index.context("follow-up batch is empty")?
         ));
         fs::write(&brief_path, brief).context("retain follow-up batch brief")?;
-        let output = Command::new(std::env::current_exe()?)
-            .arg("resume")
+        let mut command = Command::new(std::env::current_exe()?);
+        command.arg("resume");
+        if let Some(author) = controls
+            .follow_up
+            .iter()
+            .find(|entry| ids.contains(&entry.command_id))
+            .and_then(|entry| entry.author.as_deref())
+        {
+            command.args(["--author", author]);
+        }
+        let output = command
             .arg(&paths.handle)
             .arg("--brief")
             .arg(brief_path)

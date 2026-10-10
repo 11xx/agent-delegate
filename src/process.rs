@@ -3688,6 +3688,8 @@ mod tests {
             memory: None,
             route: crate::Route {
                 validated: Validated,
+                author: None,
+                review: None,
                 selection_kind: crate::SelectionKind::Resolved,
                 backend: "pi".to_owned(),
                 effort: "low".to_owned(),
@@ -3805,6 +3807,8 @@ mod tests {
         ));
         let route = crate::Route {
             validated: Validated,
+            author: None,
+            review: None,
             selection_kind: crate::SelectionKind::Resolved,
             backend: "pi".to_owned(),
             effort: "low".to_owned(),

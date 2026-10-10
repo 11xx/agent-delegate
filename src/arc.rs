@@ -266,6 +266,8 @@ mod tests {
     fn route() -> Route {
         Route {
             validated: Default::default(),
+            author: None,
+            review: None,
             selection_kind: crate::SelectionKind::Resolved,
             backend: "codex".to_owned(),
             effort: "high".to_owned(),
