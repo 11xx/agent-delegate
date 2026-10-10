@@ -57,6 +57,7 @@ pub struct RunCursor {
 /// The session stores an exchange is read from.
 pub struct Stores {
     backends: Vec<Box<dyn Backend>>,
+    native_stores: Vec<agent_tapes_discovery::NativeStore>,
 }
 
 impl Stores {
@@ -64,18 +65,29 @@ impl Stores {
     pub(crate) fn with_backend(backend: Box<dyn Backend>) -> Self {
         Self {
             backends: vec![backend],
+            native_stores: Vec::new(),
         }
     }
     /// Every harness store tapes discovers from the environment.
     pub fn from_env() -> Self {
         Self {
             backends: backend::backends(),
+            native_stores: agent_tapes_discovery::Discovery::from_env()
+                .stores()
+                .to_vec(),
         }
     }
 
     /// One file-backed store: Claude's `projects` directory, or the
     /// `sessions` directory of Codex or Pi.
     pub fn rooted(harness: &str, root: impl Into<PathBuf>) -> Result<Self> {
+        let root = root.into();
+        let native_store = match harness {
+            "claude" => agent_tapes_discovery::NativeStore::claude(&root),
+            "codex" => agent_tapes_discovery::NativeStore::codex(&root),
+            "pi" => agent_tapes_discovery::NativeStore::pi(&root),
+            other => bail!("{other} has no file-backed session store"),
+        };
         let backend: Box<dyn Backend> = match harness {
             "claude" => Box::new(backend::claude::ClaudeBackend::new(root)),
             "codex" => Box::new(backend::codex::CodexBackend::new(root)),
@@ -84,6 +96,7 @@ impl Stores {
         };
         Ok(Self {
             backends: vec![backend],
+            native_stores: vec![native_store],
         })
     }
 
@@ -92,9 +105,38 @@ impl Stores {
         if harness == "opencode" {
             return None;
         }
-        let session = self.resolve_session(harness, session).ok()?.session;
-        let path = PathBuf::from(session.source.location?.locator);
+        let (_, path) = self.boundary_session(harness, session).ok()?;
+        let path = path?;
         path.is_file().then_some(path)
+    }
+
+    // Boundary locations need identity and a locator, not normalized turns.
+    fn boundary_session(
+        &self,
+        harness: &str,
+        query: &str,
+    ) -> Result<(String, Option<PathBuf>), ResolveError> {
+        if self.native_stores.is_empty() {
+            let session = self.resolve_session(harness, query)?.session;
+            return Ok((
+                session.id,
+                session
+                    .source
+                    .location
+                    .map(|location| PathBuf::from(location.locator)),
+            ));
+        }
+        let discovery = agent_tapes_discovery::Discovery::new(
+            self.native_stores
+                .iter()
+                .filter(|store| store.harness().as_str() == harness)
+                .cloned(),
+        );
+        let session = discovery.resolve(query)?;
+        Ok((
+            session.id().to_owned(),
+            session.locator().map(PathBuf::from),
+        ))
     }
 
     fn harness_backends(&self, harness: &str) -> &[Box<dyn Backend>] {
@@ -441,7 +483,7 @@ impl Stores {
                 .map(|pair| pair[1].clone())
         });
         let resolved = match requested.as_deref() {
-            Some(query) => match self.resolve_session(&meta.backend, query) {
+            Some(query) => match self.boundary_session(&meta.backend, query) {
                 Ok(resolved) => Some(resolved),
                 Err(agent_tapes_core::ResolveError::NotFound { .. }) => None,
                 Err(error) => return Err(error.into()),
@@ -452,23 +494,20 @@ impl Stores {
         let path = resolved
             .as_ref()
             .filter(|_| !record_mode)
-            .and_then(|resolved| resolved.session.source.location.as_ref())
-            .map(|location| PathBuf::from(&location.locator))
+            .and_then(|(_, path)| path.clone())
             .filter(|path| path.is_file());
         let offset = path
             .as_ref()
             .map(std::fs::metadata)
             .transpose()?
             .map_or(0, |file| file.len());
-        let session_id = resolved
-            .as_ref()
-            .map(|resolved| resolved.session.id.clone())
-            .or(requested);
+        let session_id = resolved.as_ref().map(|(id, _)| id.clone()).or(requested);
         let mut after_record = None;
         let mut missing_record_identity = false;
         let mut source_found = path.is_some();
         if meta.mode == crate::RunMode::Fork || record_mode {
-            if let Some(resolved) = resolved {
+            if let Some((id, _)) = resolved {
+                let resolved = self.resolve_session(&meta.backend, &id)?;
                 let backend = &self.harness_backends(&meta.backend)[resolved.backend_index];
                 source_found = true;
                 let transcript = backend.transcript(&resolved.session, 1)?;
@@ -2191,6 +2230,7 @@ mod tests {
         };
         std::fs::write(&recording, record("history", "prior history")).unwrap();
         let stores = Stores {
+            native_stores: Vec::new(),
             backends: vec![Box::new(RecordStore(Box::new(
                 backend::claude::ClaudeBackend::new(root.join("recordings")),
             )))],

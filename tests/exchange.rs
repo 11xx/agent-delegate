@@ -889,3 +889,82 @@ fn legacy_prefix_status_resolves_and_refuses_ambiguity_for_every_file_backend() 
         );
     }
 }
+
+#[test]
+fn boundary_capture_on_large_prefix_candidates_stays_within_three_seconds() {
+    use agent_delegate::exchange::Stores;
+    for harness in ["claude", "codex", "pi"] {
+        let fixture = Fixture::new(harness);
+        let content = fixture.header.clone()
+            + &fixture.message("history", "assistant", &"x".repeat(4 * 1024 * 1024 - 2048));
+        fs::write(&fixture.recording, &content).unwrap();
+        for index in 2..=65 {
+            let id = format!("00000000-0000-4000-8000-{index:012}");
+            let name = fixture
+                .recording
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace(SESSION, &id);
+            fs::write(
+                fixture.recording.with_file_name(name),
+                content.replace(SESSION, &id),
+            )
+            .unwrap();
+        }
+        fixture.add_run("large-boundary", 0, None, false);
+        let paths = fixture.paths("large-boundary");
+        paths
+            .modify_meta(|meta| {
+                meta.mode = agent_delegate::RunMode::Resume;
+                meta.session_id = Some(SESSION[..SESSION.len() - 1].into());
+            })
+            .unwrap();
+        let root = fixture
+            .recording
+            .ancestors()
+            .find(|path| {
+                path.file_name().is_some_and(|name| {
+                    name == if harness == "claude" {
+                        "projects"
+                    } else {
+                        "sessions"
+                    }
+                })
+            })
+            .unwrap();
+        let stores = Stores::rooted(harness, root).unwrap();
+        let started = Instant::now();
+        // The prefix is ambiguous; discovery must report that without decoding every transcript.
+        assert!(stores.record_start(&paths).is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{harness}: {:?}",
+            started.elapsed()
+        );
+        for mode in [
+            agent_delegate::RunMode::Resume,
+            agent_delegate::RunMode::Fork,
+        ] {
+            paths
+                .modify_meta(|meta| meta.session_id = Some(SESSION.into()))
+                .unwrap();
+            paths.modify_meta(|meta| meta.mode = mode).unwrap();
+            let started = Instant::now();
+            stores.record_start(&paths).unwrap();
+            stores.record_end(&paths, chrono::Utc::now()).unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "{harness}: {:?}",
+                started.elapsed()
+            );
+            let boundary: Value = serde_json::from_slice(
+                &fs::read(paths.dir.join("exchange-boundary.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(boundary["offset"], content.len());
+            assert_eq!(boundary["end"], content.len());
+        }
+    }
+}

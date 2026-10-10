@@ -1010,8 +1010,10 @@ activity` with the text labels and no escapes, then exits 0.
 ### `exchange`
 
 Legacy handles resolve an unambiguous session-ID prefix and retain that canonical
-session while streaming. Boundary capture and status lookup use the same native-store
-resolution: exact IDs take precedence and ambiguous prefixes are unavailable.
+session while streaming. Boundary capture resolves native identity and recording
+locations without decoding candidate transcripts; exact IDs take precedence and
+ambiguous prefixes are unavailable. Fork boundaries also read the selected session's
+last inherited turn. Status lookup uses the same native-store identity rules.
 Supervisor activity and first-artifact probes share background native lookups,
 wait at most 50 ms per probe, and reuse completed observations for one second.
 Pending lookups are unavailable, distinct from absence; store failures retain
