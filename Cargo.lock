@@ -21,10 +21,11 @@ dependencies = [
 [[package]]
 name = "agent-tapes-core"
 version = "2026.9.29"
-source = "git+https://github.com/11xx/tapes?rev=da4a69f5b1c694735646706a5641c946d01a4e2b#da4a69f5b1c694735646706a5641c946d01a4e2b"
+source = "git+https://github.com/11xx/tapes?rev=50a958122f9b8b02c3e33d4df61577bebfd4d3dc#50a958122f9b8b02c3e33d4df61577bebfd4d3dc"
 dependencies = [
  "agent-tapes-discovery",
  "anyhow",
+ "base64",
  "chrono",
  "libc",
  "serde",
@@ -35,7 +36,7 @@ dependencies = [
 [[package]]
 name = "agent-tapes-discovery"
 version = "2026.9.29"
-source = "git+https://github.com/11xx/tapes?rev=da4a69f5b1c694735646706a5641c946d01a4e2b#da4a69f5b1c694735646706a5641c946d01a4e2b"
+source = "git+https://github.com/11xx/tapes?rev=50a958122f9b8b02c3e33d4df61577bebfd4d3dc#50a958122f9b8b02c3e33d4df61577bebfd4d3dc"
 dependencies = [
  "libc",
  "serde_json",
@@ -111,6 +112,12 @@ name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+
+[[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "block-buffer"

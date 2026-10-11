@@ -15,5 +15,5 @@ unicode-width = "0.2"
 unicode-segmentation = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-agent-tapes-core = { git = "https://github.com/11xx/tapes", rev = "da4a69f5b1c694735646706a5641c946d01a4e2b", version = "2026.9.29" }
-agent-tapes-discovery = { git = "https://github.com/11xx/tapes", rev = "da4a69f5b1c694735646706a5641c946d01a4e2b", version = "2026.9.29" }
+agent-tapes-core = { git = "https://github.com/11xx/tapes", rev = "50a958122f9b8b02c3e33d4df61577bebfd4d3dc", version = "2026.9.29" }
+agent-tapes-discovery = { git = "https://github.com/11xx/tapes", rev = "50a958122f9b8b02c3e33d4df61577bebfd4d3dc", version = "2026.9.29" }

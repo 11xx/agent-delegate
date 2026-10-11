@@ -130,12 +130,13 @@ are refused without migration.
 
 ## Native session discovery dependency
 
-`agent-tapes-discovery` is a Git dependency on the tapes repository
-(`https://github.com/11xx/tapes`), pinned to the revision of release
-`v2026.9.29` and required at version `2026.9.29`. Cargo.lock records that
-revision, so every build resolves the same source without any machine-wide
-Cargo patch or local tapes checkout. The crate is not published
-(`publish = false`), since a registry package cannot depend on Git sources.
+`agent-tapes-core` and `agent-tapes-discovery` are Git dependencies on the
+tapes repository (`https://github.com/11xx/tapes`), pinned to one revision
+and required at the version that revision declares; the two move together.
+Cargo.lock records that revision, so every build resolves the same source
+without any machine-wide Cargo patch or local tapes checkout. The crate is not
+published (`publish = false`), since a registry package cannot depend on Git
+sources.
 
 ## Experimental computer-use workers
 

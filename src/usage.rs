@@ -13,7 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agent_tapes_core::model::{
-    Accounting, AccountingBasis, AccountingCoverage, Cost, ModelObservationStatus, Tokens,
+    Accounting, AccountingBasis, AccountingCoverage, Cost, CostCoverage, ModelObservationStatus,
+    Tokens,
 };
 use agent_tapes_core::usage::{ObservationBasis, UsageView};
 use anyhow::Result;
@@ -451,6 +452,7 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
     });
     let money_status = classify_money(
         view.cost.as_ref(),
+        view.cost_coverage.as_ref(),
         view.tokens.as_ref(),
         model_zero_coverage
             && (model_requests
@@ -460,7 +462,9 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
                     .is_some_and(|a| a.basis == ObservationBasis::UsageRecord && a.counted > 0)),
         positive_model_usage,
     );
-    if view.cost.is_some() && money_status != MoneyStatus::Measured {
+    if money_status == MoneyStatus::Unpriced
+        || (view.cost.is_some() && money_status != MoneyStatus::Measured)
+    {
         notes.insert(format!("money-{}", money_status.as_str()));
     }
     let money = |cost: &Option<Cost>, status: MoneyStatus, scope: &'static str| {
@@ -484,6 +488,7 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
             .map(|model| {
                 let money_status = classify_money(
                     model.cost.as_ref(),
+                    model.cost_coverage.as_ref(),
                     model.tokens.as_ref(),
                     model.request_count.is_some_and(|count| count > 0),
                     false,
@@ -912,14 +917,22 @@ fn nonzero_tokens(tokens: &Tokens) -> bool {
     .any(|value| value > 0)
 }
 
+/// tapes withholds a written zero beside usage as a price and counts it in
+/// `cost_coverage`, so an absent cost with a zero-written observation is
+/// unpriced rather than unmeasured.
 fn classify_money(
     cost: Option<&Cost>,
+    coverage: Option<&CostCoverage>,
     tokens: Option<&Tokens>,
     witnessed_request: bool,
     positive_related_usage: bool,
 ) -> MoneyStatus {
     let Some(cost) = cost.filter(|cost| cost.usd.is_finite() && cost.usd >= 0.0) else {
-        return MoneyStatus::Unmeasured;
+        return if coverage.is_some_and(|coverage| coverage.zero_written_observations > 0) {
+            MoneyStatus::Unpriced
+        } else {
+            MoneyStatus::Unmeasured
+        };
     };
     if cost.usd > 0.0 {
         return MoneyStatus::Measured;
@@ -1491,6 +1504,7 @@ mod tests {
                     cache_write: None,
                 }),
                 cost: Some(Cost { usd: 0.0 }),
+                cost_coverage: None,
                 request_count: None,
             }]);
             let measurement = measurement("claude", view);
@@ -1542,6 +1556,7 @@ mod tests {
                 variant: None,
                 tokens: view.tokens.clone(),
                 cost: Some(Cost { usd: 0.0 }),
+                cost_coverage: None,
                 request_count: Some(usize::from(witnessed)),
             }]);
             let measurement = measurement("claude", view);
@@ -1566,6 +1581,7 @@ mod tests {
             variant: None,
             tokens: view.tokens.clone(),
             cost: Some(Cost { usd: 0.0 }),
+            cost_coverage: None,
             request_count: Some(1),
         }]);
         assert_eq!(
@@ -1590,6 +1606,7 @@ mod tests {
             variant: None,
             tokens: None,
             cost: Some(Cost { usd: 0.0 }),
+            cost_coverage: None,
             request_count: Some(1),
         }]);
         assert_eq!(
@@ -1614,6 +1631,7 @@ mod tests {
             variant: None,
             tokens: None,
             cost: Some(Cost { usd: 0.5 }),
+            cost_coverage: None,
             request_count: Some(1),
         }]);
         let measurement = measurement("claude", view);
@@ -1632,6 +1650,7 @@ mod tests {
                 variant: None,
                 tokens: None,
                 cost: Some(Cost { usd: 0.0 }),
+                cost_coverage: None,
                 request_count: None,
             },
             agent_tapes_core::usage::ModelUsage {
@@ -1639,6 +1658,7 @@ mod tests {
                 variant: None,
                 tokens: view.tokens.clone(),
                 cost: Some(Cost { usd: 0.5 }),
+                cost_coverage: None,
                 request_count: Some(1),
             },
         ]);
