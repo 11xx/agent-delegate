@@ -162,6 +162,41 @@ impl Stores {
         agent_tapes_core::resolve_session(self.harness_backends(harness), query)
     }
 
+    /// One run's backend session read whole into tapes' usage view. The view
+    /// is the session's measurement, whichever runs executed in it. The run's
+    /// recorded session ID is canonical, so lookup is exact and never scans a
+    /// store for a prefix.
+    pub fn run_usage(&self, meta: &crate::RunMeta) -> Result<agent_tapes_core::usage::UsageView> {
+        let backends = self.harness_backends(&meta.backend);
+        anyhow::ensure!(
+            !backends.is_empty(),
+            "no {} session store is available",
+            meta.backend
+        );
+        let id = meta.session_id.as_deref().ok_or(NoExchangeRecorded)?;
+        for backend in backends {
+            if let Some(session) = backend.locate(id)?.filter(|session| session.id == id) {
+                return whole_usage(backend.as_ref(), &session);
+            }
+        }
+        if meta.backend == "claude" {
+            if let crate::status::SessionFileObservation::Found { path, .. } =
+                crate::status::locate_session_file(meta)
+            {
+                if let (Some(root), Some(canonical)) = (
+                    path.parent().and_then(std::path::Path::parent),
+                    path.file_stem().and_then(|name| name.to_str()),
+                ) {
+                    let backend = backend::claude::ClaudeBackend::new(root);
+                    if let Some(session) = backend.locate(canonical)? {
+                        return whole_usage(&backend, &session);
+                    }
+                }
+            }
+        }
+        Err(NoExchangeRecorded.into())
+    }
+
     /// Read the exchange of `session` as recorded by `harness`.
     pub fn read(&self, harness: &str, session: &str, limits: Limits) -> Result<Exchange> {
         let backends = self.harness_backends(harness);
@@ -282,6 +317,21 @@ impl std::fmt::Display for ExecutorMismatch {
     }
 }
 impl std::error::Error for ExecutorMismatch {}
+
+/// One session's recording read whole: turns fold as they stream and the
+/// counters fold from every record up to the length the read observed.
+fn whole_usage(
+    backend: &dyn Backend,
+    session: &agent_tapes_core::model::Session,
+) -> Result<agent_tapes_core::usage::UsageView> {
+    let mut turns = agent_tapes_core::usage::TurnTally::default();
+    let read = backend.stream_transcript(session, None, &mut |turn| {
+        turns.add(&turn);
+        Ok(())
+    })?;
+    let whole = backend.stream_session(session, &read)?;
+    Ok(agent_tapes_core::usage::streamed(&whole, turns, &read))
+}
 
 /// A run's native recording remains readable across observer store overrides.
 fn locate_run_session(

@@ -78,7 +78,19 @@ list --caller-session SESSION, and list --summary [--consumer NAME] --json for
 running, ready and stalled counts. status --json (agent-delegate-status/3)
 carries retained automatic follow-up outcomes under signals.follow_up, including
 rejection reasons, and backend_session_file {state, path, age_secs} beside the rendered
-signals; read the session path there, never from signal prose. ack --consumer NAME and events --pending
+signals; read the session path there, never from signal prose. A finished
+run's status --json, wait --json and follow summary carry usage: the backend
+session's tapes measurement with its accounting basis and coverage, token
+categories, served models and frontier; observation final, partial (a live,
+cancelled or lost run in the session) or unavailable; and its scope, the runs
+sharing that session. A resumed run shares its parent's scope, and the figures
+are the session's, never one run's own. A harness dollar figure is a
+harness-calculated-estimate with unknown pricing basis; without one, money is
+absent, never zero.
+list --usage [--label LABEL] [--change CHANGE | --journal FILE] [--by label|change]
+totals the selected runs' consumption as agent-delegate-usage/1: each backend
+session counted once, one total per harness, since token categories are never
+summed across harnesses. ack --consumer NAME and events --pending
 --consumer NAME [--ack] consume each finished run once. To collect whichever
 run finishes next:
   agent-delegate wait-any (--run HANDLE... | --caller-session SESSION)

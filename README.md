@@ -690,6 +690,38 @@ with the `expected` path, `unavailable` with a `detail`, or `not-applicable`.
 Read the path from this object; the `signals` strings are rendered prose. A run without an event log folds its
 synthesized events. `--json` requires a handle; `list` is the plural form.
 
+A finished run's object also carries `usage`: what its backend session
+recorded, read whole through tapes. It is `null` while the run is live.
+`usage.observation` is `final` when every run that executed in the session
+exited; `partial` when one is still live or was cancelled, lost or never
+launched, so the figures are the latest observation at
+`measurement.frontier`; and `unavailable`, with a `reason`, when no session
+was recorded or its recording cannot be read.
+
+`usage.scope` is the measurement scope: the backend session
+(`kind: "backend-session"`), every retained run that executed in it (`runs`,
+in dispatch order), whether it is `shared`, and `forked: true` when the
+session branched from another and its recording may repeat that consumption.
+A resumed run continues its parent's session, so both report one shared
+scope, and its figures are the session's, never either run's own.
+
+`usage.measurement` carries tapes' `accounting` (`basis` `recorded-total` or
+`summed-requests`; `coverage` `session`, `read-window` or `since-reset`), the
+token categories under `tokens` (`input`, `output`, `reasoning`,
+`cache_read`, `cache_write`, each present only when recorded), the served
+`models` with any per-model split the harness recorded, `model_observation`,
+`frontier` (`source_length`, `observed_at`, `last_activity_at`), `truncated`,
+and tapes' `notes`. A dollar figure the harness wrote appears under `money`:
+
+```json
+{"kind":"harness-calculated-estimate","currency":"USD","amount":0.375,
+ "pricing_basis":"unknown","source":"pi recording","scope":"backend-session",
+ "coverage":"session","precision":"as-recorded"}
+```
+
+Without a harness figure, `money` is absent, never zero. Human `status`
+prints the same usage as one `usage:` line.
+
 Claude terminal events carry `warnings` and `pending_background_work`. A
 `background-work-pending` warning lists unresolved work as objects with
 `tool_use_id` and `task_id` (null when the stream provides no corresponding
@@ -829,8 +861,9 @@ or model-capacity failure to `stopped` with the error as its note, and another n
 `--json` changes only the output, never the exit status. A terminal result
 prints one `agent-delegate-wait/1` object with `handle`, `terminal` (the
 terminal event kind), `status` (the retained child status, not the caller exit),
-`reason`, `report_path`, `report` (the report text or null), and `follow_up`
-(the retained automatic follow-up outcomes). Terminal collection waits for
+`reason`, `report_path`, `report` (the report text or null), `follow_up`
+(the retained automatic follow-up outcomes), and `usage` (the object
+`status --json` carries). Terminal collection waits for
 queued automatic follow-up launch attempts and includes rejection reasons in
 text output. `--timeout` bounds waiting for the parent exit; collecting its
 follow-up launch outcomes can take longer. `wait-any` uses the same collection
@@ -896,6 +929,46 @@ any `playground_error`, and, once a warm resume took the process over,
 
 `--caller-session SESSION` keeps only runs whose recorded caller session
 equals `SESSION`, and combines with `--json`, `--all` and `--since`.
+`--label LABEL`, `--change CHANGE` and `--journal FILE` keep only runs with
+that label or Arc subject, and combine the same way.
+
+`--usage` totals what the same selection consumed instead of listing it:
+
+```sh
+agent-delegate list --usage --change change-123 --all --json
+agent-delegate list --usage --by label --since 7d
+```
+
+Each backend session is read once and counted once, however many selected
+runs executed in it, so a resumed run and its parent count one session. A
+selected run's whole session counts, including consumption outside the
+window. Totals are per harness: token categories from different harnesses are
+never summed, and harness-calculated estimates sum only within one harness,
+over the sessions that recorded one. `--by label` or `--by change` adds a
+total per label or Arc change; groups can share a session, so the overall
+`totals` are their union, not the sum of the groups. Activity events' `usage`
+rows are coalesced telemetry and never enter these totals.
+
+`--json` prints one `agent-delegate-usage/1` object:
+
+- `selection`: `label`, `change`, `journal`, `caller_session`, and `window`
+  (`since`, `until`), which is null under `--all`;
+- `by`, and `groups`, each with `by`, `key`, `runs` and `totals`;
+- `totals`, one per harness over every selected session;
+- `sessions`: each session's `harness`, `session_id`, the selected `runs` that
+  executed in it, and the `observation`, `scope` and `measurement` that
+  `status --json` carries;
+- `unmeasured`: each selected run without a measurement, with `handle`,
+  `harness` and `reason`.
+
+A harness total carries `sessions`, `runs`, summed `tokens`, `counted` (the
+sessions behind each category), `coverage`, `complete`, `money` and `models`.
+`coverage` counts sessions by accounting coverage (`session`, `read_window`,
+`since_reset`, `no_accounting`), `partial` and `forked` sessions, and
+`unmeasured_runs`. `complete` is false whenever any count but `session` is
+nonzero, and the figures are then a known subtotal. A `money` total names its
+`kind`, `currency`, `amount`, `pricing_basis`, the `sessions` that carried a
+figure, and whether it is `complete`.
 
 `--summary` counts the same selection instead of listing it:
 
@@ -1205,8 +1278,9 @@ a message has `seq: null`; event-backed lifecycle rows retain their event
 sequence. Exchange failures carry `reason` and `text`.
 Summary fields include `terminal`, `status`,
 `signal`, `reason`, `duration_secs`, `report_path`, `arc_change`, `warnings`,
-`pending_background_work`, `remaining_tool_calls` and `follow_up` (retained
-automatic follow-up outcomes). `tools` carries counts
+`pending_background_work`, `remaining_tool_calls`, `follow_up` (retained
+automatic follow-up outcomes) and `usage`, the object `status --json` carries;
+the text summary ends with its `usage:` line. `tools` carries counts
 in `turns`, keyed by turn and then tool name. Stopping a follower releases its
 claim without cancelling the backend or acknowledging unfinished work.
 

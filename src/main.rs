@@ -380,8 +380,9 @@ struct StatusArgs {
     #[arg(value_name = "HANDLE")]
     handle: Option<String>,
     /// Print retained follow-up outcomes, including rejection reasons, and the
-    /// run's signals, its structured backend session file, and its
-    /// folded event state as one agent-delegate-status/3 JSON object.
+    /// run's signals, its structured backend session file, its
+    /// folded event state and, once it has finished, the usage its backend
+    /// session recorded as one agent-delegate-status/3 JSON object.
     #[arg(long, requires = "handle")]
     json: bool,
 }
@@ -497,6 +498,37 @@ struct ListArgs {
     /// Consumer whose unacknowledged finished runs count as ready.
     #[arg(long, value_name = "NAME", requires = "summary", default_value = agent_delegate::events::COLLECT_CONSUMER)]
     consumer: String,
+    /// Keep only runs with this label.
+    #[arg(long, value_name = "LABEL")]
+    label: Option<String>,
+    /// Keep only runs whose Arc subject is this change.
+    #[arg(long, value_name = "CHANGE", conflicts_with = "journal")]
+    change: Option<String>,
+    /// Keep only runs whose Arc subject is this journal artifact.
+    #[arg(long, value_name = "FILE")]
+    journal: Option<String>,
+    /// Total what the selected runs consumed instead of listing them: each
+    /// backend session once, one total per harness.
+    #[arg(long, conflicts_with = "summary")]
+    usage: bool,
+    /// Also total the selected runs grouped by label or Arc change.
+    #[arg(long, value_enum, value_name = "DIMENSION", requires = "usage")]
+    by: Option<UsageGroupArg>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum UsageGroupArg {
+    Label,
+    Change,
+}
+
+impl UsageGroupArg {
+    fn into_group(self) -> agent_delegate::usage::GroupBy {
+        match self {
+            Self::Label => agent_delegate::usage::GroupBy::Label,
+            Self::Change => agent_delegate::usage::GroupBy::Change,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -1847,11 +1879,13 @@ fn command_status(args: StatusArgs) -> Result<()> {
             &paths.handle,
             &agent_delegate::events::read(&paths)?,
         )?;
+        let usage = agent_delegate::usage::run_usage(&paths);
         let object = serde_json::json!({
             "schema": "agent-delegate-status/3",
             "signals": signals,
             "backend_session_file": signals.backend_session,
             "state": state,
+            "usage": usage,
         });
         println!("{}", serde_json::to_string(&object)?);
         return Ok(());
@@ -1880,6 +1914,9 @@ fn command_status(args: StatusArgs) -> Result<()> {
         match inspection {
             Ok(signals) => print!("{}", render_status(&signals)),
             Err(error) => println!("handle: {}\nstatus: unavailable ({error:#})", paths.handle),
+        }
+        if let Some(usage) = agent_delegate::usage::run_usage(&paths) {
+            println!("{}", agent_delegate::usage::render_run_usage(&usage));
         }
         if let Ok(state) = agent_delegate::events::read(&paths)
             .and_then(|events| agent_delegate::events::RunState::fold(&paths.handle, &events))
@@ -2554,6 +2591,7 @@ fn wait_json(paths: &RunPaths, exit: &ExitRecord) -> Result<serde_json::Value> {
         "reason": exit.reason,
         "report_path": paths.report,
         "report": report,
+        "usage": agent_delegate::usage::run_usage(paths),
     }))
 }
 
@@ -3021,11 +3059,17 @@ fn command_list(args: ListArgs) -> Result<()> {
                 continue;
             }
         }
+        if !matches_subject(meta.as_ref(), &args) {
+            continue;
+        }
         shown.push(ListedRun { paths, meta, exit });
     }
 
     if args.summary {
         return print_summary(&shown, &args.consumer, args.json);
+    }
+    if args.usage {
+        return print_usage(&store, &shown, &args, (!args.all).then_some(cutoff));
     }
 
     if args.json {
@@ -3042,6 +3086,62 @@ fn command_list(args: ListArgs) -> Result<()> {
     }
     if hidden > 0 {
         println!("{hidden} finished runs ended more than {} ago; use --all to list them, or --since <duration> to widen the window", args.since);
+    }
+    Ok(())
+}
+
+/// Whether a run carries the label and Arc subject the listing selects.
+fn matches_subject(meta: Option<&RunMeta>, args: &ListArgs) -> bool {
+    if args.label.is_none() && args.change.is_none() && args.journal.is_none() {
+        return true;
+    }
+    let Some(meta) = meta else {
+        return false;
+    };
+    let arc = meta.arc.as_ref();
+    args.label.as_ref().is_none_or(|label| &meta.label == label)
+        && args
+            .change
+            .as_ref()
+            .is_none_or(|change| arc.and_then(|arc| arc.change.as_ref()) == Some(change))
+        && args
+            .journal
+            .as_ref()
+            .is_none_or(|journal| arc.and_then(|arc| arc.journal.as_ref()) == Some(journal))
+}
+
+fn print_usage(
+    store: &RunStore,
+    runs: &[ListedRun],
+    args: &ListArgs,
+    since: Option<chrono::DateTime<Utc>>,
+) -> Result<()> {
+    use agent_delegate::usage;
+    let retained = usage::retained_runs(store)?;
+    let selected: Vec<_> = runs
+        .iter()
+        .filter_map(|run| retained.iter().find(|kept| kept.handle == run.paths.handle))
+        .collect();
+    let selection = usage::FleetSelection {
+        label: args.label.clone(),
+        change: args.change.clone(),
+        journal: args.journal.clone(),
+        caller_session: args.caller_session.clone(),
+        window: since.map(|since| usage::Window {
+            since,
+            until: Utc::now(),
+        }),
+    };
+    let fleet = usage::fleet_usage(
+        &retained,
+        &selected,
+        selection,
+        args.by.map(UsageGroupArg::into_group),
+    );
+    if args.json {
+        println!("{}", serde_json::to_string(&fleet)?);
+    } else {
+        print!("{}", usage::render_fleet_usage(&fleet));
     }
     Ok(())
 }

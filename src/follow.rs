@@ -360,6 +360,7 @@ fn message(out: &mut impl Write, json_output: bool, handle: &str, entry: &Entry)
 
 fn summary(
     out: &mut impl Write,
+    stores: &Stores,
     paths: &RunPaths,
     meta: &RunMeta,
     terminal: &RunEvent,
@@ -399,13 +400,19 @@ fn summary(
         text.push('\n');
         text.push_str(&crate::control::render_follow_up_outcomes(&follow_up));
     }
+    let usage = crate::usage::run_usage_with(stores, paths);
+    if let Some(usage) = &usage {
+        text.push('\n');
+        text.push_str(&crate::usage::render_run_usage(usage));
+    }
     emit(
         out,
         json_output,
         "summary",
         &paths.handle,
         json!({"terminal": terminal.kind, "status": exit.status, "signal": exit.signal, "reason": exit.reason, "duration_secs": duration,
-            "report_path": report, "arc_change": arc, "warnings": warnings, "pending_background_work": pending, "remaining_tool_calls": progress.calls, "follow_up": follow_up}),
+            "report_path": report, "arc_change": arc, "warnings": warnings, "pending_background_work": pending, "remaining_tool_calls": progress.calls, "follow_up": follow_up,
+            "usage": usage}),
         &text,
     )?;
     Ok(exit.caller_status())
@@ -448,7 +455,7 @@ fn follow_with_stores(
         .iter()
         .find(|event| events::is_terminal(&event.kind))
     {
-        let status = summary(out, &paths, &meta, terminal, &progress, json_output)?;
+        let status = summary(out, stores, &paths, &meta, terminal, &progress, json_output)?;
         events::acknowledge(&paths, consumer)?;
         return Ok(status);
     }
@@ -522,7 +529,7 @@ fn follow_with_stores(
                     message(out, json_output, handle, &entry)?;
                 }
                 progress.tools(out, json_output, handle)?;
-                let status = summary(out, &paths, &meta, &event, &progress, json_output)?;
+                let status = summary(out, stores, &paths, &meta, &event, &progress, json_output)?;
                 events::acknowledge(&paths, consumer)?;
                 return Ok(status);
             }

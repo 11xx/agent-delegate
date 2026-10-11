@@ -214,3 +214,32 @@ fn guide_and_help_name_the_arc_journal_subject_and_executor_binding() {
         );
     }
 }
+
+#[test]
+fn guide_and_help_describe_run_usage_and_the_fleet_totals() {
+    let guide = guide();
+    for required in [
+        "A finished run's status --json, wait --json and follow summary carry usage",
+        "the figures are the session's, never one run's own",
+        "money is absent, never zero",
+        "list --usage [--label LABEL] [--change CHANGE | --journal FILE] [--by label|change]",
+        "agent-delegate-usage/1",
+        "never summed across harnesses",
+    ] {
+        assert!(guide.contains(required), "guide is missing {required:?}");
+    }
+    let help = stdout_of(&["list", "--help"]);
+    for required in [
+        "--usage",
+        "--by <DIMENSION>",
+        "--label <LABEL>",
+        "--change <CHANGE>",
+        "--journal <FILE>",
+    ] {
+        assert!(
+            help.contains(required),
+            "list --help is missing {required}: {help}"
+        );
+    }
+    assert!(stdout_of(&["status", "--help"]).contains("the usage its backend session recorded"));
+}

@@ -18,6 +18,7 @@ mod route;
 mod status;
 mod store;
 mod terminal;
+pub mod usage;
 mod watch;
 
 pub use arc::{
