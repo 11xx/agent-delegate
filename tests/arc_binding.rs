@@ -47,6 +47,12 @@ impl Fixture {
             &bin.join("arc"),
             format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$ARC_FIXTURE_LOG\"\n{arc_body}\n"),
         );
+        // The follow-up keeper launches `resume` through PATH.
+        std::os::unix::fs::symlink(
+            env!("CARGO_BIN_EXE_agent-delegate"),
+            bin.join("agent-delegate"),
+        )
+        .unwrap();
         let arc_log = root.join("arc.log");
         Self {
             root,
@@ -332,4 +338,54 @@ fn journal_and_change_are_exclusive_subjects() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(fixture.arc_calls().is_empty());
+}
+
+#[test]
+fn an_automatic_follow_up_records_its_own_dispatch_and_bind() {
+    let fixture = Fixture::recording();
+    let (parent, _) = fixture.launch(&["--arc", "--journal", "fixture-plan.md"]);
+    fixture.wait(&parent);
+    let brief = fixture.brief.to_str().unwrap();
+    fixture.run(&[
+        "follow-up",
+        &parent,
+        "--brief",
+        brief,
+        "--command-id",
+        "next",
+        "--json",
+    ]);
+    let paths = agent_delegate::RunStore::new(fixture.state.join("agent-delegate"))
+        .paths(&parent)
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let child = loop {
+        let applied = agent_delegate::events::read(&paths)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.kind == "follow-up" && event.data["outcome"] == "applied");
+        if let Some(event) = applied {
+            break event.data["new_handle"].as_str().unwrap().to_owned();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the follow-up never dispatched"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    fixture.wait(&child);
+
+    let log = fixture.arc_calls();
+    let dispatches = calls(&log, "dispatch");
+    assert_eq!(dispatches.len(), 2, "{log:?}");
+    assert!(
+        dispatches[1].contains(&format!("--journal fixture-plan.md --note {child}")),
+        "{log:?}"
+    );
+    assert!(
+        calls(&log, "bind")
+            .iter()
+            .any(|call| call.ends_with(&format!("--executor-session {SESSION} --handle {child}"))),
+        "{log:?}"
+    );
 }
