@@ -95,8 +95,9 @@ are the session's, never one run's own. A harness dollar figure is a
 harness-calculated-estimate with unknown pricing basis; without one, money is
 absent, never zero; a recorded zero beside nonzero usage is unmeasured. Each token
 category carries its own complete, counted, missing and known_subtotal or
-bounds. Source bounds, read gaps and accounting notes withhold completeness;
-Pi abandoned-branch warnings qualify the active-branch measurement. Summed
+bounds. Source bounds, read gaps, unrecognized records and accounting notes
+withhold completeness. Pi abandoned-branch warnings qualify the active-branch
+measurement. Summed
 requests have unproven per-event counter/cost coverage and remain qualified.
 Served-model attribution is incomplete and never added to session figures.
 Recording paths and raw reader errors are replaced by fixed reason categories.

@@ -518,6 +518,7 @@ struct ListArgs {
     /// Read each selected backend session once, including its whole history
     /// outside --since. Partition by harness and accounting basis; report
     /// per-counter coverage and bounds for sessions with unproven disjoint lineage.
+    /// Source gaps, including unrecognized records, withhold completeness.
     #[arg(long, conflicts_with = "summary")]
     usage: bool,
     /// Also total the selected runs grouped by label or Arc change.

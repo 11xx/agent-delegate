@@ -746,7 +746,8 @@ unestablished, and are never added to the session figure. Human `status`
 prints the same usage as one `usage:` line with category qualifications.
 
 A final process observation does not establish complete accounting. Source
-bounds, read gaps and accounting notes make measurements incomplete. Pi
+bounds, read gaps, unrecognized records and accounting notes make
+measurements incomplete. Pi
 abandoned-branch warnings mean the reader measured only the active branch;
 its known amounts remain visible with that reason. For `summed-requests`,
 the reader does not establish that every event recorded each counter or

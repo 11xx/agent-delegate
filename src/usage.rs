@@ -325,6 +325,14 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
     if view.read.as_ref().is_some_and(|read| !read.gaps.is_empty()) {
         notes.insert("source-read-gap".to_owned());
     }
+    if view
+        .read
+        .as_ref()
+        .and_then(|read| read.unmapped.as_ref())
+        .is_some_and(|unmapped| unmapped.unrecognized.values().any(|count| *count > 0))
+    {
+        notes.insert("source-unrecognized-record".to_owned());
+    }
     if view.attribution.as_ref().is_some_and(|attribution| {
         !attribution.incomplete.is_empty() || !attribution.bounds.is_empty()
     }) {
@@ -1247,7 +1255,7 @@ mod tests {
 
     #[test]
     fn bounds_and_notes_withhold_category_and_money_completeness() {
-        for gap in ["flag", "bound", "note"] {
+        for gap in ["flag", "bound", "note", "unrecognized"] {
             let mut view = view();
             match gap {
                 "flag" => view.truncated = true,
@@ -1255,6 +1263,14 @@ mod tests {
                     .truncation
                     .source
                     .push(SourceBound::FileTail { bytes: 10 }),
+                "unrecognized" => view.read = Some(
+                    serde_json::from_value(json!({
+                        "source_length":100,"configured_bound":100,"coordinate_domain":"file-bytes",
+                        "projection":"whole","observed_at":Utc::now(),"ranges":[],
+                        "unmapped":{"unrecognized":{"future-usage":1}}
+                    }))
+                    .unwrap(),
+                ),
                 _ => view
                     .notes
                     .push("cannot read /private/recording.jsonl".to_owned()),
