@@ -72,6 +72,58 @@ impl Fixture {
         )
     }
 
+    fn ordering() -> Self {
+        let fixture = Self::new(
+            r#"if [ "$2" = dispatch ]; then
+python3 - "$ARC_FIXTURE_LOG" "$XDG_STATE_HOME" "$@" <<'PY'
+import json, pathlib, sys
+args = sys.argv[3:]
+handle = args[args.index('--note') + 1]
+meta = json.loads((pathlib.Path(sys.argv[2]) / 'agent-delegate/runs' / handle / 'meta.json').read_text())
+order = 'before' if meta.get('child_pid') is None and meta.get('supervisor_pid') is None else 'after'
+with open(sys.argv[1], 'a') as log:
+    log.write(f'dispatch-{order}-spawn {handle}\n')
+PY
+echo "01DISPATCH$(grep -c ' dispatch ' "$ARC_FIXTURE_LOG")"
+elif [ "$2" = bind ]; then
+echo 01BIND
+fi"#,
+        );
+        fixture.trace_backend(false);
+        fixture
+    }
+
+    fn trace_backend(&self, stall_first: bool) {
+        let stall = if stall_first {
+            "if [ \"$(grep -c '^backend-start$' \"$ARC_FIXTURE_LOG\")\" = 1 ]; then sleep 60; fi\n"
+        } else {
+            ""
+        };
+        executable::write_executable(&self.bin.join("claude"), format!(
+            "#!/bin/sh\necho backend-start >> \"$ARC_FIXTURE_LOG\"\n{stall}printf '%s\\n' '{{\"type\":\"result\",\"session_id\":\"{SESSION}\",\"result\":\"done\"}}'\n"
+        ));
+    }
+
+    fn assert_dispatch_before_spawn(&self, handle: &str) {
+        let log = self.arc_calls();
+        let marker = log
+            .iter()
+            .position(|line| line == &format!("dispatch-before-spawn {handle}"))
+            .unwrap_or_else(|| panic!("dispatch did not precede spawn for {handle}: {log:?}"));
+        let dispatch = calls(&log, "dispatch")
+            .iter()
+            .position(|line| line.ends_with(&format!("--note {handle}")))
+            .unwrap();
+        let started = log
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.as_str() == "backend-start")
+            .nth(dispatch)
+            .unwrap()
+            .0;
+        assert!(marker < started, "{log:?}");
+    }
+
     fn command(&self) -> Command {
         let mut path = OsString::from(&self.bin);
         path.push(":");
@@ -174,6 +226,70 @@ fn calls<'a>(calls: &'a [String], ceremony: &str) -> Vec<&'a String> {
         .iter()
         .filter(|call| call.starts_with(&format!("run {ceremony} ")))
         .collect()
+}
+
+#[test]
+fn fresh_dispatch_precedes_backend_spawn() {
+    let fixture = Fixture::ordering();
+    let (run, _) = fixture.launch(&["--arc"]);
+    fixture.wait(&run);
+    fixture.assert_dispatch_before_spawn(&run);
+}
+
+#[test]
+fn resume_dispatch_precedes_backend_spawn() {
+    let fixture = Fixture::ordering();
+    let (parent, _) = fixture.launch(&["--arc"]);
+    fixture.wait(&parent);
+    let child = handle(&fixture.run(&[
+        "resume",
+        &parent,
+        "--brief",
+        fixture.brief.to_str().unwrap(),
+    ]));
+    fixture.wait(&child);
+    fixture.assert_dispatch_before_spawn(&child);
+}
+
+#[test]
+fn fork_dispatch_precedes_backend_spawn() {
+    let fixture = Fixture::ordering();
+    let (parent, _) = fixture.launch(&["--arc"]);
+    fixture.wait(&parent);
+    let child =
+        handle(&fixture.run(&["fork", &parent, "--brief", fixture.brief.to_str().unwrap()]));
+    fixture.wait(&child);
+    fixture.assert_dispatch_before_spawn(&child);
+}
+
+#[test]
+fn rerun_dispatch_precedes_backend_spawn() {
+    let fixture = Fixture::ordering();
+    fixture.trace_backend(true);
+    let (parent, _) = fixture.launch(&["--arc"]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !fixture
+        .arc_calls()
+        .iter()
+        .any(|line| line == "backend-start")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "backend never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let paths = agent_delegate::RunStore::new(fixture.state.join("agent-delegate"))
+        .paths(&parent)
+        .unwrap();
+    paths
+        .modify_meta(|meta| {
+            meta.first_output_deadline = chrono::Utc::now() - chrono::Duration::seconds(1)
+        })
+        .unwrap();
+    let child = handle(&fixture.run(&["rerun", &parent]));
+    fixture.wait(&child);
+    fixture.assert_dispatch_before_spawn(&child);
 }
 
 #[test]
@@ -478,7 +594,7 @@ fn journal_and_change_are_exclusive_subjects() {
 
 #[test]
 fn an_automatic_follow_up_records_its_own_dispatch_and_bind() {
-    let fixture = Fixture::recording();
+    let fixture = Fixture::ordering();
     let (parent, _) = fixture.launch(&["--arc", "--journal", "fixture-plan.md"]);
     fixture.wait(&parent);
     let brief = fixture.brief.to_str().unwrap();
@@ -510,6 +626,8 @@ fn an_automatic_follow_up_records_its_own_dispatch_and_bind() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     fixture.wait(&child);
+
+    fixture.assert_dispatch_before_spawn(&child);
 
     let log = fixture.arc_calls();
     let dispatches = calls(&log, "dispatch");

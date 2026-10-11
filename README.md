@@ -567,8 +567,13 @@ the run:
 arc run bind DISPATCH --executor-harness BACKEND --executor-session SESSION --handle HANDLE [--forked-from SESSION]
 ```
 
+The Arc dispatch and its retained event ID precede backend startup on
+`run`, `resume`, `fork`, `rerun` and automatic follow-ups, including queued
+launches. This establishes the assignment boundary before a fresh backend
+can record consumption. A failed dispatch warns and the backend still launches.
+
 The bind runs when the run's `executor-identified` event is recorded, or right
-after the dispatch when the session was known first, and at most once per run.
+after startup when the session ID was known first, and at most once per run.
 A fork passes `--forked-from` with the recorded origin backend session in the
 same harness, whose history the executor started as a copy of. An unknown
 origin omits the field; usage still carries the `forked` flag. Repeating

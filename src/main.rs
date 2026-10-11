@@ -291,8 +291,9 @@ struct LaunchOptions {
     /// Keep the playground for an explicitly requested warm follow-up.
     #[arg(long)]
     retain_playground: bool,
-    /// Record Arc dispatch and one executor bind attempt after metadata and
-    /// cancellation locks are released; forks pass --forked-from with the
+    /// Record Arc dispatch before backend startup and make one bind attempt at
+    /// executor identification after metadata and cancellation locks release.
+    /// An ID known in advance binds after startup. Forks pass --forked-from with the
     /// recorded origin session when known. Failures use fixed reason categories
     /// without raw errors or recording locators.
     #[arg(long)]
@@ -367,8 +368,9 @@ struct FollowOptions {
     /// Keep the playground for an explicitly requested warm follow-up.
     #[arg(long)]
     retain_playground: bool,
-    /// Record Arc dispatch and one executor bind attempt after metadata and
-    /// cancellation locks are released; forks pass --forked-from with the
+    /// Record Arc dispatch before backend startup and make one bind attempt at
+    /// executor identification after metadata and cancellation locks release.
+    /// An ID known in advance binds after startup. Forks pass --forked-from with the
     /// recorded origin session when known. Failures use fixed reason categories
     /// without raw errors or recording locators.
     #[arg(long)]
@@ -1600,6 +1602,23 @@ fn start_plan(
         );
     }
     paths.ensure_log()?;
+    if let Some(options) = plan.arc.as_ref() {
+        if let Some(event_id) = record_dispatch(&plan.route, &plan.repo, options, &paths.handle) {
+            if paths
+                .modify_meta(|meta| {
+                    if let Some(arc) = meta.arc.as_mut() {
+                        arc.dispatch_event_id = Some(event_id.clone());
+                    }
+                })
+                .is_err()
+            {
+                eprintln!(
+                    "warning: arc-dispatch-result-unrecorded: run {}",
+                    paths.handle
+                );
+            }
+        }
+    }
     let printed_child_pid = if let Some(parent_handle) = &plan.queue_parent {
         if let Err(error) =
             enqueue_follow_up(store, parent_handle, &paths, plan.supersedes.as_deref())
@@ -1635,26 +1654,11 @@ fn start_plan(
     };
     let mut recorded_meta = paths.read_meta()?;
     warn_unbounded_once(&paths);
-    if let Some(options) = plan.arc.as_ref() {
-        if let Some(event_id) = record_dispatch(&plan.route, &plan.repo, options, &paths.handle) {
-            match paths.modify_meta(|meta| {
-                if let Some(arc) = meta.arc.as_mut() {
-                    arc.dispatch_event_id = Some(event_id.clone());
-                }
-            }) {
-                Ok(_) => {
-                    // A session identified before the dispatch was recorded
-                    // binds now; a later one binds when it is identified.
-                    bind_identified_executor(&paths);
-                    if let Ok(meta) = paths.read_meta() {
-                        recorded_meta = meta;
-                    }
-                }
-                Err(_) => eprintln!(
-                    "warning: arc-dispatch-result-unrecorded: run {}",
-                    paths.handle
-                ),
-            }
+    if plan.arc.is_some() {
+        // Known session IDs bind after startup; fresh IDs bind when observed.
+        bind_identified_executor(&paths);
+        if let Ok(meta) = paths.read_meta() {
+            recorded_meta = meta;
         }
     }
     print_started(&paths, &recorded_meta, &invocation, printed_child_pid)?;

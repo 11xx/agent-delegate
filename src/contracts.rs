@@ -28,10 +28,13 @@ count, whether the kernel killed the backend or a descendant.
 
 run, resume and fork accept --arc [--change CHANGE | --journal FILE]
 [--on-behalf-of PRINCIPAL]. An Arc-enabled run records arc run dispatch with
-its subject, then arc run bind DISPATCH --executor-harness BACKEND
+its subject before backend startup, retaining the event ID before spawning
+the backend. This ordering covers run, resume, fork, rerun and automatic
+follow-ups, including queued launches. A failed dispatch warns and the backend
+still launches. Then arc run bind DISPATCH --executor-harness BACKEND
 --executor-session SESSION --handle HANDLE [--forked-from SESSION] once its
-executor is identified. A fork passes its recorded origin session in the same
-harness as --forked-from; an unknown origin omits the field and keeps the
+executor is identified; an ID known in advance binds after startup. A fork
+passes its recorded origin session in the same harness as --forked-from; an unknown origin omits the field and keeps the
 usage's forked flag. Repeating identical binding values records nothing;
 different values refuse.
 A follow-up of an Arc-enabled handle, automatic follow-ups and reruns
