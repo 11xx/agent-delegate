@@ -67,6 +67,7 @@ pub fn build_arc_bind_args(
     executor_harness: &str,
     executor_session: &str,
     handle: Option<&str>,
+    forked_from: Option<&str>,
 ) -> Vec<String> {
     let mut args = vec![
         "run".to_owned(),
@@ -79,6 +80,9 @@ pub fn build_arc_bind_args(
     ];
     if let Some(handle) = handle {
         args.extend(["--handle".to_owned(), handle.to_owned()]);
+    }
+    if let Some(session) = forked_from {
+        args.extend(["--forked-from".to_owned(), session.to_owned()]);
     }
     args
 }
@@ -202,12 +206,14 @@ pub fn record_bind(
     executor_harness: &str,
     executor_session: &str,
     handle: Option<&str>,
+    forked_from: Option<&str>,
 ) -> Result<Option<String>, String> {
     let args = build_arc_bind_args(
         dispatch_event_id,
         executor_harness,
         executor_session,
         handle,
+        forked_from,
     );
     let output = Command::new("arc")
         .args(&args)
@@ -262,6 +268,9 @@ pub fn bind_identified_executor(paths: &RunPaths) {
         &meta.backend,
         session_id,
         Some(&paths.handle),
+        (meta.mode == crate::RunMode::Fork)
+            .then_some(arc.forked_from.as_deref())
+            .flatten(),
     );
     if let Err(detail) = &result {
         warn("arc run bind", detail);
@@ -464,7 +473,8 @@ mod tests {
                 "01DISPATCH",
                 "claude",
                 "00000000-0000-4000-8000-000000000001",
-                Some("implement-20260101T000000Z-0001")
+                Some("implement-20260101T000000Z-0001"),
+                None
             ),
             [
                 "run",
@@ -479,7 +489,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            build_arc_bind_args("01DISPATCH", "pi", "session-pi", None),
+            build_arc_bind_args("01DISPATCH", "pi", "session-pi", None, None),
             [
                 "run",
                 "bind",
@@ -488,6 +498,46 @@ mod tests {
                 "pi",
                 "--executor-session",
                 "session-pi"
+            ]
+        );
+    }
+
+    #[test]
+    fn bind_args_name_the_fork_origin_when_present() {
+        assert_eq!(
+            build_arc_bind_args(
+                "01DISPATCH",
+                "claude",
+                "child",
+                Some("handle"),
+                Some("origin")
+            ),
+            [
+                "run",
+                "bind",
+                "01DISPATCH",
+                "--executor-harness",
+                "claude",
+                "--executor-session",
+                "child",
+                "--handle",
+                "handle",
+                "--forked-from",
+                "origin"
+            ]
+        );
+        assert_eq!(
+            build_arc_bind_args("01DISPATCH", "pi", "child", None, Some("origin")),
+            [
+                "run",
+                "bind",
+                "01DISPATCH",
+                "--executor-harness",
+                "pi",
+                "--executor-session",
+                "child",
+                "--forked-from",
+                "origin"
             ]
         );
     }

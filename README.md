@@ -564,11 +564,15 @@ dispatch and the backend session are known, it records which session executed
 the run:
 
 ```sh
-arc run bind DISPATCH --executor-harness BACKEND --executor-session SESSION --handle HANDLE
+arc run bind DISPATCH --executor-harness BACKEND --executor-session SESSION --handle HANDLE [--forked-from SESSION]
 ```
 
 The bind runs when the run's `executor-identified` event is recorded, or right
 after the dispatch when the session was known first, and at most once per run.
+A fork passes `--forked-from` with the recorded origin backend session in the
+same harness, whose history the executor started as a copy of. An unknown
+origin omits the field; usage still carries the `forked` flag. Repeating
+identical binding values records nothing; different values refuse.
 A follow-up of an Arc-enabled stored handle is its own dispatch with its own
 bind: `resume`, `fork`, an automatic `follow-up` and `rerun` each record one,
 inheriting the parent's subject and `--on-behalf-of` unless `--arc` names

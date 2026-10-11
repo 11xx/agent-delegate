@@ -9,6 +9,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SESSION: &str = "00000000-0000-4000-8000-0000000000a1";
+const FORK_SESSION: &str = "00000000-0000-4000-8000-0000000000b2";
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 struct Fixture {
@@ -203,6 +204,116 @@ fn journal_subject_dispatch_binds_the_identified_executor() {
     assert_eq!(meta["arc"]["dispatch_event_id"], "01DISPATCH1");
     assert_eq!(meta["arc"]["bind_event_id"], "01BIND");
     assert_eq!(meta["arc"]["bound_session"], SESSION);
+    assert!(meta["arc"].get("forked_from").is_none());
+}
+
+#[test]
+fn a_claude_fork_binds_with_its_recorded_origin_session() {
+    let fixture = Fixture::recording();
+    let (parent, _) = fixture.launch(&["--arc", "--journal", "fixture-plan.md"]);
+    fixture.wait(&parent);
+    executable::write_executable(
+        &fixture.bin.join("claude"),
+        format!("#!/bin/sh\ncase \"$*\" in *\"--resume {SESSION} --fork-session\"*) ;; *) exit 1 ;; esac\nprintf '%s\\n' '{{\"type\":\"result\",\"session_id\":\"{FORK_SESSION}\",\"result\":\"done\"}}'\n"),
+    );
+    let child =
+        handle(&fixture.run(&["fork", &parent, "--brief", fixture.brief.to_str().unwrap()]));
+    fixture.wait(&child);
+
+    let log = fixture.arc_calls();
+    let binds = calls(&log, "bind");
+    assert_eq!(binds.len(), 2, "{log:?}");
+    assert_eq!(binds[1], &format!(
+        "run bind 01DISPATCH2 --executor-harness claude --executor-session {FORK_SESSION} --handle {child} --forked-from {SESSION}"
+    ));
+    let meta = fixture.meta(&child);
+    assert_eq!(meta["arc"]["forked_from"], SESSION);
+    assert_eq!(meta["arc"]["bound_session"], FORK_SESSION);
+}
+
+#[test]
+fn a_raw_session_fork_binds_with_its_supplied_origin_session() {
+    let fixture = Fixture::recording();
+    let child = handle(&fixture.run(&[
+        "fork",
+        FORK_SESSION,
+        "--profile",
+        "implement",
+        "--backend",
+        "claude",
+        "--repo",
+        fixture.repo.to_str().unwrap(),
+        "--brief",
+        fixture.brief.to_str().unwrap(),
+        "--arc",
+        "--journal",
+        "fixture-plan.md",
+    ]));
+    fixture.wait(&child);
+    let log = fixture.arc_calls();
+    assert_eq!(calls(&log, "bind"), [&format!(
+        "run bind 01DISPATCH1 --executor-harness claude --executor-session {SESSION} --handle {child} --forked-from {FORK_SESSION}"
+    )], "{log:?}");
+}
+
+#[test]
+fn a_fork_without_a_retained_origin_binds_without_inference() {
+    let fixture = Fixture::recording();
+    let (parent, _) = fixture.launch(&[]);
+    fixture.wait(&parent);
+    let (child, _) = fixture.launch(&[]);
+    fixture.wait(&child);
+    let paths = agent_delegate::RunStore::new(fixture.state.join("agent-delegate"))
+        .paths(&child)
+        .unwrap();
+    paths
+        .modify_meta(|meta| {
+            meta.mode = agent_delegate::RunMode::Fork;
+            meta.parent_handle = Some(parent.clone());
+            meta.arc = Some(agent_delegate::ArcMeta {
+                dispatch_event_id: Some("01LEGACY".into()),
+                ..Default::default()
+            });
+        })
+        .unwrap();
+    fixture.run(&["status", &child]);
+    let log = fixture.arc_calls();
+    assert_eq!(
+        calls(&log, "bind"),
+        [&format!(
+        "run bind 01LEGACY --executor-harness claude --executor-session {SESSION} --handle {child}"
+    )],
+        "{log:?}"
+    );
+    assert_eq!(fixture.meta(&child)["mode"], "fork");
+}
+
+#[test]
+fn a_non_fork_never_binds_a_retained_fork_origin() {
+    let fixture = Fixture::recording();
+    let (child, _) = fixture.launch(&[]);
+    fixture.wait(&child);
+    let paths = agent_delegate::RunStore::new(fixture.state.join("agent-delegate"))
+        .paths(&child)
+        .unwrap();
+    paths
+        .modify_meta(|meta| {
+            meta.arc = Some(agent_delegate::ArcMeta {
+                dispatch_event_id: Some("01NONFORK".into()),
+                forked_from: Some(FORK_SESSION.into()),
+                ..Default::default()
+            });
+        })
+        .unwrap();
+    fixture.run(&["status", &child]);
+    let log = fixture.arc_calls();
+    assert_eq!(
+        calls(&log, "bind"),
+        [&format!(
+        "run bind 01NONFORK --executor-harness claude --executor-session {SESSION} --handle {child}"
+    )],
+        "{log:?}"
+    );
 }
 
 #[test]
@@ -229,6 +340,10 @@ fn a_follow_up_is_its_own_dispatch_with_the_inherited_subject_and_its_own_bind()
     );
     let binds = calls(&log, "bind");
     assert_eq!(binds.len(), 2, "{log:?}");
+    assert!(
+        binds.iter().all(|call| !call.contains("--forked-from")),
+        "{log:?}"
+    );
     assert!(
         binds[1].starts_with(&format!(
             "run bind 01DISPATCH2 --executor-harness claude --executor-session {SESSION} --handle {child}"

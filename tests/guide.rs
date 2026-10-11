@@ -201,7 +201,7 @@ fn guide_and_help_name_the_arc_journal_subject_and_executor_binding() {
     let guide = guide();
     for required in [
         "--arc [--change CHANGE | --journal FILE]",
-        "arc run bind DISPATCH --executor-harness BACKEND --executor-session SESSION --handle HANDLE",
+        "arc run bind DISPATCH --executor-harness BACKEND --executor-session SESSION --handle HANDLE [--forked-from SESSION]",
         "is its own dispatch and bind and inherits the parent's subject",
     ] {
         assert!(guide.contains(required), "guide is missing {required:?}");
@@ -211,6 +211,10 @@ fn guide_and_help_name_the_arc_journal_subject_and_executor_binding() {
         assert!(
             help.contains("--journal <FILE>") && help.contains("<journal-dir>::<file>"),
             "{command} --help is missing --journal: {help}"
+        );
+        assert!(
+            help.contains("--forked-from") && help.contains("recorded origin session"),
+            "{command} --help is missing fork binding: {help}"
         );
     }
 }

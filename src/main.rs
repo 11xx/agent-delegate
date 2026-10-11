@@ -291,6 +291,8 @@ struct LaunchOptions {
     /// Keep the playground for an explicitly requested warm follow-up.
     #[arg(long)]
     retain_playground: bool,
+    /// Record Arc dispatch and executor binding; forks pass --forked-from
+    /// with the recorded origin session when known.
     #[arg(long)]
     arc: bool,
     #[arg(long, requires = "arc")]
@@ -363,6 +365,8 @@ struct FollowOptions {
     /// Keep the playground for an explicitly requested warm follow-up.
     #[arg(long)]
     retain_playground: bool,
+    /// Record Arc dispatch and executor binding; forks pass --forked-from
+    /// with the recorded origin session when known.
     #[arg(long)]
     arc: bool,
     #[arg(long, requires = "arc")]
@@ -1559,6 +1563,10 @@ fn start_plan(
             change: options.change.clone(),
             journal: options.journal.clone(),
             on_behalf_of: options.on_behalf_of.clone(),
+            forked_from: match &plan.operation {
+                OperationPlan::Fork { session_id } => Some(session_id.clone()),
+                _ => None,
+            },
             ..ArcMeta::default()
         }),
         lifecycle,

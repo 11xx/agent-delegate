@@ -90,6 +90,9 @@ pub struct ArcMeta {
     pub bind_event_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_session: Option<String>,
+    /// The same-harness session copied by this fork, as recorded at launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_failure: Option<String>,
     #[serde(default)]
