@@ -993,14 +993,15 @@ frontiers or unproven event coverage leave the upper bound unestablished.
 `--json` prints one `agent-delegate-usage/1` object:
 
 - `selection`: `label`, `change`, `journal`, `caller_session`, and `window`
-  (`since`, `until`), which is null under `--all`;
+  (`since`, `until`), which is null under `--all`, and `possibly_incomplete`;
 - `by`, and `groups`, each with `by`, `key`, `runs` and `totals`;
 - `totals`, one per harness and accounting `basis` over selected sessions;
 - `sessions`: each session's `harness`, `session_id`, the selected `runs` that
   executed in it, and the `observation`, `scope` and `measurement` that
   `status --json` carries;
 - `unmeasured`: each selected run without a measurement, with `handle`,
-  `harness` and a fixed `reason` category.
+  nullable `harness` and a fixed `reason` category. Unreadable retained records
+  are included even when their membership in the selection cannot be established.
 
 A total carries `sessions`, `runs`, `basis`, `counters`, `counted`, `coverage`,
 `complete`, `money`, `money_missing_sessions`, `notes` and `models`. Each
@@ -1014,11 +1015,25 @@ gaps, unproven event coverage, unknown lineage and unmeasured runs. Overall
 partition follows the same amount/subtotal/bounds rule, with its kind,
 currency, unknown pricing basis and session coverage.
 
-A run with unreadable metadata refuses the fleet read with
-`metadata-unreadable` and its handle. A selected run disappearing between
-listing and measurement refuses with `selected-run-unreadable`. An unreadable
-retained peer also refuses: its relationship to selected sessions cannot be
-established. No requested run is silently dropped or counted as zero.
+Unreadable metadata or exit records remain in `unmeasured` with their handle
+and the fixed reason `metadata-unreadable` or `exit-unreadable`. A selected
+run disappearing between listing and measurement uses
+`selected-run-unreadable`. An unestablished harness is null. Such records
+cannot be matched reliably to subject or time filters, so
+`selection.possibly_incomplete` is true and human output says the selection
+is possibly incomplete. These rows are not assigned to a guessed group.
+
+Readable sessions keep their individual figures and comparable known
+subtotals. Every fleet and group total withholds complete amounts and finite
+upper bounds; `coverage.unmeasured_runs` includes unreadable retained
+records whose selection or harness cannot be established. Known session and
+counter counts describe the readable matched scopes. A run store that cannot
+be listed still refuses with `run-store-unreadable`.
+
+`status` and `wait` for a named run fail with exit code 1 and no JSON result
+when that run's metadata or exit record cannot be read. Their single-run
+errors do not become fleet diagnostics; fleet rows retain fixed categories
+without source paths or raw reader errors.
 
 `--summary` counts the same selection instead of listing it:
 

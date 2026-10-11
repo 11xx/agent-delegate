@@ -519,6 +519,8 @@ struct ListArgs {
     /// outside --since. Partition by harness and accounting basis; report
     /// per-counter coverage and bounds for sessions with unproven disjoint lineage.
     /// Source gaps, including unrecognized records, withhold completeness.
+    /// Unreadable run records remain unmeasured; selection may be incomplete
+    /// and totals are qualified. Only an unlistable store refuses the fleet read.
     #[arg(long, conflicts_with = "summary")]
     usage: bool,
     /// Also total the selected runs grouped by label or Arc change.
@@ -3061,6 +3063,7 @@ fn command_list(args: ListArgs) -> Result<()> {
     let cutoff = Utc::now() - window;
 
     let mut shown = Vec::new();
+    let mut unreadable = Vec::new();
     let mut hidden = 0usize;
     let paths = store.list_paths().map_err(|error| {
         if args.usage {
@@ -3072,13 +3075,18 @@ fn command_list(args: ListArgs) -> Result<()> {
     for paths in paths {
         let _ = reconcile_orphaned_computer_use_run(&paths);
         let _ = agent_delegate::reconcile_lost_executor(&paths);
-        let exit = paths.read_exit().map_err(|error| {
-            if args.usage {
-                anyhow::anyhow!("exit-unreadable: run {}", paths.handle)
-            } else {
-                error
+        let exit = match paths.read_exit() {
+            Ok(exit) => exit,
+            Err(_) if args.usage => {
+                unreadable.push(agent_delegate::usage::Unmeasured {
+                    handle: paths.handle.clone(),
+                    harness: paths.read_meta().ok().map(|meta| meta.backend),
+                    reason: "exit-unreadable".to_owned(),
+                });
+                continue;
             }
-        })?;
+            Err(error) => return Err(error),
+        };
         if let Some(exit) = &exit {
             if !args.all && exit.end_timestamp < cutoff {
                 hidden += 1;
@@ -3086,11 +3094,17 @@ fn command_list(args: ListArgs) -> Result<()> {
             }
         }
         let meta = if args.usage {
-            Some(
-                paths
-                    .read_meta()
-                    .map_err(|_| anyhow::anyhow!("metadata-unreadable: run {}", paths.handle))?,
-            )
+            match paths.read_meta() {
+                Ok(meta) => Some(meta),
+                Err(_) => {
+                    unreadable.push(agent_delegate::usage::Unmeasured {
+                        handle: paths.handle.clone(),
+                        harness: None,
+                        reason: "metadata-unreadable".to_owned(),
+                    });
+                    continue;
+                }
+            }
         } else {
             paths.read_meta().ok()
         };
@@ -3110,7 +3124,13 @@ fn command_list(args: ListArgs) -> Result<()> {
         return print_summary(&shown, &args.consumer, args.json);
     }
     if args.usage {
-        return print_usage(&store, &shown, &args, (!args.all).then_some(cutoff));
+        return print_usage(
+            &store,
+            &shown,
+            &args,
+            (!args.all).then_some(cutoff),
+            unreadable,
+        );
     }
 
     if args.json {
@@ -3156,18 +3176,50 @@ fn print_usage(
     runs: &[ListedRun],
     args: &ListArgs,
     since: Option<chrono::DateTime<Utc>>,
+    unreadable: Vec<agent_delegate::usage::Unmeasured>,
 ) -> Result<()> {
+    let fleet = usage_view(store, runs, args, since, unreadable)?;
+    if args.json {
+        println!("{}", serde_json::to_string(&fleet)?);
+    } else {
+        print!("{}", agent_delegate::usage::render_fleet_usage(&fleet));
+    }
+    Ok(())
+}
+
+fn usage_view(
+    store: &RunStore,
+    runs: &[ListedRun],
+    args: &ListArgs,
+    since: Option<chrono::DateTime<Utc>>,
+    unreadable: Vec<agent_delegate::usage::Unmeasured>,
+) -> Result<agent_delegate::usage::FleetUsage> {
     use agent_delegate::usage;
     let retained = usage::retained_runs(store)?;
+    let mut unreadable: BTreeMap<_, _> = unreadable
+        .into_iter()
+        .chain(retained.unmeasured)
+        .map(|run| (run.handle.clone(), run))
+        .collect();
     let selected: Vec<_> = runs
         .iter()
-        .map(|run| {
-            retained
+        .filter_map(|run| {
+            let kept = retained
+                .runs
                 .iter()
-                .find(|kept| kept.handle == run.paths.handle)
-                .ok_or_else(|| anyhow::anyhow!("selected-run-unreadable: run {}", run.paths.handle))
+                .find(|kept| kept.handle == run.paths.handle);
+            if kept.is_none() {
+                unreadable
+                    .entry(run.paths.handle.clone())
+                    .or_insert_with(|| usage::Unmeasured {
+                        handle: run.paths.handle.clone(),
+                        harness: run.meta.as_ref().map(|meta| meta.backend.clone()),
+                        reason: "selected-run-unreadable".to_owned(),
+                    });
+            }
+            kept
         })
-        .collect::<Result<_>>()?;
+        .collect();
     let selection = usage::FleetSelection {
         label: args.label.clone(),
         change: args.change.clone(),
@@ -3177,19 +3229,16 @@ fn print_usage(
             since,
             until: Utc::now(),
         }),
+        possibly_incomplete: false,
     };
-    let fleet = usage::fleet_usage(
-        &retained,
+    let mut fleet = usage::fleet_usage(
+        &retained.runs,
         &selected,
         selection,
         args.by.map(UsageGroupArg::into_group),
     );
-    if args.json {
-        println!("{}", serde_json::to_string(&fleet)?);
-    } else {
-        print!("{}", usage::render_fleet_usage(&fleet));
-    }
-    Ok(())
+    fleet.include_unmeasured_records(unreadable.into_values().collect());
+    Ok(fleet)
 }
 
 fn print_summary(runs: &[ListedRun], consumer: &str, json: bool) -> Result<()> {
@@ -4440,7 +4489,7 @@ mod tests {
     };
 
     #[test]
-    fn usage_refuses_a_run_that_disappeared_after_listing() {
+    fn usage_keeps_a_run_that_disappeared_after_listing() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("target/usage-disappeared-{}", std::process::id()));
         let store = RunStore::new(&root);
@@ -4456,10 +4505,10 @@ mod tests {
         else {
             panic!("list args")
         };
-        let error = print_usage(&store, &[listed], &args, None)
-            .unwrap_err()
-            .to_string();
-        assert_eq!(error, "selected-run-unreadable: run vanished");
+        let fleet = usage_view(&store, &[listed], &args, None, Vec::new()).unwrap();
+        assert!(fleet.selection.possibly_incomplete);
+        assert_eq!(fleet.unmeasured[0].handle, "vanished");
+        assert_eq!(fleet.unmeasured[0].reason, "selected-run-unreadable");
     }
 
     fn parse_follow_options(extra: &[&str]) -> FollowOptions {

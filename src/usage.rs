@@ -171,6 +171,13 @@ pub struct RetainedRun {
     pub exit: Option<ExitRecord>,
 }
 
+/// Readable retained runs and the records whose selection cannot be established.
+#[derive(Default)]
+pub struct RetainedRuns {
+    pub runs: Vec<RetainedRun>,
+    pub unmeasured: Vec<Unmeasured>,
+}
+
 impl RetainedRun {
     fn scope_key(&self) -> Option<(String, String)> {
         self.meta
@@ -186,27 +193,46 @@ impl RetainedRun {
     }
 }
 
-/// Every retained run in dispatch order. An unreadable record refuses the
-/// fleet read because its session, harness and selection cannot be established.
-pub fn retained_runs(store: &RunStore) -> Result<Vec<RetainedRun>> {
-    let mut runs = Vec::new();
+/// Read every retained record, preserving unreadable records by handle and fixed
+/// reason. Only a store that cannot be listed refuses the read.
+pub fn retained_runs(store: &RunStore) -> Result<RetainedRuns> {
+    let mut retained = RetainedRuns::default();
     for paths in store
         .list_paths()
         .map_err(|_| anyhow::anyhow!("run-store-unreadable"))?
     {
-        let meta = paths
-            .read_meta()
-            .map_err(|_| anyhow::anyhow!("metadata-unreadable: run {}", paths.handle))?;
-        runs.push(RetainedRun {
+        let meta = match paths.read_meta() {
+            Ok(meta) => meta,
+            Err(_) => {
+                retained.unmeasured.push(Unmeasured {
+                    handle: paths.handle,
+                    harness: None,
+                    reason: "metadata-unreadable".to_owned(),
+                });
+                continue;
+            }
+        };
+        let exit = match paths.read_exit() {
+            Ok(exit) => exit,
+            Err(_) => {
+                retained.unmeasured.push(Unmeasured {
+                    handle: paths.handle,
+                    harness: Some(meta.backend),
+                    reason: "exit-unreadable".to_owned(),
+                });
+                continue;
+            }
+        };
+        retained.runs.push(RetainedRun {
             handle: paths.handle.clone(),
-            exit: paths.read_exit().ok().flatten(),
+            exit,
             meta,
         });
     }
-    runs.sort_by(|left, right| {
+    retained.runs.sort_by(|left, right| {
         (left.meta.start_timestamp, &left.handle).cmp(&(right.meta.start_timestamp, &right.handle))
     });
-    Ok(runs)
+    Ok(retained)
 }
 
 /// A finished run's usage; nothing while the run is live. A store that
@@ -248,7 +274,13 @@ pub fn run_usage_with(stores: &Stores, paths: &RunPaths) -> Option<RunUsage> {
         exit: Some(exit),
         meta,
     };
-    let peers = scope_runs(&retained, &this);
+    if !retained.unmeasured.is_empty() {
+        return Some(RunUsage::unreadable(
+            &this.meta,
+            "retained-metadata-unreadable".to_owned(),
+        ));
+    }
+    let peers = scope_runs(&retained.runs, &this);
     Some(measure(stores, &this, &peers))
 }
 
@@ -584,6 +616,7 @@ pub struct FleetSelection {
     pub caller_session: Option<String>,
     /// Runs still live or ended inside the window; absent selects every run.
     pub window: Option<Window>,
+    pub possibly_incomplete: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -605,6 +638,44 @@ pub struct FleetUsage {
     pub totals: Vec<HarnessTotal>,
     pub sessions: Vec<SessionUsage>,
     pub unmeasured: Vec<Unmeasured>,
+}
+
+impl FleetUsage {
+    /// An unreadable retained record may match any selection or session family.
+    /// Keep its handle visible and qualify every total without discarding known amounts.
+    pub fn include_unmeasured_records(&mut self, records: Vec<Unmeasured>) {
+        if records.is_empty() {
+            return;
+        }
+        self.selection.possibly_incomplete = true;
+        let count = records.len();
+        self.unmeasured.extend(records);
+        for total in self.totals.iter_mut().chain(
+            self.groups
+                .iter_mut()
+                .flat_map(|group| group.totals.iter_mut()),
+        ) {
+            total.complete = false;
+            total.coverage.unmeasured_runs += count;
+            total.notes.push("selection-possibly-incomplete".to_owned());
+            for counter in [
+                &mut total.counters.input,
+                &mut total.counters.output,
+                &mut total.counters.reasoning,
+                &mut total.counters.cache_read,
+                &mut total.counters.cache_write,
+            ] {
+                counter.complete = false;
+                counter.amount = None;
+                counter.at_most = None;
+            }
+            for money in &mut total.money {
+                money.complete = false;
+                money.amount = None;
+                money.at_most = None;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -780,7 +851,7 @@ pub struct RunUsageBody {
 #[derive(Clone, Debug, Serialize)]
 pub struct Unmeasured {
     pub handle: String,
-    pub harness: String,
+    pub harness: Option<String>,
     pub reason: String,
 }
 
@@ -813,7 +884,7 @@ fn fleet_usage_with(
         let Some(key) = run.scope_key() else {
             unmeasured.push(Unmeasured {
                 handle: run.handle.clone(),
-                harness: run.meta.backend.clone(),
+                harness: Some(run.meta.backend.clone()),
                 reason: "no backend session was recorded for this run".to_owned(),
             });
             continue;
@@ -827,7 +898,7 @@ fn fleet_usage_with(
         if let Some(reason) = usage.reason.clone().filter(|_| usage.measurement.is_none()) {
             unmeasured.push(Unmeasured {
                 handle: run.handle.clone(),
-                harness: run.meta.backend.clone(),
+                harness: Some(run.meta.backend.clone()),
                 reason,
             });
         }
@@ -852,7 +923,7 @@ fn fleet_usage_with(
             for handle in session.runs.iter().skip(1) {
                 unmeasured.push(Unmeasured {
                     handle: handle.clone(),
-                    harness: session.harness.clone(),
+                    harness: Some(session.harness.clone()),
                     reason: session.usage.reason.clone().unwrap_or_default(),
                 });
             }
@@ -1151,6 +1222,11 @@ pub fn render_fleet_usage(fleet: &FleetUsage) -> String {
             None => String::new(),
         }
     );
+    if fleet.selection.possibly_incomplete {
+        text.push_str(
+            "selection: possibly incomplete; unreadable runs could not be matched to filters\n",
+        );
+    }
     for total in &fleet.totals {
         text.push_str(&render_total(total, ""));
     }
@@ -1178,7 +1254,9 @@ pub fn render_fleet_usage(fleet: &FleetUsage) -> String {
     for entry in &fleet.unmeasured {
         text.push_str(&format!(
             "unmeasured: {} ({}): {}\n",
-            entry.handle, entry.harness, entry.reason
+            entry.handle,
+            entry.harness.as_deref().unwrap_or("harness unestablished"),
+            entry.reason
         ));
     }
     text

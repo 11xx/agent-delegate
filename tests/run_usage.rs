@@ -816,20 +816,157 @@ fn unreadable_metadata_cannot_disappear_from_a_selected_fleet() {
     .unwrap();
     let listed = fixture.json(&["list", "--all", "--json"]);
     assert_eq!(listed.as_array().unwrap().len(), 2);
+    let fleet = fixture.json(&["list", "--usage", "--all", "--json"]);
+    assert_eq!(fleet["selection"]["possibly_incomplete"], true, "{fleet}");
+    assert_eq!(fleet["unmeasured"][0]["handle"], "broken");
+    assert_eq!(fleet["unmeasured"][0]["reason"], "metadata-unreadable");
+    assert_eq!(harness(&fleet["totals"], "claude")["tokens"]["input"], 11);
+}
+
+#[test]
+fn unreadable_run_records_preserve_filtered_fleet_figures_and_qualify_totals() {
+    let fixture = Fixture::new();
+    fixture.record(
+        &format!("claude/projects/project/{CLAUDE_SESSION}.jsonl"),
+        &(claude_recording(CLAUDE_SESSION, 1) + &cost_state(CLAUDE_SESSION)),
+    );
+    fixture.add(Run {
+        handle: "healthy",
+        label: "selected",
+        change: Some("chosen"),
+        ..Run::default()
+    });
+    fixture.add(Run {
+        handle: "bad-meta",
+        label: "outside",
+        ..Run::default()
+    });
+    fixture.add(Run {
+        handle: "bad-exit",
+        label: "outside",
+        session: Some(OTHER_CLAUDE_SESSION),
+        ..Run::default()
+    });
+    fs::write(
+        fixture.state.join("agent-delegate/runs/bad-meta/meta.json"),
+        "invalid",
+    )
+    .unwrap();
+    fs::write(
+        fixture.state.join("agent-delegate/runs/bad-exit/exit"),
+        "invalid",
+    )
+    .unwrap();
+    for filter in [
+        vec!["--label", "selected"],
+        vec!["--change", "chosen"],
+        vec!["--label", "selected", "--by", "label"],
+    ] {
+        let mut args = vec!["list", "--usage", "--json"];
+        args.extend(filter);
+        let fleet = fixture.json(&args);
+        assert_eq!(fleet["selection"]["possibly_incomplete"], true, "{fleet}");
+        assert_eq!(
+            fleet["sessions"][0]["measurement"]["tokens"]["input"], 100,
+            "{fleet}"
+        );
+        assert_eq!(fleet["unmeasured"].as_array().unwrap().len(), 2, "{fleet}");
+        for (handle, reason) in [
+            ("bad-meta", "metadata-unreadable"),
+            ("bad-exit", "exit-unreadable"),
+        ] {
+            assert!(
+                fleet["unmeasured"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["handle"] == handle && row["reason"] == reason),
+                "{fleet}"
+            );
+        }
+        let totals = std::iter::once(&fleet["totals"]).chain(
+            fleet["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|group| &group["totals"]),
+        );
+        for totals in totals {
+            let total = harness(totals, "claude");
+            assert_eq!(total["complete"], false, "{total}");
+            assert_eq!(total["counters"]["input"]["complete"], false, "{total}");
+            assert!(total["counters"]["input"]["amount"].is_null(), "{total}");
+            assert!(total["counters"]["input"]["at_most"].is_null(), "{total}");
+            assert_eq!(total["counters"]["input"]["known_subtotal"], 100, "{total}");
+            assert_eq!(total["money"][0]["complete"], false, "{total}");
+            assert!(total["money"][0]["amount"].is_null(), "{total}");
+            assert_eq!(total["money"][0]["known_subtotal"], 0.5, "{total}");
+        }
+        assert!(
+            !fleet.to_string().contains(fixture.root.to_str().unwrap()),
+            "{fleet}"
+        );
+    }
+    let text = fixture.text(&["list", "--usage", "--label", "selected"]);
+    for expected in [
+        "possibly incomplete",
+        "bad-meta",
+        "metadata-unreadable",
+        "bad-exit",
+        "exit-unreadable",
+        "known subtotal",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    let empty = fixture.json(&["list", "--usage", "--label", "absent", "--json"]);
+    assert_eq!(empty["selection"]["possibly_incomplete"], true);
+    assert!(empty["sessions"].as_array().unwrap().is_empty());
+    assert_eq!(empty["unmeasured"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn unreadable_named_records_fail_status_and_wait() {
+    for record in ["meta.json", "exit"] {
+        let fixture = Fixture::new();
+        fixture.add(Run {
+            handle: "broken",
+            ..Run::default()
+        });
+        fs::write(
+            fixture
+                .state
+                .join("agent-delegate/runs/broken")
+                .join(record),
+            "invalid",
+        )
+        .unwrap();
+        for args in [
+            vec!["status", "broken", "--json"],
+            vec!["wait", "broken", "--json", "--timeout", "1"],
+        ] {
+            let output = fixture.command(&args).output().unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{record}: {args:?}: {output:?}"
+            );
+            assert!(output.stdout.is_empty(), "{record}: {args:?}: {output:?}");
+        }
+    }
+}
+
+#[test]
+fn a_run_store_that_cannot_be_listed_still_refuses_usage() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.state.join("agent-delegate")).unwrap();
+    fs::write(fixture.state.join("agent-delegate/runs"), "not a directory").unwrap();
     let output = fixture
-        .command(&["list", "--usage", "--all", "--json"])
+        .command(&["list", "--usage", "--json"])
         .output()
         .unwrap();
-    assert!(
-        !output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_eq!(output.status.code(), Some(1));
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        error.contains("metadata-unreadable") && error.contains("broken"),
-        "{error}"
-    );
+    assert!(error.contains("run-store-unreadable"), "{error}");
     assert!(!error.contains(fixture.root.to_str().unwrap()), "{error}");
 }
 

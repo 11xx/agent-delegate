@@ -110,8 +110,13 @@ have unproven disjoint lineage: withhold exact union amounts and summed
 subtotals, preserve individual observations, and report lower/upper bounds.
 Missing counters or source gaps leave upper bounds unestablished. Each
 category has independent completeness; absent money stays unmeasured.
-Unreadable metadata or a selected run disappearing refuses the fleet read
-with a fixed reason and handle. Groups use the same partitions and are never
+Unreadable metadata, exit records and disappearing selected runs remain as
+unmeasured rows with handles and fixed reasons. selection.possibly_incomplete
+is true because unreadable records cannot be matched reliably to filters.
+Readable sessions and comparable known subtotals remain visible; every fleet
+and group total withholds complete amounts and finite upper bounds. Only an
+unlistable store refuses the fleet read. Named status/wait fail with exit 1
+and no JSON result when that run's metadata or exit record is unreadable. Groups use the same partitions and are never
 added to overall totals. ack --consumer NAME and events --pending
 --consumer NAME [--ack] consume each finished run once. To collect whichever
 run finishes next:
