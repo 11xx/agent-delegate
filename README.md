@@ -574,7 +574,10 @@ bind: `resume`, `fork`, an automatic `follow-up` and `rerun` each record one,
 inheriting the parent's subject and `--on-behalf-of` unless `--arc` names
 their own. Every Arc call is best effort. An `arc` that is missing, or that
 refuses `--journal` or `run bind`, prints a warning and never fails the run or
-changes its invocation.
+changes its invocation. A failed bind is also kept in `meta.json` as
+`bind_failure`, since the background supervisor that often identifies the
+session has no visible stderr; the `status`, `wait` or `cancel` that records
+the run's Arc end prints it.
 
 For independent review, pass `--author '<model>#<effort>'` to `run` with
 `--profile review` or a review variant. The resolver checks family exclusion
@@ -1348,7 +1351,7 @@ exit                   # written after the child exits
   isolation-related arguments, first-artifact observation, parent handle,
   reroute links, an optional stall reason, and optional Arc `change` or
   `journal` subject, `on_behalf_of`, `dispatch_event_id`, `bind_event_id`,
-  `bound_session`, and `end_recorded` state. Computer-use
+  `bound_session`, `bind_failure`, and `end_recorded` state. Computer-use
   lifecycle metadata also records any supervisor-owned playground identity,
   URL, readiness, lifetime, retention and cleanup state.
 - `events.jsonl` carries `agent-delegate-run-event/2` objects with per-run

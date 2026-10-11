@@ -193,44 +193,41 @@ pub fn record_end(
     }
 }
 
-/// Run the optional Arc bind ceremony and return its event ID when it can be
-/// recovered from the command's successful output. A failure warns and never
-/// fails the run.
+/// Run the optional Arc bind ceremony. A successful run returns the event ID
+/// it printed, when one can be recovered; a failure returns its detail and
+/// never fails the run.
 pub fn record_bind(
     repo: &Path,
     dispatch_event_id: &str,
     executor_harness: &str,
     executor_session: &str,
     handle: Option<&str>,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let args = build_arc_bind_args(
         dispatch_event_id,
         executor_harness,
         executor_session,
         handle,
     );
-    let output = match Command::new("arc")
+    let output = Command::new("arc")
         .args(&args)
         .current_dir(repo)
         .stdin(Stdio::null())
         .output()
-    {
-        Ok(output) => output,
-        Err(error) => {
-            warn("arc run bind", &error.to_string());
-            return None;
-        }
-    };
+        .map_err(|error| error.to_string())?;
     if !output.status.success() {
-        warn("arc run bind", &command_detail(&output));
-        return None;
+        return Err(command_detail(&output));
     }
-    parse_dispatch_event_id(&String::from_utf8_lossy(&output.stdout))
+    Ok(parse_dispatch_event_id(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
 }
 
 /// Bind an Arc-enabled run's dispatch to the backend session that executes it,
 /// once both are known. Every place that learns either half calls this; the
-/// durable claim keeps the ceremony to one attempt per run.
+/// durable claim keeps the ceremony to one attempt per run. The supervisor
+/// that often identifies the session has no visible stderr, so a failure is
+/// also kept in `bind_failure` for the end ceremony to report.
 pub fn bind_identified_executor(paths: &RunPaths) {
     let Ok(meta) = paths.read_meta() else {
         return;
@@ -259,24 +256,35 @@ pub fn bind_identified_executor(paths: &RunPaths) {
     } else {
         meta.repo.as_path()
     };
-    let Some(event_id) = record_bind(
+    let result = record_bind(
         repo,
         dispatch_event_id,
         &meta.backend,
         session_id,
         Some(&paths.handle),
-    ) else {
-        return;
-    };
+    );
+    if let Err(detail) = &result {
+        warn("arc run bind", detail);
+    }
     let session_id = session_id.to_owned();
     if let Err(error) = paths.modify_meta(|meta| {
         if let Some(arc) = meta.arc.as_mut() {
-            arc.bind_event_id = Some(event_id.clone());
-            arc.bound_session = Some(session_id.clone());
+            match &result {
+                Ok(event_id) => {
+                    arc.bind_event_id.clone_from(event_id);
+                    arc.bound_session = Some(session_id.clone());
+                }
+                Err(detail) => arc.bind_failure = Some(detail.clone()),
+            }
         }
     }) {
         warn("arc run bind", &format!("record binding: {error:#}"));
     }
+}
+
+/// Report a bind failure recorded where no stderr was visible.
+pub fn report_bind_failure(detail: &str) {
+    warn("arc run bind", detail);
 }
 
 /// Parse common human-readable and JSON-shaped Arc event-id output.

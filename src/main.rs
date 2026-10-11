@@ -4198,6 +4198,10 @@ fn maybe_record_arc_end(paths: &RunPaths, exit: &ExitRecord) {
     if arc.end_recorded {
         return;
     }
+    let earlier_bind_failure = arc
+        .bind_failure
+        .clone()
+        .filter(|_| arc.bound_session.is_none());
     // A binding may follow the end, but a session identified only at exit
     // binds here rather than waiting for a later observer.
     bind_identified_executor(paths);
@@ -4211,6 +4215,9 @@ fn maybe_record_arc_end(paths: &RunPaths, exit: &ExitRecord) {
             );
             return;
         }
+    }
+    if let Some(detail) = earlier_bind_failure {
+        agent_delegate::report_bind_failure(&detail);
     }
 
     let (outcome, note) = arc_outcome(exit);

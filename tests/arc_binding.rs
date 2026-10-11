@@ -275,13 +275,32 @@ fn an_arc_without_bind_or_journal_warns_and_never_fails_the_run() {
     fixture.wait(&handle);
     assert!(calls(&fixture.arc_calls(), "bind").is_empty());
 
-    let (handle, _) = fixture.launch(&["--arc", "--change", "fixture-change"]);
+    let (handle, launched) = fixture.launch(&["--arc", "--change", "fixture-change"]);
     let output = fixture.run(&["wait", &handle, "--timeout", "60"]);
     let log = fixture.arc_calls();
     assert_eq!(calls(&log, "bind").len(), 1, "{log:?}");
     let meta = fixture.meta(&handle);
     assert_eq!(meta["arc"]["dispatch_event_id"], "01OLD");
     assert!(meta["arc"].get("bound_session").is_none());
+    assert!(
+        meta["arc"]["bind_failure"]
+            .as_str()
+            .unwrap()
+            .contains("unrecognized subcommand 'bind'"),
+        "{meta}"
+    );
+    // Whether the launch or the background supervisor attempted the bind,
+    // a foreground command reports its failure.
+    let stderr = format!(
+        "{}{}",
+        String::from_utf8_lossy(&launched.stderr),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stderr.contains("warning: arc run bind unavailable or failed")
+            && stderr.contains("unrecognized subcommand 'bind'"),
+        "{stderr}"
+    );
     assert!(fixture
         .state
         .join("agent-delegate/runs")
