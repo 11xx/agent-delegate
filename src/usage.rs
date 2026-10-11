@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use agent_tapes_core::model::{
     Accounting, AccountingBasis, AccountingCoverage, Cost, ModelObservationStatus, Tokens,
 };
-use agent_tapes_core::usage::UsageView;
+use agent_tapes_core::usage::{ObservationBasis, UsageView};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -36,6 +36,26 @@ pub enum Observation {
     Final,
     Partial,
     Unavailable,
+}
+
+/// Whether a written price is usable, absent/unsupported, or a zero beside
+/// positive usage whose price has not been established.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MoneyStatus {
+    Measured,
+    Unmeasured,
+    Unpriced,
+}
+
+impl MoneyStatus {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Measured => "measured",
+            Self::Unmeasured => "unmeasured",
+            Self::Unpriced => "unpriced",
+        }
+    }
 }
 
 impl Observation {
@@ -121,6 +141,7 @@ pub struct Measurement {
     pub models: Vec<ServedModel>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_observation: Option<ModelObservationStatus>,
+    pub money_status: MoneyStatus,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub money: Vec<Money>,
     pub frontier: Frontier,
@@ -141,6 +162,7 @@ pub struct ServedModel {
     pub counters: Counters,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_count: Option<usize>,
+    pub money_status: MoneyStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub money: Option<Money>,
 }
@@ -407,21 +429,43 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
     if !recorded_total {
         notes.insert("event-counter-coverage-unavailable".to_owned());
     }
-    let valid_cost = |cost: &Cost, tokens: Option<&Tokens>| {
-        cost.usd.is_finite()
-            && cost.usd >= 0.0
-            && !(cost.usd == 0.0 && tokens.is_some_and(nonzero_tokens))
-    };
-    if view
-        .cost
-        .as_ref()
-        .is_some_and(|cost| !valid_cost(cost, view.tokens.as_ref()))
-    {
-        notes.insert("money-unmeasured".to_owned());
+    let model_requests = view.by_model.as_ref().is_some_and(|models| {
+        models
+            .iter()
+            .any(|model| model.request_count.is_some_and(|count| count > 0))
+    });
+    let positive_model_usage = view.by_model.as_ref().is_some_and(|models| {
+        models.iter().any(|model| {
+            model.tokens.as_ref().is_some_and(nonzero_tokens)
+                || model
+                    .cost
+                    .as_ref()
+                    .is_some_and(|cost| cost.usd.is_finite() && cost.usd > 0.0)
+        })
+    });
+    let model_zero_coverage = view.by_model.as_ref().is_none_or(|models| {
+        !models.is_empty()
+            && models
+                .iter()
+                .all(|model| model.tokens.as_ref().is_some_and(recorded_zero_tokens))
+    });
+    let money_status = classify_money(
+        view.cost.as_ref(),
+        view.tokens.as_ref(),
+        model_zero_coverage
+            && (model_requests
+                || view
+                    .attribution
+                    .as_ref()
+                    .is_some_and(|a| a.basis == ObservationBasis::UsageRecord && a.counted > 0)),
+        positive_model_usage,
+    );
+    if view.cost.is_some() && money_status != MoneyStatus::Measured {
+        notes.insert(format!("money-{}", money_status.as_str()));
     }
-    let money = |cost: &Option<Cost>, tokens: Option<&Tokens>, scope: &'static str| {
+    let money = |cost: &Option<Cost>, status: MoneyStatus, scope: &'static str| {
         cost.as_ref()
-            .filter(|cost| valid_cost(cost, tokens))
+            .filter(|_| status == MoneyStatus::Measured)
             .map(|cost| Money {
                 kind: HARNESS_ESTIMATE,
                 currency: "USD",
@@ -437,13 +481,22 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
     let models = match &view.by_model {
         Some(by_model) => by_model
             .iter()
-            .map(|model| ServedModel {
-                model: model.model.clone(),
-                variant: model.variant.clone(),
-                tokens: model.tokens.clone(),
-                counters: Counters::from_tokens(model.tokens.as_ref(), |_| false),
-                request_count: model.request_count,
-                money: money(&model.cost, model.tokens.as_ref(), "served-model"),
+            .map(|model| {
+                let money_status = classify_money(
+                    model.cost.as_ref(),
+                    model.tokens.as_ref(),
+                    model.request_count.is_some_and(|count| count > 0),
+                    false,
+                );
+                ServedModel {
+                    model: model.model.clone(),
+                    variant: model.variant.clone(),
+                    tokens: model.tokens.clone(),
+                    counters: Counters::from_tokens(model.tokens.as_ref(), |_| false),
+                    request_count: model.request_count,
+                    money_status,
+                    money: money(&model.cost, money_status, "served-model"),
+                }
             })
             .collect(),
         None => view
@@ -456,6 +509,7 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
                 tokens: None,
                 counters: Counters::from_tokens(None, |_| false),
                 request_count: None,
+                money_status: MoneyStatus::Unmeasured,
                 money: None,
             })
             .collect(),
@@ -470,7 +524,7 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
                         .all(|model| get(model.tokens.as_ref()).is_some())
             })
     });
-    let session_money: Vec<_> = money(&view.cost, view.tokens.as_ref(), "backend-session")
+    let session_money: Vec<_> = money(&view.cost, money_status, "backend-session")
         .into_iter()
         .collect();
     let all_complete = counters.input.complete
@@ -482,6 +536,7 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
     Measurement {
         source: "tapes",
         schema: view.schema,
+        money_status,
         money: session_money,
         counters,
         source_complete: complete,
@@ -561,7 +616,7 @@ pub fn render_run_usage(usage: &RunUsage) -> String {
     }
     parts.extend(measurement.notes.iter().cloned());
     if measurement.money.is_empty() {
-        parts.push("money unmeasured".to_owned());
+        parts.push(format!("money {}", measurement.money_status.as_str()));
     }
     format!("usage: {}", parts.join(" · "))
 }
@@ -738,6 +793,7 @@ pub struct HarnessTotal {
     pub coverage: CoverageCounts,
     pub complete: bool,
     pub money_missing_sessions: usize,
+    pub money_unpriced_sessions: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub money: Vec<MoneyTotal>,
     pub models: Vec<ModelKey>,
@@ -854,6 +910,41 @@ fn nonzero_tokens(tokens: &Tokens) -> bool {
     .into_iter()
     .flatten()
     .any(|value| value > 0)
+}
+
+fn classify_money(
+    cost: Option<&Cost>,
+    tokens: Option<&Tokens>,
+    witnessed_request: bool,
+    positive_related_usage: bool,
+) -> MoneyStatus {
+    let Some(cost) = cost.filter(|cost| cost.usd.is_finite() && cost.usd >= 0.0) else {
+        return MoneyStatus::Unmeasured;
+    };
+    if cost.usd > 0.0 {
+        return MoneyStatus::Measured;
+    }
+    if positive_related_usage || tokens.is_some_and(nonzero_tokens) {
+        return MoneyStatus::Unpriced;
+    }
+    let recorded_zero = tokens.is_some_and(recorded_zero_tokens);
+    if witnessed_request && recorded_zero {
+        MoneyStatus::Measured
+    } else {
+        MoneyStatus::Unmeasured
+    }
+}
+
+fn recorded_zero_tokens(tokens: &Tokens) -> bool {
+    [
+        tokens.input,
+        tokens.output,
+        tokens.reasoning,
+        tokens.cache_read,
+        tokens.cache_write,
+    ]
+    .into_iter()
+    .all(|value| value == Some(0))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -1059,6 +1150,7 @@ struct HarnessSum {
     money_max: f64,
     money_sessions: usize,
     money_complete: usize,
+    money_unpriced_sessions: usize,
     models: BTreeSet<ModelKey>,
     notes: BTreeSet<String>,
 }
@@ -1131,6 +1223,8 @@ fn harness_totals(
         sum.reasoning.add(&measurement.counters.reasoning);
         sum.cache_read.add(&measurement.counters.cache_read);
         sum.cache_write.add(&measurement.counters.cache_write);
+        sum.money_unpriced_sessions +=
+            usize::from(measurement.money_status == MoneyStatus::Unpriced);
         for money in &measurement.money {
             sum.money += money.amount;
             sum.money_max = sum.money_max.max(money.amount);
@@ -1237,6 +1331,7 @@ fn harness_totals(
                     .into_iter()
                     .collect(),
                 money_missing_sessions: sum.sessions - sum.money_sessions,
+                money_unpriced_sessions: sum.money_unpriced_sessions,
                 harness,
                 basis: sum.basis,
                 sessions: sum.sessions,
@@ -1339,10 +1434,14 @@ fn render_total(total: &HarnessTotal, indent: &str) -> String {
             money.currency
         ));
     }
-    if total.money_missing_sessions > 0 {
+    let unmeasured = total.money_missing_sessions - total.money_unpriced_sessions;
+    if unmeasured > 0 {
+        parts.push(format!("money unmeasured in {} sessions", unmeasured));
+    }
+    if total.money_unpriced_sessions > 0 {
         parts.push(format!(
-            "money unmeasured in {} sessions",
-            total.money_missing_sessions
+            "money unpriced in {} sessions",
+            total.money_unpriced_sessions
         ));
     }
     parts.extend(total.notes.iter().cloned());
@@ -1373,6 +1472,181 @@ mod tests {
             None,
             vec![],
         ))
+    }
+
+    #[test]
+    fn zero_money_uses_evidence_for_each_session_and_model_projection() {
+        for positive_model in [false, true] {
+            let mut view = view();
+            view.tokens = None;
+            view.cost = Some(Cost { usd: 0.0 });
+            view.by_model = Some(vec![agent_tapes_core::usage::ModelUsage {
+                model: "fixture-model".to_owned(),
+                variant: None,
+                tokens: positive_model.then_some(Tokens {
+                    input: Some(11),
+                    output: None,
+                    reasoning: None,
+                    cache_read: None,
+                    cache_write: None,
+                }),
+                cost: Some(Cost { usd: 0.0 }),
+                request_count: None,
+            }]);
+            let measurement = measurement("claude", view);
+            assert!(measurement.money.is_empty(), "{measurement:?}");
+            assert!(measurement.models[0].money.is_none(), "{measurement:?}");
+            let value = serde_json::to_value(measurement).unwrap();
+            let status = if positive_model {
+                "unpriced"
+            } else {
+                "unmeasured"
+            };
+            assert_eq!(value["money_status"], status);
+            assert_eq!(value["models"][0]["money_status"], status);
+        }
+    }
+
+    #[test]
+    fn an_assistant_turn_without_request_usage_cannot_witness_a_zero_price() {
+        let mut view = view();
+        view.cost = Some(Cost { usd: 0.0 });
+        view.tokens = Some(Tokens {
+            input: Some(0),
+            output: Some(0),
+            reasoning: Some(0),
+            cache_read: Some(0),
+            cache_write: Some(0),
+        });
+        view.turns.assistant = 1;
+        assert_eq!(
+            measurement("claude", view).money_status,
+            MoneyStatus::Unmeasured
+        );
+    }
+
+    #[test]
+    fn a_zero_estimate_requires_a_witnessed_request_and_all_zero_counters() {
+        for witnessed in [false, true] {
+            let mut view = view();
+            view.cost = Some(Cost { usd: 0.0 });
+            view.tokens = Some(Tokens {
+                input: Some(0),
+                output: Some(0),
+                reasoning: Some(0),
+                cache_read: Some(0),
+                cache_write: Some(0),
+            });
+            view.by_model = Some(vec![agent_tapes_core::usage::ModelUsage {
+                model: "fixture-model".to_owned(),
+                variant: None,
+                tokens: view.tokens.clone(),
+                cost: Some(Cost { usd: 0.0 }),
+                request_count: Some(usize::from(witnessed)),
+            }]);
+            let measurement = measurement("claude", view);
+            assert_eq!(measurement.money.is_empty(), !witnessed);
+            if witnessed {
+                assert_eq!(measurement.money[0].amount, 0.0);
+                assert!(measurement.money[0].complete);
+            }
+        }
+        let mut view = view();
+        view.cost = Some(Cost { usd: 0.0 });
+        view.tokens = Some(Tokens {
+            input: Some(0),
+            output: Some(0),
+            reasoning: None,
+            cache_read: Some(0),
+            cache_write: Some(0),
+        });
+        view.turns.assistant = 1;
+        view.by_model = Some(vec![agent_tapes_core::usage::ModelUsage {
+            model: "fixture-model".to_owned(),
+            variant: None,
+            tokens: view.tokens.clone(),
+            cost: Some(Cost { usd: 0.0 }),
+            request_count: Some(1),
+        }]);
+        assert_eq!(
+            measurement("claude", view).money_status,
+            MoneyStatus::Unmeasured
+        );
+    }
+
+    #[test]
+    fn unknown_component_usage_cannot_support_a_session_zero() {
+        let mut view = view();
+        view.cost = Some(Cost { usd: 0.0 });
+        view.tokens = Some(Tokens {
+            input: Some(0),
+            output: Some(0),
+            reasoning: Some(0),
+            cache_read: Some(0),
+            cache_write: Some(0),
+        });
+        view.by_model = Some(vec![agent_tapes_core::usage::ModelUsage {
+            model: "unknown".to_owned(),
+            variant: None,
+            tokens: None,
+            cost: Some(Cost { usd: 0.0 }),
+            request_count: Some(1),
+        }]);
+        assert_eq!(
+            measurement("claude", view).money_status,
+            MoneyStatus::Unmeasured
+        );
+    }
+
+    #[test]
+    fn a_positive_model_price_prevents_a_complete_session_zero() {
+        let mut view = view();
+        view.cost = Some(Cost { usd: 0.0 });
+        view.tokens = Some(Tokens {
+            input: Some(0),
+            output: Some(0),
+            reasoning: Some(0),
+            cache_read: Some(0),
+            cache_write: Some(0),
+        });
+        view.by_model = Some(vec![agent_tapes_core::usage::ModelUsage {
+            model: "healthy".to_owned(),
+            variant: None,
+            tokens: None,
+            cost: Some(Cost { usd: 0.5 }),
+            request_count: Some(1),
+        }]);
+        let measurement = measurement("claude", view);
+        assert!(measurement.money.is_empty());
+        assert_eq!(measurement.money_status, MoneyStatus::Unpriced);
+        assert_eq!(measurement.models[0].money.as_ref().unwrap().amount, 0.5);
+    }
+
+    #[test]
+    fn an_unmeasured_model_price_does_not_hide_a_healthy_model_price() {
+        let mut view = view();
+        view.cost = Some(Cost { usd: 0.0 });
+        view.by_model = Some(vec![
+            agent_tapes_core::usage::ModelUsage {
+                model: "unknown".to_owned(),
+                variant: None,
+                tokens: None,
+                cost: Some(Cost { usd: 0.0 }),
+                request_count: None,
+            },
+            agent_tapes_core::usage::ModelUsage {
+                model: "healthy".to_owned(),
+                variant: None,
+                tokens: view.tokens.clone(),
+                cost: Some(Cost { usd: 0.5 }),
+                request_count: Some(1),
+            },
+        ]);
+        let measurement = measurement("claude", view);
+        assert_eq!(measurement.money_status, MoneyStatus::Unpriced);
+        assert!(measurement.money.is_empty());
+        assert!(measurement.models[0].money.is_none());
+        assert_eq!(measurement.models[1].money.as_ref().unwrap().amount, 0.5);
     }
 
     #[test]

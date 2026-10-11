@@ -101,8 +101,16 @@ reasons, membership_incomplete marks unknown peers, and scope.notes reports
 peer-store-unreadable. Known unrelated peers do not qualify it. A failed
 recording candidate does not prevent reading another exact-session candidate.
 A harness dollar figure is a
-harness-calculated-estimate with unknown pricing basis; without one, money is
-absent, never zero; a recorded zero beside nonzero usage is unmeasured. Each token
+harness-calculated-estimate with unknown pricing basis; without a harness figure,
+money is absent, never zero. Session and model
+money_status is measured, unmeasured or unpriced. An absent amount or a
+harness-written zero without usage evidence is unmeasured; zero beside positive
+usage is unpriced. Both withhold the amount. A zero estimate requires a counted
+request usage observation and every normalized session/component counter explicitly zero;
+served-model money uses its own request evidence. Positive model usage or price prevents
+an unknown session zero from becoming a zero estimate. Each model retains its
+own price observation. Fleet/group money_missing_sessions counts unusable
+amounts; money_unpriced_sessions is its unpriced subset. Each token
 category carries its own complete, counted, missing and known_subtotal or
 bounds. Source bounds, read gaps, unrecognized records and accounting notes
 withhold completeness. Pi abandoned-branch warnings qualify the active-branch

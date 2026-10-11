@@ -395,6 +395,8 @@ struct StatusArgs {
     /// session recorded as one agent-delegate-status/3 JSON object.
     /// Unreadable peers qualify membership and lifecycle while preserving the
     /// named session's measurement; known unrelated peers do not qualify it.
+    /// A written zero without usage evidence is unmeasured; beside positive
+    /// usage it is unpriced. Both withhold the money amount.
     #[arg(long, requires = "handle")]
     json: bool,
 }
@@ -527,6 +529,8 @@ struct ListArgs {
     /// and totals are qualified. Only an unlistable store refuses the fleet read.
     /// Readable metadata confines failures to matching selections, harnesses
     /// and groups, preserving independent healthy figures.
+    /// Money remains unmeasured for a zero without usage evidence and unpriced
+    /// for a zero beside positive usage; neither contributes a zero estimate.
     #[arg(long, conflicts_with = "summary")]
     usage: bool,
     /// Also total the selected runs grouped by label or Arc change.

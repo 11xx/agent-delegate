@@ -751,8 +751,16 @@ appears under `money`:
  "coverage":"session","precision":"as-recorded","complete":false}
 ```
 
-Without a harness figure, `money` is absent. A recorded zero beside nonzero
-usage is also unmeasured. The same rule applies to served-model money.
+`money_status` is `measured`, `unmeasured` or `unpriced`, independently of
+counter completeness. Without a harness figure, `money` is absent and
+`money_status` is `unmeasured`. A harness-written zero with no usage evidence
+is unmeasured; a zero beside positive usage is unpriced. Both withhold the
+amount. A zero estimate requires a counted request usage observation
+and every normalized session and component-model counter explicitly recorded
+as zero. The same
+rule applies to served-model money, using its own request evidence. Positive
+model usage or price also prevents treating a session zero as a
+zero estimate. Each model keeps its own price observation.
 Per-model counters are qualified attribution observations, with completeness
 unestablished, and are never added to the session figure. Human `status`
 prints the same usage as one `usage:` line with category qualifications.
@@ -1016,7 +1024,10 @@ frontiers or unproven event coverage leave the upper bound unestablished.
   are included even when their membership in the selection cannot be established.
 
 A total carries `sessions`, `runs`, `basis`, `counters`, `counted`, `coverage`,
-`complete`, `money`, `money_missing_sessions`, `notes` and `models`. Each
+`complete`, `money`, `money_missing_sessions`, `money_unpriced_sessions`,
+`notes` and `models`. `money_missing_sessions` counts sessions without a usable
+amount; `money_unpriced_sessions` is the subset with a zero beside positive
+usage. Human output distinguishes unmeasured and unpriced money. Each
 counter has independent `complete`, `counted`, `missing` and bounds. Only a
 complete counter has `amount`. Comparable observed figures use
 `known_subtotal`; overlapping observations withhold it. The compatibility

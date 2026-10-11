@@ -1068,9 +1068,173 @@ fn zero_cost_with_usage_and_missing_model_details_stay_incomplete() {
     assert!(total["money"].is_null());
     let text = fixture.text(&["status", "zero"]);
     assert!(
-        text.contains("money unmeasured") && text.contains("input 101 (complete)"),
+        text.contains("money unpriced") && text.contains("input 101 (complete)"),
         "{text}"
     );
+}
+
+#[test]
+fn a_setup_zero_without_usage_stays_unmeasured_on_every_surface() {
+    let fixture = Fixture::new();
+    let user = claude_recording(CLAUDE_SESSION, 1)
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+    let cost = json!({"type":"cost-state","sessionId":CLAUDE_SESSION,
+        "timestamp":"2026-01-01T10:00:06Z","totalCostUSD":0,"modelUsage":{}});
+    fixture.record(
+        &format!("claude/projects/project/{CLAUDE_SESSION}.jsonl"),
+        &format!("{user}\n{cost}\n"),
+    );
+    fixture.add(Run {
+        handle: "setup",
+        label: "selected",
+        change: Some("chosen"),
+        ..Run::default()
+    });
+    let exit_path = fixture.state.join("agent-delegate/runs/setup/exit");
+    let mut exit: Value = serde_json::from_slice(&fs::read(&exit_path).unwrap()).unwrap();
+    exit["status"] = json!(1);
+    fs::write(exit_path, exit.to_string()).unwrap();
+    let usage = fixture.usage("setup");
+    assert!(usage["measurement"]["money"].is_null(), "{usage}");
+    assert_eq!(
+        usage["measurement"]["money_status"], "unmeasured",
+        "{usage}"
+    );
+    assert_eq!(usage["measurement"]["complete"], false, "{usage}");
+    let wait = fixture
+        .command(&["wait", "setup", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(wait.status.code(), Some(1));
+    let waited: Value = serde_json::from_slice(&wait.stdout).unwrap();
+    assert_eq!(
+        waited["usage"]["measurement"]["money_status"], "unmeasured",
+        "{waited}"
+    );
+    assert!(
+        waited["usage"]["measurement"]["money"].is_null(),
+        "{waited}"
+    );
+    let follow = fixture
+        .command(&["follow", "setup", "--json"])
+        .output()
+        .unwrap();
+    let summary: Value = String::from_utf8(follow.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|row| row["kind"] == "summary")
+        .unwrap();
+    assert_eq!(
+        summary["usage"]["measurement"]["money_status"], "unmeasured",
+        "{summary}"
+    );
+    for by in ["label", "change"] {
+        let fleet = fixture.json(&["list", "--usage", "--all", "--by", by, "--json"]);
+        for totals in std::iter::once(&fleet["totals"]).chain(
+            fleet["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|group| &group["totals"]),
+        ) {
+            let total = harness(totals, "claude");
+            assert!(total["money"].is_null(), "{total}");
+            assert_eq!(total["money_missing_sessions"], 1, "{total}");
+            assert_eq!(total["complete"], false, "{total}");
+        }
+    }
+    for args in [vec!["status", "setup"], vec!["list", "--usage", "--all"]] {
+        let text = fixture.text(&args);
+        assert!(text.contains("money unmeasured"), "{text}");
+        assert!(!text.contains("estimate USD 0"), "{text}");
+    }
+}
+
+#[test]
+fn zero_money_beside_pi_usage_is_unpriced_for_session_and_models() {
+    let fixture = Fixture::new();
+    let recording = pi_recording()
+        .replace("\"total\":0.125", "\"total\":0")
+        .replace("\"total\":0.25", "\"total\":0");
+    fixture.record(
+        &format!("pi/sessions/project/2026-01-01T10-00-00-000Z_{PI_SESSION}.jsonl"),
+        &recording,
+    );
+    fixture.add(Run {
+        handle: "zero",
+        backend: "pi",
+        session: Some(PI_SESSION),
+        label: "selected",
+        ..Run::default()
+    });
+    let usage = fixture.usage("zero");
+    let measurement = &usage["measurement"];
+    assert_eq!(measurement["money_status"], "unpriced", "{measurement}");
+    assert!(measurement["money"].is_null(), "{measurement}");
+    assert_eq!(
+        measurement["models"][0]["money_status"], "unpriced",
+        "{measurement}"
+    );
+    assert!(measurement["models"][0]["money"].is_null(), "{measurement}");
+    let fleet = fixture.json(&["list", "--usage", "--all", "--by", "label", "--json"]);
+    for totals in [&fleet["totals"], &fleet["groups"][0]["totals"]] {
+        let total = harness(totals, "pi");
+        assert!(total["money"].is_null(), "{total}");
+        assert_eq!(total["money_unpriced_sessions"], 1, "{total}");
+    }
+    let text = fixture.text(&["list", "--usage", "--all"]);
+    assert!(text.contains("money unpriced"), "{text}");
+}
+
+#[test]
+fn an_unmeasured_zero_preserves_healthy_prices_without_establishing_an_upper_bound() {
+    let fixture = Fixture::new();
+    fixture.record(
+        &format!("claude/projects/project/{CLAUDE_SESSION}.jsonl"),
+        &(claude_recording(CLAUDE_SESSION, 1) + &cost_state(CLAUDE_SESSION)),
+    );
+    let user = claude_recording(OTHER_CLAUDE_SESSION, 1)
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+    let cost = json!({"type":"cost-state","sessionId":OTHER_CLAUDE_SESSION,"timestamp":"2026-01-01T10:00:06Z","totalCostUSD":0,"modelUsage":{}});
+    fixture.record(
+        &format!("claude/projects/project/{OTHER_CLAUDE_SESSION}.jsonl"),
+        &format!("{user}\n{cost}\n"),
+    );
+    fixture.add(Run {
+        handle: "healthy",
+        label: "selected",
+        ..Run::default()
+    });
+    fixture.add(Run {
+        handle: "setup",
+        label: "selected",
+        session: Some(OTHER_CLAUDE_SESSION),
+        ..Run::default()
+    });
+    let healthy = fixture.usage("healthy");
+    assert_eq!(
+        healthy["measurement"]["money"][0]["amount"], 0.5,
+        "{healthy}"
+    );
+    assert_eq!(
+        healthy["measurement"]["money"][0]["complete"], true,
+        "{healthy}"
+    );
+    let fleet = fixture.json(&["list", "--usage", "--all", "--by", "label", "--json"]);
+    for totals in [&fleet["totals"], &fleet["groups"][0]["totals"]] {
+        let total = harness(totals, "claude");
+        assert_eq!(total["money_missing_sessions"], 1, "{total}");
+        assert_eq!(total["money"][0]["at_least"], 0.5, "{total}");
+        assert!(total["money"][0]["amount"].is_null(), "{total}");
+        assert!(total["money"][0]["at_most"].is_null(), "{total}");
+    }
 }
 
 #[test]
