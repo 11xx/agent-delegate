@@ -511,9 +511,9 @@ struct ListArgs {
     /// Keep only runs whose Arc subject is this journal artifact.
     #[arg(long, value_name = "FILE")]
     journal: Option<String>,
-    /// Total what the selected runs consumed instead of listing them: each
-    /// backend session once, one total per harness. Unreadable metadata or a
-    /// disappearing selected run refuses the read with a fixed reason and handle.
+    /// Read each selected backend session once, including its whole history
+    /// outside --since. Partition by harness and accounting basis; report
+    /// per-counter coverage and bounds for sessions with unproven disjoint lineage.
     #[arg(long, conflicts_with = "summary")]
     usage: bool,
     /// Also total the selected runs grouped by label or Arc change.

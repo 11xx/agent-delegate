@@ -433,13 +433,18 @@ fn fleet_totals_by_label_and_by_change_per_harness() {
     assert!(by_label["totals"].is_array(), "{by_label}");
     assert_eq!(by_label["totals"].as_array().unwrap().len(), 2);
     assert_eq!(
-        harness(&by_label["totals"], "claude")["tokens"]["input"],
-        1111
+        harness(&by_label["totals"], "claude")["counters"]["input"]["at_least"],
+        1100
     );
     assert_eq!(harness(&by_label["totals"], "claude")["sessions"], 2);
+    assert!(harness(&by_label["totals"], "claude")["tokens"].is_null());
+    assert_eq!(
+        harness(&by_label["totals"], "claude")["coverage"]["unknown_lineage"],
+        2
+    );
     assert_eq!(harness(&by_label["totals"], "pi")["tokens"]["input"], 11);
     assert_eq!(
-        harness(&by_label["totals"], "pi")["money"][0]["amount"],
+        harness(&by_label["totals"], "pi")["money"][0]["known_subtotal"],
         0.375
     );
     assert!(harness(&by_label["totals"], "claude")
@@ -453,8 +458,8 @@ fn fleet_totals_by_label_and_by_change_per_harness() {
     assert_eq!(review["by"], "label");
     assert_eq!(review["runs"], json!(["review-a", "review-b"]));
     assert_eq!(
-        harness(&review["totals"], "claude")["tokens"]["input"],
-        1111
+        harness(&review["totals"], "claude")["counters"]["input"]["at_least"],
+        1100
     );
     assert_eq!(review["totals"].as_array().unwrap().len(), 1);
 
@@ -497,7 +502,10 @@ fn fleet_window_follows_the_listing_window() {
     assert_eq!(harness(&recent["totals"], "claude")["tokens"]["input"], 11);
     assert!(recent["selection"]["window"]["since"].is_string());
     let all = fixture.json(&["list", "--usage", "--all", "--json"]);
-    assert_eq!(harness(&all["totals"], "claude")["tokens"]["input"], 1111);
+    assert_eq!(
+        harness(&all["totals"], "claude")["counters"]["input"]["at_least"],
+        1100
+    );
     assert!(all["selection"]["window"].is_null());
     let wide = fixture.json(&["list", "--usage", "--since", "7d", "--json"]);
     assert_eq!(harness(&wide["totals"], "claude")["sessions"], 2);
@@ -582,6 +590,215 @@ fn a_forked_session_is_flagged_as_possibly_repeating_its_origin() {
 }
 
 #[test]
+fn copied_fork_history_has_bounds_instead_of_a_consumption_sum() {
+    let fixture = Fixture::new();
+    let origin = claude_recording(CLAUDE_SESSION, 1);
+    let mut fork = origin.replace(CLAUDE_SESSION, OTHER_CLAUDE_SESSION);
+    fork.push_str(&format!("{}\n", json!({"type":"assistant","sessionId":OTHER_CLAUDE_SESSION,
+        "uuid":"a3","requestId":"req-3","parentUuid":"a2","timestamp":"2026-01-01T10:00:05Z",
+        "message":{"role":"assistant","model":"claude-fixture","content":[{"type":"text","text":"Branch."}],
+        "usage":{"input_tokens":5,"output_tokens":10}}})));
+    fixture.record(
+        &format!("claude/projects/project/{OTHER_CLAUDE_SESSION}.jsonl"),
+        &fork,
+    );
+    fixture.add(Run {
+        handle: "origin",
+        label: "family",
+        ..Run::default()
+    });
+    fixture.add(Run {
+        handle: "fork",
+        label: "family",
+        mode: "fork",
+        parent: Some("origin"),
+        session: Some(OTHER_CLAUDE_SESSION),
+        ..Run::default()
+    });
+    let fleet = fixture.json(&["list", "--usage", "--all", "--by", "label", "--json"]);
+    for totals in [&fleet["totals"], &fleet["groups"][0]["totals"]] {
+        let total = harness(totals, "claude");
+        assert!(total["tokens"]["input"].is_null(), "{total}");
+        assert_eq!(total["counters"]["input"]["at_least"], 16, "{total}");
+        assert!(
+            total["counters"]["input"]["at_most"].is_null(),
+            "event coverage is unestablished: {total}"
+        );
+        assert!(
+            total["counters"]["input"]["known_subtotal"].is_null(),
+            "{total}"
+        );
+    }
+    let figures: Vec<_> = fleet["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["measurement"]["tokens"]["input"].as_u64().unwrap())
+        .collect();
+    assert_eq!(figures, [11, 16]);
+    let text = fixture.text(&["list", "--usage", "--all"]);
+    assert!(text.contains("at least 16"), "{text}");
+    assert!(text.contains("upper bound unestablished"), "{text}");
+}
+
+#[test]
+fn pi_rewind_warning_qualifies_status_and_fleet_measurements() {
+    let fixture = Fixture::new();
+    let mut records: Vec<Value> = pi_recording()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    records[4]["message"]["usage"]["cost"]["total"] = json!(9.0);
+    records[5]["parentId"] = json!("user-1");
+    records[6]["message"]["usage"]["cost"]["total"] = json!(0.01);
+    fixture.record(
+        &format!("pi/sessions/project/2026-01-01T10-00-00-000Z_{PI_SESSION}.jsonl"),
+        &records.iter().map(|r| format!("{r}\n")).collect::<String>(),
+    );
+    fixture.add(Run {
+        handle: "rewind",
+        backend: "pi",
+        session: Some(PI_SESSION),
+        ..Run::default()
+    });
+    let paths = agent_delegate::RunStore::new(fixture.state.join("agent-delegate"))
+        .paths("rewind")
+        .unwrap();
+    let source = agent_delegate::exchange::Stores::rooted("pi", fixture.state.join("pi/sessions"))
+        .unwrap()
+        .run_usage(&paths.read_meta().unwrap())
+        .unwrap();
+    assert_eq!(source.cost.unwrap().usd, 0.01);
+    assert!(source
+        .notes
+        .iter()
+        .any(|note| note.contains("abandoned branch")));
+    let usage = fixture.usage("rewind");
+    assert_eq!(usage["measurement"]["money"][0]["amount"], 0.01, "{usage}");
+    assert_eq!(usage["measurement"]["complete"], false, "{usage}");
+    assert!(
+        usage["measurement"]["notes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("abandoned-branch")),
+        "{usage}"
+    );
+    let fleet = fixture.json(&["list", "--usage", "--json"]);
+    let total = harness(&fleet["totals"], "pi");
+    assert_eq!(total["complete"], false, "{total}");
+    assert_eq!(total["money"][0]["complete"], false, "{total}");
+    for args in [vec!["status", "rewind"], vec!["list", "--usage"]] {
+        let text = fixture.text(&args);
+        assert!(text.contains("abandoned-branch"), "{text}");
+        assert!(text.contains("incomplete"), "{text}");
+    }
+    let waited = fixture.json(&["wait", "rewind", "--json"]);
+    assert_eq!(waited["usage"]["measurement"]["complete"], false);
+    let followed = fixture.text(&["follow", "rewind", "--consumer", "rewind", "--json"]);
+    let summary: Value = followed
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|row| row["kind"] == "summary")
+        .unwrap();
+    assert_eq!(summary["usage"]["measurement"]["complete"], false);
+    assert!(summary["usage"]["measurement"]["notes"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("abandoned-branch")));
+}
+
+#[test]
+fn optional_counters_have_independent_absence_and_completeness() {
+    let fixture = Fixture::new();
+    let mut records: Vec<Value> = claude_recording(CLAUDE_SESSION, 1)
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    records[1]["message"]["usage"]["output_tokens_details"] = json!({"thinking_tokens":7});
+    fixture.record(
+        &format!("claude/projects/project/{CLAUDE_SESSION}.jsonl"),
+        &records.iter().map(|r| format!("{r}\n")).collect::<String>(),
+    );
+    fixture.add(Run {
+        handle: "thinking",
+        ..Run::default()
+    });
+    fixture.add(Run {
+        handle: "no-thinking",
+        session: Some(OTHER_CLAUDE_SESSION),
+        ..Run::default()
+    });
+    let fleet = fixture.json(&["list", "--usage", "--all", "--json"]);
+    let total = harness(&fleet["totals"], "claude");
+    let usage = fixture.usage("thinking");
+    assert_eq!(
+        usage["measurement"]["counters"]["reasoning"]["complete"], false,
+        "one request omitted the detail: {usage}"
+    );
+    assert_eq!(total["counters"]["reasoning"]["complete"], false, "{total}");
+    assert_eq!(total["counters"]["reasoning"]["counted"], 1, "{total}");
+    assert_eq!(total["counters"]["reasoning"]["missing"], 1, "{total}");
+    assert_eq!(total["counters"]["input"]["missing"], 0, "{total}");
+    let text = fixture.text(&["list", "--usage", "--all"]);
+    assert!(
+        text.contains("reasoning") && text.contains("1 missing"),
+        "{text}"
+    );
+}
+
+fn cost_state(session: &str) -> String {
+    format!(
+        "{}\n",
+        json!({"type":"cost-state","sessionId":session,"timestamp":"2026-01-01T10:00:06Z",
+        "totalCostUSD":0.5,"modelUsage":{"claude-fixture":{"inputTokens":100,"outputTokens":200,
+        "cacheReadInputTokens":300,"cacheCreationInputTokens":400}}})
+    )
+}
+
+#[test]
+fn mixed_accounting_bases_stay_partitioned_in_every_group() {
+    let fixture = Fixture::new();
+    let recording = claude_recording(OTHER_CLAUDE_SESSION, 1) + &cost_state(OTHER_CLAUDE_SESSION);
+    fixture.record(
+        &format!("claude/projects/project/{OTHER_CLAUDE_SESSION}.jsonl"),
+        &recording,
+    );
+    fixture.add(Run {
+        handle: "requests",
+        ..Run::default()
+    });
+    fixture.add(Run {
+        handle: "recorded",
+        session: Some(OTHER_CLAUDE_SESSION),
+        ..Run::default()
+    });
+    let fleet = fixture.json(&["list", "--usage", "--all", "--by", "label", "--json"]);
+    for totals in [&fleet["totals"], &fleet["groups"][0]["totals"]] {
+        assert_eq!(totals.as_array().unwrap().len(), 2, "{totals}");
+        let recorded = totals
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["basis"] == "recorded-total")
+            .unwrap();
+        assert_eq!(recorded["tokens"]["input"], 100, "{recorded}");
+        assert_eq!(
+            recorded["counters"]["input"]["complete"], true,
+            "{recorded}"
+        );
+        assert_eq!(
+            recorded["counters"]["reasoning"]["complete"], false,
+            "{recorded}"
+        );
+    }
+    let text = fixture.text(&["list", "--usage", "--all"]);
+    assert!(
+        text.contains("recorded-total") && text.contains("summed-requests"),
+        "{text}"
+    );
+}
+
+#[test]
 fn unreadable_metadata_cannot_disappear_from_a_selected_fleet() {
     let fixture = Fixture::new();
     fixture.add(Run {
@@ -614,4 +831,116 @@ fn unreadable_metadata_cannot_disappear_from_a_selected_fleet() {
         "{error}"
     );
     assert!(!error.contains(fixture.root.to_str().unwrap()), "{error}");
+}
+
+#[test]
+fn copied_fork_cost_has_finite_bounds_without_an_exact_amount() {
+    let fixture = Fixture::new();
+    for (session, input, amount) in [(CLAUDE_SESSION, 11, 0.02), (OTHER_CLAUDE_SESSION, 16, 0.05)] {
+        let mut cost: Value = serde_json::from_str(cost_state(session).trim()).unwrap();
+        cost["totalCostUSD"] = json!(amount);
+        cost["modelUsage"]["claude-fixture"]["inputTokens"] = json!(input);
+        let copied = claude_recording(CLAUDE_SESSION, 1).replace(CLAUDE_SESSION, session);
+        fixture.record(
+            &format!("claude/projects/project/{session}.jsonl"),
+            &(copied + &format!("{cost}\n")),
+        );
+    }
+    fixture.add(Run {
+        handle: "origin",
+        ..Run::default()
+    });
+    fixture.add(Run {
+        handle: "fork",
+        mode: "fork",
+        parent: Some("origin"),
+        session: Some(OTHER_CLAUDE_SESSION),
+        ..Run::default()
+    });
+    let fleet = fixture.json(&["list", "--usage", "--all", "--json"]);
+    let total = harness(&fleet["totals"], "claude");
+    let money = &total["money"][0];
+    assert!(
+        money["amount"].is_null() && money["known_subtotal"].is_null(),
+        "{money}"
+    );
+    assert_eq!(money["at_least"], 0.05, "{money}");
+    assert!(
+        (money["at_most"].as_f64().unwrap() - 0.07).abs() < 1e-12,
+        "{money}"
+    );
+    assert_eq!(total["counters"]["input"]["at_least"], 16);
+    assert_eq!(total["counters"]["input"]["at_most"], 27);
+    let text = fixture.text(&["list", "--usage", "--all"]);
+    assert!(text.contains("at most 27"), "{text}");
+    assert!(!text.contains("known subtotal"), "{text}");
+}
+
+#[test]
+fn zero_cost_with_usage_and_missing_model_details_stay_incomplete() {
+    let fixture = Fixture::new();
+    let mut cost: Value = serde_json::from_str(cost_state(CLAUDE_SESSION).trim()).unwrap();
+    cost["totalCostUSD"] = json!(0.0);
+    cost["modelUsage"]["claude-fixture"]["thinkingTokens"] = json!(7);
+    cost["modelUsage"]["second-model"] = json!({"inputTokens":1,"outputTokens":2});
+    fixture.record(
+        &format!("claude/projects/project/{CLAUDE_SESSION}.jsonl"),
+        &(claude_recording(CLAUDE_SESSION, 1) + &format!("{cost}\n")),
+    );
+    fixture.add(Run {
+        handle: "zero",
+        ..Run::default()
+    });
+    let usage = fixture.usage("zero");
+    let measurement = &usage["measurement"];
+    assert!(measurement["money"].is_null(), "{measurement}");
+    assert_eq!(measurement["counters"]["input"]["complete"], true);
+    assert_eq!(measurement["counters"]["output"]["complete"], true);
+    assert_eq!(measurement["counters"]["reasoning"]["complete"], false);
+    assert_eq!(measurement["counters"]["reasoning"]["known_subtotal"], 7);
+    assert_eq!(measurement["complete"], false);
+    let fleet = fixture.json(&["list", "--usage", "--all", "--json"]);
+    let total = harness(&fleet["totals"], "claude");
+    assert_eq!(total["money_missing_sessions"], 1);
+    assert!(total["money"].is_null());
+    let text = fixture.text(&["status", "zero"]);
+    assert!(
+        text.contains("money unmeasured") && text.contains("input 101 (complete)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn unreadable_sessions_and_source_notes_export_fixed_reasons_only() {
+    let fixture = Fixture::new();
+    fixture.add(Run {
+        handle: "missing-recording",
+        session: Some("00000000-0000-4000-8000-000000000099"),
+        ..Run::default()
+    });
+    let usage = fixture.usage("missing-recording");
+    assert_eq!(usage["reason"], "backend-session-unreadable");
+    fixture.add(Run {
+        handle: "skipped",
+        ..Run::default()
+    });
+    let path = format!("claude/projects/project/{CLAUDE_SESSION}.jsonl");
+    fixture.record(
+        &path,
+        &(claude_recording(CLAUDE_SESSION, 1) + "invalid json\n"),
+    );
+    let fleet = fixture.json(&["list", "--usage", "--all", "--json"]);
+    assert!(
+        !fleet.to_string().contains(fixture.root.to_str().unwrap()),
+        "{fleet}"
+    );
+    let total = harness(&fleet["totals"], "claude");
+    assert_eq!(total["complete"], false, "{total}");
+    assert!(
+        total["notes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("source-accounting-note")),
+        "{total}"
+    );
 }

@@ -718,16 +718,34 @@ token categories under `tokens` (`input`, `output`, `reasoning`,
 `cache_read`, `cache_write`, each present only when recorded), the served
 `models` with any per-model split the harness recorded, `model_observation`,
 `frontier` (`source_length`, `observed_at`, `last_activity_at`), `truncated`,
-and tapes' `notes`. A dollar figure the harness wrote appears under `money`:
+and fixed reason categories in `notes`. Recording paths and raw reader errors
+are excluded. `source_complete` describes the reader's accounting coverage;
+`counters` gives each category its own `complete`, `counted`, `missing`,
+`amount`, `known_subtotal`, `at_least` and `at_most`. An absent upper bound
+means the source cannot bound unmeasured consumption. `complete` requires
+every category and money to be complete. A dollar figure the harness wrote
+appears under `money`:
 
 ```json
 {"kind":"harness-calculated-estimate","currency":"USD","amount":0.375,
  "pricing_basis":"unknown","source":"pi recording","scope":"backend-session",
- "coverage":"session","precision":"as-recorded"}
+ "coverage":"session","precision":"as-recorded","complete":false}
 ```
 
-Without a harness figure, `money` is absent, never zero. Human `status`
-prints the same usage as one `usage:` line.
+Without a harness figure, `money` is absent. A recorded zero beside nonzero
+usage is also unmeasured. The same rule applies to served-model money.
+Per-model counters are qualified attribution observations, with completeness
+unestablished, and are never added to the session figure. Human `status`
+prints the same usage as one `usage:` line with category qualifications.
+
+A final process observation does not establish complete accounting. Source
+bounds, read gaps and accounting notes make measurements incomplete. Pi
+abandoned-branch warnings mean the reader measured only the active branch;
+its known amounts remain visible with that reason. For `summed-requests`,
+the reader does not establish that every event recorded each counter or
+cost, so those figures remain qualified known subtotals. A `recorded-total`
+category is complete only when every component model recorded it and the
+source covers the session.
 
 Claude terminal events carry `warnings` and `pending_background_work`. A
 `background-work-pending` warning lists unresolved work as objects with
@@ -949,40 +967,50 @@ agent-delegate list --usage --by label --since 7d
 Each backend session is read once and counted once, however many selected
 runs executed in it, so a resumed run and its parent count one session. A
 selected run's whole session counts, including consumption outside the
-window. Totals are per harness: token categories from different harnesses are
-never summed, and harness-calculated estimates sum only within one harness,
-over the sessions that recorded one. `--by label` or `--by change` adds a
-total per label or Arc change; groups can share a session, so the overall
-`totals` are their union, not the sum of the groups. Activity events' `usage`
-rows are coalesced telemetry and never enter these totals.
+window. Human output labels this as whole selected sessions. Totals are
+partitioned by harness and accounting basis: `recorded-total` and
+`summed-requests` figures are never added together. Dollar estimates remain
+within the same harness, basis, kind and currency. `--by label` or `--by
+change` adds the same partitions per group; groups can share a session, so
+the overall `totals` are computed independently of group totals. Activity
+events' `usage` rows are coalesced telemetry and never enter these totals.
+
+Distinct sessions have no established disjoint lineage. Their union
+withholds an exact amount and a summed subtotal, including fork/origin and
+parent/child selections. Each session's own figure remains visible, and the
+union reports at least the largest observed value. A finite upper bound is
+the sum of fully measured observations; gaps, missing categories, live
+frontiers or unproven event coverage leave the upper bound unestablished.
 
 `--json` prints one `agent-delegate-usage/1` object:
 
 - `selection`: `label`, `change`, `journal`, `caller_session`, and `window`
   (`since`, `until`), which is null under `--all`;
 - `by`, and `groups`, each with `by`, `key`, `runs` and `totals`;
-- `totals`, one per harness over every selected session;
+- `totals`, one per harness and accounting `basis` over selected sessions;
 - `sessions`: each session's `harness`, `session_id`, the selected `runs` that
   executed in it, and the `observation`, `scope` and `measurement` that
   `status --json` carries;
 - `unmeasured`: each selected run without a measurement, with `handle`,
-  `harness` and `reason`.
+  `harness` and a fixed `reason` category.
 
-A harness total carries `sessions`, `runs`, summed `tokens`, `counted` (the
-sessions behind each category), `coverage`, `complete`, `money` and `models`.
-`coverage` counts sessions by accounting coverage (`session`, `read_window`,
-`since_reset`, `no_accounting`), `partial` and `forked` sessions, and
-`unmeasured_runs`. `complete` is false whenever any count but `session` is
-nonzero, and the figures are then a known subtotal. A `money` total names its
-`kind`, `currency`, `amount`, `pricing_basis`, the `sessions` that carried a
-figure, and whether it is `complete`.
+A total carries `sessions`, `runs`, `basis`, `counters`, `counted`, `coverage`,
+`complete`, `money`, `money_missing_sessions`, `notes` and `models`. Each
+counter has independent `complete`, `counted`, `missing` and bounds. Only a
+complete counter has `amount`. Comparable observed figures use
+`known_subtotal`; overlapping observations withhold it. The compatibility
+`tokens` fields carry those same known subtotals and are omitted for overlap.
+`coverage` counts accounting coverage, partial and forked sessions, source
+gaps, unproven event coverage, unknown lineage and unmeasured runs. Overall
+`complete` requires all categories and money to be complete. Each monetary
+partition follows the same amount/subtotal/bounds rule, with its kind,
+currency, unknown pricing basis and session coverage.
 
 A run with unreadable metadata refuses the fleet read with
 `metadata-unreadable` and its handle. A selected run disappearing between
 listing and measurement refuses with `selected-run-unreadable`. An unreadable
 retained peer also refuses: its relationship to selected sessions cannot be
-established. Diagnostics carry fixed reasons and handles, without raw errors
-or recording paths. No requested run is silently dropped or counted as zero.
+established. No requested run is silently dropped or counted as zero.
 
 `--summary` counts the same selection instead of listing it:
 

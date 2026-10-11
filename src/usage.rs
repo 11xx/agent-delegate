@@ -4,9 +4,10 @@
 //! tapes. Several runs can execute in one session, since a resume continues
 //! its parent's, so a measurement belongs to that session — its scope — and is
 //! never presented as one run's own. Fleet totals union sessions, so a session
-//! counts once however many selected runs executed in it, and they sum only
-//! within one harness: raw token categories are not comparable across
-//! harnesses. A dollar figure a harness wrote is a harness-calculated estimate
+//! counts once however many selected runs executed in it. Figures are partitioned
+//! by harness and accounting basis. Distinct sessions have no established
+//! disjoint lineage, so their union has bounds rather than an exact sum.
+//! A dollar figure a harness wrote is a harness-calculated estimate
 //! of unknown pricing basis; where none was written, money is absent.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,7 +66,10 @@ impl RunUsage {
     pub fn unreadable(meta: &RunMeta, reason: String) -> Self {
         Self {
             observation: Observation::Unavailable,
-            reason: Some(reason),
+            reason: Some(match reason.as_str() {
+                "exit-unreadable" | "retained-metadata-unreadable" => reason,
+                _ => "source-unreadable".to_owned(),
+            }),
             harness: meta.backend.clone(),
             session_id: meta.session_id.clone(),
             scope: Scope {
@@ -102,6 +106,9 @@ pub struct Measurement {
     pub accounting: Option<Accounting>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens: Option<Tokens>,
+    pub counters: Counters,
+    pub source_complete: bool,
+    pub complete: bool,
     pub models: Vec<ServedModel>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_observation: Option<ModelObservationStatus>,
@@ -122,6 +129,7 @@ pub struct ServedModel {
     pub variant: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens: Option<Tokens>,
+    pub counters: Counters,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -135,6 +143,7 @@ pub struct Money {
     pub kind: &'static str,
     pub currency: &'static str,
     pub amount: f64,
+    pub complete: bool,
     pub pricing_basis: &'static str,
     pub source: String,
     pub scope: &'static str,
@@ -177,8 +186,8 @@ impl RetainedRun {
     }
 }
 
-/// Every retained run in dispatch order. Unreadable metadata refuses the read
-/// because its relationship to the requested sessions cannot be established.
+/// Every retained run in dispatch order. An unreadable record refuses the
+/// fleet read because its session, harness and selection cannot be established.
 pub fn retained_runs(store: &RunStore) -> Result<Vec<RetainedRun>> {
     let mut runs = Vec::new();
     for paths in store
@@ -211,11 +220,11 @@ pub fn run_usage_with(stores: &Stores, paths: &RunPaths) -> Option<RunUsage> {
     let exit = match paths.read_exit() {
         Ok(Some(exit)) => exit,
         Ok(None) => return None,
-        Err(error) => {
+        Err(_) => {
             return paths
                 .read_meta()
                 .ok()
-                .map(|meta| RunUsage::unreadable(&meta, format!("{error:#}")))
+                .map(|meta| RunUsage::unreadable(&meta, "exit-unreadable".to_owned()))
         }
     };
     let meta = paths.read_meta().ok()?;
@@ -227,7 +236,12 @@ pub fn run_usage_with(stores: &Stores, paths: &RunPaths) -> Option<RunUsage> {
         .transpose();
     let retained = match retained {
         Ok(retained) => retained.unwrap_or_default(),
-        Err(error) => return Some(RunUsage::unreadable(&meta, format!("{error:#}"))),
+        Err(_) => {
+            return Some(RunUsage::unreadable(
+                &meta,
+                "retained-metadata-unreadable".to_owned(),
+            ))
+        }
     };
     let this = RetainedRun {
         handle: paths.handle.clone(),
@@ -285,7 +299,7 @@ fn measure(stores: &Stores, run: &RetainedRun, peers: &[&RetainedRun]) -> RunUsa
             scope,
             measurement: Some(measurement(&run.meta.backend, view)),
         },
-        Err(error) => unavailable(format!("backend session unreadable: {error:#}")),
+        Err(_) => unavailable("backend-session-unreadable".to_owned()),
     }
 }
 
@@ -294,17 +308,62 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
         .accounting
         .as_ref()
         .map(|accounting| accounting.coverage);
-    let money = |cost: &Option<Cost>, scope: &'static str| {
-        cost.as_ref().map(|cost| Money {
-            kind: HARNESS_ESTIMATE,
-            currency: "USD",
-            amount: cost.usd,
-            pricing_basis: "unknown",
-            source: format!("{harness} recording"),
-            scope,
-            coverage,
-            precision: "as-recorded",
+    let mut notes: BTreeSet<String> = view
+        .notes
+        .iter()
+        .map(|note| {
+            if note.contains("abandoned branch") {
+                "abandoned-branch".to_owned()
+            } else {
+                "source-accounting-note".to_owned()
+            }
         })
+        .collect();
+    if view.truncated || !view.truncation.is_empty() {
+        notes.insert("source-bounded".to_owned());
+    }
+    if view.read.as_ref().is_some_and(|read| !read.gaps.is_empty()) {
+        notes.insert("source-read-gap".to_owned());
+    }
+    if view.attribution.as_ref().is_some_and(|attribution| {
+        !attribution.incomplete.is_empty() || !attribution.bounds.is_empty()
+    }) {
+        notes.insert("source-attribution-incomplete".to_owned());
+    }
+    let complete = notes.is_empty() && coverage == Some(AccountingCoverage::Session);
+    let recorded_total = view
+        .accounting
+        .as_ref()
+        .is_some_and(|a| a.basis == AccountingBasis::RecordedTotal);
+    if !recorded_total {
+        notes.insert("event-counter-coverage-unavailable".to_owned());
+    }
+    let valid_cost = |cost: &Cost, tokens: Option<&Tokens>| {
+        cost.usd.is_finite()
+            && cost.usd >= 0.0
+            && !(cost.usd == 0.0 && tokens.is_some_and(nonzero_tokens))
+    };
+    if view
+        .cost
+        .as_ref()
+        .is_some_and(|cost| !valid_cost(cost, view.tokens.as_ref()))
+    {
+        notes.insert("money-unmeasured".to_owned());
+    }
+    let money = |cost: &Option<Cost>, tokens: Option<&Tokens>, scope: &'static str| {
+        cost.as_ref()
+            .filter(|cost| valid_cost(cost, tokens))
+            .map(|cost| Money {
+                kind: HARNESS_ESTIMATE,
+                currency: "USD",
+                amount: cost.usd,
+                complete: complete && recorded_total && scope == "backend-session",
+                pricing_basis: "unknown",
+                source: format!("{harness} recording"),
+                scope,
+                coverage,
+                precision: "as-recorded",
+            })
     };
     let models = match &view.by_model {
         Some(by_model) => by_model
@@ -313,8 +372,9 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
                 model: model.model.clone(),
                 variant: model.variant.clone(),
                 tokens: model.tokens.clone(),
+                counters: Counters::from_tokens(model.tokens.as_ref(), |_| false),
                 request_count: model.request_count,
-                money: money(&model.cost, "served-model"),
+                money: money(&model.cost, model.tokens.as_ref(), "served-model"),
             })
             .collect(),
         None => view
@@ -325,15 +385,38 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
                 model: model.id.clone(),
                 variant: model.variant.clone(),
                 tokens: None,
+                counters: Counters::from_tokens(None, |_| false),
                 request_count: None,
                 money: None,
             })
             .collect(),
     };
+    let counters = Counters::from_tokens(view.tokens.as_ref(), |get| {
+        complete
+            && recorded_total
+            && view.by_model.as_ref().is_none_or(|models| {
+                !models.is_empty()
+                    && models
+                        .iter()
+                        .all(|model| get(model.tokens.as_ref()).is_some())
+            })
+    });
+    let session_money: Vec<_> = money(&view.cost, view.tokens.as_ref(), "backend-session")
+        .into_iter()
+        .collect();
+    let all_complete = counters.input.complete
+        && counters.output.complete
+        && counters.reasoning.complete
+        && counters.cache_read.complete
+        && counters.cache_write.complete
+        && session_money.iter().any(|money| money.complete);
     Measurement {
         source: "tapes",
         schema: view.schema,
-        money: money(&view.cost, "backend-session").into_iter().collect(),
+        money: session_money,
+        counters,
+        source_complete: complete,
+        complete: all_complete,
         accounting: view.accounting,
         tokens: view.tokens,
         models,
@@ -344,7 +427,7 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
             last_activity_at: view.session.last_activity_at,
         },
         truncated: view.truncated,
-        notes: view.notes,
+        notes: notes.into_iter().collect(),
     }
 }
 
@@ -373,9 +456,7 @@ pub fn render_run_usage(usage: &RunUsage) -> String {
         parts.push("forked session; may repeat its origin's consumption".to_owned());
     }
     parts.push(accounting_label(measurement.accounting.as_ref()));
-    if let Some(tokens) = render_tokens(measurement.tokens.as_ref()) {
-        parts.push(tokens);
-    }
+    parts.extend(render_counters(&measurement.counters));
     if !measurement.models.is_empty() {
         parts.push(format!(
             "models {}",
@@ -392,12 +473,19 @@ pub fn render_run_usage(usage: &RunUsage) -> String {
     }
     for money in &measurement.money {
         parts.push(format!(
-            "harness-calculated estimate {} {}",
-            money.currency, money.amount
+            "harness-calculated estimate {} {} ({})",
+            money.currency,
+            money.amount,
+            if money.complete {
+                "complete"
+            } else {
+                "known subtotal; incomplete"
+            }
         ));
     }
-    if measurement.truncated {
-        parts.push("truncated read".to_owned());
+    parts.extend(measurement.notes.iter().cloned());
+    if measurement.money.is_empty() {
+        parts.push("money unmeasured".to_owned());
     }
     format!("usage: {}", parts.join(" · "))
 }
@@ -424,19 +512,34 @@ const fn coverage_label(coverage: AccountingCoverage) -> &'static str {
     }
 }
 
-fn render_tokens(tokens: Option<&Tokens>) -> Option<String> {
-    let tokens = tokens?;
-    let parts: Vec<_> = [
-        ("input", tokens.input),
-        ("output", tokens.output),
-        ("reasoning", tokens.reasoning),
-        ("cache_read", tokens.cache_read),
-        ("cache_write", tokens.cache_write),
+fn render_counters(counters: &Counters) -> Vec<String> {
+    [
+        ("input", &counters.input),
+        ("output", &counters.output),
+        ("reasoning", &counters.reasoning),
+        ("cache_read", &counters.cache_read),
+        ("cache_write", &counters.cache_write),
     ]
     .into_iter()
-    .filter_map(|(name, value)| value.map(|value| format!("{name} {value}")))
-    .collect();
-    (!parts.is_empty()).then(|| parts.join(" "))
+    .map(
+        |(name, counter)| match (counter.amount, counter.known_subtotal, counter.at_least) {
+            (Some(value), _, _) => format!("{name} {value} (complete)"),
+            (_, Some(value), _) => format!(
+                "{name} {value} (known subtotal; incomplete; {} missing)",
+                counter.missing
+            ),
+            (_, _, Some(min)) => format!(
+                "{name} at least {min}; {} (incomplete; {} missing)",
+                counter.at_most.map_or_else(
+                    || "upper bound unestablished".to_owned(),
+                    |max| format!("at most {max}")
+                ),
+                counter.missing
+            ),
+            _ => format!("{name} unmeasured ({} missing)", counter.missing),
+        },
+    )
+    .collect()
 }
 
 /// The dimension a fleet view groups its runs by.
@@ -504,23 +607,26 @@ pub struct FleetGroup {
     pub totals: Vec<HarnessTotal>,
 }
 
-/// One harness's sessions summed per token category. A category sums over
-/// the sessions that recorded it, which `counted` names; `complete` is false
-/// whenever a selected run's consumption is missing, partial, windowed or may
-/// overlap another session's.
+/// One harness and accounting basis, with independent category coverage.
+/// `tokens` contains comparable known subtotals; overlapping session unions
+/// withhold those subtotals and carry bounds in `counters` instead.
 #[derive(Clone, Debug, Serialize)]
 pub struct HarnessTotal {
     pub harness: String,
+    pub basis: Option<AccountingBasis>,
     pub sessions: usize,
     pub runs: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens: Option<Tokens>,
     pub counted: Counted,
+    pub counters: Counters,
     pub coverage: CoverageCounts,
     pub complete: bool,
+    pub money_missing_sessions: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub money: Vec<MoneyTotal>,
     pub models: Vec<ModelKey>,
+    pub notes: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -544,18 +650,95 @@ pub struct CoverageCounts {
     pub partial: usize,
     pub forked: usize,
     pub unmeasured_runs: usize,
+    pub source_incomplete: usize,
+    pub unknown_lineage: usize,
+    pub event_counter_coverage_unavailable: usize,
 }
 
-/// Harness-calculated estimates summed within their kind and currency over
-/// the sessions that carried one.
+/// Comparable harness estimates, with a complete amount, known subtotal or
+/// overlap bounds. A missing upper bound means consumption beyond the measured
+/// observations is unestablished.
 #[derive(Clone, Debug, Serialize)]
 pub struct MoneyTotal {
     pub kind: &'static str,
     pub currency: &'static str,
-    pub amount: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known_subtotal: Option<f64>,
+    pub at_least: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at_most: Option<f64>,
     pub pricing_basis: &'static str,
     pub sessions: usize,
     pub complete: bool,
+    pub missing: usize,
+}
+
+/// One category's measured subtotal or overlap bounds. Missing values and
+/// unproven event coverage withhold the complete amount and upper bound.
+#[derive(Clone, Debug, Serialize)]
+pub struct Counter {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known_subtotal: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at_least: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at_most: Option<u64>,
+    pub counted: usize,
+    pub missing: usize,
+    pub complete: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Counters {
+    pub input: Counter,
+    pub output: Counter,
+    pub reasoning: Counter,
+    pub cache_read: Counter,
+    pub cache_write: Counter,
+}
+
+type TokenGetter = fn(Option<&Tokens>) -> Option<u64>;
+
+impl Counters {
+    fn from_tokens(tokens: Option<&Tokens>, complete: impl Fn(TokenGetter) -> bool) -> Self {
+        let counter = |get: TokenGetter| {
+            let value = get(tokens);
+            let complete = value.is_some() && complete(get);
+            Counter {
+                amount: value.filter(|_| complete),
+                known_subtotal: value,
+                at_least: value,
+                at_most: value.filter(|_| complete),
+                counted: usize::from(value.is_some()),
+                missing: usize::from(value.is_none()),
+                complete,
+            }
+        };
+        Self {
+            input: counter(|t| t.and_then(|t| t.input)),
+            output: counter(|t| t.and_then(|t| t.output)),
+            reasoning: counter(|t| t.and_then(|t| t.reasoning)),
+            cache_read: counter(|t| t.and_then(|t| t.cache_read)),
+            cache_write: counter(|t| t.and_then(|t| t.cache_write)),
+        }
+    }
+}
+
+fn nonzero_tokens(tokens: &Tokens) -> bool {
+    [
+        tokens.input,
+        tokens.output,
+        tokens.reasoning,
+        tokens.cache_read,
+        tokens.cache_write,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| value > 0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -699,24 +882,48 @@ fn fleet_usage_with(
 #[derive(Default)]
 struct Sum {
     total: u64,
+    max: u64,
     counted: usize,
+    complete: usize,
+    overflow: bool,
 }
 
 impl Sum {
-    fn add(&mut self, value: Option<u64>) {
-        if let Some(value) = value {
+    fn add(&mut self, counter: &Counter) {
+        if let Some(value) = counter.known_subtotal {
+            self.overflow |= self.total.checked_add(value).is_none();
             self.total = self.total.saturating_add(value);
+            self.max = self.max.max(value);
             self.counted += 1;
+            self.complete += usize::from(counter.complete);
         }
     }
 
-    fn get(&self) -> Option<u64> {
-        (self.counted > 0).then_some(self.total)
+    fn counter(&self, scopes: usize, scope_complete: bool, overlap: bool) -> Counter {
+        let complete = scope_complete
+            && !overlap
+            && !self.overflow
+            && self.counted > 0
+            && self.complete == scopes;
+        Counter {
+            amount: complete.then_some(self.total),
+            known_subtotal: (self.counted > 0 && !overlap && !self.overflow).then_some(self.total),
+            at_least: (self.counted > 0).then_some(if overlap { self.max } else { self.total }),
+            at_most: (scope_complete
+                && !self.overflow
+                && self.complete == scopes
+                && self.counted > 0)
+                .then_some(self.total),
+            counted: self.counted,
+            missing: scopes - self.counted,
+            complete,
+        }
     }
 }
 
 #[derive(Default)]
 struct HarnessSum {
+    basis: Option<AccountingBasis>,
     sessions: usize,
     runs: usize,
     input: Sum,
@@ -726,37 +933,48 @@ struct HarnessSum {
     cache_write: Sum,
     coverage: CoverageCounts,
     money: f64,
+    money_max: f64,
     money_sessions: usize,
+    money_complete: usize,
     models: BTreeSet<ModelKey>,
+    notes: BTreeSet<String>,
 }
 
-/// Per-harness totals over the union of `runs`' sessions.
+fn basis_label(basis: Option<AccountingBasis>) -> &'static str {
+    match basis {
+        Some(AccountingBasis::RecordedTotal) => "recorded-total",
+        Some(AccountingBasis::SummedRequests) => "summed-requests",
+        None => "unestablished-basis",
+    }
+}
+
+/// Comparable totals partitioned by harness and accounting basis. Distinct
+/// sessions have no established disjoint lineage, so their union is bounded.
 fn harness_totals(
     runs: &[&RetainedRun],
     sessions: &BTreeMap<(String, String), SessionUsage>,
     unmeasured: &[Unmeasured],
 ) -> Vec<HarnessTotal> {
-    let mut sums: BTreeMap<String, HarnessSum> = BTreeMap::new();
+    let mut sums: BTreeMap<(String, &'static str), HarnessSum> = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for run in runs {
-        let sum = sums.entry(run.meta.backend.clone()).or_default();
+        let key = run.scope_key();
+        let session = key.as_ref().and_then(|key| sessions.get(key));
+        let measurement = session.and_then(|session| session.usage.measurement.as_ref());
+        let basis = measurement
+            .and_then(|m| m.accounting.as_ref())
+            .map(|a| a.basis);
+        let sum = sums
+            .entry((run.meta.backend.clone(), basis_label(basis)))
+            .or_default();
+        sum.basis = basis;
         sum.runs += 1;
-        if unmeasured.iter().any(|entry| entry.handle == run.handle) {
-            sum.coverage.unmeasured_runs += 1;
+        let (Some(key), Some(session), Some(measurement)) = (key, session, measurement) else {
+            continue;
+        };
+        if !seen.insert(key) {
             continue;
         }
-        let Some(key) = run.scope_key() else {
-            continue;
-        };
-        if !seen.insert(key.clone()) {
-            continue;
-        }
-        let Some(session) = sessions.get(&key) else {
-            continue;
-        };
-        let Some(measurement) = &session.usage.measurement else {
-            continue;
-        };
         sum.sessions += 1;
         if session.usage.scope.forked {
             sum.coverage.forked += 1;
@@ -764,6 +982,17 @@ fn harness_totals(
         if session.usage.observation == Observation::Partial {
             sum.coverage.partial += 1;
         }
+        if !measurement.source_complete {
+            sum.coverage.source_incomplete += 1;
+        }
+        if measurement
+            .notes
+            .iter()
+            .any(|note| note == "event-counter-coverage-unavailable")
+        {
+            sum.coverage.event_counter_coverage_unavailable += 1;
+        }
+        sum.notes.extend(measurement.notes.iter().cloned());
         match measurement
             .accounting
             .as_ref()
@@ -774,16 +1003,16 @@ fn harness_totals(
             Some(AccountingCoverage::ReadWindow) => sum.coverage.read_window += 1,
             Some(AccountingCoverage::SinceReset) => sum.coverage.since_reset += 1,
         }
-        if let Some(tokens) = &measurement.tokens {
-            sum.input.add(tokens.input);
-            sum.output.add(tokens.output);
-            sum.reasoning.add(tokens.reasoning);
-            sum.cache_read.add(tokens.cache_read);
-            sum.cache_write.add(tokens.cache_write);
-        }
+        sum.input.add(&measurement.counters.input);
+        sum.output.add(&measurement.counters.output);
+        sum.reasoning.add(&measurement.counters.reasoning);
+        sum.cache_read.add(&measurement.counters.cache_read);
+        sum.cache_write.add(&measurement.counters.cache_write);
         for money in &measurement.money {
             sum.money += money.amount;
+            sum.money_max = sum.money_max.max(money.amount);
             sum.money_sessions += 1;
+            sum.money_complete += usize::from(money.complete);
         }
         for model in &measurement.models {
             sum.models.insert(ModelKey {
@@ -793,27 +1022,65 @@ fn harness_totals(
         }
     }
     sums.into_iter()
-        .map(|(harness, sum)| {
+        .map(|((harness, _), mut sum)| {
+            sum.coverage.unmeasured_runs = runs
+                .iter()
+                .filter(|run| {
+                    run.meta.backend == harness
+                        && unmeasured.iter().any(|entry| entry.handle == run.handle)
+                })
+                .count();
+            let overlap = sum.sessions > 1;
+            if overlap {
+                sum.coverage.unknown_lineage = sum.sessions;
+                sum.notes.insert("session-overlap-unresolved".to_owned());
+            }
             let coverage = sum.coverage;
-            let complete = coverage.read_window == 0
+            let scope_complete = sum.sessions > 0
+                && coverage.read_window == 0
                 && coverage.since_reset == 0
                 && coverage.no_accounting == 0
                 && coverage.partial == 0
-                && coverage.forked == 0
+                && coverage.source_incomplete == 0
                 && coverage.unmeasured_runs == 0;
-            let tokens = Tokens {
-                input: sum.input.get(),
-                output: sum.output.get(),
-                reasoning: sum.reasoning.get(),
-                cache_read: sum.cache_read.get(),
-                cache_write: sum.cache_write.get(),
+            let counters = Counters {
+                input: sum.input.counter(sum.sessions, scope_complete, overlap),
+                output: sum.output.counter(sum.sessions, scope_complete, overlap),
+                reasoning: sum.reasoning.counter(sum.sessions, scope_complete, overlap),
+                cache_read: sum
+                    .cache_read
+                    .counter(sum.sessions, scope_complete, overlap),
+                cache_write: sum
+                    .cache_write
+                    .counter(sum.sessions, scope_complete, overlap),
             };
-            let any_tokens = sum.input.counted
-                + sum.output.counted
-                + sum.reasoning.counted
-                + sum.cache_read.counted
-                + sum.cache_write.counted
-                > 0;
+            let tokens = Tokens {
+                input: counters.input.known_subtotal,
+                output: counters.output.known_subtotal,
+                reasoning: counters.reasoning.known_subtotal,
+                cache_read: counters.cache_read.known_subtotal,
+                cache_write: counters.cache_write.known_subtotal,
+            };
+            let any_tokens = [
+                tokens.input,
+                tokens.output,
+                tokens.reasoning,
+                tokens.cache_read,
+                tokens.cache_write,
+            ]
+            .into_iter()
+            .any(|value| value.is_some());
+            let money_complete = scope_complete
+                && !overlap
+                && sum.money.is_finite()
+                && sum.money_sessions > 0
+                && sum.money_complete == sum.sessions;
+            let complete = counters.input.complete
+                && counters.output.complete
+                && counters.reasoning.complete
+                && counters.cache_read.complete
+                && counters.cache_write.complete
+                && money_complete;
             HarnessTotal {
                 counted: Counted {
                     input: sum.input.counted,
@@ -822,24 +1089,39 @@ fn harness_totals(
                     cache_read: sum.cache_read.counted,
                     cache_write: sum.cache_write.counted,
                 },
+                counters,
                 tokens: any_tokens.then_some(tokens),
                 money: (sum.money_sessions > 0)
                     .then_some(MoneyTotal {
                         kind: HARNESS_ESTIMATE,
                         currency: "USD",
-                        amount: sum.money,
+                        amount: money_complete.then_some(sum.money),
+                        known_subtotal: (!overlap && sum.money.is_finite()).then_some(sum.money),
+                        at_least: if overlap || !sum.money.is_finite() {
+                            sum.money_max
+                        } else {
+                            sum.money
+                        },
+                        at_most: (scope_complete
+                            && sum.money.is_finite()
+                            && sum.money_complete == sum.sessions)
+                            .then_some(sum.money),
                         pricing_basis: "unknown",
                         sessions: sum.money_sessions,
-                        complete: complete && sum.money_sessions == sum.sessions,
+                        complete: money_complete,
+                        missing: sum.sessions - sum.money_sessions,
                     })
                     .into_iter()
                     .collect(),
+                money_missing_sessions: sum.sessions - sum.money_sessions,
                 harness,
+                basis: sum.basis,
                 sessions: sum.sessions,
                 runs: sum.runs,
                 coverage,
                 complete,
                 models: sum.models.into_iter().collect(),
+                notes: sum.notes.into_iter().collect(),
             }
         })
         .collect()
@@ -853,7 +1135,7 @@ pub fn render_fleet_usage(fleet: &FleetUsage) -> String {
         fleet.sessions.len(),
         match &fleet.selection.window {
             Some(window) => format!(
-                "; runs live or ended since {}",
+                "; whole selected sessions, including consumption outside the window; runs live or ended since {}",
                 window
                     .since
                     .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
@@ -863,6 +1145,17 @@ pub fn render_fleet_usage(fleet: &FleetUsage) -> String {
     );
     for total in &fleet.totals {
         text.push_str(&render_total(total, ""));
+    }
+    for session in &fleet.sessions {
+        text.push_str(&render_run_usage(&RunUsage {
+            observation: session.usage.observation,
+            reason: session.usage.reason.clone(),
+            harness: session.harness.clone(),
+            session_id: Some(session.session_id.clone()),
+            scope: session.usage.scope.clone(),
+            measurement: session.usage.measurement.clone(),
+        }));
+        text.push('\n');
     }
     for group in &fleet.groups {
         text.push_str(&format!(
@@ -892,25 +1185,111 @@ fn render_total(total: &HarnessTotal, indent: &str) -> String {
         total.runs,
         if total.runs == 1 { "" } else { "s" }
     )];
-    if let Some(tokens) = render_tokens(total.tokens.as_ref()) {
-        parts.push(tokens);
-    }
+    parts.push(basis_label(total.basis).to_owned());
+    parts.extend(render_counters(&total.counters));
     for money in &total.money {
+        let amount = match (money.amount, money.known_subtotal) {
+            (Some(value), _) => format!("{value} (complete)"),
+            (_, Some(value)) => format!(
+                "{value} (known subtotal; incomplete; {} missing)",
+                money.missing
+            ),
+            _ => format!(
+                "at least {} · {} (overlap unresolved; {} missing)",
+                money.at_least,
+                money.at_most.map_or_else(
+                    || "upper bound unestablished".to_owned(),
+                    |max| format!("at most {max}")
+                ),
+                money.missing
+            ),
+        };
         parts.push(format!(
-            "harness-calculated estimate {} {}{}",
-            money.currency,
-            money.amount,
-            if money.complete {
-                ""
-            } else {
-                " (known subtotal)"
-            }
+            "harness-calculated estimate {} {amount}",
+            money.currency
         ));
     }
+    if total.money_missing_sessions > 0 {
+        parts.push(format!(
+            "money unmeasured in {} sessions",
+            total.money_missing_sessions
+        ));
+    }
+    parts.extend(total.notes.iter().cloned());
     parts.push(if total.complete {
         "complete".to_owned()
     } else {
         "incomplete".to_owned()
     });
     format!("{indent}{}\n", parts.join(" · "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_tapes_core::model::{Session, SourceBound, SourceDescriptor, Transcript, Truncation};
+    use serde_json::json;
+
+    fn view() -> UsageView {
+        let session: Session = serde_json::from_value(json!({
+            "id":"fixture-session", "source":SourceDescriptor::installed("claude", "/private/recording.jsonl"),
+            "tokens":{"input":10,"output":20,"reasoning":3,"cache_read":0,"cache_write":0},
+            "cost":{"usd":0.5}, "accounting":{"basis":"recorded-total","coverage":"session"}
+        })).unwrap();
+        agent_tapes_core::usage::usage(&Transcript::new(
+            session,
+            vec![],
+            Truncation::default(),
+            None,
+            vec![],
+        ))
+    }
+
+    #[test]
+    fn bounds_and_notes_withhold_category_and_money_completeness() {
+        for gap in ["flag", "bound", "note"] {
+            let mut view = view();
+            match gap {
+                "flag" => view.truncated = true,
+                "bound" => view
+                    .truncation
+                    .source
+                    .push(SourceBound::FileTail { bytes: 10 }),
+                _ => view
+                    .notes
+                    .push("cannot read /private/recording.jsonl".to_owned()),
+            }
+            let measurement = measurement("claude", view);
+            assert!(!measurement.source_complete);
+            assert!(!measurement.counters.input.complete);
+            assert!(!measurement.money[0].complete);
+            assert_eq!(measurement.counters.input.known_subtotal, Some(10));
+            assert!(measurement.counters.input.at_most.is_none());
+            assert!(!serde_json::to_string(&measurement)
+                .unwrap()
+                .contains("/private/"));
+        }
+    }
+
+    #[test]
+    fn counter_overflow_withholds_amount_subtotal_and_upper_bound() {
+        let mut sum = Sum::default();
+        for value in [u64::MAX, 1] {
+            sum.add(&Counter {
+                amount: Some(value),
+                known_subtotal: Some(value),
+                at_least: Some(value),
+                at_most: Some(value),
+                counted: 1,
+                missing: 0,
+                complete: true,
+            });
+        }
+        let counter = sum.counter(2, true, false);
+        assert!(!counter.complete);
+        assert!(counter.amount.is_none());
+        assert!(counter.known_subtotal.is_none());
+        assert!(counter.at_most.is_none());
+        assert_eq!(counter.at_least, Some(u64::MAX));
+    }
 }

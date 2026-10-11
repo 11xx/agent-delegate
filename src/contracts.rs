@@ -90,12 +90,25 @@ cancelled or lost run in the session) or unavailable; and its scope, the runs
 sharing that session. A resumed run shares its parent's scope, and the figures
 are the session's, never one run's own. A harness dollar figure is a
 harness-calculated-estimate with unknown pricing basis; without one, money is
-absent, never zero.
+absent, never zero; a recorded zero beside nonzero usage is unmeasured. Each token
+category carries its own complete, counted, missing and known_subtotal or
+bounds. Source bounds, read gaps and accounting notes withhold completeness;
+Pi abandoned-branch warnings qualify the active-branch measurement. Summed
+requests have unproven per-event counter/cost coverage and remain qualified.
+Served-model attribution is incomplete and never added to session figures.
+Recording paths and raw reader errors are replaced by fixed reason categories.
 list --usage [--label LABEL] [--change CHANGE | --journal FILE] [--by label|change]
 totals the selected runs' consumption as agent-delegate-usage/1: each backend
-session counted once, one total per harness, since token categories are never
-summed across harnesses. Unreadable metadata or a disappearing selected run
-refuses the read with a fixed reason and handle, without raw source errors. ack --consumer NAME and events --pending
+session counted once, partitioned by harness and accounting basis; token
+categories are never summed across harnesses. Selected
+sessions count whole, including history outside --since. Distinct sessions
+have unproven disjoint lineage: withhold exact union amounts and summed
+subtotals, preserve individual observations, and report lower/upper bounds.
+Missing counters or source gaps leave upper bounds unestablished. Each
+category has independent completeness; absent money stays unmeasured.
+Unreadable metadata or a selected run disappearing refuses the fleet read
+with a fixed reason and handle. Groups use the same partitions and are never
+added to overall totals. ack --consumer NAME and events --pending
 --consumer NAME [--ack] consume each finished run once. To collect whichever
 run finishes next:
   agent-delegate wait-any (--run HANDLE... | --caller-session SESSION)
