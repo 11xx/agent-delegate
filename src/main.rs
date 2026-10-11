@@ -393,6 +393,8 @@ struct StatusArgs {
     /// run's signals, its structured backend session file, its
     /// folded event state and, once it has finished, the usage its backend
     /// session recorded as one agent-delegate-status/3 JSON object.
+    /// Unreadable peers qualify membership and lifecycle while preserving the
+    /// named session's measurement; known unrelated peers do not qualify it.
     #[arg(long, requires = "handle")]
     json: bool,
 }
@@ -523,6 +525,8 @@ struct ListArgs {
     /// Source gaps, including unrecognized records, withhold completeness.
     /// Unreadable run records remain unmeasured; selection may be incomplete
     /// and totals are qualified. Only an unlistable store refuses the fleet read.
+    /// Readable metadata confines failures to matching selections, harnesses
+    /// and groups, preserving independent healthy figures.
     #[arg(long, conflicts_with = "summary")]
     usage: bool,
     /// Also total the selected runs grouped by label or Arc change.
@@ -3205,7 +3209,28 @@ fn usage_view(
         .chain(retained.unmeasured)
         .map(|run| (run.handle.clone(), run))
         .collect();
-    let selected: Vec<_> = runs
+    unreadable.retain(|handle, _| {
+        retained
+            .runs
+            .iter()
+            .find(|run| &run.handle == handle)
+            .is_none_or(|run| {
+                matches_subject(Some(&run.meta), args)
+                    && args.caller_session.as_ref().is_none_or(|session| {
+                        run.meta
+                            .caller
+                            .as_ref()
+                            .is_some_and(|caller| &caller.session == session)
+                    })
+                    && since.is_none_or(|since| {
+                        run.exit
+                            .as_ref()
+                            .is_none_or(|exit| exit.end_timestamp >= since)
+                    })
+            })
+    });
+    let possibly_incomplete = !unreadable.is_empty();
+    let mut selected: Vec<_> = runs
         .iter()
         .filter_map(|run| {
             let kept = retained
@@ -3224,6 +3249,21 @@ fn usage_view(
             kept
         })
         .collect();
+    for run in &retained.runs {
+        if run.read_error.is_some()
+            && unreadable.contains_key(&run.handle)
+            && !selected
+                .iter()
+                .any(|selected| selected.handle == run.handle)
+        {
+            selected.push(run);
+        }
+    }
+    for run in &selected {
+        if run.read_error.is_some() {
+            unreadable.remove(&run.handle);
+        }
+    }
     let selection = usage::FleetSelection {
         label: args.label.clone(),
         change: args.change.clone(),
@@ -3233,7 +3273,7 @@ fn usage_view(
             since,
             until: Utc::now(),
         }),
-        possibly_incomplete: false,
+        possibly_incomplete,
     };
     let mut fleet = usage::fleet_usage(
         &retained.runs,

@@ -94,7 +94,13 @@ session's tapes measurement with its accounting basis and coverage, token
 categories, served models and frontier; observation final, partial (a live,
 cancelled or lost run in the session) or unavailable; and its scope, the runs
 sharing that session. A resumed run shares its parent's scope, and the figures
-are the session's, never one run's own. A harness dollar figure is a
+are the session's, never one run's own.
+Peer read failures preserve the named session's measurement and qualify its
+membership/lifecycle separately: scope.unmeasured names handles and fixed
+reasons, membership_incomplete marks unknown peers, and scope.notes reports
+peer-store-unreadable. Known unrelated peers do not qualify it. A failed
+recording candidate does not prevent reading another exact-session candidate.
+A harness dollar figure is a
 harness-calculated-estimate with unknown pricing basis; without one, money is
 absent, never zero; a recorded zero beside nonzero usage is unmeasured. Each token
 category carries its own complete, counted, missing and known_subtotal or
@@ -116,8 +122,10 @@ category has independent completeness; absent money stays unmeasured.
 Unreadable metadata, exit records and disappearing selected runs remain as
 unmeasured rows with handles and fixed reasons. selection.possibly_incomplete
 is true because unreadable records cannot be matched reliably to filters.
-Readable sessions and comparable known subtotals remain visible; every fleet
-and group total withholds complete amounts and finite upper bounds. Only an
+Readable sessions and comparable known subtotals remain visible; affected fleet
+and group totals withhold complete amounts and finite upper bounds. Readable
+metadata confines an exit failure to matching selections, harnesses and groups;
+known unrelated failures do not qualify healthy figures. Only an
 unlistable store refuses the fleet read. Named status/wait fail with exit 1
 and no JSON result when that run's metadata or exit record is unreadable. Groups use the same partitions and are never
 added to overall totals. ack --consumer NAME and events --pending

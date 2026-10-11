@@ -843,7 +843,8 @@ fn unreadable_run_records_preserve_filtered_fleet_figures_and_qualify_totals() {
     });
     fixture.add(Run {
         handle: "bad-exit",
-        label: "outside",
+        label: "selected",
+        change: Some("chosen"),
         session: Some(OTHER_CLAUDE_SESSION),
         ..Run::default()
     });
@@ -921,7 +922,32 @@ fn unreadable_run_records_preserve_filtered_fleet_figures_and_qualify_totals() {
     let empty = fixture.json(&["list", "--usage", "--label", "absent", "--json"]);
     assert_eq!(empty["selection"]["possibly_incomplete"], true);
     assert!(empty["sessions"].as_array().unwrap().is_empty());
-    assert_eq!(empty["unmeasured"].as_array().unwrap().len(), 2);
+    assert_eq!(empty["unmeasured"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn unreadable_related_exit_qualifies_lifecycle_without_hiding_measurement() {
+    let fixture = Fixture::new();
+    for handle in ["healthy", "peer"] {
+        fixture.add(Run {
+            handle,
+            ..Run::default()
+        });
+    }
+    fs::write(
+        fixture.state.join("agent-delegate/runs/peer/exit"),
+        "invalid",
+    )
+    .unwrap();
+    let usage = fixture.json(&["status", "healthy", "--json"])["usage"].clone();
+    assert_eq!(usage["measurement"]["tokens"]["input"], 11, "{usage}");
+    assert_eq!(usage["observation"], "partial", "{usage}");
+    assert_eq!(usage["scope"]["shared"], true, "{usage}");
+    assert!(usage["scope"]["membership_incomplete"].is_null(), "{usage}");
+    assert_eq!(
+        usage["scope"]["unmeasured"][0]["reason"], "exit-unreadable",
+        "{usage}"
+    );
 }
 
 #[test]
@@ -1080,4 +1106,180 @@ fn unreadable_sessions_and_source_notes_export_fixed_reasons_only() {
             .contains(&json!("source-accounting-note")),
         "{total}"
     );
+}
+
+#[test]
+fn healthy_named_measurements_survive_pending_and_corrupt_peer_records() {
+    for kind in ["pending", "corrupt"] {
+        let fixture = Fixture::new();
+        fixture.add(Run {
+            handle: "healthy",
+            backend: "pi",
+            session: Some(PI_SESSION),
+            ..Run::default()
+        });
+        assert_eq!(
+            fixture.usage("healthy")["measurement"]["money"][0]["amount"],
+            0.375
+        );
+        if kind == "pending" {
+            let dir = fixture.state.join("agent-delegate/runs/peer");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("log"), "").unwrap();
+        } else {
+            fixture.add(Run {
+                handle: "peer",
+                session: Some(OTHER_CLAUDE_SESSION),
+                ..Run::default()
+            });
+            fs::write(
+                fixture.state.join("agent-delegate/runs/peer/meta.json"),
+                "invalid",
+            )
+            .unwrap();
+        }
+        let usage = fixture.usage("healthy");
+        assert_eq!(
+            usage["measurement"]["tokens"]["input"], 11,
+            "{kind}: {usage}"
+        );
+        assert_eq!(
+            usage["measurement"]["money"][0]["amount"], 0.375,
+            "{kind}: {usage}"
+        );
+        assert_eq!(usage["scope"]["membership_incomplete"], true, "{usage}");
+        assert_eq!(usage["scope"]["unmeasured"][0]["handle"], "peer", "{usage}");
+        assert_eq!(usage["observation"], "partial", "{usage}");
+        let waited = fixture.json(&["wait", "healthy", "--json"]);
+        assert_eq!(
+            waited["usage"]["measurement"]["money"][0]["amount"], 0.375,
+            "{waited}"
+        );
+        let followed = fixture.text(&["follow", "healthy", "--consumer", kind, "--json"]);
+        let summary: Value = followed
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|row| row["kind"] == "summary")
+            .unwrap();
+        assert_eq!(
+            summary["usage"]["measurement"]["money"][0]["amount"], 0.375,
+            "{summary}"
+        );
+        let text = fixture.text(&["status", "healthy"]);
+        assert!(
+            text.contains("peer membership incomplete") && text.contains("USD 0.375"),
+            "{text}"
+        );
+        assert!(!usage.to_string().contains(fixture.root.to_str().unwrap()));
+    }
+}
+
+#[test]
+fn known_unrelated_exit_failures_do_not_qualify_healthy_figures() {
+    let fixture = Fixture::new();
+    fixture.record(
+        &format!("claude/projects/project/{CLAUDE_SESSION}.jsonl"),
+        &(claude_recording(CLAUDE_SESSION, 1) + &cost_state(CLAUDE_SESSION)),
+    );
+    fixture.add(Run {
+        handle: "healthy",
+        label: "selected",
+        ..Run::default()
+    });
+    fixture.add(Run {
+        handle: "unrelated",
+        label: "outside",
+        session: Some(OTHER_CLAUDE_SESSION),
+        ..Run::default()
+    });
+    fs::write(
+        fixture.state.join("agent-delegate/runs/unrelated/exit"),
+        "invalid",
+    )
+    .unwrap();
+    let usage = fixture.usage("healthy");
+    assert_eq!(usage["measurement"]["tokens"]["input"], 100, "{usage}");
+    assert_eq!(
+        usage["measurement"]["money"][0]["complete"], true,
+        "{usage}"
+    );
+    assert_eq!(usage["observation"], "final", "{usage}");
+    assert!(
+        usage["scope"].get("membership_incomplete").is_none(),
+        "{usage}"
+    );
+    let fleet = fixture.json(&["list", "--usage", "--label", "selected", "--json"]);
+    assert_eq!(fleet["selection"]["possibly_incomplete"], false, "{fleet}");
+    assert_eq!(
+        harness(&fleet["totals"], "claude")["money"][0]["complete"],
+        true,
+        "{fleet}"
+    );
+}
+
+#[test]
+fn a_known_unreadable_run_qualifies_only_its_harness_and_group() {
+    let fixture = Fixture::new();
+    fixture.record(
+        &format!("claude/projects/project/{CLAUDE_SESSION}.jsonl"),
+        &(claude_recording(CLAUDE_SESSION, 1) + &cost_state(CLAUDE_SESSION)),
+    );
+    fixture.add(Run {
+        handle: "healthy",
+        label: "selected",
+        ..Run::default()
+    });
+    fixture.add(Run {
+        handle: "bad-exit",
+        backend: "pi",
+        session: Some(PI_SESSION),
+        label: "outside",
+        ..Run::default()
+    });
+    fs::write(
+        fixture.state.join("agent-delegate/runs/bad-exit/exit"),
+        "invalid",
+    )
+    .unwrap();
+    let fleet = fixture.json(&["list", "--usage", "--all", "--by", "label", "--json"]);
+    assert_eq!(
+        harness(&fleet["totals"], "claude")["money"][0]["complete"],
+        true,
+        "{fleet}"
+    );
+    let selected = fleet["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["key"] == "selected")
+        .unwrap();
+    assert_eq!(
+        harness(&selected["totals"], "claude")["money"][0]["complete"],
+        true,
+        "{fleet}"
+    );
+    assert_eq!(
+        fleet["unmeasured"][0]["reason"], "exit-unreadable",
+        "{fleet}"
+    );
+}
+
+#[test]
+fn an_unlistable_peer_inventory_does_not_hide_a_named_recording() {
+    let fixture = Fixture::new();
+    fixture.add(Run::default());
+    let mut paths = agent_delegate::RunStore::new(fixture.state.join("agent-delegate"))
+        .paths("fixture")
+        .unwrap();
+    let blocked = fixture.root.join("blocked");
+    fs::create_dir_all(&blocked).unwrap();
+    fs::write(blocked.join("runs"), "not a directory").unwrap();
+    paths.dir = blocked.join("runs/fixture");
+    let stores =
+        agent_delegate::exchange::Stores::rooted("claude", fixture.state.join("claude/projects"))
+            .unwrap();
+    let usage = agent_delegate::usage::run_usage_with(&stores, &paths).unwrap();
+    assert_eq!(usage.measurement.unwrap().tokens.unwrap().input, Some(11));
+    assert!(usage.scope.membership_incomplete);
+    assert_eq!(usage.scope.notes, ["peer-store-unreadable"]);
 }

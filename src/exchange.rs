@@ -178,7 +178,12 @@ impl Stores {
         for backend in backends {
             match backend.locate(id) {
                 Ok(Some(session)) if session.id == id => {
-                    return whole_usage(backend.as_ref(), &session)
+                    match whole_usage(backend.as_ref(), &session) {
+                        Ok(view) => return Ok(view),
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                        }
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -195,8 +200,17 @@ impl Stores {
                     path.file_stem().and_then(|name| name.to_str()),
                 ) {
                     let backend = backend::claude::ClaudeBackend::new(root);
-                    if let Some(session) = backend.locate(canonical)? {
-                        return whole_usage(&backend, &session);
+                    match backend.locate(canonical) {
+                        Ok(Some(session)) => match whole_usage(&backend, &session) {
+                            Ok(view) => return Ok(view),
+                            Err(error) => {
+                                failure.get_or_insert(error);
+                            }
+                        },
+                        Ok(None) => {}
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                        }
                     }
                 }
             }
@@ -2218,6 +2232,65 @@ pub fn wrap_positions(text: &str, width: usize) -> Vec<(String, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct UnreadableUsageStore(Box<dyn Backend>);
+    impl Backend for UnreadableUsageStore {
+        fn harness(&self) -> &'static str {
+            self.0.harness()
+        }
+        fn available(&self) -> bool {
+            self.0.available()
+        }
+        fn list(&self, query: &backend::Query) -> Result<backend::Listing> {
+            self.0.list(query)
+        }
+        fn locate(&self, id: &str) -> Result<Option<agent_tapes_core::model::Session>> {
+            self.0.locate(id)
+        }
+        fn transcript(
+            &self,
+            session: &agent_tapes_core::model::Session,
+            tail: usize,
+        ) -> Result<Transcript> {
+            self.0.transcript(session, tail)
+        }
+        fn kinds(&self) -> agent_tapes_core::model::KindDeclaration {
+            self.0.kinds()
+        }
+    }
+
+    #[test]
+    fn unreadable_usage_candidate_does_not_hide_a_readable_recording() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/usage-candidate-{}", std::process::id()));
+        let project = root.join("recordings/project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("fixture.jsonl"), serde_json::json!({
+            "type":"assistant", "sessionId":"fixture", "uuid":"a1", "timestamp":"2026-01-01T10:00:00Z",
+            "message":{"role":"assistant", "model":"fixture-model", "usage":{"input_tokens":11,"output_tokens":22}, "content":[]}
+        }).to_string() + "\n").unwrap();
+        let stores = Stores {
+            native_stores: Vec::new(),
+            backends: vec![
+                Box::new(UnreadableUsageStore(Box::new(
+                    backend::claude::ClaudeBackend::new(root.join("recordings")),
+                ))),
+                Box::new(backend::claude::ClaudeBackend::new(root.join("recordings"))),
+            ],
+        };
+        let paths = crate::RunStore::new(root.join("state"))
+            .create_run(Some("fixture"), "claude")
+            .unwrap();
+        let now = Utc::now();
+        std::fs::write(&paths.meta, serde_json::json!({
+            "route":{"backend":"claude","model":"fixture-model","provider":"fixture","profile":"implement","effort":"low","route_version":"fixture","stability":"stable"},
+            "backend":"claude","mode":"run","program":"fixture","argv":[],"cwd":"/fixtures/project","brief_path":paths.brief,"brief_source":"fixture","label":"fixture",
+            "session_id":"fixture","start_timestamp":now,"first_output_deadline":now
+        }).to_string()).unwrap();
+        let view = stores.run_usage(&paths.read_meta().unwrap()).unwrap();
+        assert_eq!(view.tokens.unwrap().input, Some(11));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn wrap_breaks_on_words_and_splits_long_ones() {

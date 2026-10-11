@@ -77,6 +77,9 @@ impl RunUsage {
                 runs: Vec::new(),
                 shared: false,
                 forked: meta.mode == RunMode::Fork,
+                membership_incomplete: false,
+                unmeasured: Vec::new(),
+                notes: Vec::new(),
             },
             measurement: None,
         }
@@ -94,6 +97,12 @@ pub struct Scope {
     pub shared: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub forked: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub membership_incomplete: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unmeasured: Vec<Unmeasured>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// One backend session's consumption as tapes read it, with tapes' basis and
@@ -169,6 +178,7 @@ pub struct RetainedRun {
     pub handle: String,
     pub meta: RunMeta,
     pub exit: Option<ExitRecord>,
+    pub read_error: Option<&'static str>,
 }
 
 /// Readable retained runs and the records whose selection cannot be established.
@@ -212,20 +222,21 @@ pub fn retained_runs(store: &RunStore) -> Result<RetainedRuns> {
                 continue;
             }
         };
-        let exit = match paths.read_exit() {
-            Ok(exit) => exit,
+        let (exit, read_error) = match paths.read_exit() {
+            Ok(exit) => (exit, None),
             Err(_) => {
                 retained.unmeasured.push(Unmeasured {
-                    handle: paths.handle,
-                    harness: Some(meta.backend),
+                    handle: paths.handle.clone(),
+                    harness: Some(meta.backend.clone()),
                     reason: "exit-unreadable".to_owned(),
                 });
-                continue;
+                (None, Some("exit-unreadable"))
             }
         };
         retained.runs.push(RetainedRun {
             handle: paths.handle.clone(),
             exit,
+            read_error,
             meta,
         });
     }
@@ -235,8 +246,9 @@ pub fn retained_runs(store: &RunStore) -> Result<RetainedRuns> {
     Ok(retained)
 }
 
-/// A finished run's usage; nothing while the run is live. A store that
-/// cannot be read yields an `unavailable` usage naming why.
+/// A finished run's backend-session usage; nothing while the run is live.
+/// Unreadable peers qualify membership and lifecycle, independently of the
+/// requested session's measurement.
 pub fn run_usage(paths: &RunPaths) -> Option<RunUsage> {
     run_usage_with(&Stores::from_env(), paths)
 }
@@ -260,28 +272,42 @@ pub fn run_usage_with(stores: &Stores, paths: &RunPaths) -> Option<RunUsage> {
         .and_then(std::path::Path::parent)
         .map(|root| retained_runs(&RunStore::new(root)))
         .transpose();
-    let retained = match retained {
-        Ok(retained) => retained.unwrap_or_default(),
-        Err(_) => {
-            return Some(RunUsage::unreadable(
-                &meta,
-                "retained-metadata-unreadable".to_owned(),
-            ))
-        }
+    let (retained, store_unreadable) = match retained {
+        Ok(retained) => (retained.unwrap_or_default(), false),
+        Err(_) => (RetainedRuns::default(), true),
     };
     let this = RetainedRun {
         handle: paths.handle.clone(),
         exit: Some(exit),
+        read_error: None,
         meta,
     };
-    if !retained.unmeasured.is_empty() {
-        return Some(RunUsage::unreadable(
-            &this.meta,
-            "retained-metadata-unreadable".to_owned(),
-        ));
-    }
     let peers = scope_runs(&retained.runs, &this);
-    Some(measure(stores, &this, &peers))
+    let mut usage = measure(stores, &this, &peers);
+    if store_unreadable {
+        usage.scope.membership_incomplete = true;
+        usage.scope.notes.push("peer-store-unreadable".to_owned());
+    }
+    for missing in &retained.unmeasured {
+        let known = retained
+            .runs
+            .iter()
+            .find(|run| run.handle == missing.handle);
+        if known.is_some_and(|run| {
+            run.meta.backend != this.meta.backend
+                || run
+                    .scope_key()
+                    .is_some_and(|key| Some(key) != this.scope_key())
+        }) {
+            continue;
+        }
+        usage.scope.membership_incomplete |= known.is_none_or(|run| run.scope_key().is_none());
+        usage.scope.unmeasured.push(missing.clone());
+    }
+    if usage.measurement.is_some() && (store_unreadable || !usage.scope.unmeasured.is_empty()) {
+        usage.observation = Observation::Partial;
+    }
+    Some(usage)
 }
 
 /// The runs sharing `run`'s backend session, itself included.
@@ -306,6 +332,9 @@ fn measure(stores: &Stores, run: &RetainedRun, peers: &[&RetainedRun]) -> RunUsa
         runs: peers.iter().map(|peer| peer.handle.clone()).collect(),
         shared: peers.len() > 1,
         forked: peers.iter().any(|peer| peer.meta.mode == RunMode::Fork),
+        membership_incomplete: false,
+        unmeasured: Vec::new(),
+        notes: Vec::new(),
     };
     let unavailable = |reason: String| RunUsage {
         observation: Observation::Unavailable,
@@ -496,6 +525,13 @@ pub fn render_run_usage(usage: &RunUsage) -> String {
         parts.push("forked session; may repeat its origin's consumption".to_owned());
     }
     parts.push(accounting_label(measurement.accounting.as_ref()));
+    if usage.scope.membership_incomplete {
+        parts.push("peer membership incomplete".to_owned());
+    }
+    parts.extend(usage.scope.notes.iter().cloned());
+    for peer in &usage.scope.unmeasured {
+        parts.push(format!("unmeasured peer {} ({})", peer.handle, peer.reason));
+    }
     parts.extend(render_counters(&measurement.counters));
     if !measurement.models.is_empty() {
         parts.push(format!(
@@ -881,6 +917,14 @@ fn fleet_usage_with(
     let mut sessions: BTreeMap<(String, String), SessionUsage> = BTreeMap::new();
     let mut unmeasured = Vec::new();
     for run in selected {
+        if let Some(reason) = run.read_error {
+            unmeasured.push(Unmeasured {
+                handle: run.handle.clone(),
+                harness: Some(run.meta.backend.clone()),
+                reason: reason.to_owned(),
+            });
+            continue;
+        }
         let Some(key) = run.scope_key() else {
             unmeasured.push(Unmeasured {
                 handle: run.handle.clone(),

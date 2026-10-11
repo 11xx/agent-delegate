@@ -723,6 +723,13 @@ in dispatch order), whether it is `shared`, and `forked: true` when the
 session branched from another and its recording may repeat that consumption.
 A resumed run continues its parent's session, so both report one shared
 scope, and its figures are the session's, never either run's own.
+Unreadable peers leave the session measurement visible. `scope.unmeasured`
+names their handles and fixed reasons; unknown peer membership sets
+`scope.membership_incomplete`, and an unlistable peer store adds
+`peer-store-unreadable` to `scope.notes`. These uncertainties make the
+lifecycle observation `partial`. Known unrelated peers do not qualify it.
+If one recording store fails, another readable exact-session candidate can
+supply the measurement.
 
 `usage.measurement` carries tapes' `accounting` (`basis` `recorded-total` or
 `summed-requests`; `coverage` `session`, `read-window` or `since-reset`), the
@@ -1024,13 +1031,15 @@ Unreadable metadata or exit records remain in `unmeasured` with their handle
 and the fixed reason `metadata-unreadable` or `exit-unreadable`. A selected
 run disappearing between listing and measurement uses
 `selected-run-unreadable`. An unestablished harness is null. Such records
-cannot be matched reliably to subject or time filters, so
+with unknown membership cannot be matched reliably to subject or time filters, so
 `selection.possibly_incomplete` is true and human output says the selection
 is possibly incomplete. These rows are not assigned to a guessed group.
 
 Readable sessions keep their individual figures and comparable known
-subtotals. Every fleet and group total withholds complete amounts and finite
-upper bounds; `coverage.unmeasured_runs` includes unreadable retained
+subtotals. Affected fleet and group totals withhold complete amounts and finite
+upper bounds. Readable metadata confines an exit-record failure to its matching
+selection, harness and groups; known unrelated records do not qualify healthy
+figures. `coverage.unmeasured_runs` includes unreadable retained
 records whose selection or harness cannot be established. Known session and
 counter counts describe the readable matched scopes. A run store that cannot
 be listed still refuses with `run-store-unreadable`.
