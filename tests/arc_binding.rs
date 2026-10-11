@@ -79,6 +79,8 @@ impl Fixture {
         command
             .env("PATH", path)
             .env("ARC_FIXTURE_LOG", &self.arc_log)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("XDG_STATE_HOME", &self.state)
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("CLAUDE_CONFIG_DIR", self.state.join("claude"))
