@@ -253,7 +253,7 @@ question:
   profile uses.
 - `agent-status` answers whether a native harness session is registered and
   what state that authority reports.
-- `tapes` retrieves retained session transcripts.
+- `tapes` retrieves retained session transcripts and the usage they record.
 - `arc` records changes, reviews, and the lifecycle of an explicitly recorded
   delegated run.
 
@@ -1243,8 +1243,8 @@ when the interval permits; throttled counts for closed turns stay in the
 terminal summary. Observing termination triggers a final exchange read before
 the summary and consumer acknowledgement. The terminal summary shows
 terminal kind, exit status, duration, report path, Arc change, warnings and
-pending background work and retained automatic follow-up outcomes, including
-rejection reasons. Terminal summaries wait for queued follow-up launch attempts
+pending background work, retained automatic follow-up outcomes, including
+rejection reasons, and the run's `usage:` line. Terminal summaries wait for queued follow-up launch attempts
 to finish. Counts waiting behind the ten-second limit appear
 in the summary.
 
