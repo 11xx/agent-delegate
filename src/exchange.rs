@@ -174,9 +174,16 @@ impl Stores {
             meta.backend
         );
         let id = meta.session_id.as_deref().ok_or(NoExchangeRecorded)?;
+        let mut failure = None;
         for backend in backends {
-            if let Some(session) = backend.locate(id)?.filter(|session| session.id == id) {
-                return whole_usage(backend.as_ref(), &session);
+            match backend.locate(id) {
+                Ok(Some(session)) if session.id == id => {
+                    return whole_usage(backend.as_ref(), &session)
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
             }
         }
         if meta.backend == "claude" {
@@ -194,7 +201,7 @@ impl Stores {
                 }
             }
         }
-        Err(NoExchangeRecorded.into())
+        Err(failure.unwrap_or_else(|| NoExchangeRecorded.into()))
     }
 
     /// Read the exchange of `session` as recorded by `harness`.
