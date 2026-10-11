@@ -118,8 +118,8 @@ pub struct FirstArtifact {
 
 /// Optional Arc lifecycle data for a delegated run. `change` and `journal`
 /// are alternative dispatch subjects; `bound_session` is the backend session
-/// `arc run bind` recorded for the dispatch, and `bind_failure` why that
-/// ceremony failed.
+/// `arc run bind` recorded for the dispatch, and `bind_failure` the fixed
+/// reason category for a failed ceremony.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
 pub struct ArcMeta {
     #[serde(default)]

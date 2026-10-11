@@ -110,13 +110,9 @@ pub fn build_arc_end_args(
     args
 }
 
-/// Map the retained child exit record to Arc's closed outcome vocabulary.
+/// Map the retained child exit to Arc's outcome and fixed reason categories.
 pub fn arc_outcome(exit: &ExitRecord) -> (ArcOutcome, Option<String>) {
-    if let Some(reason) = exit
-        .reason
-        .as_deref()
-        .filter(|reason| is_terminal_backend_reason(reason))
-    {
+    if let Some(reason) = exit.reason.as_deref().and_then(terminal_backend_reason) {
         return (ArcOutcome::Stopped, Some(reason.to_owned()));
     }
     if let Some(reason) = exit
@@ -124,7 +120,10 @@ pub fn arc_outcome(exit: &ExitRecord) -> (ArcOutcome, Option<String>) {
         .as_deref()
         .filter(|reason| is_computer_use_stop_reason(reason))
     {
-        return (ArcOutcome::Stopped, Some(reason.to_owned()));
+        return (
+            ArcOutcome::Stopped,
+            reason.split(':').next().map(str::to_owned),
+        );
     }
     if exit.status == 0 {
         (ArcOutcome::Completed, None)
@@ -149,13 +148,13 @@ pub fn record_dispatch(
         .output()
     {
         Ok(output) => output,
-        Err(error) => {
-            warn("arc run dispatch", &error.to_string());
+        Err(_) => {
+            warn("arc run dispatch", "arc-command-unavailable");
             return None;
         }
     };
     if !output.status.success() {
-        warn("arc run dispatch", &command_detail(&output));
+        warn("arc run dispatch", "arc-command-failed");
         return None;
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -163,10 +162,7 @@ pub fn record_dispatch(
     parse_dispatch_event_id(&stdout)
         .or_else(|| parse_dispatch_event_id(&stderr))
         .or_else(|| {
-            warn(
-                "arc run dispatch",
-                "completed without returning a dispatch event id",
-            );
+            warn("arc run dispatch", "arc-dispatch-id-unrecorded");
             None
         })
 }
@@ -187,18 +183,18 @@ pub fn record_end(
         .output()
     {
         Ok(output) => output,
-        Err(error) => {
-            warn("arc run end", &error.to_string());
+        Err(_) => {
+            warn("arc run end", "arc-command-unavailable");
             return;
         }
     };
     if !output.status.success() {
-        warn("arc run end", &command_detail(&output));
+        warn("arc run end", "arc-command-failed");
     }
 }
 
 /// Run the optional Arc bind ceremony. A successful run returns the event ID
-/// it printed, when one can be recovered; a failure returns its detail and
+/// it printed, when one can be recovered; a failure returns a fixed category and
 /// never fails the run.
 pub fn record_bind(
     repo: &Path,
@@ -220,9 +216,9 @@ pub fn record_bind(
         .current_dir(repo)
         .stdin(Stdio::null())
         .output()
-        .map_err(|error| error.to_string())?;
+        .map_err(|_| "arc-command-unavailable".to_owned())?;
     if !output.status.success() {
-        return Err(command_detail(&output));
+        return Err("arc-command-failed".to_owned());
     }
     Ok(parse_dispatch_event_id(&String::from_utf8_lossy(
         &output.stdout,
@@ -255,8 +251,8 @@ pub fn bind_identified_executor(paths: &RunPaths) {
     match paths.claim_arc_bind() {
         Ok(true) => {}
         Ok(false) => return,
-        Err(error) => {
-            warn("arc run bind", &format!("{error:#}"));
+        Err(_) => {
+            warn("arc run bind", "arc-bind-claim-failed");
             return;
         }
     }
@@ -279,18 +275,21 @@ pub fn bind_identified_executor(paths: &RunPaths) {
         warn("arc run bind", detail);
     }
     let session_id = session_id.to_owned();
-    if let Err(error) = paths.modify_meta(|meta| {
-        if let Some(arc) = meta.arc.as_mut() {
-            match &result {
-                Ok(event_id) => {
-                    arc.bind_event_id.clone_from(event_id);
-                    arc.bound_session = Some(session_id.clone());
+    if paths
+        .modify_meta(|meta| {
+            if let Some(arc) = meta.arc.as_mut() {
+                match &result {
+                    Ok(event_id) => {
+                        arc.bind_event_id.clone_from(event_id);
+                        arc.bound_session = Some(session_id.clone());
+                    }
+                    Err(detail) => arc.bind_failure = Some(detail.clone()),
                 }
-                Err(detail) => arc.bind_failure = Some(detail.clone()),
             }
-        }
-    }) {
-        warn("arc run bind", &format!("record binding: {error:#}"));
+        })
+        .is_err()
+    {
+        warn("arc run bind", "arc-bind-result-unrecorded");
     }
 }
 
@@ -335,26 +334,29 @@ fn clean_event_id(value: &str) -> Option<String> {
     let value = value
         .trim()
         .trim_matches(|character| matches!(character, '"' | '\'' | ',' | '}' | ']'));
-    if value.is_empty() || value.chars().any(char::is_whitespace) {
+    if value.is_empty()
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
         None
     } else {
         Some(value.to_owned())
     }
 }
 
-fn is_terminal_backend_reason(reason: &str) -> bool {
+fn terminal_backend_reason(reason: &str) -> Option<&'static str> {
     let reason = reason.strip_prefix("terminal backend error:").or_else(|| {
         reason
             .split_once("terminal backend error:")
             .map(|(_, rest)| rest)
     });
-    let Some(reason) = reason else {
-        return false;
-    };
-    let reason = reason.trim_start();
-    reason.starts_with("authentication:")
-        || reason.starts_with("usage-limit:")
-        || reason.starts_with("capacity:")
+    match reason?.trim_start().split(':').next()? {
+        "authentication" => Some("authentication"),
+        "usage-limit" => Some("usage-limit"),
+        "capacity" => Some("capacity"),
+        _ => None,
+    }
 }
 
 fn is_computer_use_stop_reason(reason: &str) -> bool {
@@ -371,21 +373,15 @@ fn is_computer_use_stop_reason(reason: &str) -> bool {
     )
 }
 
-fn command_detail(output: &std::process::Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    if stderr.is_empty() {
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if stdout.is_empty() {
-            format!("command exited with {}", output.status)
-        } else {
-            format!("command exited with {}: {stdout}", output.status)
-        }
-    } else {
-        format!("command exited with {}: {stderr}", output.status)
-    }
-}
-
 fn warn(action: &str, detail: &str) {
+    let detail = match detail {
+        "arc-command-unavailable"
+        | "arc-command-failed"
+        | "arc-dispatch-id-unrecorded"
+        | "arc-bind-claim-failed"
+        | "arc-bind-result-unrecorded" => detail,
+        _ => "arc-command-failed",
+    };
     eprintln!("warning: {action} unavailable or failed: {detail}");
 }
 
@@ -573,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn outcome_mapping_preserves_terminal_errors_and_nonzero_status() {
+    fn outcome_mapping_classifies_terminal_errors_and_preserves_nonzero_status() {
         let terminal = ExitRecord {
             kind: None,
             signal: None,
@@ -583,7 +579,7 @@ mod tests {
         };
         assert_eq!(
             arc_outcome(&terminal),
-            (ArcOutcome::Stopped, Some(terminal.reason.clone().unwrap()))
+            (ArcOutcome::Stopped, Some("usage-limit".to_owned()))
         );
 
         let capacity = ExitRecord {
@@ -595,7 +591,7 @@ mod tests {
         };
         assert_eq!(
             arc_outcome(&capacity),
-            (ArcOutcome::Stopped, Some(capacity.reason.clone().unwrap()))
+            (ArcOutcome::Stopped, Some("capacity".to_owned()))
         );
 
         let failed = ExitRecord {
@@ -622,11 +618,29 @@ mod tests {
         };
         assert_eq!(
             arc_outcome(&computer_use_terminal),
-            (
-                ArcOutcome::Stopped,
-                Some(computer_use_terminal.reason.clone().unwrap())
-            )
+            (ArcOutcome::Stopped, Some("authentication".to_owned()))
         );
+    }
+
+    #[test]
+    fn terminal_notes_and_event_ids_exclude_private_locators() {
+        let exit = ExitRecord {
+            kind: None,
+            signal: None,
+            status: 1,
+            end_timestamp: Utc::now(),
+            reason: Some(
+                "terminal backend error: usage-limit: /home/private/recording.jsonl".into(),
+            ),
+        };
+        assert_eq!(arc_outcome(&exit).1.as_deref(), Some("usage-limit"));
+        for output in [
+            "event id: /home/private/recording.jsonl",
+            "~/sessions/session.jsonl",
+            "/private/recording",
+        ] {
+            assert!(parse_dispatch_event_id(output).is_none(), "{output}");
+        }
     }
 
     #[test]

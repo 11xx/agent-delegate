@@ -401,7 +401,7 @@ fn an_arc_without_bind_or_journal_warns_and_never_fails_the_run() {
         meta["arc"]["bind_failure"]
             .as_str()
             .unwrap()
-            .contains("unrecognized subcommand 'bind'"),
+            .contains("arc-command-failed"),
         "{meta}"
     );
     // Whether the launch or the background supervisor attempted the bind,
@@ -413,7 +413,7 @@ fn an_arc_without_bind_or_journal_warns_and_never_fails_the_run() {
     );
     assert!(
         stderr.contains("warning: arc run bind unavailable or failed")
-            && stderr.contains("unrecognized subcommand 'bind'"),
+            && stderr.contains("arc-command-failed"),
         "{stderr}"
     );
     assert!(fixture
@@ -640,4 +640,23 @@ fn cancellation_bind_probe_child() {
         result.unwrap();
     }
     agent_delegate::bind_identified_executor(&paths);
+}
+
+#[test]
+fn arc_bind_failures_retain_fixed_categories_without_private_locators() {
+    let fixture = Fixture::new(
+        "case \"$2\" in\n dispatch) echo 01DISPATCH ;;\n bind) echo 'cannot read /home/private/recording.jsonl' >&2; exit 2 ;;\nesac",
+    );
+    let (handle, launched) = fixture.launch(&["--arc"]);
+    let collected = fixture.run(&["wait", &handle, "--timeout", "60"]);
+    let meta = fixture.meta(&handle);
+    assert_eq!(meta["arc"]["bind_failure"], "arc-command-failed", "{meta}");
+    let stderr = format!(
+        "{}{}",
+        String::from_utf8_lossy(&launched.stderr),
+        String::from_utf8_lossy(&collected.stderr)
+    );
+    assert!(stderr.contains("arc-command-failed"), "{stderr}");
+    assert!(!stderr.contains("/home/private/"), "{stderr}");
+    assert_eq!(calls(&fixture.arc_calls(), "bind").len(), 1);
 }

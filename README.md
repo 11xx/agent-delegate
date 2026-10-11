@@ -582,9 +582,13 @@ inheriting the parent's subject and `--on-behalf-of` unless `--arc` names
 their own. Every Arc call is best effort. An `arc` that is missing, or that
 refuses `--journal` or `run bind`, prints a warning and never fails the run or
 changes its invocation. A failed bind is also kept in `meta.json` as
-`bind_failure`, since the background supervisor that often identifies the
-session has no visible stderr; the `status`, `wait` or `cancel` that records
-the run's Arc end prints it.
+`bind_failure` as a fixed reason category, since the background supervisor
+that often identifies the session has no visible stderr; the `status`,
+`wait` or `cancel` that records the run's Arc end prints that category.
+Arc diagnostics and terminal notes omit raw command/reader errors and private
+locators. Failure categories include `arc-command-unavailable`,
+`arc-command-failed`, `arc-bind-claim-failed` and `arc-bind-result-unrecorded`.
+Terminal notes retain fixed outcome reasons or the numeric exit status.
 
 For independent review, pass `--author '<model>#<effort>'` to `run` with
 `--profile review` or a review variant. The resolver checks family exclusion

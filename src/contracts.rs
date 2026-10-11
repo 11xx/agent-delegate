@@ -38,6 +38,8 @@ A follow-up of an Arc-enabled handle, automatic follow-ups and reruns
 included, is its own dispatch and bind and inherits the parent's subject. Arc
 calls are best effort: a failure warns and never fails the run. Binding waits
 for metadata and cancellation locks to be released; each run has one attempt.
+Bind failures are retained and surfaced as fixed categories; Arc diagnostics
+and terminal notes omit raw errors and private locators.
 
 events [--run HANDLE...] [--caller-session SESSION] [--after HANDLE#SEQ] [--cursor FILE]
        [--follow] [--until-terminal]

@@ -293,7 +293,8 @@ struct LaunchOptions {
     retain_playground: bool,
     /// Record Arc dispatch and one executor bind attempt after metadata and
     /// cancellation locks are released; forks pass --forked-from with the
-    /// recorded origin session when known.
+    /// recorded origin session when known. Failures use fixed reason categories
+    /// without raw errors or recording locators.
     #[arg(long)]
     arc: bool,
     #[arg(long, requires = "arc")]
@@ -368,7 +369,8 @@ struct FollowOptions {
     retain_playground: bool,
     /// Record Arc dispatch and one executor bind attempt after metadata and
     /// cancellation locks are released; forks pass --forked-from with the
-    /// recorded origin session when known.
+    /// recorded origin session when known. Failures use fixed reason categories
+    /// without raw errors or recording locators.
     #[arg(long)]
     arc: bool,
     #[arg(long, requires = "arc")]
@@ -1645,9 +1647,9 @@ fn start_plan(
                         recorded_meta = meta;
                     }
                 }
-                Err(error) => eprintln!(
-                    "warning: could not record Arc dispatch event in {}: {error:#}",
-                    paths.meta.display()
+                Err(_) => eprintln!(
+                    "warning: arc-dispatch-result-unrecorded: run {}",
+                    paths.handle
                 ),
             }
         }
@@ -4224,11 +4226,8 @@ fn follow_up_arc_options(
 fn maybe_record_arc_end(paths: &RunPaths, exit: &ExitRecord) {
     let meta = match paths.read_meta() {
         Ok(meta) => meta,
-        Err(error) => {
-            eprintln!(
-                "warning: cannot inspect Arc metadata in {}: {error:#}",
-                paths.meta.display()
-            );
+        Err(_) => {
+            eprintln!("warning: arc-metadata-unreadable: run {}", paths.handle);
             return;
         }
     };
@@ -4251,11 +4250,8 @@ fn maybe_record_arc_end(paths: &RunPaths, exit: &ExitRecord) {
     match paths.claim_arc_end() {
         Ok(true) => {}
         Ok(false) => return,
-        Err(error) => {
-            eprintln!(
-                "warning: cannot claim Arc end ceremony in {}: {error:#}",
-                paths.dir.display()
-            );
+        Err(_) => {
+            eprintln!("warning: arc-end-claim-failed: run {}", paths.handle);
             return;
         }
     }
@@ -4277,15 +4273,15 @@ fn maybe_record_arc_end(paths: &RunPaths, exit: &ExitRecord) {
         arc.on_behalf_of.as_deref(),
     );
 
-    if let Err(error) = paths.modify_meta(|meta| {
-        if let Some(arc) = meta.arc.as_mut() {
-            arc.end_recorded = true;
-        }
-    }) {
-        eprintln!(
-            "warning: could not mark Arc end in {}: {error:#}",
-            paths.meta.display()
-        );
+    if paths
+        .modify_meta(|meta| {
+            if let Some(arc) = meta.arc.as_mut() {
+                arc.end_recorded = true;
+            }
+        })
+        .is_err()
+    {
+        eprintln!("warning: arc-end-result-unrecorded: run {}", paths.handle);
     }
 }
 
