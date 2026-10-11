@@ -94,7 +94,8 @@ absent, never zero.
 list --usage [--label LABEL] [--change CHANGE | --journal FILE] [--by label|change]
 totals the selected runs' consumption as agent-delegate-usage/1: each backend
 session counted once, one total per harness, since token categories are never
-summed across harnesses. ack --consumer NAME and events --pending
+summed across harnesses. Unreadable metadata or a disappearing selected run
+refuses the read with a fixed reason and handle, without raw source errors. ack --consumer NAME and events --pending
 --consumer NAME [--ack] consume each finished run once. To collect whichever
 run finishes next:
   agent-delegate wait-any (--run HANDLE... | --caller-session SESSION)

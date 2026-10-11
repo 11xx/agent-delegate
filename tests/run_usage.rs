@@ -580,3 +580,38 @@ fn a_forked_session_is_flagged_as_possibly_repeating_its_origin() {
     let text = fixture.text(&["status", "branch"]);
     assert!(text.contains("forked session"), "{text}");
 }
+
+#[test]
+fn unreadable_metadata_cannot_disappear_from_a_selected_fleet() {
+    let fixture = Fixture::new();
+    fixture.add(Run {
+        handle: "healthy",
+        ..Run::default()
+    });
+    fixture.add(Run {
+        handle: "broken",
+        ..Run::default()
+    });
+    fs::write(
+        fixture.state.join("agent-delegate/runs/broken/meta.json"),
+        "invalid",
+    )
+    .unwrap();
+    let listed = fixture.json(&["list", "--all", "--json"]);
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+    let output = fixture
+        .command(&["list", "--usage", "--all", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("metadata-unreadable") && error.contains("broken"),
+        "{error}"
+    );
+    assert!(!error.contains(fixture.root.to_str().unwrap()), "{error}");
+}

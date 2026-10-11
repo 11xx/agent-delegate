@@ -977,6 +977,13 @@ nonzero, and the figures are then a known subtotal. A `money` total names its
 `kind`, `currency`, `amount`, `pricing_basis`, the `sessions` that carried a
 figure, and whether it is `complete`.
 
+A run with unreadable metadata refuses the fleet read with
+`metadata-unreadable` and its handle. A selected run disappearing between
+listing and measurement refuses with `selected-run-unreadable`. An unreadable
+retained peer also refuses: its relationship to selected sessions cannot be
+established. Diagnostics carry fixed reasons and handles, without raw errors
+or recording paths. No requested run is silently dropped or counted as zero.
+
 `--summary` counts the same selection instead of listing it:
 
 ```sh

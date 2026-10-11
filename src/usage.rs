@@ -177,13 +177,17 @@ impl RetainedRun {
     }
 }
 
-/// Every run the store retains whose metadata reads, in dispatch order.
+/// Every retained run in dispatch order. Unreadable metadata refuses the read
+/// because its relationship to the requested sessions cannot be established.
 pub fn retained_runs(store: &RunStore) -> Result<Vec<RetainedRun>> {
     let mut runs = Vec::new();
-    for paths in store.list_paths()? {
-        let Ok(meta) = paths.read_meta() else {
-            continue;
-        };
+    for paths in store
+        .list_paths()
+        .map_err(|_| anyhow::anyhow!("run-store-unreadable"))?
+    {
+        let meta = paths
+            .read_meta()
+            .map_err(|_| anyhow::anyhow!("metadata-unreadable: run {}", paths.handle))?;
         runs.push(RetainedRun {
             handle: paths.handle.clone(),
             exit: paths.read_exit().ok().flatten(),

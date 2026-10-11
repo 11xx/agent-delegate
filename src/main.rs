@@ -512,7 +512,8 @@ struct ListArgs {
     #[arg(long, value_name = "FILE")]
     journal: Option<String>,
     /// Total what the selected runs consumed instead of listing them: each
-    /// backend session once, one total per harness.
+    /// backend session once, one total per harness. Unreadable metadata or a
+    /// disappearing selected run refuses the read with a fixed reason and handle.
     #[arg(long, conflicts_with = "summary")]
     usage: bool,
     /// Also total the selected runs grouped by label or Arc change.
@@ -3045,22 +3046,49 @@ fn event_run_matches(path: &RunPaths, caller_session: Option<&str>) -> Result<bo
 
 fn command_list(args: ListArgs) -> Result<()> {
     let window = parse_window(&args.since)?;
-    let store = RunStore::from_env()?;
+    let store = RunStore::from_env().map_err(|error| {
+        if args.usage {
+            anyhow::anyhow!("run-store-unreadable")
+        } else {
+            error
+        }
+    })?;
     let cutoff = Utc::now() - window;
 
     let mut shown = Vec::new();
     let mut hidden = 0usize;
-    for paths in store.list_paths()? {
+    let paths = store.list_paths().map_err(|error| {
+        if args.usage {
+            anyhow::anyhow!("run-store-unreadable")
+        } else {
+            error
+        }
+    })?;
+    for paths in paths {
         let _ = reconcile_orphaned_computer_use_run(&paths);
         let _ = agent_delegate::reconcile_lost_executor(&paths);
-        let exit = paths.read_exit()?;
+        let exit = paths.read_exit().map_err(|error| {
+            if args.usage {
+                anyhow::anyhow!("exit-unreadable: run {}", paths.handle)
+            } else {
+                error
+            }
+        })?;
         if let Some(exit) = &exit {
             if !args.all && exit.end_timestamp < cutoff {
                 hidden += 1;
                 continue;
             }
         }
-        let meta = paths.read_meta().ok();
+        let meta = if args.usage {
+            Some(
+                paths
+                    .read_meta()
+                    .map_err(|_| anyhow::anyhow!("metadata-unreadable: run {}", paths.handle))?,
+            )
+        } else {
+            paths.read_meta().ok()
+        };
         if let Some(session) = &args.caller_session {
             let caller = meta.as_ref().and_then(|meta| meta.caller.as_ref());
             if caller.is_none_or(|caller| &caller.session != session) {
@@ -3128,8 +3156,13 @@ fn print_usage(
     let retained = usage::retained_runs(store)?;
     let selected: Vec<_> = runs
         .iter()
-        .filter_map(|run| retained.iter().find(|kept| kept.handle == run.paths.handle))
-        .collect();
+        .map(|run| {
+            retained
+                .iter()
+                .find(|kept| kept.handle == run.paths.handle)
+                .ok_or_else(|| anyhow::anyhow!("selected-run-unreadable: run {}", run.paths.handle))
+        })
+        .collect::<Result<_>>()?;
     let selection = usage::FleetSelection {
         label: args.label.clone(),
         change: args.change.clone(),
@@ -4406,6 +4439,29 @@ mod tests {
     use agent_delegate::{
         detect_first_artifact, FirstArtifactObservation, HarnessObservation, SessionFileObservation,
     };
+
+    #[test]
+    fn usage_refuses_a_run_that_disappeared_after_listing() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/usage-disappeared-{}", std::process::id()));
+        let store = RunStore::new(&root);
+        let listed = ListedRun {
+            paths: store.paths("vanished").unwrap(),
+            meta: None,
+            exit: None,
+        };
+        let Some(Command::List(args)) =
+            Cli::try_parse_from(["agent-delegate", "list", "--usage", "--all", "--json"])
+                .unwrap()
+                .command
+        else {
+            panic!("list args")
+        };
+        let error = print_usage(&store, &[listed], &args, None)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "selected-run-unreadable: run vanished");
+    }
 
     fn parse_follow_options(extra: &[&str]) -> FollowOptions {
         let argv = ["agent-delegate", "resume", "handle", "--brief", "brief.md"]
