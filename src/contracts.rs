@@ -26,6 +26,14 @@ first collection warns once on stderr. A rising scope memory.events oom_kill
 count ends the run with exit status 137, the memory-limit reason and the
 count, whether the kernel killed the backend or a descendant.
 
+run, resume and fork accept --arc [--change CHANGE | --journal FILE]
+[--on-behalf-of PRINCIPAL]. An Arc-enabled run records arc run dispatch with
+its subject, then arc run bind DISPATCH --executor-harness BACKEND
+--executor-session SESSION --handle HANDLE once its executor is identified.
+A follow-up of an Arc-enabled handle, automatic follow-ups and reruns
+included, is its own dispatch and bind and inherits the parent's subject. Arc
+calls are best effort: a failure warns and never fails the run.
+
 events [--run HANDLE...] [--caller-session SESSION] [--after HANDLE#SEQ] [--cursor FILE]
        [--follow] [--until-terminal]
 prints JSON lines from agent-delegate-run-event/2. Each event has handle,

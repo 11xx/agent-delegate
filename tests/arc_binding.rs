@@ -1,0 +1,335 @@
+//! Arc ceremonies of an Arc-enabled run, observed through a recording `arc`.
+#[path = "common/executable.rs"]
+mod executable;
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const SESSION: &str = "00000000-0000-4000-8000-0000000000a1";
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+struct Fixture {
+    root: PathBuf,
+    bin: PathBuf,
+    state: PathBuf,
+    repo: PathBuf,
+    brief: PathBuf,
+    arc_log: PathBuf,
+}
+
+impl Fixture {
+    /// `arc_body` answers one `arc` invocation after it is logged; `$2` is
+    /// the `run` subcommand and `$ARC_FIXTURE_LOG` holds one line per call.
+    fn new(arc_body: &str) -> Self {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/arc-binding-tests-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        let state = root.join("state");
+        let repo = root.join("repo");
+        for dir in [&bin, &state, &repo] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let brief = root.join("brief.md");
+        fs::write(&brief, "A bounded fixture run.\n").unwrap();
+        executable::write_executable(&bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"claude\",\"effort\":\"low\",\"model\":\"fixture-model\",\"profile\":\"implement\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n");
+        executable::write_executable(
+            &bin.join("claude"),
+            format!("#!/bin/sh\nprintf '%s\\n' '{{\"type\":\"result\",\"session_id\":\"{SESSION}\",\"result\":\"done\"}}'\n"),
+        );
+        executable::write_executable(
+            &bin.join("arc"),
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$ARC_FIXTURE_LOG\"\n{arc_body}\n"),
+        );
+        let arc_log = root.join("arc.log");
+        Self {
+            root,
+            bin,
+            state,
+            repo,
+            brief,
+            arc_log,
+        }
+    }
+
+    /// An `arc` that knows every ceremony, numbering each dispatch.
+    fn recording() -> Self {
+        Self::new(
+            "case \"$2\" in\n  dispatch) echo \"recorded event id: 01DISPATCH$(grep -c ' dispatch ' \"$ARC_FIXTURE_LOG\")\" ;;\n  bind) echo 01BIND ;;\nesac",
+        )
+    }
+
+    fn command(&self) -> Command {
+        let mut path = OsString::from(&self.bin);
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-delegate"));
+        command
+            .env("PATH", path)
+            .env("ARC_FIXTURE_LOG", &self.arc_log)
+            .env("XDG_STATE_HOME", &self.state)
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("CLAUDE_CONFIG_DIR", self.state.join("claude"))
+            .env("CODEX_HOME", self.state.join("codex"))
+            .env("PI_CODING_AGENT_DIR", self.state.join("pi"))
+            .env(
+                "PI_CODING_AGENT_SESSION_DIR",
+                self.state.join("pi/sessions"),
+            );
+        for name in [
+            "CLAUDE_CODE_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "PI_SESSION_ID",
+            "OPENCODE_SESSION",
+            "CLAUDE_CODE_MESSAGING_SOCKET",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+        ] {
+            command.env_remove(name);
+        }
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let output = self.command().args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    fn launch(&self, arc: &[&str]) -> (String, Output) {
+        let brief = self.brief.to_str().unwrap();
+        let repo = self.repo.to_str().unwrap();
+        let mut args = vec![
+            "run",
+            "--profile",
+            "implement",
+            "--backend",
+            "claude",
+            "--repo",
+            repo,
+            "--brief",
+            brief,
+        ];
+        args.extend_from_slice(arc);
+        let output = self.run(&args);
+        (handle(&output), output)
+    }
+
+    fn wait(&self, handle: &str) {
+        self.run(&["wait", handle, "--timeout", "60"]);
+    }
+
+    fn arc_calls(&self) -> Vec<String> {
+        fs::read_to_string(&self.arc_log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn meta(&self, handle: &str) -> serde_json::Value {
+        let path = self
+            .state
+            .join("agent-delegate/runs")
+            .join(handle)
+            .join("meta.json");
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn handle(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: "))
+        .expect("launch prints a handle")
+        .to_owned()
+}
+
+fn calls<'a>(calls: &'a [String], ceremony: &str) -> Vec<&'a String> {
+    calls
+        .iter()
+        .filter(|call| call.starts_with(&format!("run {ceremony} ")))
+        .collect()
+}
+
+#[test]
+fn journal_subject_dispatch_binds_the_identified_executor() {
+    let fixture = Fixture::recording();
+    let (handle, _) = fixture.launch(&["--arc", "--journal", "fixture-plan.md"]);
+    fixture.wait(&handle);
+
+    let log = fixture.arc_calls();
+    let dispatches = calls(&log, "dispatch");
+    assert_eq!(dispatches.len(), 1, "{log:?}");
+    assert!(
+        dispatches[0].contains("--journal fixture-plan.md"),
+        "{log:?}"
+    );
+    assert!(!dispatches[0].contains("--change"), "{log:?}");
+    assert_eq!(
+        calls(&log, "bind"),
+        [&format!(
+            "run bind 01DISPATCH1 --executor-harness claude --executor-session {SESSION} --handle {handle}"
+        )],
+        "{log:?}"
+    );
+    assert_eq!(calls(&log, "end").len(), 1, "{log:?}");
+
+    let meta = fixture.meta(&handle);
+    assert_eq!(meta["arc"]["journal"], "fixture-plan.md");
+    assert_eq!(meta["arc"]["dispatch_event_id"], "01DISPATCH1");
+    assert_eq!(meta["arc"]["bind_event_id"], "01BIND");
+    assert_eq!(meta["arc"]["bound_session"], SESSION);
+}
+
+#[test]
+fn a_follow_up_is_its_own_dispatch_with_the_inherited_subject_and_its_own_bind() {
+    let fixture = Fixture::recording();
+    let (parent, _) = fixture.launch(&["--arc", "--journal", "fixture-plan.md"]);
+    fixture.wait(&parent);
+    let brief = fixture.brief.to_str().unwrap();
+    let child = handle(&fixture.run(&["resume", &parent, "--brief", brief]));
+    fixture.wait(&child);
+
+    let log = fixture.arc_calls();
+    let dispatches = calls(&log, "dispatch");
+    assert_eq!(dispatches.len(), 2, "{log:?}");
+    assert!(
+        dispatches
+            .iter()
+            .all(|call| call.contains("--journal fixture-plan.md")),
+        "{log:?}"
+    );
+    assert!(
+        dispatches[1].contains(&format!("--note {child}")),
+        "{log:?}"
+    );
+    let binds = calls(&log, "bind");
+    assert_eq!(binds.len(), 2, "{log:?}");
+    assert!(
+        binds[1].starts_with(&format!(
+            "run bind 01DISPATCH2 --executor-harness claude --executor-session {SESSION} --handle {child}"
+        )),
+        "{log:?}"
+    );
+    let meta = fixture.meta(&child);
+    assert_eq!(meta["arc"]["journal"], "fixture-plan.md");
+    assert_eq!(meta["arc"]["bound_session"], SESSION);
+}
+
+#[test]
+fn a_follow_up_names_its_own_subject_over_the_parents() {
+    let fixture = Fixture::recording();
+    let (parent, _) = fixture.launch(&["--arc", "--journal", "fixture-plan.md"]);
+    fixture.wait(&parent);
+    let brief = fixture.brief.to_str().unwrap();
+    let child = handle(&fixture.run(&[
+        "resume",
+        &parent,
+        "--brief",
+        brief,
+        "--arc",
+        "--change",
+        "fixture-change",
+    ]));
+    fixture.wait(&child);
+    let meta = fixture.meta(&child);
+    assert_eq!(meta["arc"]["change"], "fixture-change");
+    assert!(meta["arc"].get("journal").is_none());
+}
+
+#[test]
+fn an_arc_without_bind_or_journal_warns_and_never_fails_the_run() {
+    let fixture = Fixture::new(
+        "case \"$*\" in *' --journal '*) echo \"error: unexpected argument '--journal'\" >&2; exit 2 ;; esac\ncase \"$2\" in\n  bind) echo \"error: unrecognized subcommand 'bind'\" >&2; exit 2 ;;\n  dispatch) echo 'event id: 01OLD' ;;\nesac",
+    );
+    let (handle, output) = fixture.launch(&["--arc", "--journal", "fixture-plan.md"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("warning: arc run dispatch unavailable or failed"),
+        "{stderr}"
+    );
+    fixture.wait(&handle);
+    assert!(calls(&fixture.arc_calls(), "bind").is_empty());
+
+    let (handle, _) = fixture.launch(&["--arc", "--change", "fixture-change"]);
+    let output = fixture.run(&["wait", &handle, "--timeout", "60"]);
+    let log = fixture.arc_calls();
+    assert_eq!(calls(&log, "bind").len(), 1, "{log:?}");
+    let meta = fixture.meta(&handle);
+    assert_eq!(meta["arc"]["dispatch_event_id"], "01OLD");
+    assert!(meta["arc"].get("bound_session").is_none());
+    assert!(fixture
+        .state
+        .join("agent-delegate/runs")
+        .join(&handle)
+        .join(".arc-bind-claimed")
+        .is_file());
+    // The refused bind is attempted once and never retried by later observers.
+    fixture.run(&["status", &handle]);
+    assert_eq!(calls(&fixture.arc_calls(), "bind").len(), 1);
+    assert!(output.status.success());
+}
+
+#[test]
+fn journal_and_change_are_exclusive_subjects() {
+    let fixture = Fixture::recording();
+    let brief = fixture.brief.to_str().unwrap();
+    let repo = fixture.repo.to_str().unwrap();
+    let output = fixture
+        .command()
+        .args([
+            "run",
+            "--profile",
+            "implement",
+            "--backend",
+            "claude",
+            "--repo",
+            repo,
+            "--brief",
+            brief,
+            "--arc",
+            "--change",
+            "fixture-change",
+            "--journal",
+            "fixture-plan.md",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
+    let output = fixture
+        .command()
+        .args([
+            "run",
+            "--profile",
+            "implement",
+            "--backend",
+            "claude",
+            "--repo",
+            repo,
+            "--brief",
+            brief,
+            "--journal",
+            "fixture-plan.md",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(fixture.arc_calls().is_empty());
+}

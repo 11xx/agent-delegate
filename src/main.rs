@@ -12,10 +12,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_delegate::memory::{self, MemoryLimit};
 use agent_delegate::{
-    arc_outcome, arm_completion_watch, backend_contracts, build_claude_invocation_with_steering,
-    build_codex_invocation, build_codex_steerable_invocation, build_opencode_invocation,
-    build_pi_invocation_with_steering, close_computer_use_playground, computer_use_contract,
-    deadline_from, default_first_output_timeout, hand_off_playground, host_cleanup_pending,
+    arc_outcome, arm_completion_watch, backend_contracts, bind_identified_executor,
+    build_claude_invocation_with_steering, build_codex_invocation,
+    build_codex_steerable_invocation, build_opencode_invocation, build_pi_invocation_with_steering,
+    close_computer_use_playground, computer_use_contract, deadline_from,
+    default_first_output_timeout, hand_off_playground, host_cleanup_pending,
     inspect_completion_watch, inspect_status, is_process_alive, kill_child, observe_first_artifact,
     profile_is_write_shaped, reconcile_orphaned_computer_use_run, record_dispatch, record_end,
     record_supervisor_failure, render_completion_watch, render_status, resolve_route,
@@ -294,6 +295,10 @@ struct LaunchOptions {
     arc: bool,
     #[arg(long, requires = "arc")]
     change: Option<String>,
+    /// Name a journal artifact as the run's Arc subject instead of a change:
+    /// a filename in this project's journal, or `<journal-dir>::<file>`.
+    #[arg(long, value_name = "FILE", requires = "arc", conflicts_with = "change")]
+    journal: Option<String>,
     #[arg(long = "on-behalf-of", requires = "arc")]
     on_behalf_of: Option<String>,
 }
@@ -362,6 +367,10 @@ struct FollowOptions {
     arc: bool,
     #[arg(long, requires = "arc")]
     change: Option<String>,
+    /// Name a journal artifact as the run's Arc subject instead of a change:
+    /// a filename in this project's journal, or `<journal-dir>::<file>`.
+    #[arg(long, value_name = "FILE", requires = "arc", conflicts_with = "change")]
+    journal: Option<String>,
     #[arg(long = "on-behalf-of", requires = "arc")]
     on_behalf_of: Option<String>,
 }
@@ -913,6 +922,7 @@ fn command_run(args: RunArgs) -> Result<()> {
     let arc = selected_arc_options(
         args.options.arc,
         args.options.change.clone(),
+        args.options.journal.clone(),
         args.options.on_behalf_of.clone(),
     );
     let (caller, caller_candidates) = agent_delegate::events::capture_caller(
@@ -1055,6 +1065,7 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     )?;
     let arc = original_meta.arc.as_ref().map(|arc| ArcOptions {
         change: arc.change.clone(),
+        journal: arc.journal.clone(),
         on_behalf_of: arc.on_behalf_of.clone(),
     });
     let (caller, caller_candidates) = agent_delegate::events::capture_caller(
@@ -1243,9 +1254,11 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
             .or(Some(parent.label.as_str())),
         backend,
     )?;
-    let arc = selected_arc_options(
+    let arc = follow_up_arc_options(
+        parent.arc.as_ref(),
         args.options.arc,
         args.options.change.clone(),
+        args.options.journal.clone(),
         args.options.on_behalf_of.clone(),
     );
     let (caller, caller_candidates) = agent_delegate::events::capture_caller(
@@ -1345,6 +1358,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
     let arc = selected_arc_options(
         args.options.arc,
         args.options.change.clone(),
+        args.options.journal.clone(),
         args.options.on_behalf_of.clone(),
     );
     let (caller, caller_candidates) = agent_delegate::events::capture_caller(
@@ -1511,9 +1525,9 @@ fn start_plan(
         report_path,
         arc: plan.arc.as_ref().map(|options| ArcMeta {
             change: options.change.clone(),
+            journal: options.journal.clone(),
             on_behalf_of: options.on_behalf_of.clone(),
-            dispatch_event_id: None,
-            end_recorded: false,
+            ..ArcMeta::default()
         }),
         lifecycle,
     };
@@ -1580,7 +1594,14 @@ fn start_plan(
                     arc.dispatch_event_id = Some(event_id.clone());
                 }
             }) {
-                Ok(meta) => recorded_meta = meta,
+                Ok(_) => {
+                    // A session identified before the dispatch was recorded
+                    // binds now; a later one binds when it is identified.
+                    bind_identified_executor(&paths);
+                    if let Ok(meta) = paths.read_meta() {
+                        recorded_meta = meta;
+                    }
+                }
                 Err(error) => eprintln!(
                     "warning: could not record Arc dispatch event in {}: {error:#}",
                     paths.meta.display()
@@ -4023,11 +4044,37 @@ fn effective_label(label: Option<&str>, backend: Backend) -> Result<String> {
 fn selected_arc_options(
     arc: bool,
     change: Option<String>,
+    journal: Option<String>,
     on_behalf_of: Option<String>,
 ) -> Option<ArcOptions> {
     arc.then_some(ArcOptions {
         change,
+        journal,
         on_behalf_of,
+    })
+}
+
+/// A follow-up of an Arc-enabled run is its own Arc dispatch. It inherits the
+/// parent's subject and principal unless it names its own.
+fn follow_up_arc_options(
+    parent: Option<&ArcMeta>,
+    arc: bool,
+    change: Option<String>,
+    journal: Option<String>,
+    on_behalf_of: Option<String>,
+) -> Option<ArcOptions> {
+    let Some(parent) = parent else {
+        return selected_arc_options(arc, change, journal, on_behalf_of);
+    };
+    let (change, journal) = if change.is_some() || journal.is_some() {
+        (change, journal)
+    } else {
+        (parent.change.clone(), parent.journal.clone())
+    };
+    Some(ArcOptions {
+        change,
+        journal,
+        on_behalf_of: on_behalf_of.or_else(|| parent.on_behalf_of.clone()),
     })
 }
 
@@ -4051,6 +4098,9 @@ fn maybe_record_arc_end(paths: &RunPaths, exit: &ExitRecord) {
     if arc.end_recorded {
         return;
     }
+    // A binding may follow the end, but a session identified only at exit
+    // binds here rather than waiting for a later observer.
+    bind_identified_executor(paths);
     match paths.claim_arc_end() {
         Ok(true) => {}
         Ok(false) => return,

@@ -21,8 +21,9 @@ mod terminal;
 mod watch;
 
 pub use arc::{
-    arc_outcome, build_arc_dispatch_args, build_arc_end_args, parse_dispatch_event_id,
-    record_dispatch, record_end, ArcOptions, ArcOutcome,
+    arc_outcome, bind_identified_executor, build_arc_bind_args, build_arc_dispatch_args,
+    build_arc_end_args, parse_dispatch_event_id, record_bind, record_dispatch, record_end,
+    ArcOptions, ArcOutcome,
 };
 pub use contracts::{
     backend_contracts, cli_guide, computer_use_brief_template, computer_use_contract,

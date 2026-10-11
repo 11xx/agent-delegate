@@ -72,15 +72,23 @@ pub struct FirstArtifact {
     pub appeared_at: DateTime<Utc>,
 }
 
-/// Optional Arc lifecycle data for a delegated run.
-#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+/// Optional Arc lifecycle data for a delegated run. `change` and `journal`
+/// are alternative dispatch subjects; `bound_session` is the backend session
+/// `arc run bind` recorded for the dispatch.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
 pub struct ArcMeta {
     #[serde(default)]
     pub change: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<String>,
     #[serde(default)]
     pub on_behalf_of: Option<String>,
     #[serde(default)]
     pub dispatch_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_session: Option<String>,
     #[serde(default)]
     pub end_recorded: bool,
 }
@@ -1384,14 +1392,16 @@ impl RunPaths {
     where
         F: FnOnce(&mut RunMeta),
     {
-        self.with_meta_lock(|| {
+        let (identified, meta) = self.with_meta_lock(|| {
             let mut meta = self.read_meta()?;
             let before = meta.clone();
             update(&mut meta);
             write_json_atomic(&self.meta, &meta)?;
             self.emit_meta_events(&before, &meta);
-            Ok(meta)
-        })
+            Ok((before.session_id != meta.session_id, meta))
+        })?;
+        self.bind_after_identification(identified, &meta);
+        Ok(meta)
     }
 
     /// Apply one fallible metadata update; nothing is written when it fails.
@@ -1399,14 +1409,31 @@ impl RunPaths {
     where
         F: FnOnce(&mut RunMeta) -> Result<()>,
     {
-        self.with_meta_lock(|| {
+        let (identified, meta) = self.with_meta_lock(|| {
             let mut meta = self.read_meta()?;
             let before = meta.clone();
             update(&mut meta)?;
             write_json_atomic(&self.meta, &meta)?;
             self.emit_meta_events(&before, &meta);
-            Ok(meta)
-        })
+            Ok((before.session_id != meta.session_id, meta))
+        })?;
+        self.bind_after_identification(identified, &meta);
+        Ok(meta)
+    }
+
+    /// An `executor-identified` change binds an Arc dispatch to its executor.
+    /// The ceremony runs after the metadata lock is released, since it spawns
+    /// `arc` and records its answer through this same lock.
+    fn bind_after_identification(&self, identified: bool, meta: &RunMeta) {
+        if identified
+            && meta.session_id.is_some()
+            && meta
+                .arc
+                .as_ref()
+                .is_some_and(|arc| arc.dispatch_event_id.is_some())
+        {
+            crate::arc::bind_identified_executor(self);
+        }
     }
 
     fn emit_meta_events(&self, before: &RunMeta, after: &RunMeta) {
@@ -1640,6 +1667,18 @@ impl RunPaths {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
             Err(error) => {
                 Err(error).with_context(|| format!("claim Arc end ceremony {}", claim.display()))
+            }
+        }
+    }
+
+    /// Claim the one Arc bind ceremony allowed for this run.
+    pub fn claim_arc_bind(&self) -> Result<bool> {
+        let claim = self.dir.join(".arc-bind-claimed");
+        match OpenOptions::new().write(true).create_new(true).open(&claim) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => {
+                Err(error).with_context(|| format!("claim Arc bind ceremony {}", claim.display()))
             }
         }
     }

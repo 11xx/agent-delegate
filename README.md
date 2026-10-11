@@ -553,8 +553,28 @@ agent-delegate run --profile implement --backend claude \
 the instruction and `workspace-write` omits it; on Codex the flag selects the
 OS sandbox, which no profile chooses.
 
-`--arc` is opt-in on `run`, `resume`, and `fork`; `--change` and
-`--on-behalf-of` are accepted only with it.
+`--arc` is opt-in on `run`, `resume`, and `fork`; `--change`, `--journal`
+and `--on-behalf-of` are accepted only with it. `--change` and `--journal`
+name the run's Arc subject, and a dispatch names at most one. `--journal FILE`
+names a journal artifact: a filename in this project's journal, or
+`<journal-dir>::<file>` for another project's.
+
+An Arc-enabled run records `arc run dispatch` when it starts. Once both the
+dispatch and the backend session are known, it records which session executed
+the run:
+
+```sh
+arc run bind DISPATCH --executor-harness BACKEND --executor-session SESSION --handle HANDLE
+```
+
+The bind runs when the run's `executor-identified` event is recorded, or right
+after the dispatch when the session was known first, and at most once per run.
+A follow-up of an Arc-enabled stored handle is its own dispatch with its own
+bind: `resume`, `fork`, an automatic `follow-up` and `rerun` each record one,
+inheriting the parent's subject and `--on-behalf-of` unless `--arc` names
+their own. Every Arc call is best effort. An `arc` that is missing, or that
+refuses `--journal` or `run bind`, prints a warning and never fails the run or
+changes its invocation.
 
 For independent review, pass `--author '<model>#<effort>'` to `run` with
 `--profile review` or a review variant. The resolver checks family exclusion
@@ -1245,14 +1265,16 @@ control-follow-up-N.md   # retained automatic follow-up brief, when queued
 report                 # optional Codex report
 watch.json             # durable completion notification state, when armed
 exit                   # written after the child exits
+.arc-bind-claimed      # Arc-enabled runs only, after binding is claimed
 .arc-end-claimed       # Arc-enabled runs only, after end recording is claimed
 ```
 
 - `meta.json` records the resolved route, exact program and arguments, child
   cwd, repository, brief provenance, session ID, child PID, timestamps,
   isolation-related arguments, first-artifact observation, parent handle,
-  reroute links, an optional stall reason, and optional Arc change,
-  `on_behalf_of`, `dispatch_event_id`, and `end_recorded` state. Computer-use
+  reroute links, an optional stall reason, and optional Arc `change` or
+  `journal` subject, `on_behalf_of`, `dispatch_event_id`, `bind_event_id`,
+  `bound_session`, and `end_recorded` state. Computer-use
   lifecycle metadata also records any supervisor-owned playground identity,
   URL, readiness, lifetime, retention and cleanup state.
 - `events.jsonl` carries `agent-delegate-run-event/2` objects with per-run
@@ -1288,8 +1310,8 @@ exit                   # written after the child exits
   `queued` is not delivery; `notifying` and `failed` require an explicit rearm
   after inspection, and a retained uncertainty flag marks an attempt whose
   enqueue outcome is unknown.
-- `.arc-end-claimed` is a durable at-most-once marker for the Arc end
-  ceremony. It is not backend output.
+- `.arc-bind-claimed` and `.arc-end-claimed` are durable at-most-once
+  markers for the Arc bind and end ceremonies. They are not backend output.
 
 The store refuses `/tmp`, which is a shared temporary filesystem. Run files
 remain available for later `status`, `wait`, `log`, `resume`, `fork`, and

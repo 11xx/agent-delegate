@@ -1,13 +1,15 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::store::ExitRecord;
+use crate::store::{ExitRecord, RunPaths};
 use crate::Route;
 
-/// The optional Arc arguments selected by the caller.
+/// The optional Arc arguments selected by the caller. `change` and `journal`
+/// are alternative subjects; a dispatch names at most one.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct ArcOptions {
     pub change: Option<String>,
+    pub journal: Option<String>,
     pub on_behalf_of: Option<String>,
 }
 
@@ -49,10 +51,35 @@ pub fn build_arc_dispatch_args(
     if let Some(change) = &options.change {
         args.extend(["--change".to_owned(), change.clone()]);
     }
+    if let Some(journal) = &options.journal {
+        args.extend(["--journal".to_owned(), journal.clone()]);
+    }
     if let Some(on_behalf_of) = &options.on_behalf_of {
         args.extend(["--on-behalf-of".to_owned(), on_behalf_of.clone()]);
     }
     args.extend(["--note".to_owned(), note.to_owned()]);
+    args
+}
+
+/// Build the exact `arc run bind` argument vector without invoking Arc.
+pub fn build_arc_bind_args(
+    dispatch_event_id: &str,
+    executor_harness: &str,
+    executor_session: &str,
+    handle: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "run".to_owned(),
+        "bind".to_owned(),
+        dispatch_event_id.to_owned(),
+        "--executor-harness".to_owned(),
+        executor_harness.to_owned(),
+        "--executor-session".to_owned(),
+        executor_session.to_owned(),
+    ];
+    if let Some(handle) = handle {
+        args.extend(["--handle".to_owned(), handle.to_owned()]);
+    }
     args
 }
 
@@ -163,6 +190,92 @@ pub fn record_end(
     };
     if !output.status.success() {
         warn("arc run end", &command_detail(&output));
+    }
+}
+
+/// Run the optional Arc bind ceremony and return its event ID when it can be
+/// recovered from the command's successful output. A failure warns and never
+/// fails the run.
+pub fn record_bind(
+    repo: &Path,
+    dispatch_event_id: &str,
+    executor_harness: &str,
+    executor_session: &str,
+    handle: Option<&str>,
+) -> Option<String> {
+    let args = build_arc_bind_args(
+        dispatch_event_id,
+        executor_harness,
+        executor_session,
+        handle,
+    );
+    let output = match Command::new("arc")
+        .args(&args)
+        .current_dir(repo)
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => {
+            warn("arc run bind", &error.to_string());
+            return None;
+        }
+    };
+    if !output.status.success() {
+        warn("arc run bind", &command_detail(&output));
+        return None;
+    }
+    parse_dispatch_event_id(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Bind an Arc-enabled run's dispatch to the backend session that executes it,
+/// once both are known. Every place that learns either half calls this; the
+/// durable claim keeps the ceremony to one attempt per run.
+pub fn bind_identified_executor(paths: &RunPaths) {
+    let Ok(meta) = paths.read_meta() else {
+        return;
+    };
+    let Some(arc) = meta.arc.as_ref() else {
+        return;
+    };
+    let (Some(dispatch_event_id), Some(session_id)) =
+        (arc.dispatch_event_id.as_deref(), meta.session_id.as_deref())
+    else {
+        return;
+    };
+    if arc.bound_session.is_some() {
+        return;
+    }
+    match paths.claim_arc_bind() {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            warn("arc run bind", &format!("{error:#}"));
+            return;
+        }
+    }
+    let repo = if meta.repo.as_os_str().is_empty() {
+        meta.cwd.as_path()
+    } else {
+        meta.repo.as_path()
+    };
+    let Some(event_id) = record_bind(
+        repo,
+        dispatch_event_id,
+        &meta.backend,
+        session_id,
+        Some(&paths.handle),
+    ) else {
+        return;
+    };
+    let session_id = session_id.to_owned();
+    if let Err(error) = paths.modify_meta(|meta| {
+        if let Some(arc) = meta.arc.as_mut() {
+            arc.bind_event_id = Some(event_id.clone());
+            arc.bound_session = Some(session_id.clone());
+        }
+    }) {
+        warn("arc run bind", &format!("record binding: {error:#}"));
     }
 }
 
@@ -290,6 +403,7 @@ mod tests {
     fn dispatch_args_leave_the_acting_model_to_the_caller() {
         let options = ArcOptions {
             change: Some("change-123".to_owned()),
+            journal: None,
             on_behalf_of: Some("lead".to_owned()),
         };
         assert_eq!(
@@ -307,6 +421,65 @@ mod tests {
                 "lead",
                 "--note",
                 "run-handle"
+            ]
+        );
+    }
+
+    #[test]
+    fn dispatch_args_name_a_journal_subject() {
+        let options = ArcOptions {
+            change: None,
+            journal: Some("arc-journal::20260101T000000Z-fixture-plan.md".to_owned()),
+            on_behalf_of: None,
+        };
+        assert_eq!(
+            build_arc_dispatch_args(&route(), Path::new("/repo"), &options, "run-handle"),
+            [
+                "run",
+                "dispatch",
+                "--route",
+                "example-model-1#high via codex",
+                "--worktree",
+                "/repo",
+                "--journal",
+                "arc-journal::20260101T000000Z-fixture-plan.md",
+                "--note",
+                "run-handle"
+            ]
+        );
+    }
+
+    #[test]
+    fn bind_args_name_the_dispatch_and_the_executor_session() {
+        assert_eq!(
+            build_arc_bind_args(
+                "01DISPATCH",
+                "claude",
+                "00000000-0000-4000-8000-000000000001",
+                Some("implement-20260101T000000Z-0001")
+            ),
+            [
+                "run",
+                "bind",
+                "01DISPATCH",
+                "--executor-harness",
+                "claude",
+                "--executor-session",
+                "00000000-0000-4000-8000-000000000001",
+                "--handle",
+                "implement-20260101T000000Z-0001"
+            ]
+        );
+        assert_eq!(
+            build_arc_bind_args("01DISPATCH", "pi", "session-pi", None),
+            [
+                "run",
+                "bind",
+                "01DISPATCH",
+                "--executor-harness",
+                "pi",
+                "--executor-session",
+                "session-pi"
             ]
         );
     }

@@ -672,9 +672,8 @@ fn native_follow_terminal_json_is_immediate_and_versioned() {
             meta.report_path = Some(paths.report.clone());
             meta.arc = Some(agent_delegate::ArcMeta {
                 change: Some("fixture-change".into()),
-                on_behalf_of: None,
-                dispatch_event_id: None,
                 end_recorded: true,
+                ..Default::default()
             });
         })
         .unwrap();
