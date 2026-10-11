@@ -525,3 +525,119 @@ fn an_automatic_follow_up_records_its_own_dispatch_and_bind() {
         "{log:?}"
     );
 }
+
+#[test]
+fn arc_binding_releases_all_cancellation_locks_before_spawning() {
+    for method in [
+        "ordinary", "bounded", "nested", "fallible", "error", "direct",
+    ] {
+        let fixture = Fixture::new(
+            "if [ \"$2\" = bind ]; then\n  if flock -n \"$ARC_PROBE_FIRST_LOCK\" true && flock -n \"$ARC_PROBE_SECOND_LOCK\" true; then echo locks-released >> \"$ARC_FIXTURE_LOG\"; else echo locks-held >> \"$ARC_FIXTURE_LOG\"; fi\n  echo 01BIND\nfi",
+        );
+        let probe_root = fixture.state.join("agent-delegate");
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        for (name, value) in fixture.command().get_envs() {
+            if let Some(value) = value {
+                child.env(name, value);
+            } else {
+                child.env_remove(name);
+            }
+        }
+        let output = child
+            .args(["--exact", "cancellation_bind_probe_child", "--nocapture"])
+            .env("AGENT_DELEGATE_CANCEL_BIND_PROBE", method)
+            .env("ARC_PROBE_ROOT", &probe_root)
+            .env("ARC_PROBE_REPO", &fixture.repo)
+            .env(
+                "ARC_PROBE_FIRST_LOCK",
+                probe_root.join("runs/first/.cancel.lock"),
+            )
+            .env(
+                "ARC_PROBE_SECOND_LOCK",
+                probe_root.join("runs/second/.cancel.lock"),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{method}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let log = fixture.arc_calls();
+        assert!(
+            !log.iter().any(|line| line == "locks-held"),
+            "{method}: {log:?}"
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|line| line.as_str() == "locks-released")
+                .count(),
+            1,
+            "{method}: {log:?}"
+        );
+        assert_eq!(
+            calls(&log, "bind").len(),
+            1,
+            "the deferred bind is still one attempt: {log:?}"
+        );
+    }
+}
+
+#[test]
+fn cancellation_bind_probe_child() {
+    let Ok(method) = std::env::var("AGENT_DELEGATE_CANCEL_BIND_PROBE") else {
+        return;
+    };
+    let store = agent_delegate::RunStore::new(std::env::var_os("ARC_PROBE_ROOT").unwrap());
+    let repo = PathBuf::from(std::env::var_os("ARC_PROBE_REPO").unwrap());
+    let paths = store.paths("first").unwrap();
+    let other = store.paths("second").unwrap();
+    for run in [&paths, &other] {
+        fs::create_dir_all(&run.dir).unwrap();
+    }
+    let now = chrono::Utc::now();
+    let meta = serde_json::json!({
+        "route":{"backend":"claude","effort":"low","model":"fixture-model","profile":"implement",
+            "provider":"fixture","route_version":"fixture","stability":"stable"},
+        "backend":"claude","mode":"run","program":"fixture","argv":[], "cwd":repo,"repo":repo,
+        "brief_path":"/fixtures/brief.md","label":"fixture","session_id":null,
+        "start_timestamp":now,"first_output_deadline":now,"child_pid":null,
+        "arc":{"dispatch_event_id":"01DISPATCH"}
+    });
+    fs::write(&paths.meta, meta.to_string()).unwrap();
+    let identify = || {
+        paths
+            .modify_meta(|meta| meta.session_id = Some(SESSION.into()))
+            .map(|_| ())
+    };
+    let result = match method.as_str() {
+        "ordinary" => paths.with_cancel_lock(identify),
+        "direct" => paths.with_cancel_lock(|| {
+            identify()?;
+            agent_delegate::bind_identified_executor(&paths);
+            Ok(())
+        }),
+        "bounded" => paths.with_cancel_lock_bounded(std::time::Duration::from_secs(1), identify),
+        "nested" => paths.with_cancel_lock(|| other.with_cancel_lock(identify)),
+        "fallible" => paths.with_cancel_lock(|| {
+            paths
+                .try_modify_meta(|meta| {
+                    meta.session_id = Some(SESSION.into());
+                    Ok(())
+                })
+                .map(|_| ())
+        }),
+        "error" => paths.with_cancel_lock(|| {
+            identify()?;
+            anyhow::bail!("operation-failed")
+        }),
+        _ => panic!("unknown probe"),
+    };
+    if method == "error" {
+        assert!(result.is_err());
+    } else {
+        result.unwrap();
+    }
+    agent_delegate::bind_identified_executor(&paths);
+}

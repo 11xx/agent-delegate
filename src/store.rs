@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::fs::{self, create_dir_all, read_dir, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,49 @@ pub const PI_FIRST_OUTPUT_TIMEOUT: u64 = 90;
 pub const OPENCODE_FIRST_OUTPUT_TIMEOUT: u64 = 90;
 
 static HANDLE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct DeferredBindings {
+    cancellation_locks: usize,
+    runs: Vec<RunPaths>,
+}
+
+thread_local! {
+    static DEFERRED_BINDINGS: RefCell<DeferredBindings> = RefCell::new(DeferredBindings::default());
+}
+
+/// Identification work leaves the locked operation before any bind is invoked.
+/// Nested cancellation locks defer it until the calling thread releases them all.
+struct CancellationLock {
+    file: Option<File>,
+}
+
+impl CancellationLock {
+    fn acquired(file: File) -> Self {
+        DEFERRED_BINDINGS.with(|state| state.borrow_mut().cancellation_locks += 1);
+        Self { file: Some(file) }
+    }
+}
+
+impl Drop for CancellationLock {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let runs = DEFERRED_BINDINGS.with(|state| {
+            let mut state = state.borrow_mut();
+            state.cancellation_locks -= 1;
+            if state.cancellation_locks == 0 {
+                std::mem::take(&mut state.runs)
+            } else {
+                Vec::new()
+            }
+        });
+        if !std::thread::panicking() {
+            for paths in runs {
+                crate::arc::bind_identified_executor(&paths);
+            }
+        }
+    }
+}
 
 /// The persistent state location for delegated runs.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -1356,6 +1400,7 @@ impl RunPaths {
             .write(true)
             .open(&path)?;
         lock_metadata(&lock)?;
+        let _lock = CancellationLock::acquired(lock);
         operation()
     }
 
@@ -1386,6 +1431,7 @@ impl RunPaths {
             }
             std::thread::sleep(StdDuration::from_millis(10));
         }
+        let _lock = CancellationLock::acquired(lock);
         operation()
     }
 
@@ -1428,8 +1474,8 @@ impl RunPaths {
     }
 
     /// An `executor-identified` change binds an Arc dispatch to its executor.
-    /// The ceremony runs after the metadata lock is released, since it spawns
-    /// `arc` and records its answer through this same lock.
+    /// The ceremony runs after metadata and enclosing cancellation locks are
+    /// released, since it spawns `arc` and records its answer through metadata.
     fn bind_after_identification(&self, identified: bool, meta: &RunMeta) {
         if identified
             && meta.session_id.is_some()
@@ -1440,6 +1486,19 @@ impl RunPaths {
         {
             crate::arc::bind_identified_executor(self);
         }
+    }
+
+    pub(crate) fn defer_arc_bind(&self) -> bool {
+        DEFERRED_BINDINGS.with(|state| {
+            let mut state = state.borrow_mut();
+            if state.cancellation_locks == 0 {
+                return false;
+            }
+            if !state.runs.iter().any(|paths| paths.dir == self.dir) {
+                state.runs.push(self.clone());
+            }
+            true
+        })
     }
 
     fn emit_meta_events(&self, before: &RunMeta, after: &RunMeta) {

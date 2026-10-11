@@ -291,8 +291,9 @@ struct LaunchOptions {
     /// Keep the playground for an explicitly requested warm follow-up.
     #[arg(long)]
     retain_playground: bool,
-    /// Record Arc dispatch and executor binding; forks pass --forked-from
-    /// with the recorded origin session when known.
+    /// Record Arc dispatch and one executor bind attempt after metadata and
+    /// cancellation locks are released; forks pass --forked-from with the
+    /// recorded origin session when known.
     #[arg(long)]
     arc: bool,
     #[arg(long, requires = "arc")]
@@ -365,8 +366,9 @@ struct FollowOptions {
     /// Keep the playground for an explicitly requested warm follow-up.
     #[arg(long)]
     retain_playground: bool,
-    /// Record Arc dispatch and executor binding; forks pass --forked-from
-    /// with the recorded origin session when known.
+    /// Record Arc dispatch and one executor bind attempt after metadata and
+    /// cancellation locks are released; forks pass --forked-from with the
+    /// recorded origin session when known.
     #[arg(long)]
     arc: bool,
     #[arg(long, requires = "arc")]

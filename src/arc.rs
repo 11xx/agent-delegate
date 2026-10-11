@@ -235,6 +235,9 @@ pub fn record_bind(
 /// that often identifies the session has no visible stderr, so a failure is
 /// also kept in `bind_failure` for the end ceremony to report.
 pub fn bind_identified_executor(paths: &RunPaths) {
+    if paths.defer_arc_bind() {
+        return;
+    }
     let Ok(meta) = paths.read_meta() else {
         return;
     };

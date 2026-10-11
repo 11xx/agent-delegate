@@ -36,7 +36,8 @@ usage's forked flag. Repeating identical binding values records nothing;
 different values refuse.
 A follow-up of an Arc-enabled handle, automatic follow-ups and reruns
 included, is its own dispatch and bind and inherits the parent's subject. Arc
-calls are best effort: a failure warns and never fails the run.
+calls are best effort: a failure warns and never fails the run. Binding waits
+for metadata and cancellation locks to be released; each run has one attempt.
 
 events [--run HANDLE...] [--caller-session SESSION] [--after HANDLE#SEQ] [--cursor FILE]
        [--follow] [--until-terminal]
