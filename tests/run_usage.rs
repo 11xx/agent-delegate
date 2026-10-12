@@ -778,6 +778,78 @@ fn pi_consumption_qualifies_every_figure_when_a_record_cannot_be_read() {
         .contains(&json!("source-consumption-incomplete")));
 }
 
+/// The Claude fixture with `extra` records appended.
+fn claude_with(extra: &[Value]) -> String {
+    claude_recording(CLAUDE_SESSION, 1)
+        + &extra
+            .iter()
+            .map(|record| format!("{record}\n"))
+            .collect::<String>()
+}
+
+#[test]
+fn attachment_records_without_usage_leave_a_claude_session_complete() {
+    let fixture = Fixture::new();
+    let attachments: Vec<Value> = ["date", "model", "session_context"]
+        .iter()
+        .enumerate()
+        .map(|(index, kind)| {
+            json!({"type":"attachment","sessionId":CLAUDE_SESSION,"uuid":format!("att-{index}"),
+                "parentUuid":"a2","timestamp":"2026-01-01T10:00:04Z",
+                "attachment":{"type":kind,"content":"Fixture."}})
+        })
+        .collect();
+    fixture.record(
+        &format!("claude/projects/project/{CLAUDE_SESSION}.jsonl"),
+        &claude_with(&attachments),
+    );
+    fixture.add(Run {
+        handle: "attached",
+        ..Run::default()
+    });
+    let measurement = &fixture.usage("attached")["measurement"];
+    assert_eq!(measurement["source_complete"], true, "{measurement}");
+    assert!(measurement.get("notes").is_none(), "{measurement}");
+    for counter in ["input", "output", "cache_read", "cache_write"] {
+        assert_eq!(
+            measurement["counters"][counter]["complete"], true,
+            "{counter} {measurement}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_record_carrying_usage_qualifies_the_figure() {
+    let fixture = Fixture::new();
+    fixture.record(
+        &format!("claude/projects/project/{CLAUDE_SESSION}.jsonl"),
+        &claude_with(&[
+            json!({"type":"system","sessionId":CLAUDE_SESSION,"uuid":"unknown",
+            "parentUuid":"a2","timestamp":"2026-01-01T10:00:04Z",
+            "message":{"role":"system","usage":{"input_tokens":5,"output_tokens":7}}}),
+        ]),
+    );
+    fixture.add(Run {
+        handle: "unknown",
+        ..Run::default()
+    });
+    let measurement = &fixture.usage("unknown")["measurement"];
+    assert_eq!(measurement["complete"], false, "{measurement}");
+    let notes = measurement["notes"].as_array().unwrap();
+    assert!(
+        notes.contains(&json!("source-unrecognized-usage")),
+        "{measurement}"
+    );
+    for counter in ["input", "output", "cache_read", "cache_write"] {
+        assert_eq!(
+            measurement["counters"][counter]["complete"], false,
+            "{counter} {measurement}"
+        );
+    }
+    assert_eq!(measurement["counters"]["input"]["known_subtotal"], 11);
+    assert!(measurement["counters"]["input"]["amount"].is_null());
+}
+
 fn token_total<'a>(fleet: &'a Value, basis: &str) -> &'a Value {
     fleet["token_totals"]
         .as_array()

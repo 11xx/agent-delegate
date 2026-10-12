@@ -453,13 +453,11 @@ fn measurement(harness: &str, mut view: UsageView) -> Measurement {
     if view.read.as_ref().is_some_and(|read| !read.gaps.is_empty()) {
         notes.insert("source-read-gap".to_owned());
     }
-    if view
-        .read
-        .as_ref()
-        .and_then(|read| read.unmapped.as_ref())
-        .is_some_and(|unmapped| unmapped.unrecognized.values().any(|count| *count > 0))
+    if completeness
+        .iter()
+        .any(|(_, reasons)| reasons.contains(&MeasurementReason::UnrecognizedUsage))
     {
-        notes.insert("source-unrecognized-record".to_owned());
+        notes.insert("source-unrecognized-usage".to_owned());
     }
     if view.attribution.as_ref().is_some_and(|attribution| {
         !attribution.incomplete.is_empty() || !attribution.bounds.is_empty()
@@ -2332,14 +2330,9 @@ mod tests {
                     .truncation
                     .source
                     .push(SourceBound::FileTail { bytes: 10 }),
-                "unrecognized" => view.read = Some(
-                    serde_json::from_value(json!({
-                        "source_length":100,"configured_bound":100,"coordinate_domain":"file-bytes",
-                        "projection":"whole","observed_at":Utc::now(),"ranges":[],
-                        "unmapped":{"unrecognized":{"future-usage":1}}
-                    }))
-                    .unwrap(),
-                ),
+                "unrecognized" => view
+                    .measurement_completeness
+                    .qualify_all(MeasurementReason::UnrecognizedUsage),
                 _ => view
                     .notes
                     .push("cannot read /private/recording.jsonl".to_owned()),
