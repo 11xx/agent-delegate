@@ -879,7 +879,7 @@ fn fleet_token_totals_never_add_across_accounting_bases() {
 }
 
 #[test]
-fn an_unmeasured_run_qualifies_every_fleet_token_total() {
+fn an_unmeasured_run_qualifies_only_the_token_totals_holding_its_harness() {
     let fixture = Fixture::new();
     fixture.add(Run {
         handle: "pi-run",
@@ -892,14 +892,63 @@ fn an_unmeasured_run_qualifies_every_fleet_token_total() {
         session: None,
         ..Run::default()
     });
+    fixture.add(Run {
+        handle: "claude-run",
+        ..Run::default()
+    });
     let fleet = fixture.json(&["list", "--usage", "--all", "--json"]);
     let total = token_total(&fleet, "summed-requests");
     assert_eq!(total["unmeasured_runs"], 1, "{total}");
-    assert_eq!(total["complete"], false, "{total}");
     let input = &total["categories"]["uncached_input"];
-    assert!(input["amount"].is_null(), "{total}");
-    assert!(input["at_most"].is_null(), "{total}");
+    assert!(
+        input["amount"].is_null() && input["at_most"].is_null(),
+        "{total}"
+    );
+    assert_eq!(input["known_subtotal"], 22, "{total}");
+
+    let healthy = Fixture::new();
+    healthy.add(Run {
+        handle: "pi-run",
+        backend: "pi",
+        session: Some(PI_SESSION),
+        ..Run::default()
+    });
+    healthy.add(Run {
+        handle: "no-session",
+        session: None,
+        ..Run::default()
+    });
+    let fleet = healthy.json(&["list", "--usage", "--all", "--json"]);
+    let total = token_total(&fleet, "summed-requests");
+    assert_eq!(total["unmeasured_runs"], 0, "{total}");
+    assert_eq!(
+        total["categories"]["uncached_input"]["amount"], 11,
+        "{total}"
+    );
+}
+
+#[test]
+fn an_unreadable_record_qualifies_every_token_total_but_keeps_known_figures() {
+    let fixture = Fixture::new();
+    fixture.add(Run {
+        handle: "pi-run",
+        backend: "pi",
+        session: Some(PI_SESSION),
+        ..Run::default()
+    });
+    let broken = fixture.state.join("agent-delegate/runs/broken");
+    fs::create_dir_all(&broken).unwrap();
+    fs::write(broken.join("meta.json"), "{").unwrap();
+    let fleet = fixture.json(&["list", "--usage", "--all", "--json"]);
+    let total = token_total(&fleet, "summed-requests");
+    assert_eq!(total["unmeasured_runs"], 1, "{total}");
+    let input = &total["categories"]["uncached_input"];
+    assert!(
+        input["amount"].is_null() && input["at_most"].is_null(),
+        "{total}"
+    );
     assert_eq!(input["known_subtotal"], 11, "{total}");
+    assert_eq!(total["complete"], false, "{total}");
 }
 
 #[test]

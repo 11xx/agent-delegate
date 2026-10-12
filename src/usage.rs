@@ -943,7 +943,8 @@ pub struct TokenTotal {
     pub conventions: BTreeMap<String, TokenConvention>,
     pub sessions: usize,
     pub runs: usize,
-    /// Selected runs no measurement reached; they may belong to any basis.
+    /// Selected runs of these harnesses no measurement reached, and records
+    /// whose harness cannot be established.
     pub unmeasured_runs: usize,
     pub categories: DisjointCounters,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -953,8 +954,9 @@ pub struct TokenTotal {
 }
 
 impl TokenTotal {
-    /// An unreadable record may belong to any selection: keep the known
-    /// figures and withhold every complete amount and upper bound.
+    /// An unreadable record may belong to any selection, whatever its harness:
+    /// keep the known figures and withhold every complete amount and upper
+    /// bound.
     fn qualify_unmeasured(&mut self, count: usize) {
         if count == 0 {
             return;
@@ -1834,15 +1836,10 @@ fn harness_totals(
 }
 
 /// Each accounting basis's partitions added across harnesses through the
-/// disjoint categories. Partitions of different bases are never combined, and
-/// a run no measurement reached may belong to any of them.
+/// disjoint categories. Partitions of different bases are never combined. A
+/// harness's unmeasured runs already withhold its own partitions' completeness,
+/// so they qualify only the totals that contain that harness.
 fn across_harnesses(totals: &[HarnessTotal]) -> Vec<TokenTotal> {
-    let mut unmeasured: BTreeMap<&str, usize> = BTreeMap::new();
-    for total in totals {
-        let count = unmeasured.entry(&total.harness).or_default();
-        *count = (*count).max(total.coverage.unmeasured_runs);
-    }
-    let unmeasured: usize = unmeasured.values().sum();
     let mut bases: BTreeMap<&'static str, Vec<&HarnessTotal>> = BTreeMap::new();
     for total in totals.iter().filter(|total| total.sessions > 0) {
         bases
@@ -1863,7 +1860,7 @@ fn across_harnesses(totals: &[HarnessTotal]) -> Vec<TokenTotal> {
                 .iter()
                 .flat_map(|part| part.notes.iter().cloned())
                 .collect();
-            let mut total = TokenTotal {
+            TokenTotal {
                 basis: parts[0].basis,
                 harnesses: parts.iter().map(|part| part.harness.clone()).collect(),
                 conventions: parts
@@ -1872,14 +1869,12 @@ fn across_harnesses(totals: &[HarnessTotal]) -> Vec<TokenTotal> {
                     .collect(),
                 sessions: parts.iter().map(|part| part.sessions).sum(),
                 runs: parts.iter().map(|part| part.runs).sum(),
-                unmeasured_runs: 0,
+                unmeasured_runs: parts.iter().map(|part| part.coverage.unmeasured_runs).sum(),
                 complete: categories.complete(),
                 categories,
                 missing,
                 notes: notes.into_iter().collect(),
-            };
-            total.qualify_unmeasured(unmeasured);
-            total
+            }
         })
         .collect()
 }

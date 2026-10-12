@@ -1028,8 +1028,10 @@ never added together. Every category carries its own `complete`, `counted`,
 `missing`, `known_subtotal`, `at_least` and `at_most`: a category some session
 did not record is a known subtotal, a harness with more than one session
 withholds its exact figure and contributes only a lower bound, and a selected
-run no measurement reached, which may belong to any basis, qualifies every
-total with `unmeasured_runs`.
+run no measurement reached is counted in `unmeasured_runs` and withholds the
+completeness of the totals holding its harness alone. An unreadable record
+whose harness cannot be established qualifies every total; the known figures
+stay visible either way.
 
 Distinct sessions have no established disjoint lineage. Their union
 withholds an exact amount and a summed subtotal, including fork/origin and
