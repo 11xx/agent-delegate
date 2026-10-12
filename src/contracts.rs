@@ -117,8 +117,9 @@ amounts; money_unpriced_sessions is its unpriced subset. Fleet/group money is
 one total per kind and currency, never added across kinds, with the sessions'
 cost_coverage combined. Each token
 category carries its own complete, counted, missing and known_subtotal or
-bounds. Source bounds, read gaps, unrecognized records and accounting notes
-withhold completeness. A Pi recording reports tapes' typed consumption across
+bounds. Source bounds, read gaps, unrecognized usage (a record carrying usage-shaped
+fields no counter read, noted source-unrecognized-usage; records carrying no
+usage do not count) and accounting notes withhold completeness. A Pi recording reports tapes' typed consumption across
 every retained branch (summed-requests, retained-branches), with
 consumption_events naming the active and other branches; served models stay the
 active branch's. Each counter's completeness is tapes' own: measurement.incomplete
@@ -145,8 +146,9 @@ have unproven disjoint lineage: withhold exact union amounts and summed
 subtotals, preserve individual observations, and report lower/upper bounds.
 Missing counters or source gaps leave upper bounds unestablished. A selected
 run no measurement reached (no session id, unreadable exit record) is counted
-in unmeasured_runs of the token totals holding its harness, or of every token
-total when none does, withholding their amounts and upper bounds. Each
+in unmeasured_runs of the token totals holding its harness and of every other
+token total whose basis tapes says its harness can produce (every total when
+tapes declares none), withholding their amounts and upper bounds. Each
 category has independent completeness; absent money stays unmeasured.
 Unreadable metadata, exit records and disappearing selected runs remain as
 unmeasured rows with handles and fixed reasons. selection.possibly_incomplete

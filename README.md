@@ -774,8 +774,11 @@ branch alone and are never added to the session figure. Human `status`
 prints the same usage as one `usage:` line with category qualifications.
 
 A final process observation does not establish complete accounting. Source
-bounds, read gaps, unrecognized records and accounting notes make
-measurements incomplete. A recording that retains branches, as Pi's does when
+bounds, read gaps, usage tapes could not read and accounting notes make
+measurements incomplete. A record that carries usage-shaped fields no counter
+read is tapes' `unrecognized-usage` reason against every counter and is noted
+`source-unrecognized-usage`; a record that carries no usage, such as a Claude
+attachment, leaves the figure complete. A recording that retains branches, as Pi's does when
 a session is rewound, reports tapes' typed `consumption`: every branch's
 requests counted once, `summed-requests` over `retained-branches`. Its
 `consumption_events` split the counted events between the active branch and
@@ -1041,10 +1044,12 @@ did not record is a known subtotal, a harness with more than one session
 withholds its exact figure and contributes only a lower bound, and a selected
 run no measurement reached, such as one with no session id or an unreadable
 exit record, is counted in `unmeasured_runs` and withholds the amounts and
-upper bounds of the totals holding its harness alone. A run whose harness no
-total holds has an unknown accounting basis, and an unreadable record whose
-harness cannot be established has none either: each qualifies every total. The
-known figures stay visible either way.
+upper bounds of the totals holding its harness, and of every other total whose
+basis tapes declares its harness can produce: a Claude run may have been a
+`summed-requests` or a `recorded-total` session, a Pi run only the former. A
+run whose harness tapes declares no basis for, and an unreadable record whose
+harness cannot be established, qualify every total. The known figures stay
+visible either way.
 
 Distinct sessions have no established disjoint lineage. Their union
 withholds an exact amount and a summed subtotal, including fork/origin and
