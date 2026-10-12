@@ -121,9 +121,16 @@ bounds. Source bounds, read gaps, unrecognized records and accounting notes
 withhold completeness. A Pi recording reports tapes' typed consumption across
 every retained branch (summed-requests, retained-branches), with
 consumption_events naming the active and other branches; served models stay the
-active branch's. An unreadable record or partial read is
+active branch's. Each counter's completeness is tapes' own: measurement.incomplete
+names, per counter, the fixed reasons tapes records against it (missing-counter,
+missing-price, unpriced, stopped-attempt, unreadable-record, read-window,
+since-reset, unestablished-scope, incomplete-attribution, undetermined), and a
+counter absent there is completely measured. A reason no single counter
+carries, such as an unreadable record or a stopped request, is
 source-consumption-incomplete. A counter or cost some counted events did not
-record is a known subtotal per category, never complete.
+record is a known subtotal per category, never complete. A Claude or Pi sum
+counts requests, a Codex or OpenCode total is one event, and a Claude
+cost-state total counts its models.
 Served-model attribution is incomplete and never added to session figures.
 Recording paths and raw reader errors are replaced by fixed reason categories.
 list --usage [--label LABEL] [--change CHANGE | --journal FILE] [--by label|change]
@@ -136,7 +143,10 @@ convention and each category's own completeness. Selected
 sessions count whole, including history outside --since. Distinct sessions
 have unproven disjoint lineage: withhold exact union amounts and summed
 subtotals, preserve individual observations, and report lower/upper bounds.
-Missing counters or source gaps leave upper bounds unestablished. Each
+Missing counters or source gaps leave upper bounds unestablished. A selected
+run no measurement reached (no session id, unreadable exit record) is counted
+in unmeasured_runs of the token totals holding its harness, or of every token
+total when none does, withholding their amounts and upper bounds. Each
 category has independent completeness; absent money stays unmeasured.
 Unreadable metadata, exit records and disappearing selected runs remain as
 unmeasured rows with handles and fixed reasons. selection.possibly_incomplete

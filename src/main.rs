@@ -526,10 +526,13 @@ struct ListArgs {
     /// Read each selected backend session once, including its whole history
     /// outside --since. Partition by harness and accounting basis; report
     /// per-counter coverage and bounds for sessions with unproven disjoint lineage.
-    /// Source gaps, including unrecognized records, withhold completeness.
+    /// Source gaps, including unrecognized records, withhold completeness; a
+    /// counter is complete only when tapes records no reason against it.
     /// Raw input is never summed across harnesses; token_totals adds tokens
     /// across them through disjoint categories, one total per accounting
-    /// basis, with each harness's convention and per-category coverage.
+    /// basis, with each harness's convention and per-category coverage. A
+    /// selected run no measurement reached qualifies the totals holding its
+    /// harness, or every total when none does.
     /// Unreadable run records remain unmeasured; selection may be incomplete
     /// and totals are qualified. Only an unlistable store refuses the fleet read.
     /// Readable metadata confines failures to matching selections, harnesses

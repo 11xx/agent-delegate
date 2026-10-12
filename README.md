@@ -769,8 +769,8 @@ as zero. The same
 rule applies to served-model money, using its own request evidence. Positive
 model usage or price also prevents treating a session zero as a
 zero estimate. Each model keeps its own price observation.
-Per-model counters are qualified attribution observations, with completeness
-unestablished, and are never added to the session figure. Human `status`
+Per-model counters follow tapes' completeness for that model over the active
+branch alone and are never added to the session figure. Human `status`
 prints the same usage as one `usage:` line with category qualifications.
 
 A final process observation does not establish complete accounting. Source
@@ -781,11 +781,22 @@ requests counted once, `summed-requests` over `retained-branches`. Its
 `consumption_events` split the counted events between the active branch and
 the others; served models stay the active branch's, noted
 `served-models-active-branch`. An unreadable record, a stopped request or a
-partial read is `source-consumption-incomplete`. For `summed-requests`, a
-counter or cost that some counted events did not record is a qualified known
-subtotal, per category, and an unpriced event leaves money a known subtotal. A
-`recorded-total` category is complete only when every component model
-recorded it and the source covers the session.
+partial read is `source-consumption-incomplete`.
+
+Counter completeness is tapes' own answer. `measurement.incomplete` maps each
+counter that is not completely measured (`input`, `output`, `reasoning`,
+`cache_read`, `cache_write`, `cost`) to the fixed reasons tapes records
+against it: `missing-counter`, `missing-price`, `unpriced`, `stopped-attempt`,
+`unreadable-record`, `read-window`, `since-reset`, `unestablished-scope`,
+`incomplete-attribution` and `undetermined`. A counter absent from the map is
+complete, and a qualified counter's amount is a known subtotal. The events a
+counter is counted over follow the reader: a Claude or Pi sum counts requests,
+a Codex or OpenCode total is one event, and a Claude cost-state total counts
+its models. A counter some counted events did not record, and a cost some
+events did not price, is therefore a known subtotal, per category, and an
+unpriced event leaves money a known subtotal. When tapes states no event
+coverage for a figure, its counters are never complete and the figure is noted
+`event-counter-coverage-unavailable`.
 
 Claude terminal events carry `warnings` and `pending_background_work`. A
 `background-work-pending` warning lists unresolved work as objects with
@@ -1028,17 +1039,20 @@ never added together. Every category carries its own `complete`, `counted`,
 `missing`, `known_subtotal`, `at_least` and `at_most`: a category some session
 did not record is a known subtotal, a harness with more than one session
 withholds its exact figure and contributes only a lower bound, and a selected
-run no measurement reached is counted in `unmeasured_runs` and withholds the
-completeness of the totals holding its harness alone. An unreadable record
-whose harness cannot be established qualifies every total; the known figures
-stay visible either way.
+run no measurement reached, such as one with no session id or an unreadable
+exit record, is counted in `unmeasured_runs` and withholds the amounts and
+upper bounds of the totals holding its harness alone. A run whose harness no
+total holds has an unknown accounting basis, and an unreadable record whose
+harness cannot be established has none either: each qualifies every total. The
+known figures stay visible either way.
 
 Distinct sessions have no established disjoint lineage. Their union
 withholds an exact amount and a summed subtotal, including fork/origin and
 parent/child selections. Each session's own figure remains visible, and the
 union reports at least the largest observed value. A finite upper bound is
-the sum of fully measured observations; gaps, missing categories, live
-frontiers or unproven event coverage leave the upper bound unestablished.
+the sum of fully measured observations, which holds however the sessions
+overlap; gaps, missing categories, live frontiers or events tapes did not
+count leave the upper bound unestablished.
 
 `--json` prints one `agent-delegate-usage/1` object:
 

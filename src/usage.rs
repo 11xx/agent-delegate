@@ -12,11 +12,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use agent_tapes_core::measurement::{MeasurementCompleteness, MeasurementReason};
 use agent_tapes_core::model::{
     Accounting, AccountingBasis, AccountingCoverage, Cost, CostCoverage, DisjointTokens,
-    InputConvention, ModelObservationStatus, OutputConvention, TokenConvention, Tokens,
+    ModelObservationStatus, TokenConvention, Tokens, SUMMED_CATEGORIES,
 };
-use agent_tapes_core::usage::{Consumption, ConsumptionEvents, ObservationBasis, UsageView};
+use agent_tapes_core::usage::{
+    ConsumptionEvents, MeasurementCoverage, ObservationBasis, UsageView,
+};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -143,6 +146,10 @@ pub struct Measurement {
     /// across harnesses; absent where the harness's convention is unestablished.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disjoint: Option<SessionDisjoint>,
+    /// The reason labels tapes records against each counter it does not
+    /// count completely; a counter absent here has none.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub incomplete: BTreeMap<String, Vec<&'static str>>,
     pub source_complete: bool,
     pub complete: bool,
     pub models: Vec<ServedModel>,
@@ -424,10 +431,19 @@ fn measurement(harness: &str, mut view: UsageView) -> Measurement {
         .iter()
         .map(|_| "source-accounting-note".to_owned())
         .collect();
-    if consumption
-        .as_ref()
-        .is_some_and(|c| !consumption_read_complete(c))
-    {
+    // The figure's own facts: the retained branches' when a recording keeps
+    // any, otherwise the session's.
+    let (completeness, event_coverage) = match &consumption {
+        Some(consumption) => (
+            consumption.measurement_completeness.clone(),
+            consumption.measurement_coverage.clone(),
+        ),
+        None => (
+            view.measurement_completeness.clone(),
+            view.measurement_coverage.clone(),
+        ),
+    };
+    if qualifies_the_read(&completeness) {
         notes.insert("source-consumption-incomplete".to_owned());
     }
 
@@ -457,23 +473,10 @@ fn measurement(harness: &str, mut view: UsageView) -> Measurement {
     {
         notes.insert("served-models-active-branch".to_owned());
     }
-    let recorded_total = view
-        .accounting
-        .as_ref()
-        .is_some_and(|a| a.basis == AccountingBasis::RecordedTotal);
-    if !recorded_total && consumption.is_none() {
+    if event_coverage.is_empty() {
         notes.insert("event-counter-coverage-unavailable".to_owned());
     }
-    let money_basis_complete = match &consumption {
-        Some(consumption) => {
-            consumption_read_complete(consumption)
-                && consumption
-                    .measurement_coverage
-                    .get("cost")
-                    .is_some_and(|cost| cost.missing == 0 && cost.unpriced == 0)
-        }
-        None => recorded_total,
-    };
+    let money_basis_complete = !event_coverage.is_empty() && completeness.is_complete(&["cost"]);
     let model_requests = view.by_model.as_ref().is_some_and(|models| {
         models
             .iter()
@@ -554,7 +557,14 @@ fn measurement(harness: &str, mut view: UsageView) -> Measurement {
                     model: model.model.clone(),
                     variant: model.variant.clone(),
                     tokens: model.tokens.clone(),
-                    counters: Counters::from_tokens(model.tokens.as_ref(), |_| false),
+                    counters: Counters::new(
+                        model.tokens.as_ref(),
+                        &model.measurement_coverage,
+                        &model.measurement_completeness,
+                        // A model's share of the retained branches is read
+                        // from the active branch alone.
+                        complete && consumption.is_none(),
+                    ),
                     request_count: model.request_count,
                     money_status,
                     money: money(
@@ -575,7 +585,12 @@ fn measurement(harness: &str, mut view: UsageView) -> Measurement {
                 model: model.id.clone(),
                 variant: model.variant.clone(),
                 tokens: None,
-                counters: Counters::from_tokens(None, |_| false),
+                counters: Counters::new(
+                    None,
+                    &BTreeMap::new(),
+                    &MeasurementCompleteness::default(),
+                    false,
+                ),
                 request_count: None,
                 money_status: MoneyStatus::Unmeasured,
                 money: None,
@@ -583,19 +598,12 @@ fn measurement(harness: &str, mut view: UsageView) -> Measurement {
             })
             .collect(),
     };
-    let counters = match &consumption {
-        Some(consumption) => Counters::from_consumption(consumption, complete),
-        None => Counters::from_tokens(view.tokens.as_ref(), |get| {
-            complete
-                && recorded_total
-                && view.by_model.as_ref().is_none_or(|models| {
-                    !models.is_empty()
-                        && models
-                            .iter()
-                            .all(|model| get(model.tokens.as_ref()).is_some())
-                })
-        }),
-    };
+    let counters = Counters::new(
+        view.tokens.as_ref(),
+        &event_coverage,
+        &completeness,
+        complete,
+    );
     let session_money: Vec<_> = money(
         &view.cost,
         view.cost_coverage.as_ref(),
@@ -605,14 +613,14 @@ fn measurement(harness: &str, mut view: UsageView) -> Measurement {
     .into_iter()
     .collect();
     let disjoint = match (&consumption, view.disjoint.as_ref()) {
-        (Some(consumption), Some(native)) => consumption
-            .tokens
-            .as_ref()
-            .map(|tokens| DisjointTokens::from_native(tokens, native.convention, None)),
+        (Some(consumption), Some(native)) => consumption.tokens.as_ref().map(|tokens| {
+            DisjointTokens::from_native(tokens, native.convention, None)
+                .with_completeness(&consumption.measurement_completeness)
+        }),
         (Some(_), None) => None,
         (None, native) => native.cloned(),
     }
-    .map(|disjoint| SessionDisjoint::new(&disjoint, &counters));
+    .map(|disjoint| SessionDisjoint::new(&disjoint, complete));
     let all_complete = counters.input.complete
         && counters.output.complete
         && counters.reasoning.complete
@@ -628,6 +636,7 @@ fn measurement(harness: &str, mut view: UsageView) -> Measurement {
         consumption_events: consumption.map(|consumption| consumption.events),
         counters,
         disjoint,
+        incomplete: incomplete_reasons(&completeness),
         source_complete: complete,
         complete: all_complete,
         accounting: view.accounting,
@@ -1019,7 +1028,7 @@ pub struct MoneyTotal {
 }
 
 /// One category's measured subtotal or overlap bounds. Missing values and
-/// unproven event coverage withhold the complete amount and upper bound.
+/// events tapes did not count withhold the complete amount and upper bound.
 #[derive(Clone, Debug, Serialize)]
 pub struct Counter {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1160,11 +1169,13 @@ pub struct SessionDisjoint {
 }
 
 impl SessionDisjoint {
-    fn new(disjoint: &DisjointTokens, native: &Counters) -> Self {
-        let includes_cache = disjoint.convention.input == InputConvention::IncludesCacheRead;
-        let excludes_reasoning = disjoint.convention.output == OutputConvention::ExcludesReasoning;
-        let counter = |value: Option<u64>, from: &[&Counter]| {
-            let complete = value.is_some() && from.iter().all(|counter| counter.complete);
+    /// Each category is complete as tapes states it for the figure, unless
+    /// the read itself is `source_complete` no longer. A total is present
+    /// only when tapes found the four summed categories complete.
+    fn new(disjoint: &DisjointTokens, source_complete: bool) -> Self {
+        let completeness = &disjoint.measurement_completeness;
+        let counter = |value: Option<u64>, complete: bool| {
+            let complete = value.is_some() && source_complete && complete;
             Counter {
                 amount: value.filter(|_| complete),
                 known_subtotal: value,
@@ -1175,29 +1186,20 @@ impl SessionDisjoint {
                 complete,
             }
         };
-        let cache_write = disjoint.cache_write.map(|writes| writes.total());
-        let mut uncached = vec![&native.input];
-        if includes_cache {
-            uncached.extend([&native.cache_read, &native.cache_write]);
-        }
-        let mut output = vec![&native.output];
-        if excludes_reasoning {
-            output.push(&native.reasoning);
-        }
-        let mut total = vec![&native.input, &native.output, &native.cache_read];
-        total.push(&native.cache_write);
-        if excludes_reasoning {
-            total.push(&native.reasoning);
-        }
+        let category =
+            |value: Option<u64>, name: &str| counter(value, completeness.is_complete(&[name]));
         Self {
             convention: disjoint.convention,
             categories: DisjointCounters {
-                uncached_input: counter(disjoint.uncached_input, &uncached),
-                cache_read: counter(disjoint.cache_read, &[&native.cache_read]),
-                cache_write: counter(cache_write, &[&native.cache_write]),
-                output: counter(disjoint.output, &output),
-                reasoning: counter(disjoint.reasoning, &[&native.reasoning, &native.output]),
-                total: counter(disjoint.total, &total),
+                uncached_input: category(disjoint.uncached_input, "uncached_input"),
+                cache_read: category(disjoint.cache_read, "cache_read"),
+                cache_write: category(
+                    disjoint.cache_write.map(|writes| writes.total()),
+                    "cache_write",
+                ),
+                output: category(disjoint.output, "output"),
+                reasoning: category(disjoint.reasoning, "reasoning"),
+                total: counter(disjoint.total, completeness.is_complete(&SUMMED_CATEGORIES)),
             },
             missing: disjoint.missing.clone(),
         }
@@ -1206,39 +1208,63 @@ impl SessionDisjoint {
 
 type TokenGetter = fn(Option<&Tokens>) -> Option<u64>;
 
-/// Whether tapes reached every event of the recording and could read all of
-/// it. `incomplete` also states each counter or price some events lack, so the
-/// read is complete when those are its only reasons.
-fn consumption_read_complete(consumption: &Consumption) -> bool {
-    let subtotals = consumption
-        .measurement_coverage
-        .values()
-        .filter(|coverage| coverage.missing > 0 || coverage.unpriced > 0)
-        .count();
-    consumption.accounting.coverage == AccountingCoverage::Session
-        && consumption.incomplete.len() == subtotals
+/// Whether tapes records a reason against the read as a whole, one no single
+/// counter's events carry: events that did not record a counter or a price
+/// qualify only that counter.
+fn qualifies_the_read(completeness: &MeasurementCompleteness) -> bool {
+    completeness
+        .iter()
+        .flat_map(|(_, reasons)| reasons)
+        .any(|reason| {
+            !matches!(
+                reason,
+                MeasurementReason::MissingCounter
+                    | MeasurementReason::MissingPrice
+                    | MeasurementReason::Unpriced
+            )
+        })
+}
+
+/// Each qualified counter with the labels of tapes' reasons.
+fn incomplete_reasons(
+    completeness: &MeasurementCompleteness,
+) -> BTreeMap<String, Vec<&'static str>> {
+    completeness
+        .iter()
+        .map(|(counter, reasons)| {
+            (
+                counter.to_owned(),
+                reasons.iter().map(|reason| reason.label()).collect(),
+            )
+        })
+        .collect()
 }
 
 impl Counters {
-    /// Counters over events tapes counted: a counter some counted events did
-    /// not record is a known subtotal, complete only over a complete read.
-    fn from_consumption(consumption: &Consumption, source_complete: bool) -> Self {
-        let read_complete = source_complete && consumption_read_complete(consumption);
+    /// The counters of one figure as tapes states them. A counter is complete
+    /// when the figure holds an amount, tapes counted its events and records
+    /// no reason against it, and the read is `source_complete`; one some
+    /// counted events did not record is a known subtotal.
+    fn new(
+        tokens: Option<&Tokens>,
+        coverage: &BTreeMap<String, MeasurementCoverage>,
+        completeness: &MeasurementCompleteness,
+        source_complete: bool,
+    ) -> Self {
         let counter = |name: &str, get: TokenGetter| {
-            let value = get(consumption.tokens.as_ref());
-            let coverage = consumption
-                .measurement_coverage
-                .get(name)
-                .copied()
-                .unwrap_or_default();
-            let complete = value.is_some() && read_complete && coverage.missing == 0;
+            let value = get(tokens);
+            let events = coverage.get(name).copied();
+            let complete = value.is_some()
+                && source_complete
+                && !coverage.is_empty()
+                && completeness.is_complete(&[name]);
             Counter {
                 amount: value.filter(|_| complete),
                 known_subtotal: value,
                 at_least: value,
                 at_most: value.filter(|_| complete),
-                counted: coverage.measured,
-                missing: coverage.missing,
+                counted: events.map_or(usize::from(value.is_some()), |events| events.measured),
+                missing: events.map_or(usize::from(value.is_none()), |events| events.missing),
                 complete,
             }
         };
@@ -1248,29 +1274,6 @@ impl Counters {
             reasoning: counter("reasoning", |t| t.and_then(|t| t.reasoning)),
             cache_read: counter("cache_read", |t| t.and_then(|t| t.cache_read)),
             cache_write: counter("cache_write", |t| t.and_then(|t| t.cache_write)),
-        }
-    }
-
-    fn from_tokens(tokens: Option<&Tokens>, complete: impl Fn(TokenGetter) -> bool) -> Self {
-        let counter = |get: TokenGetter| {
-            let value = get(tokens);
-            let complete = value.is_some() && complete(get);
-            Counter {
-                amount: value.filter(|_| complete),
-                known_subtotal: value,
-                at_least: value,
-                at_most: value.filter(|_| complete),
-                counted: usize::from(value.is_some()),
-                missing: usize::from(value.is_none()),
-                complete,
-            }
-        };
-        Self {
-            input: counter(|t| t.and_then(|t| t.input)),
-            output: counter(|t| t.and_then(|t| t.output)),
-            reasoning: counter(|t| t.and_then(|t| t.reasoning)),
-            cache_read: counter(|t| t.and_then(|t| t.cache_read)),
-            cache_write: counter(|t| t.and_then(|t| t.cache_write)),
         }
     }
 }
@@ -2069,13 +2072,34 @@ mod tests {
             "tokens":{"input":10,"output":20,"reasoning":3,"cache_read":0,"cache_write":0},
             "cost":{"usd":0.5}, "accounting":{"basis":"recorded-total","coverage":"session"}
         })).unwrap();
-        agent_tapes_core::usage::usage(&Transcript::new(
+        let mut view = agent_tapes_core::usage::usage(&Transcript::new(
             session,
             vec![],
             Truncation::default(),
             None,
             vec![],
-        ))
+        ));
+        // A harness-written total is one event that recorded every counter.
+        view.measurement_coverage = [
+            "input",
+            "output",
+            "reasoning",
+            "cache_read",
+            "cache_write",
+            "cost",
+        ]
+        .into_iter()
+        .map(|counter| {
+            (
+                counter.to_owned(),
+                MeasurementCoverage {
+                    measured: 1,
+                    ..MeasurementCoverage::default()
+                },
+            )
+        })
+        .collect();
+        view
     }
 
     #[test]
@@ -2097,6 +2121,9 @@ mod tests {
                 cost: Some(Cost { usd: 0.0 }),
                 cost_coverage: None,
                 request_count: None,
+                measurement_coverage: BTreeMap::new(),
+                measurement_incomplete: Vec::new(),
+                measurement_completeness: MeasurementCompleteness::default(),
             }]);
             let measurement = measurement("claude", view);
             assert!(measurement.money.is_empty(), "{measurement:?}");
@@ -2149,6 +2176,9 @@ mod tests {
                 cost: Some(Cost { usd: 0.0 }),
                 cost_coverage: None,
                 request_count: Some(usize::from(witnessed)),
+                measurement_coverage: BTreeMap::new(),
+                measurement_incomplete: Vec::new(),
+                measurement_completeness: MeasurementCompleteness::default(),
             }]);
             let measurement = measurement("claude", view);
             assert_eq!(measurement.money.is_empty(), !witnessed);
@@ -2174,6 +2204,9 @@ mod tests {
             cost: Some(Cost { usd: 0.0 }),
             cost_coverage: None,
             request_count: Some(1),
+            measurement_coverage: BTreeMap::new(),
+            measurement_incomplete: Vec::new(),
+            measurement_completeness: MeasurementCompleteness::default(),
         }]);
         assert_eq!(
             measurement("claude", view).money_status,
@@ -2199,6 +2232,9 @@ mod tests {
             cost: Some(Cost { usd: 0.0 }),
             cost_coverage: None,
             request_count: Some(1),
+            measurement_coverage: BTreeMap::new(),
+            measurement_incomplete: Vec::new(),
+            measurement_completeness: MeasurementCompleteness::default(),
         }]);
         assert_eq!(
             measurement("claude", view).money_status,
@@ -2224,6 +2260,9 @@ mod tests {
             cost: Some(Cost { usd: 0.5 }),
             cost_coverage: None,
             request_count: Some(1),
+            measurement_coverage: BTreeMap::new(),
+            measurement_incomplete: Vec::new(),
+            measurement_completeness: MeasurementCompleteness::default(),
         }]);
         let measurement = measurement("claude", view);
         assert!(measurement.money.is_empty());
@@ -2243,6 +2282,9 @@ mod tests {
                 cost: Some(Cost { usd: 0.0 }),
                 cost_coverage: None,
                 request_count: None,
+                measurement_coverage: BTreeMap::new(),
+                measurement_incomplete: Vec::new(),
+                measurement_completeness: MeasurementCompleteness::default(),
             },
             agent_tapes_core::usage::ModelUsage {
                 model: "healthy".to_owned(),
@@ -2251,6 +2293,9 @@ mod tests {
                 cost: Some(Cost { usd: 0.5 }),
                 cost_coverage: None,
                 request_count: Some(1),
+                measurement_coverage: BTreeMap::new(),
+                measurement_incomplete: Vec::new(),
+                measurement_completeness: MeasurementCompleteness::default(),
             },
         ]);
         let measurement = measurement("claude", view);
@@ -2358,18 +2403,52 @@ mod tests {
             coverage: AccountingCoverage::Session,
             selection: None,
         });
-        view.disjoint = view.disjoint.take().or_else(|| {
-            Some(DisjointTokens::from_native(
+        // Two summed requests, one of which recorded no input.
+        view.measurement_coverage.insert(
+            "input".to_owned(),
+            MeasurementCoverage {
+                measured: 1,
+                missing: 1,
+                unpriced: 0,
+            },
+        );
+        view.measurement_completeness
+            .qualify("input", MeasurementReason::MissingCounter);
+        view.disjoint = Some(
+            DisjointTokens::from_native(
                 view.tokens.as_ref().unwrap(),
                 TokenConvention::of("claude").unwrap(),
                 None,
-            ))
-        });
-        let categories = measurement("claude", view).disjoint.unwrap().categories;
+            )
+            .with_completeness(&view.measurement_completeness),
+        );
+        let measurement = measurement("claude", view);
+        assert!(!measurement.counters.input.complete);
+        assert_eq!(measurement.counters.input.missing, 1);
+        assert_eq!(measurement.incomplete["input"], ["missing-counter"]);
+        let categories = measurement.disjoint.unwrap().categories;
         assert_eq!(categories.uncached_input.known_subtotal, Some(10));
         assert!(!categories.uncached_input.complete);
         assert!(categories.uncached_input.amount.is_none());
         assert!(categories.total.amount.is_none());
+    }
+
+    #[test]
+    fn a_counter_reason_qualifies_only_its_counter_and_a_read_reason_every_one() {
+        let mut view = view();
+        view.measurement_completeness
+            .qualify("input", MeasurementReason::MissingCounter);
+        let counters = measurement("claude", view.clone()).counters;
+        assert!(!counters.input.complete);
+        assert!(counters.output.complete && counters.cache_read.complete);
+
+        view.measurement_completeness
+            .qualify_all(MeasurementReason::StoppedAttempt);
+        let measurement = measurement("claude", view);
+        assert!(!measurement.counters.output.complete);
+        assert!(!measurement.source_complete);
+        assert!(measurement.money.iter().all(|money| !money.complete));
+        assert_eq!(measurement.incomplete["cost"], ["stopped-attempt"]);
     }
 
     #[test]

@@ -620,10 +620,10 @@ fn copied_fork_history_has_bounds_instead_of_a_consumption_sum() {
         let total = harness(totals, "claude");
         assert!(total["tokens"]["input"].is_null(), "{total}");
         assert_eq!(total["counters"]["input"]["at_least"], 16, "{total}");
-        assert!(
-            total["counters"]["input"]["at_most"].is_null(),
-            "event coverage is unestablished: {total}"
-        );
+        // tapes counts every request of both sessions as recording input, so
+        // the union is at most the sessions' sum; it is never that sum itself.
+        assert_eq!(total["counters"]["input"]["at_most"], 27, "{total}");
+        assert_eq!(total["counters"]["input"]["complete"], false, "{total}");
         assert!(
             total["counters"]["input"]["known_subtotal"].is_null(),
             "{total}"
@@ -793,18 +793,21 @@ fn fleet_token_totals_add_across_harnesses_through_disjoint_categories() {
     assert_eq!(figure("cache_write", "known_subtotal"), 88, "{total}");
     assert_eq!(figure("output", "known_subtotal"), 44, "{total}");
     assert_eq!(figure("total", "known_subtotal"), 220, "{total}");
-    // Claude's summed requests do not establish that every event recorded each
-    // counter, and only Pi recorded reasoning: no category is complete.
-    for name in [
-        "uncached_input",
-        "cache_read",
-        "cache_write",
-        "output",
-        "total",
+    // tapes counts each Claude and Pi request as recording input, cache and
+    // output, so those categories are complete; only Pi recorded reasoning,
+    // which leaves the whole total's reasoning a known subtotal.
+    for (name, amount) in [
+        ("uncached_input", 22),
+        ("cache_read", 66),
+        ("cache_write", 88),
+        ("output", 44),
+        ("total", 220),
     ] {
-        assert_eq!(figure(name, "complete"), false, "{name} {total}");
-        assert!(figure(name, "amount").is_null(), "{name} {total}");
+        assert_eq!(figure(name, "complete"), true, "{name} {total}");
+        assert_eq!(figure(name, "amount"), amount, "{name} {total}");
     }
+    assert_eq!(figure("reasoning", "complete"), false, "{total}");
+    assert!(figure("reasoning", "amount").is_null(), "{total}");
     assert_eq!(figure("reasoning", "known_subtotal"), 11, "{total}");
     assert_eq!(figure("reasoning", "missing"), 1, "{total}");
     // Raw input is never summed across harnesses.
@@ -832,10 +835,11 @@ fn fleet_token_totals_bound_overlapping_sessions_and_partition_bases() {
     let fleet = fixture.json(&["list", "--usage", "--all", "--by", "label", "--json"]);
     let total = token_total(&fleet, "summed-requests");
     let input = &total["categories"]["uncached_input"];
-    // The two Claude sessions may share events: only bounds, never a sum.
+    // The two Claude sessions may share events: bounds, never a sum. Every
+    // request recorded input, so the sessions' sum bounds the union above.
     assert!(input["known_subtotal"].is_null(), "{total}");
     assert_eq!(input["at_least"], 1111, "{total}");
-    assert!(input["at_most"].is_null(), "{total}");
+    assert_eq!(input["at_most"], 1122, "{total}");
     assert_eq!(input["complete"], false, "{total}");
     assert!(total["notes"]
         .as_array()
