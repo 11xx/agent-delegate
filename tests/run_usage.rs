@@ -1447,3 +1447,58 @@ fn an_unlistable_peer_inventory_does_not_hide_a_named_recording() {
     assert!(usage.scope.membership_incomplete);
     assert_eq!(usage.scope.notes, ["peer-store-unreadable"]);
 }
+
+#[test]
+fn a_component_zero_beside_usage_leaves_a_priced_total_a_known_subtotal() {
+    let fixture = Fixture::new();
+    let mut cost: Value = serde_json::from_str(cost_state(CLAUDE_SESSION).trim()).unwrap();
+    cost["modelUsage"]["claude-fixture"]["costUSD"] = json!(0.5);
+    cost["modelUsage"]["second-model"] = json!({"inputTokens":1,"outputTokens":2,"cacheReadInputTokens":0,
+            "cacheCreationInputTokens":0,"costUSD":0});
+    fixture.record(
+        &format!("claude/projects/project/{CLAUDE_SESSION}.jsonl"),
+        &(claude_recording(CLAUDE_SESSION, 1) + &format!("{cost}\n")),
+    );
+    fixture.add(Run {
+        handle: "partial",
+        ..Run::default()
+    });
+    let usage = fixture.usage("partial");
+    let measurement = &usage["measurement"];
+    let money = &measurement["money"][0];
+    assert_eq!(
+        money["kind"], "harness-calculated-estimate",
+        "{measurement}"
+    );
+    assert_eq!(money["amount"], 0.5, "{measurement}");
+    assert_eq!(money["complete"], false, "{measurement}");
+    assert_eq!(
+        measurement["cost_coverage"],
+        json!({"complete":false,"zero_written_requests":0,"zero_written_observations":1}),
+        "{measurement}"
+    );
+    let second = measurement["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["model"] == "second-model")
+        .unwrap();
+    assert_eq!(second["money_status"], "unpriced", "{second}");
+    assert_eq!(
+        second["cost_coverage"]["zero_written_observations"], 1,
+        "{second}"
+    );
+    let fleet = fixture.json(&["list", "--usage", "--all", "--json"]);
+    let total = harness(&fleet["totals"], "claude");
+    assert_eq!(total["money"][0]["kind"], "harness-calculated-estimate");
+    assert_eq!(total["money"][0]["complete"], false, "{total}");
+    assert!(total["money"][0]["amount"].is_null(), "{total}");
+    assert_eq!(total["money"][0]["known_subtotal"], 0.5, "{total}");
+    assert_eq!(
+        total["cost_coverage"]["zero_written_observations"], 1,
+        "{total}"
+    );
+    let text = fixture.text(&["status", "partial"]);
+    assert!(text.contains("known subtotal"), "{text}");
+    assert!(text.contains("money-coverage-incomplete"), "{text}");
+}

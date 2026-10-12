@@ -26,6 +26,8 @@ use crate::store::{ExitRecord, RunMeta, RunMode, RunPaths, RunStore};
 
 pub const FLEET_USAGE_SCHEMA: &str = "agent-delegate-usage/1";
 
+/// tapes names every cost it reads a harness-calculated estimate; this is
+/// the kind assumed only if its serialized cost ever omits one.
 const HARNESS_ESTIMATE: &str = "harness-calculated-estimate";
 
 /// How far a measurement can be taken as the scope's consumption. `final`
@@ -145,6 +147,8 @@ pub struct Measurement {
     pub money_status: MoneyStatus,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub money: Vec<Money>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_coverage: Option<CostCoverage>,
     pub frontier: Frontier,
     pub truncated: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -166,13 +170,17 @@ pub struct ServedModel {
     pub money_status: MoneyStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub money: Option<Money>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_coverage: Option<CostCoverage>,
 }
 
-/// A monetary value with its kind and basis. Only harness-written dollar
-/// figures reach this view, and they are estimates the harness calculated.
+/// A monetary value with the kind tapes names and its basis. Only
+/// harness-written dollar figures reach this view, and they are estimates the
+/// harness calculated. `complete` requires tapes' cost coverage to be
+/// complete, so a priced total beside an unpriced component is a known subtotal.
 #[derive(Clone, Debug, Serialize)]
 pub struct Money {
-    pub kind: &'static str,
+    pub kind: String,
     pub currency: &'static str,
     pub amount: f64,
     pub complete: bool,
@@ -467,14 +475,23 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
     {
         notes.insert(format!("money-{}", money_status.as_str()));
     }
-    let money = |cost: &Option<Cost>, status: MoneyStatus, scope: &'static str| {
+    if money_status == MoneyStatus::Measured && !priced_completely(view.cost_coverage.as_ref()) {
+        notes.insert("money-coverage-incomplete".to_owned());
+    }
+    let money = |cost: &Option<Cost>,
+                 cost_coverage: Option<&CostCoverage>,
+                 status: MoneyStatus,
+                 scope: &'static str| {
         cost.as_ref()
             .filter(|_| status == MoneyStatus::Measured)
             .map(|cost| Money {
-                kind: HARNESS_ESTIMATE,
+                kind: cost_kind(cost),
                 currency: "USD",
                 amount: cost.usd,
-                complete: complete && recorded_total && scope == "backend-session",
+                complete: complete
+                    && recorded_total
+                    && scope == "backend-session"
+                    && priced_completely(cost_coverage),
                 pricing_basis: "unknown",
                 source: format!("{harness} recording"),
                 scope,
@@ -500,7 +517,13 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
                     counters: Counters::from_tokens(model.tokens.as_ref(), |_| false),
                     request_count: model.request_count,
                     money_status,
-                    money: money(&model.cost, money_status, "served-model"),
+                    money: money(
+                        &model.cost,
+                        model.cost_coverage.as_ref(),
+                        money_status,
+                        "served-model",
+                    ),
+                    cost_coverage: model.cost_coverage.clone(),
                 }
             })
             .collect(),
@@ -516,6 +539,7 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
                 request_count: None,
                 money_status: MoneyStatus::Unmeasured,
                 money: None,
+                cost_coverage: None,
             })
             .collect(),
     };
@@ -529,9 +553,14 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
                         .all(|model| get(model.tokens.as_ref()).is_some())
             })
     });
-    let session_money: Vec<_> = money(&view.cost, money_status, "backend-session")
-        .into_iter()
-        .collect();
+    let session_money: Vec<_> = money(
+        &view.cost,
+        view.cost_coverage.as_ref(),
+        money_status,
+        "backend-session",
+    )
+    .into_iter()
+    .collect();
     let all_complete = counters.input.complete
         && counters.output.complete
         && counters.reasoning.complete
@@ -543,6 +572,7 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
         schema: view.schema,
         money_status,
         money: session_money,
+        cost_coverage: view.cost_coverage,
         counters,
         source_complete: complete,
         complete: all_complete,
@@ -609,7 +639,8 @@ pub fn render_run_usage(usage: &RunUsage) -> String {
     }
     for money in &measurement.money {
         parts.push(format!(
-            "harness-calculated estimate {} {} ({})",
+            "{} {} {} ({})",
+            kind_label(&money.kind),
             money.currency,
             money.amount,
             if money.complete {
@@ -624,6 +655,13 @@ pub fn render_run_usage(usage: &RunUsage) -> String {
         parts.push(format!("money {}", measurement.money_status.as_str()));
     }
     format!("usage: {}", parts.join(" · "))
+}
+
+fn kind_label(kind: &str) -> &str {
+    match kind {
+        HARNESS_ESTIMATE => "harness-calculated estimate",
+        other => other,
+    }
 }
 
 fn accounting_label(accounting: Option<&Accounting>) -> String {
@@ -799,8 +837,13 @@ pub struct HarnessTotal {
     pub complete: bool,
     pub money_missing_sessions: usize,
     pub money_unpriced_sessions: usize,
+    /// One total per money kind; kinds are never added together.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub money: Vec<MoneyTotal>,
+    /// tapes' cost coverage over the sessions that report one: complete only
+    /// when each is, with their zero-written counts summed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_coverage: Option<CostCoverage>,
     pub models: Vec<ModelKey>,
     pub notes: Vec<String>,
 }
@@ -836,7 +879,7 @@ pub struct CoverageCounts {
 /// observations is unestablished.
 #[derive(Clone, Debug, Serialize)]
 pub struct MoneyTotal {
-    pub kind: &'static str,
+    pub kind: String,
     pub currency: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub amount: Option<f64>,
@@ -946,6 +989,19 @@ fn classify_money(
     } else {
         MoneyStatus::Unmeasured
     }
+}
+
+/// Whether tapes' cost coverage leaves every priced observation priced.
+fn priced_completely(coverage: Option<&CostCoverage>) -> bool {
+    coverage.is_none_or(|coverage| coverage.complete)
+}
+
+/// The kind tapes names on a cost it read.
+fn cost_kind(cost: &Cost) -> String {
+    serde_json::to_value(cost)
+        .ok()
+        .and_then(|wire| wire["kind"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| HARNESS_ESTIMATE.to_owned())
 }
 
 fn recorded_zero_tokens(tokens: &Tokens) -> bool {
@@ -1159,13 +1215,58 @@ struct HarnessSum {
     cache_read: Sum,
     cache_write: Sum,
     coverage: CoverageCounts,
-    money: f64,
-    money_max: f64,
+    money: BTreeMap<(String, &'static str), MoneySum>,
     money_sessions: usize,
-    money_complete: usize,
     money_unpriced_sessions: usize,
+    cost_coverage: Option<CostCoverage>,
     models: BTreeSet<ModelKey>,
     notes: BTreeSet<String>,
+}
+
+/// One money kind and currency summed over a partition's sessions.
+#[derive(Default)]
+struct MoneySum {
+    total: f64,
+    max: f64,
+    sessions: usize,
+    complete: usize,
+}
+
+impl MoneySum {
+    fn add(&mut self, money: &Money) {
+        self.total += money.amount;
+        self.max = self.max.max(money.amount);
+        self.sessions += 1;
+        self.complete += usize::from(money.complete);
+    }
+
+    fn total(
+        &self,
+        (kind, currency): (String, &'static str),
+        sessions: usize,
+        scope_complete: bool,
+        overlap: bool,
+    ) -> MoneyTotal {
+        let finite = self.total.is_finite();
+        let every_session = self.sessions == sessions && self.complete == sessions;
+        let complete = scope_complete && !overlap && finite && every_session;
+        MoneyTotal {
+            kind,
+            currency,
+            amount: complete.then_some(self.total),
+            known_subtotal: (!overlap && finite).then_some(self.total),
+            at_least: if overlap || !finite {
+                self.max
+            } else {
+                self.total
+            },
+            at_most: (scope_complete && finite && every_session).then_some(self.total),
+            pricing_basis: "unknown",
+            sessions: self.sessions,
+            complete,
+            missing: sessions - self.sessions,
+        }
+    }
 }
 
 fn basis_label(basis: Option<AccountingBasis>) -> &'static str {
@@ -1238,11 +1339,21 @@ fn harness_totals(
         sum.cache_write.add(&measurement.counters.cache_write);
         sum.money_unpriced_sessions +=
             usize::from(measurement.money_status == MoneyStatus::Unpriced);
+        sum.money_sessions += usize::from(!measurement.money.is_empty());
         for money in &measurement.money {
-            sum.money += money.amount;
-            sum.money_max = sum.money_max.max(money.amount);
-            sum.money_sessions += 1;
-            sum.money_complete += usize::from(money.complete);
+            sum.money
+                .entry((money.kind.clone(), money.currency))
+                .or_default()
+                .add(money);
+        }
+        if let Some(coverage) = &measurement.cost_coverage {
+            let total = sum.cost_coverage.get_or_insert(CostCoverage {
+                complete: true,
+                ..CostCoverage::default()
+            });
+            total.complete &= coverage.complete;
+            total.zero_written_requests += coverage.zero_written_requests;
+            total.zero_written_observations += coverage.zero_written_observations;
         }
         for model in &measurement.models {
             sum.models.insert(ModelKey {
@@ -1300,11 +1411,11 @@ fn harness_totals(
             ]
             .into_iter()
             .any(|value| value.is_some());
-            let money_complete = scope_complete
-                && !overlap
-                && sum.money.is_finite()
-                && sum.money_sessions > 0
-                && sum.money_complete == sum.sessions;
+            let money: Vec<_> = std::mem::take(&mut sum.money)
+                .into_iter()
+                .map(|(key, money)| money.total(key, sum.sessions, scope_complete, overlap))
+                .collect();
+            let money_complete = !money.is_empty() && money.iter().all(|money| money.complete);
             let complete = counters.input.complete
                 && counters.output.complete
                 && counters.reasoning.complete
@@ -1321,30 +1432,10 @@ fn harness_totals(
                 },
                 counters,
                 tokens: any_tokens.then_some(tokens),
-                money: (sum.money_sessions > 0)
-                    .then_some(MoneyTotal {
-                        kind: HARNESS_ESTIMATE,
-                        currency: "USD",
-                        amount: money_complete.then_some(sum.money),
-                        known_subtotal: (!overlap && sum.money.is_finite()).then_some(sum.money),
-                        at_least: if overlap || !sum.money.is_finite() {
-                            sum.money_max
-                        } else {
-                            sum.money
-                        },
-                        at_most: (scope_complete
-                            && sum.money.is_finite()
-                            && sum.money_complete == sum.sessions)
-                            .then_some(sum.money),
-                        pricing_basis: "unknown",
-                        sessions: sum.money_sessions,
-                        complete: money_complete,
-                        missing: sum.sessions - sum.money_sessions,
-                    })
-                    .into_iter()
-                    .collect(),
+                money,
                 money_missing_sessions: sum.sessions - sum.money_sessions,
                 money_unpriced_sessions: sum.money_unpriced_sessions,
+                cost_coverage: sum.cost_coverage,
                 harness,
                 basis: sum.basis,
                 sessions: sum.sessions,
@@ -1443,7 +1534,8 @@ fn render_total(total: &HarnessTotal, indent: &str) -> String {
             ),
         };
         parts.push(format!(
-            "harness-calculated estimate {} {amount}",
+            "{} {} {amount}",
+            kind_label(&money.kind),
             money.currency
         ));
     }

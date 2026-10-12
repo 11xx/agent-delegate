@@ -396,7 +396,9 @@ struct StatusArgs {
     /// Unreadable peers qualify membership and lifecycle while preserving the
     /// named session's measurement; known unrelated peers do not qualify it.
     /// A written zero without usage evidence is unmeasured; beside positive
-    /// usage it is unpriced. Both withhold the money amount.
+    /// usage it is unpriced. Both withhold the money amount, and money carries
+    /// tapes' kind and cost_coverage; a priced total beside an unpriced
+    /// component is a known subtotal.
     #[arg(long, requires = "handle")]
     json: bool,
 }
@@ -531,6 +533,7 @@ struct ListArgs {
     /// and groups, preserving independent healthy figures.
     /// Money remains unmeasured for a zero without usage evidence and unpriced
     /// for a zero beside positive usage; neither contributes a zero estimate.
+    /// Money totals are per kind and currency with the sessions' cost coverage.
     #[arg(long, conflicts_with = "summary")]
     usage: bool,
     /// Also total the selected runs grouped by label or Arc change.

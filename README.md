@@ -752,12 +752,19 @@ appears under `money`:
  "coverage":"session","precision":"as-recorded","complete":false}
 ```
 
+`kind` is the kind tapes names on the cost it read. `cost_coverage` is tapes'
+pricing coverage for the figure (`complete`, `zero_written_requests`,
+`zero_written_observations`), and each served model carries its own. Money is
+`complete` only when that coverage is complete or absent, so a priced total
+beside a component whose zero was written beside usage is a known subtotal,
+noted `money-coverage-incomplete`.
+
 `money_status` is `measured`, `unmeasured` or `unpriced`, independently of
 counter completeness. Without a harness figure, `money` is absent and
 `money_status` is `unmeasured`. A harness-written zero with no usage evidence
-is unmeasured; a zero beside positive usage is unpriced. Both withhold the
-amount. A zero estimate requires a counted request usage observation
-and every normalized session and component-model counter explicitly recorded
+is unmeasured; a zero beside positive usage, which tapes withholds as a price
+and counts in `cost_coverage`, is unpriced. Both withhold the amount. A zero
+estimate requires a counted request usage observation and every normalized session and component-model counter explicitly recorded
 as zero. The same
 rule applies to served-model money, using its own request evidence. Positive
 model usage or price also prevents treating a session zero as a
@@ -1026,9 +1033,12 @@ frontiers or unproven event coverage leave the upper bound unestablished.
 
 A total carries `sessions`, `runs`, `basis`, `counters`, `counted`, `coverage`,
 `complete`, `money`, `money_missing_sessions`, `money_unpriced_sessions`,
-`notes` and `models`. `money_missing_sessions` counts sessions without a usable
-amount; `money_unpriced_sessions` is the subset with a zero beside positive
-usage. Human output distinguishes unmeasured and unpriced money. Each
+`cost_coverage`, `notes` and `models`. `money` holds one total per kind and
+currency; kinds are never added together. `money_missing_sessions` counts
+sessions without a usable amount; `money_unpriced_sessions` is the subset with
+a zero beside positive usage. `cost_coverage` combines the sessions' tapes
+cost coverage: complete only when each is, with zero-written counts summed.
+Human output distinguishes unmeasured and unpriced money. Each
 counter has independent `complete`, `counted`, `missing` and bounds. Only a
 complete counter has `amount`. Comparable observed figures use
 `known_subtotal`; overlapping observations withhold it. The compatibility
