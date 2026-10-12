@@ -283,6 +283,14 @@ by cwd alone—because process state and CPU time
 do not indicate progress; the documented default deadline is 90 seconds and
 `--first-output-timeout` overrides it. A run with no artifact by its deadline
 may be rerouted, while a run that produced one is reported and never restarted.
+A probe that has not answered is not absence. When the backend session lookup
+exceeds its bound or fails, or an installed `agent-status` times out or errors,
+the first-artifact observation is undetermined: `wait` declares no stall and
+kills nothing, naming the unanswered probe on stderr once per distinct reason,
+and `rerun` waits up to five seconds for the probes before it refuses. Only a
+run that every probe answered for is absent. A host with no `agent-status`
+command has no registry to ask, and a run with no recorded session has no
+recording to look for.
 Completion watches are a separate terminal-record observation and do not
 change these liveness or rerun rules. The detached watcher does not take over
 first-artifact supervision: a run/watch sequence that never invokes `wait` has
@@ -909,7 +917,8 @@ final report and error-bearing log, or the trailing merged log for Claude, Pi,
 and OpenCode. Successful-run prose is never a terminal verdict. A wait timeout
 reports the deadline and does not kill the child. When no first artifact
 appears by its deadline, the default `--on-stall report` reports the stall
-without killing; `--on-stall kill` explicitly kills it. An unanswered tool
+without killing; `--on-stall kill` explicitly kills it. Neither acts while a
+first-artifact probe is unanswered, and `wait` keeps waiting. An unanswered tool
 call past the stall threshold is also reported without killing the child.
 `run --stall-after SECS` sets that threshold in run metadata; it defaults to
 600 seconds.
@@ -974,7 +983,10 @@ Reroute a run that produced no first artifact by its deadline:
 agent-delegate rerun implement-20260828T120000Z-01ab --backend pi
 ```
 
-The command kills the stalled child, records the stall, resolves the selected
+The command first waits up to five seconds for every first-artifact probe to
+answer; a run whose probes have not all answered by then is refused, because an
+unanswered probe may hide a started run. It then kills the stalled child,
+records the stall, resolves the selected
 route afresh, and starts a new run from the retained brief. `--backend` and
 `--profile` select the next route; no fallback is chosen automatically. A run
 whose route a caller named keeps that tuple and validates it again

@@ -74,10 +74,30 @@ pub enum SessionFileObservation {
 }
 
 /// The result of checking all first-artifact sources for a run.
+///
+/// Absence is a positive finding: every source answered and none shows the
+/// run has started. A source that has not answered leaves the run
+/// `Undetermined`, which authorizes nothing a started run would forbid.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum FirstArtifactObservation {
     Found(FirstArtifact),
-    None,
+    Absent,
+    Undetermined { reason: String },
+}
+
+impl FirstArtifactObservation {
+    /// The artifact, when one was observed.
+    pub fn found(&self) -> Option<&FirstArtifact> {
+        match self {
+            Self::Found(artifact) => Some(artifact),
+            Self::Absent | Self::Undetermined { .. } => None,
+        }
+    }
+
+    /// Whether absence was established, as opposed to found or unanswered.
+    pub fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent)
+    }
 }
 
 /// Each liveness signal is retained separately so a process cannot stand in
@@ -364,7 +384,23 @@ impl std::fmt::Display for HarnessObservation {
     }
 }
 
+/// The detail of an `Unavailable` registry observation when no `agent-status`
+/// command exists. That is a standing fact about the host, not a probe that
+/// failed to answer.
+const COMMAND_UNAVAILABLE: &str = "command unavailable";
+
 impl HarnessObservation {
+    /// Why the registry gave no answer, when it was asked and failed to
+    /// answer. A host with no registry command has nothing to ask.
+    pub(crate) fn unanswered(&self) -> Option<String> {
+        match self {
+            Self::Unavailable { detail } if detail != COMMAND_UNAVAILABLE => {
+                Some(format!("agent-status unanswered ({detail})"))
+            }
+            _ => None,
+        }
+    }
+
     /// Render an observation with the registry expectation for one backend.
     pub fn render_for_backend(&self, backend: &str) -> String {
         if !matches!(self, Self::NotRegistered) {
@@ -420,6 +456,17 @@ impl std::fmt::Display for FirstArtifactKind {
             Self::RegistryEntry => "agent-status registry entry",
         };
         formatter.write_str(label)
+    }
+}
+
+impl SessionFileObservation {
+    /// Why the lookup gave no answer, when it neither found nor ruled out the
+    /// recording.
+    pub(crate) fn unanswered(&self) -> Option<String> {
+        match self {
+            Self::Unavailable { detail } => Some(format!("backend session lookup ({detail})")),
+            Self::Found { .. } | Self::Missing { .. } | Self::NotApplicable => None,
+        }
     }
 }
 
@@ -487,21 +534,30 @@ fn detect_first_artifact_since(
     }
 
     candidates.sort_by_key(|(_, appeared_at)| *appeared_at);
-    candidates
+    if let Some((kind, appeared_at)) = candidates.into_iter().next() {
+        return FirstArtifactObservation::Found(FirstArtifact { kind, appeared_at });
+    }
+    let unanswered: Vec<String> = [harness.unanswered(), session_file.unanswered()]
         .into_iter()
-        .next()
-        .map(|(kind, appeared_at)| {
-            FirstArtifactObservation::Found(FirstArtifact { kind, appeared_at })
-        })
-        .unwrap_or(FirstArtifactObservation::None)
+        .flatten()
+        .collect();
+    if unanswered.is_empty() {
+        FirstArtifactObservation::Absent
+    } else {
+        FirstArtifactObservation::Undetermined {
+            reason: unanswered.join("; "),
+        }
+    }
 }
 
 /// Observe and retain the first artifact for a run using live sibling probes.
-pub fn observe_first_artifact(store: &RunStore, handle: &str) -> Result<Option<FirstArtifact>> {
+/// A probe that has not answered within its bound leaves the observation
+/// `Undetermined`; only a run every probe has answered for is `Absent`.
+pub fn observe_first_artifact(store: &RunStore, handle: &str) -> Result<FirstArtifactObservation> {
     let paths = store.paths(handle)?;
     let mut meta = paths.read_meta()?;
     if let Some(artifact) = meta.first_artifact.clone() {
-        return Ok(Some(artifact));
+        return Ok(FirstArtifactObservation::Found(artifact));
     }
     if meta.session_id.is_none() && meta.backend == "codex" && !crate::codex::is_app_server(&meta) {
         if let Ok(log) = fs::read(&paths.log) {
@@ -516,10 +572,45 @@ pub fn observe_first_artifact(store: &RunStore, handle: &str) -> Result<Option<F
         }
     }
     let harness = query_harness_status(&meta);
-    let session_file = locate_session_file_bounded(&meta);
+    // A run with no recorded session has no recording to look for.
+    let session_file = if meta.session_id.is_some() {
+        locate_session_file_bounded(&meta)
+    } else {
+        SessionFileObservation::NotApplicable
+    };
     let detected =
         detect_first_artifact_since(&paths, Some(meta.start_timestamp), &harness, &session_file);
-    Ok(remember_first_artifact(&paths, &meta, &detected)?.first_artifact)
+    let remembered = remember_first_artifact(&paths, &meta, &detected)?;
+    Ok(match remembered.first_artifact {
+        Some(artifact) => FirstArtifactObservation::Found(artifact),
+        None => detected,
+    })
+}
+
+/// Observe until the probes answer or `patience` elapses, for callers that
+/// make one decision and cannot retry on a later poll.
+pub fn settle_first_artifact(
+    store: &RunStore,
+    handle: &str,
+    patience: Duration,
+) -> Result<FirstArtifactObservation> {
+    settle(patience, || observe_first_artifact(store, handle))
+}
+
+fn settle(
+    patience: Duration,
+    mut observe: impl FnMut() -> Result<FirstArtifactObservation>,
+) -> Result<FirstArtifactObservation> {
+    let deadline = Instant::now() + patience;
+    loop {
+        let observation = observe()?;
+        if !matches!(observation, FirstArtifactObservation::Undetermined { .. })
+            || Instant::now() >= deadline
+        {
+            return Ok(observation);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn remember_first_artifact(
@@ -527,12 +618,12 @@ fn remember_first_artifact(
     meta: &RunMeta,
     detected: &FirstArtifactObservation,
 ) -> Result<RunMeta> {
-    if meta.first_artifact.is_some() || matches!(detected, FirstArtifactObservation::None) {
-        return Ok(meta.clone());
-    }
     let FirstArtifactObservation::Found(artifact) = detected else {
         return Ok(meta.clone());
     };
+    if meta.first_artifact.is_some() {
+        return Ok(meta.clone());
+    }
     paths.modify_meta(|stored| {
         if stored.first_artifact.is_none() {
             stored.first_artifact = Some(artifact.clone());
@@ -555,7 +646,7 @@ fn query_harness_status(meta: &RunMeta) -> HarnessObservation {
         Ok(child) => child,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return HarnessObservation::Unavailable {
-                detail: "command unavailable".to_owned(),
+                detail: COMMAND_UNAVAILABLE.to_owned(),
             }
         }
         Err(error) => {
@@ -1259,8 +1350,106 @@ mod tests {
                 expected: paths.dir.join("missing-session.jsonl"),
             },
         );
-        assert_eq!(detected, FirstArtifactObservation::None);
+        assert_eq!(detected, FirstArtifactObservation::Absent);
         fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn an_unanswered_probe_leaves_absence_undetermined() {
+        let unanswered_lookup = SessionFileObservation::Unavailable {
+            detail: "native lookup pending".into(),
+        };
+        let unanswered_registry = HarnessObservation::Unavailable {
+            detail: "command timed out after 250ms".into(),
+        };
+        let missing = SessionFileObservation::Missing {
+            expected: "recording.jsonl".into(),
+        };
+        for (harness, session_file, reason) in [
+            (
+                HarnessObservation::NotRegistered,
+                unanswered_lookup.clone(),
+                "backend session lookup (native lookup pending)",
+            ),
+            (
+                unanswered_registry.clone(),
+                missing.clone(),
+                "agent-status unanswered (command timed out after 250ms)",
+            ),
+            (
+                unanswered_registry,
+                unanswered_lookup,
+                "agent-status unanswered (command timed out after 250ms); backend session lookup (native lookup pending)",
+            ),
+        ] {
+            let (store, paths) = test_store();
+            assert_eq!(
+                detect_first_artifact(&paths, &harness, &session_file),
+                FirstArtifactObservation::Undetermined {
+                    reason: reason.into()
+                }
+            );
+            fs::remove_dir_all(store.root()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_host_without_a_registry_command_has_no_registry_to_ask() {
+        let (store, paths) = test_store();
+        let detected = detect_first_artifact(
+            &paths,
+            &HarnessObservation::Unavailable {
+                detail: COMMAND_UNAVAILABLE.into(),
+            },
+            &SessionFileObservation::NotApplicable,
+        );
+        assert_eq!(detected, FirstArtifactObservation::Absent);
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn an_artifact_outranks_an_unanswered_probe() {
+        let (store, paths) = test_store();
+        fs::write(&paths.log, "log\n").unwrap();
+        let detected = detect_first_artifact(
+            &paths,
+            &HarnessObservation::Unavailable {
+                detail: "command timed out after 250ms".into(),
+            },
+            &SessionFileObservation::Unavailable {
+                detail: "native lookup pending".into(),
+            },
+        );
+        assert!(detected.found().is_some());
+        fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn settling_waits_out_an_unanswered_probe_and_stops_at_its_patience() {
+        let undetermined = || {
+            Ok(FirstArtifactObservation::Undetermined {
+                reason: "pending".into(),
+            })
+        };
+        let mut polls = 0;
+        let observed = settle(Duration::from_secs(5), || {
+            polls += 1;
+            if polls < 3 {
+                undetermined()
+            } else {
+                Ok(FirstArtifactObservation::Absent)
+            }
+        })
+        .unwrap();
+        assert_eq!((observed, polls), (FirstArtifactObservation::Absent, 3));
+
+        let started = Instant::now();
+        let observed = settle(Duration::from_millis(250), undetermined).unwrap();
+        assert!(matches!(
+            observed,
+            FirstArtifactObservation::Undetermined { .. }
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
@@ -1275,7 +1464,7 @@ mod tests {
                 expected: paths.dir.join("missing-session.jsonl"),
             },
         );
-        assert_eq!(detected, FirstArtifactObservation::None);
+        assert_eq!(detected, FirstArtifactObservation::Absent);
         fs::remove_dir_all(store.root()).unwrap();
     }
 

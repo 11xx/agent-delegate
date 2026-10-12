@@ -606,11 +606,17 @@ run lifecycle
   and one-second result cache. Pending lookups are unavailable, not absence;
   terminal discovery refreshes completed observations and allows at most one
   second for cache access and resolution before draining the available source.
+  A probe that has not answered leaves the first-artifact observation
+  undetermined: `wait` declares no stall and kills nothing, naming the
+  unanswered probe on stderr, and `rerun` waits up to five seconds for the
+  probes before it refuses. Only a run every probe answered for is absent; a
+  host with no `agent-status` command has no registry to ask.
   `run --stall-after SECS` sets the unanswered-tool-call threshold (default
   600). An unanswered call appears beside other status signals.
   `wait --on-stall report` is the default;
   `--on-stall kill` is an explicit caller decision when no first artifact
-  appears by the deadline. `wait --follow` streams the retained log while the
+  appears by the deadline; neither acts while a first-artifact probe is
+  unanswered. `wait --follow` streams the retained log while the
   dispatcher waits and stops when its exit record appears. `wait` exits with
   the child's own status once the run finishes, 124 when `--timeout` expires,
   including while a finished computer-use run's host cleanup is pending, 125 when the run produced no first artifact by its deadline under

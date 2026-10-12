@@ -85,9 +85,13 @@ impl Fixture {
             ));
         executable::write_executable(&bin.join("codex"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_CODEX_LOG\"\nprintf 'session id: 00000000-0000-4000-8000-000000000002\\n'\n");
         executable::write_executable(&bin.join("pi"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_PI_LOG\"\nprintf 'fixture run complete\\n'\n");
-        // First artifact detection consults agent-status; keeping it failing
-        // makes stored runs hermetic rather than dependent on the host registry.
-        executable::write_executable(&bin.join("agent-status"), "#!/bin/sh\nexit 1\n");
+        // First artifact detection consults agent-status; an empty registry
+        // makes stored runs hermetic rather than dependent on the host registry,
+        // and a registry that answered is what lets absence be established.
+        executable::write_executable(
+            &bin.join("agent-status"),
+            "#!/bin/sh\nprintf '{\"threads\":[]}\\n'\n",
+        );
 
         let codex_log = state.join("codex.log");
         let pi_log = state.join("pi.log");

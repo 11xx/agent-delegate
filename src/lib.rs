@@ -52,8 +52,8 @@ pub use route::{
 pub use status::{
     detect_first_artifact, inspect_status, inspect_status_with_observations, is_process_alive,
     observe_first_artifact, parse_harness_status, registry_expectation, render_status,
-    FirstArtifactObservation, HarnessObservation, RegistryExpectation, SessionFileObservation,
-    StatusSignals,
+    settle_first_artifact, FirstArtifactObservation, HarnessObservation, RegistryExpectation,
+    SessionFileObservation, StatusSignals,
 };
 pub use store::{
     deadline_from, default_first_output_timeout, format_handle, sanitize_label,

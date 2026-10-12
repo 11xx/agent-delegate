@@ -21,13 +21,13 @@ use agent_delegate::{
     profile_is_write_shaped, reconcile_orphaned_computer_use_run, record_arc_end, record_dispatch,
     record_supervisor_failure, render_completion_watch, render_status, resolve_route,
     run_completion_watcher, run_queued_follow_up, run_supervisor, sandbox_for_profile,
-    sanitize_label, spawn_detached, spawn_queue_keeper, validate_selection,
+    sanitize_label, settle_first_artifact, spawn_detached, spawn_queue_keeper, validate_selection,
     with_computer_use_context, ArcMeta, ArcOptions, Backend, ClaudeMode, CodexMode, CodexSandbox,
     CodexSession, CompletionWatchEvidence, ComputerUseContext, ComputerUseFollowUp,
-    ComputerUseLifecycle, ComputerUseQueueEntry, DirectedRequest, ExitRecord, FirstArtifact,
-    Invocation, NotificationTarget, OpenCodeMode, PiContext, PiMode, PiOperation,
-    PiOperationOptions, PlaygroundResource, PlaygroundRetention, PlaygroundState, Route,
-    RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource, WatchArmResult,
+    ComputerUseLifecycle, ComputerUseQueueEntry, DirectedRequest, ExitRecord,
+    FirstArtifactObservation, Invocation, NotificationTarget, OpenCodeMode, PiContext, PiMode,
+    PiOperation, PiOperationOptions, PlaygroundResource, PlaygroundRetention, PlaygroundState,
+    Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource, WatchArmResult,
     WorkerLifecycleState, WorkerRoundState, WorkerTerminationReason, COMPUTER_USE_QUEUE_VERSION,
     OPENCODE_PROGRAM,
 };
@@ -63,6 +63,10 @@ enum Command {
     /// Queued computer-use supervisors resolve agent-delegate through PATH at dispatch.
     Fork(FollowArgs),
     /// Reroute a retained task that never produced a first artifact.
+    ///
+    /// Waits up to five seconds for every first-artifact probe to answer and
+    /// refuses a run whose probes have not all answered: an unanswered probe
+    /// may hide a started run.
     Rerun(RerunArgs),
     /// Show delegated-task liveness.
     #[command(
@@ -437,6 +441,8 @@ struct WaitArgs {
     timeout: Option<u64>,
     #[arg(long, value_name = "SECS")]
     first_output_timeout: Option<u64>,
+    /// Report or kill a run with no first artifact by its deadline. Neither
+    /// acts while a first-artifact probe is unanswered; `wait` keeps waiting.
     #[arg(long, value_enum, default_value_t = StallAction::Report)]
     on_stall: StallAction,
     /// Deliberately block even when a live completion watch targets this
@@ -1052,8 +1058,8 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     let store = RunStore::from_env()?;
     let original_paths = store.paths(&args.handle)?;
     let original_meta = original_paths.read_meta()?;
-    let first_artifact = observe_first_artifact(&store, &args.handle)?;
-    ensure_rerun_eligible(&args.handle, &original_meta, first_artifact.as_ref())?;
+    let first_artifact = settle_first_artifact(&store, &args.handle, RERUN_LOOKUP_PATIENCE)?;
+    ensure_rerun_eligible(&args.handle, &original_meta, &first_artifact)?;
 
     let original_backend = parse_backend(&original_meta.backend)?;
     let backend = args.backend.unwrap_or(original_backend);
@@ -1106,9 +1112,9 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
 
     // Route resolution can take long enough for the original child to emit an
     // artifact. Recheck immediately before the destructive action.
-    let latest_artifact = observe_first_artifact(&store, &args.handle)?;
+    let latest_artifact = settle_first_artifact(&store, &args.handle, RERUN_LOOKUP_PATIENCE)?;
     let original_meta = original_paths.read_meta()?;
-    ensure_rerun_eligible(&args.handle, &original_meta, latest_artifact.as_ref())?;
+    ensure_rerun_eligible(&args.handle, &original_meta, &latest_artifact)?;
 
     let label = effective_label(Some(original_meta.label.as_str()), backend)?;
     let pi_options = if same_backend && args.sandbox.is_none() {
@@ -1172,12 +1178,18 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     Ok(())
 }
 
+/// How long a rerun waits for the first-artifact probes to answer before it
+/// refuses, since it makes one decision and cannot retry on a later poll.
+const RERUN_LOOKUP_PATIENCE: Duration = Duration::from_secs(5);
+
+/// A run is rerouted only once every first-artifact probe has answered that
+/// it has not started; an unanswered probe is not evidence of absence.
 fn ensure_rerun_eligible(
     handle: &str,
     meta: &RunMeta,
-    first_artifact: Option<&FirstArtifact>,
+    first_artifact: &FirstArtifactObservation,
 ) -> Result<()> {
-    if let Some(artifact) = first_artifact {
+    if let FirstArtifactObservation::Found(artifact) = first_artifact {
         bail!(
             "refused: run {handle} already started; its first artifact was {} at {}",
             artifact.kind,
@@ -1188,6 +1200,11 @@ fn ensure_rerun_eligible(
         bail!(
             "refused: run {handle} has not reached its first-artifact deadline {}",
             meta.first_output_deadline.to_rfc3339()
+        );
+    }
+    if let FirstArtifactObservation::Undetermined { reason } = first_artifact {
+        bail!(
+            "refused: run {handle} may already have started; its first artifact could not be ruled out: {reason}"
         );
     }
     Ok(())
@@ -2401,6 +2418,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
     let caller_thread = current_codex_thread();
     let mut last_watch_diagnostic = None;
     let mut reported_stall_episodes = std::collections::BTreeSet::new();
+    let mut last_undetermined = None;
 
     loop {
         if computer_use {
@@ -2435,12 +2453,30 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
             collect_wait_result(&paths, &exit, args.follow, args.json)?;
             return Ok(Some(exit.caller_status()));
         }
-        let first_artifact_observed = if computer_use {
-            true
+        let observation = if computer_use {
+            None
         } else {
-            observe_first_artifact(&store, &paths.handle)?.is_some()
+            Some(observe_first_artifact(&store, &paths.handle)?)
         };
-        if !computer_use && !first_artifact_observed && Utc::now() >= first_output_deadline {
+        let first_artifact_observed = observation
+            .as_ref()
+            .is_none_or(|observation| observation.found().is_some());
+        if let Some(FirstArtifactObservation::Undetermined { reason }) = &observation {
+            if Utc::now() >= first_output_deadline
+                && last_undetermined.as_deref() != Some(reason.as_str())
+            {
+                eprintln!(
+                    "first-artifact discovery for {} is undetermined: {reason}; no stall is declared and the child is not killed until its absence is established",
+                    paths.handle
+                );
+                last_undetermined = Some(reason.clone());
+            }
+        }
+        if observation
+            .as_ref()
+            .is_some_and(FirstArtifactObservation::is_absent)
+            && Utc::now() >= first_output_deadline
+        {
             if paths.read_exit()?.is_some() {
                 continue;
             }
@@ -2515,11 +2551,10 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
                 {
                     continue;
                 }
-                let final_startup_satisfied = if computer_use {
-                    true
-                } else {
-                    observe_first_artifact(&store, &paths.handle)?.is_some()
-                };
+                let final_startup_satisfied = computer_use
+                    || observe_first_artifact(&store, &paths.handle)?
+                        .found()
+                        .is_some();
                 if !final_startup_satisfied {
                     continue;
                 }
@@ -4483,9 +4518,7 @@ fn tail_bytes(bytes: &[u8], lines: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_delegate::{
-        detect_first_artifact, FirstArtifactObservation, HarnessObservation, SessionFileObservation,
-    };
+    use agent_delegate::{detect_first_artifact, HarnessObservation, SessionFileObservation};
 
     #[test]
     fn usage_keeps_a_run_that_disappeared_after_listing() {
@@ -5023,10 +5056,27 @@ mod tests {
             panic!("log bytes must be a first artifact");
         };
 
-        let error = ensure_rerun_eligible(&paths.handle, &meta, Some(&artifact)).unwrap_err();
+        let error = ensure_rerun_eligible(
+            &paths.handle,
+            &meta,
+            &FirstArtifactObservation::Found(artifact),
+        )
+        .unwrap_err();
         assert!(error
             .to_string()
             .contains("already started; its first artifact was log bytes"));
+
+        let undetermined = FirstArtifactObservation::Undetermined {
+            reason: "backend session lookup (native lookup pending)".into(),
+        };
+        let error = ensure_rerun_eligible(&paths.handle, &meta, &undetermined).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("could not be ruled out: backend session lookup (native lookup pending)"),
+            "{error}"
+        );
+        ensure_rerun_eligible(&paths.handle, &meta, &FirstArtifactObservation::Absent).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
