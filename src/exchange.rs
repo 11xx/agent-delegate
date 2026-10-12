@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use agent_tapes_core::backend::{self, Backend};
 use agent_tapes_core::event::{EventKind, ToolEvent};
-use agent_tapes_core::model::{Role, Transcript, Turn, TurnKind};
+use agent_tapes_core::model::{AccountingBasis, Role, Transcript, Turn, TurnKind};
 use agent_tapes_core::{ResolveError, Selection};
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Local, Utc};
@@ -137,6 +137,22 @@ impl Stores {
             session.id().to_owned(),
             session.locator().map(PathBuf::from),
         ))
+    }
+
+    /// The accounting bases tapes' readers of `harness` can attach to a
+    /// figure, or none when no installed reader declares any.
+    pub fn accounting_bases(&self, harness: &str) -> Vec<AccountingBasis> {
+        let mut bases = Vec::new();
+        for basis in self
+            .harness_backends(harness)
+            .iter()
+            .flat_map(|backend| backend.accounting_bases())
+        {
+            if !bases.contains(basis) {
+                bases.push(*basis);
+            }
+        }
+        bases
     }
 
     fn harness_backends(&self, harness: &str) -> &[Box<dyn Backend>] {

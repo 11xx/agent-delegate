@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const CLAUDE_SESSION: &str = "00000000-0000-4000-8000-0000000000c1";
 const OTHER_CLAUDE_SESSION: &str = "00000000-0000-4000-8000-0000000000c2";
 const PI_SESSION: &str = "00000000-0000-4000-8000-0000000000e1";
+const CODEX_SESSION: &str = "00000000-0000-4000-8000-0000000000d1";
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn claude_recording(session: &str, scale: u64) -> String {
@@ -52,6 +53,22 @@ fn pi_recording() -> String {
         assistant("assistant-1", "user-1", "2026-01-01T10:00:02Z", 10, 0.125),
         json!({"type":"message","id":"user-2","parentId":"assistant-1","timestamp":"2026-01-01T10:00:03Z","message":{"role":"user","content":[{"type":"text","text":"Continue."}]}}),
         assistant("assistant-2", "user-2", "2026-01-01T10:00:04Z", 1, 0.25),
+    ]
+    .iter()
+    .map(|record| format!("{record}\n"))
+    .collect()
+}
+
+fn codex_recording() -> String {
+    [
+        json!({"timestamp":"2026-01-01T10:00:00Z","type":"session_meta","payload":{"id":CODEX_SESSION,
+            "session_id":CODEX_SESSION,"timestamp":"2026-01-01T10:00:00Z","cwd":"/fixtures/project"}}),
+        json!({"timestamp":"2026-01-01T10:00:01Z","type":"turn_context","payload":{"cwd":"/fixtures/project","model":"codex-fixture"}}),
+        json!({"timestamp":"2026-01-01T10:00:02Z","type":"response_item","payload":{"type":"message","role":"user",
+            "content":[{"type":"input_text","text":"Inspect the fixture."}]}}),
+        json!({"timestamp":"2026-01-01T10:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{
+            "total_token_usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":50,"total_tokens":550},
+            "last_token_usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":50,"total_tokens":550}}}}),
     ]
     .iter()
     .map(|record| format!("{record}\n"))
@@ -121,6 +138,10 @@ impl Fixture {
         fixture.record(
             &format!("pi/sessions/project/2026-01-01T10-00-00-000Z_{PI_SESSION}.jsonl"),
             &pi_recording(),
+        );
+        fixture.record(
+            &format!("codex/sessions/2026/01/01/rollout-2026-01-01T10-00-00-{CODEX_SESSION}.jsonl"),
+            &codex_recording(),
         );
         fixture
     }
@@ -924,6 +945,66 @@ fn an_unmeasured_run_qualifies_only_the_token_totals_holding_its_harness() {
         total["categories"]["uncached_input"]["amount"], 11,
         "{total}"
     );
+}
+
+#[test]
+fn an_unmeasured_run_qualifies_each_token_total_its_harness_can_produce() {
+    let fixture = Fixture::new();
+    fixture.add(Run {
+        handle: "claude-run",
+        ..Run::default()
+    });
+    fixture.add(Run {
+        handle: "codex-run",
+        backend: "codex",
+        session: Some(CODEX_SESSION),
+        ..Run::default()
+    });
+    fixture.add(Run {
+        handle: "unmeasured-claude",
+        session: None,
+        ..Run::default()
+    });
+    let fleet = fixture.json(&["list", "--usage", "--all", "--json"]);
+    // Claude records either basis, so the run may belong to both totals.
+    for basis in ["summed-requests", "recorded-total"] {
+        let total = token_total(&fleet, basis);
+        assert_eq!(total["unmeasured_runs"], 1, "{total}");
+        let cache_read = &total["categories"]["cache_read"];
+        assert!(
+            cache_read["amount"].is_null() && cache_read["at_most"].is_null(),
+            "{total}"
+        );
+        assert_eq!(cache_read["complete"], false, "{total}");
+    }
+
+    // Pi records only summed requests: its unmeasured run leaves the
+    // recorded total complete.
+    let fixture = Fixture::new();
+    fixture.add(Run {
+        handle: "pi-run",
+        backend: "pi",
+        session: Some(PI_SESSION),
+        ..Run::default()
+    });
+    fixture.add(Run {
+        handle: "codex-run",
+        backend: "codex",
+        session: Some(CODEX_SESSION),
+        ..Run::default()
+    });
+    fixture.add(Run {
+        handle: "unmeasured-pi",
+        backend: "pi",
+        session: None,
+        ..Run::default()
+    });
+    let fleet = fixture.json(&["list", "--usage", "--all", "--json"]);
+    assert_eq!(token_total(&fleet, "summed-requests")["unmeasured_runs"], 1);
+    let recorded = token_total(&fleet, "recorded-total");
+    assert_eq!(recorded["unmeasured_runs"], 0, "{recorded}");
+    assert_eq!(recorded["categories"]["cache_read"]["amount"], 100);
+    assert_eq!(recorded["categories"]["cache_read"]["complete"], true);
 }
 
 /// A run whose harness no token total holds has an unknown basis: it
