@@ -254,3 +254,64 @@ fn guide_and_help_describe_run_usage_and_the_fleet_totals() {
     }
     assert!(stdout_of(&["status", "--help"]).contains("the usage its backend session recorded"));
 }
+
+/// The text between `start` and `end` with line breaks folded to spaces.
+fn between(text: &str, start: &str, end: &str) -> String {
+    let from = text
+        .find(start)
+        .unwrap_or_else(|| panic!("missing {start:?}"))
+        + start.len();
+    let to = from
+        + text[from..]
+            .find(end)
+            .unwrap_or_else(|| panic!("missing {end:?}"));
+    text[from..to]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn guide_and_readme_list_every_measurement_reason_tapes_records() {
+    use agent_tapes_core::measurement::MeasurementReason::*;
+    let guide = guide();
+    let lists = [
+        (
+            "guide",
+            between(
+                &guide,
+                "the fixed reasons tapes records against it (",
+                "), and a",
+            ),
+        ),
+        (
+            "README",
+            between(
+                include_str!("../README.md"),
+                "the fixed reasons tapes records\nagainst it: ",
+                ". A counter absent",
+            ),
+        ),
+    ];
+    for reason in [
+        MissingCounter,
+        MissingPrice,
+        Unpriced,
+        StoppedAttempt,
+        UnreadableRecord,
+        UnrecognizedUsage,
+        ReadWindow,
+        SinceReset,
+        UnestablishedScope,
+        IncompleteAttribution,
+        Undetermined,
+    ] {
+        for (name, list) in &lists {
+            assert!(
+                list.contains(reason.label()),
+                "{name} reason list is missing {}: {list}",
+                reason.label()
+            );
+        }
+    }
+}

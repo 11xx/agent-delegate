@@ -804,8 +804,8 @@ Counter completeness is tapes' own answer. `measurement.incomplete` maps each
 counter that is not completely measured (`input`, `output`, `reasoning`,
 `cache_read`, `cache_write`, `cost`) to the fixed reasons tapes records
 against it: `missing-counter`, `missing-price`, `unpriced`, `stopped-attempt`,
-`unreadable-record`, `read-window`, `since-reset`, `unestablished-scope`,
-`incomplete-attribution` and `undetermined`. A counter absent from the map is
+`unreadable-record`, `unrecognized-usage`, `read-window`, `since-reset`,
+`unestablished-scope`, `incomplete-attribution` and `undetermined`. A counter absent from the map is
 complete, and a qualified counter's amount is a known subtotal. The events a
 counter is counted over follow the reader: a Claude or Pi sum counts requests,
 a Codex or OpenCode total is one event, and a Claude cost-state total counts

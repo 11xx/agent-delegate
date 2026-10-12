@@ -130,8 +130,9 @@ every retained branch (summed-requests, retained-branches), with
 consumption_events naming the active and other branches; served models stay the
 active branch's. Each counter's completeness is tapes' own: measurement.incomplete
 names, per counter, the fixed reasons tapes records against it (missing-counter,
-missing-price, unpriced, stopped-attempt, unreadable-record, read-window,
-since-reset, unestablished-scope, incomplete-attribution, undetermined), and a
+missing-price, unpriced, stopped-attempt, unreadable-record, unrecognized-usage,
+read-window, since-reset, unestablished-scope, incomplete-attribution,
+undetermined), and a
 counter absent there is completely measured. A reason no single counter
 carries, such as an unreadable record or a stopped request, is
 source-consumption-incomplete. A counter or cost some counted events did not
