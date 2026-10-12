@@ -757,6 +757,151 @@ fn pi_consumption_qualifies_every_figure_when_a_record_cannot_be_read() {
         .contains(&json!("source-consumption-incomplete")));
 }
 
+fn token_total<'a>(fleet: &'a Value, basis: &str) -> &'a Value {
+    fleet["token_totals"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no token_totals in {fleet}"))
+        .iter()
+        .find(|total| total["basis"] == basis)
+        .unwrap_or_else(|| panic!("no {basis} token total in {fleet}"))
+}
+
+#[test]
+fn fleet_token_totals_add_across_harnesses_through_disjoint_categories() {
+    let fixture = Fixture::new();
+    fixture.add(Run {
+        handle: "claude-run",
+        ..Run::default()
+    });
+    fixture.add(Run {
+        handle: "pi-run",
+        backend: "pi",
+        session: Some(PI_SESSION),
+        ..Run::default()
+    });
+    let fleet = fixture.json(&["list", "--usage", "--all", "--json"]);
+    let total = token_total(&fleet, "summed-requests");
+    assert_eq!(total["sessions"], 2, "{total}");
+    let conventions = total["conventions"].as_object().unwrap();
+    assert!(
+        conventions.contains_key("claude") && conventions.contains_key("pi"),
+        "{total}"
+    );
+    let figure = |name: &str, key: &str| total["categories"][name][key].clone();
+    assert_eq!(figure("uncached_input", "known_subtotal"), 22, "{total}");
+    assert_eq!(figure("cache_read", "known_subtotal"), 66, "{total}");
+    assert_eq!(figure("cache_write", "known_subtotal"), 88, "{total}");
+    assert_eq!(figure("output", "known_subtotal"), 44, "{total}");
+    assert_eq!(figure("total", "known_subtotal"), 220, "{total}");
+    // Claude's summed requests do not establish that every event recorded each
+    // counter, and only Pi recorded reasoning: no category is complete.
+    for name in [
+        "uncached_input",
+        "cache_read",
+        "cache_write",
+        "output",
+        "total",
+    ] {
+        assert_eq!(figure(name, "complete"), false, "{name} {total}");
+        assert!(figure(name, "amount").is_null(), "{name} {total}");
+    }
+    assert_eq!(figure("reasoning", "known_subtotal"), 11, "{total}");
+    assert_eq!(figure("reasoning", "missing"), 1, "{total}");
+    // Raw input is never summed across harnesses.
+    assert!(total.get("tokens").is_none() && total["categories"].get("input").is_none());
+    let text = fixture.text(&["list", "--usage", "--all"]);
+    assert!(text.contains("uncached_input 22"), "{text}");
+}
+
+#[test]
+fn fleet_token_totals_bound_overlapping_sessions_and_partition_bases() {
+    let fixture = Fixture::new();
+    for (handle, session) in [("one", CLAUDE_SESSION), ("two", OTHER_CLAUDE_SESSION)] {
+        fixture.add(Run {
+            handle,
+            session: Some(session),
+            ..Run::default()
+        });
+    }
+    fixture.add(Run {
+        handle: "pi-run",
+        backend: "pi",
+        session: Some(PI_SESSION),
+        ..Run::default()
+    });
+    let fleet = fixture.json(&["list", "--usage", "--all", "--by", "label", "--json"]);
+    let total = token_total(&fleet, "summed-requests");
+    let input = &total["categories"]["uncached_input"];
+    // The two Claude sessions may share events: only bounds, never a sum.
+    assert!(input["known_subtotal"].is_null(), "{total}");
+    assert_eq!(input["at_least"], 1111, "{total}");
+    assert!(input["at_most"].is_null(), "{total}");
+    assert_eq!(input["complete"], false, "{total}");
+    assert!(total["notes"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("session-overlap-unresolved")));
+    let grouped = &fleet["groups"][0];
+    assert_eq!(
+        token_total(grouped, "summed-requests")["categories"]["uncached_input"]["at_least"],
+        1111
+    );
+}
+
+#[test]
+fn fleet_token_totals_never_add_across_accounting_bases() {
+    let fixture = Fixture::new();
+    fixture.record(
+        &format!("claude/projects/project/{OTHER_CLAUDE_SESSION}.jsonl"),
+        &(claude_recording(OTHER_CLAUDE_SESSION, 1) + &cost_state(OTHER_CLAUDE_SESSION)),
+    );
+    fixture.add(Run {
+        handle: "recorded",
+        session: Some(OTHER_CLAUDE_SESSION),
+        ..Run::default()
+    });
+    fixture.add(Run {
+        handle: "pi-run",
+        backend: "pi",
+        session: Some(PI_SESSION),
+        ..Run::default()
+    });
+    let fleet = fixture.json(&["list", "--usage", "--all", "--json"]);
+    let totals = fleet["token_totals"].as_array().unwrap();
+    assert_eq!(totals.len(), 2, "{fleet}");
+    let recorded = token_total(&fleet, "recorded-total");
+    assert_eq!(recorded["sessions"], 1, "{recorded}");
+    assert_eq!(recorded["categories"]["uncached_input"]["amount"], 100);
+    let summed = token_total(&fleet, "summed-requests");
+    assert_eq!(summed["sessions"], 1, "{summed}");
+    assert_eq!(summed["categories"]["uncached_input"]["amount"], 11);
+    assert_eq!(summed["categories"]["uncached_input"]["complete"], true);
+}
+
+#[test]
+fn an_unmeasured_run_qualifies_every_fleet_token_total() {
+    let fixture = Fixture::new();
+    fixture.add(Run {
+        handle: "pi-run",
+        backend: "pi",
+        session: Some(PI_SESSION),
+        ..Run::default()
+    });
+    fixture.add(Run {
+        handle: "no-session",
+        session: None,
+        ..Run::default()
+    });
+    let fleet = fixture.json(&["list", "--usage", "--all", "--json"]);
+    let total = token_total(&fleet, "summed-requests");
+    assert_eq!(total["unmeasured_runs"], 1, "{total}");
+    assert_eq!(total["complete"], false, "{total}");
+    let input = &total["categories"]["uncached_input"];
+    assert!(input["amount"].is_null(), "{total}");
+    assert!(input["at_most"].is_null(), "{total}");
+    assert_eq!(input["known_subtotal"], 11, "{total}");
+}
+
 #[test]
 fn optional_counters_have_independent_absence_and_completeness() {
     let fixture = Fixture::new();

@@ -13,8 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agent_tapes_core::model::{
-    Accounting, AccountingBasis, AccountingCoverage, Cost, CostCoverage, ModelObservationStatus,
-    Tokens,
+    Accounting, AccountingBasis, AccountingCoverage, Cost, CostCoverage, DisjointTokens,
+    InputConvention, ModelObservationStatus, OutputConvention, TokenConvention, Tokens,
 };
 use agent_tapes_core::usage::{Consumption, ConsumptionEvents, ObservationBasis, UsageView};
 use anyhow::Result;
@@ -139,6 +139,10 @@ pub struct Measurement {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens: Option<Tokens>,
     pub counters: Counters,
+    /// The same counters in categories no token belongs to twice, which add
+    /// across harnesses; absent where the harness's convention is unestablished.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disjoint: Option<SessionDisjoint>,
     pub source_complete: bool,
     pub complete: bool,
     pub models: Vec<ServedModel>,
@@ -600,6 +604,15 @@ fn measurement(harness: &str, mut view: UsageView) -> Measurement {
     )
     .into_iter()
     .collect();
+    let disjoint = match (&consumption, view.disjoint.as_ref()) {
+        (Some(consumption), Some(native)) => consumption
+            .tokens
+            .as_ref()
+            .map(|tokens| DisjointTokens::from_native(tokens, native.convention, None)),
+        (Some(_), None) => None,
+        (None, native) => native.cloned(),
+    }
+    .map(|disjoint| SessionDisjoint::new(&disjoint, &counters));
     let all_complete = counters.input.complete
         && counters.output.complete
         && counters.reasoning.complete
@@ -614,6 +627,7 @@ fn measurement(harness: &str, mut view: UsageView) -> Measurement {
         cost_coverage: view.cost_coverage,
         consumption_events: consumption.map(|consumption| consumption.events),
         counters,
+        disjoint,
         source_complete: complete,
         complete: all_complete,
         accounting: view.accounting,
@@ -727,33 +741,37 @@ const fn coverage_label(coverage: AccountingCoverage) -> &'static str {
 }
 
 fn render_counters(counters: &Counters) -> Vec<String> {
-    [
+    render_named(&[
         ("input", &counters.input),
         ("output", &counters.output),
         ("reasoning", &counters.reasoning),
         ("cache_read", &counters.cache_read),
         ("cache_write", &counters.cache_write),
-    ]
-    .into_iter()
-    .map(
-        |(name, counter)| match (counter.amount, counter.known_subtotal, counter.at_least) {
-            (Some(value), _, _) => format!("{name} {value} (complete)"),
-            (_, Some(value), _) => format!(
-                "{name} {value} (known subtotal; incomplete; {} missing)",
-                counter.missing
-            ),
-            (_, _, Some(min)) => format!(
-                "{name} at least {min}; {} (incomplete; {} missing)",
-                counter.at_most.map_or_else(
-                    || "upper bound unestablished".to_owned(),
-                    |max| format!("at most {max}")
+    ])
+}
+
+fn render_named(counters: &[(&str, &Counter)]) -> Vec<String> {
+    counters
+        .iter()
+        .map(
+            |&(name, counter)| match (counter.amount, counter.known_subtotal, counter.at_least) {
+                (Some(value), _, _) => format!("{name} {value} (complete)"),
+                (_, Some(value), _) => format!(
+                    "{name} {value} (known subtotal; incomplete; {} missing)",
+                    counter.missing
                 ),
-                counter.missing
-            ),
-            _ => format!("{name} unmeasured ({} missing)", counter.missing),
-        },
-    )
-    .collect()
+                (_, _, Some(min)) => format!(
+                    "{name} at least {min}; {} (incomplete; {} missing)",
+                    counter.at_most.map_or_else(
+                        || "upper bound unestablished".to_owned(),
+                        |max| format!("at most {max}")
+                    ),
+                    counter.missing
+                ),
+                _ => format!("{name} unmeasured ({} missing)", counter.missing),
+            },
+        )
+        .collect()
 }
 
 /// The dimension a fleet view groups its runs by.
@@ -810,6 +828,9 @@ pub struct FleetUsage {
     /// The union of every selected session, one total per harness. It is not
     /// the sum of `groups`, which may share sessions.
     pub totals: Vec<HarnessTotal>,
+    /// The same union with tokens added across harnesses, one total per
+    /// accounting basis.
+    pub token_totals: Vec<TokenTotal>,
     pub sessions: Vec<SessionUsage>,
     pub unmeasured: Vec<Unmeasured>,
 }
@@ -824,6 +845,13 @@ impl FleetUsage {
         self.selection.possibly_incomplete = true;
         let count = records.len();
         self.unmeasured.extend(records);
+        for total in self.token_totals.iter_mut().chain(
+            self.groups
+                .iter_mut()
+                .flat_map(|group| group.token_totals.iter_mut()),
+        ) {
+            total.qualify_unmeasured(count);
+        }
         for total in self.totals.iter_mut().chain(
             self.groups
                 .iter_mut()
@@ -843,6 +871,11 @@ impl FleetUsage {
                 counter.amount = None;
                 counter.at_most = None;
             }
+            for counter in total.disjoint.each_mut() {
+                counter.complete = false;
+                counter.amount = None;
+                counter.at_most = None;
+            }
             for money in &mut total.money {
                 money.complete = false;
                 money.amount = None;
@@ -858,6 +891,7 @@ pub struct FleetGroup {
     pub key: Option<String>,
     pub runs: Vec<String>,
     pub totals: Vec<HarnessTotal>,
+    pub token_totals: Vec<TokenTotal>,
 }
 
 /// One harness and accounting basis, with independent category coverage.
@@ -873,6 +907,14 @@ pub struct HarnessTotal {
     pub tokens: Option<Tokens>,
     pub counted: Counted,
     pub counters: Counters,
+    /// The same counters in disjoint categories under the harness's own
+    /// convention, which is what adds across harnesses.
+    pub disjoint: DisjointCounters,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub convention: Option<TokenConvention>,
+    /// Sessions whose counters the convention does not determine, by category.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub disjoint_missing: BTreeMap<&'static str, usize>,
     pub coverage: CoverageCounts,
     pub complete: bool,
     pub money_missing_sessions: usize,
@@ -886,6 +928,46 @@ pub struct HarnessTotal {
     pub cost_coverage: Option<CostCoverage>,
     pub models: Vec<ModelKey>,
     pub notes: Vec<String>,
+}
+
+/// Token totals of one accounting basis added across harnesses through the
+/// disjoint categories, each harness converted from its own convention.
+/// Bases are never combined: a figure of another basis is another total.
+/// Each category has its own coverage, sessions that may share events leave
+/// bounds instead of a sum, and a category some session did not record is a
+/// known subtotal.
+#[derive(Clone, Debug, Serialize)]
+pub struct TokenTotal {
+    pub basis: Option<AccountingBasis>,
+    pub harnesses: Vec<String>,
+    pub conventions: BTreeMap<String, TokenConvention>,
+    pub sessions: usize,
+    pub runs: usize,
+    /// Selected runs no measurement reached; they may belong to any basis.
+    pub unmeasured_runs: usize,
+    pub categories: DisjointCounters,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub missing: BTreeMap<&'static str, usize>,
+    pub complete: bool,
+    pub notes: Vec<String>,
+}
+
+impl TokenTotal {
+    /// An unreadable record may belong to any selection: keep the known
+    /// figures and withhold every complete amount and upper bound.
+    fn qualify_unmeasured(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.unmeasured_runs += count;
+        self.complete = false;
+        self.notes.push("selection-possibly-incomplete".to_owned());
+        for counter in self.categories.each_mut() {
+            counter.complete = false;
+            counter.amount = None;
+            counter.at_most = None;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -958,6 +1040,164 @@ pub struct Counters {
     pub reasoning: Counter,
     pub cache_read: Counter,
     pub cache_write: Counter,
+}
+
+/// One category's figures per session or total, in the categories tapes
+/// defines: uncached input, cache read, cache write across TTLs and output;
+/// reasoning is a share of output and `total` the four categories' sum.
+#[derive(Clone, Debug, Serialize)]
+pub struct DisjointCounters {
+    pub uncached_input: Counter,
+    pub cache_read: Counter,
+    pub cache_write: Counter,
+    pub output: Counter,
+    pub reasoning: Counter,
+    pub total: Counter,
+}
+
+impl DisjointCounters {
+    fn each(&self) -> [&Counter; 6] {
+        [
+            &self.uncached_input,
+            &self.cache_read,
+            &self.cache_write,
+            &self.output,
+            &self.reasoning,
+            &self.total,
+        ]
+    }
+
+    fn each_mut(&mut self) -> [&mut Counter; 6] {
+        [
+            &mut self.uncached_input,
+            &mut self.cache_read,
+            &mut self.cache_write,
+            &mut self.output,
+            &mut self.reasoning,
+            &mut self.total,
+        ]
+    }
+
+    fn complete(&self) -> bool {
+        self.each().iter().all(|counter| counter.complete)
+    }
+
+    /// Partitions' counters added, each category on its own. A partition that
+    /// never recorded a category adds nothing to a known figure but leaves
+    /// the total without an upper bound; a partition whose union overlaps has
+    /// no comparable subtotal to add.
+    fn combine(parts: &[&Self]) -> Self {
+        let sum = |pick: fn(&Self) -> &Counter| {
+            let counters: Vec<_> = parts.iter().map(|part| pick(part)).collect();
+            combine_counters(&counters)
+        };
+        Self {
+            uncached_input: sum(|part| &part.uncached_input),
+            cache_read: sum(|part| &part.cache_read),
+            cache_write: sum(|part| &part.cache_write),
+            output: sum(|part| &part.output),
+            reasoning: sum(|part| &part.reasoning),
+            total: sum(|part| &part.total),
+        }
+    }
+}
+
+/// Counters over disjoint sets of sessions, added.
+fn combine_counters(parts: &[&Counter]) -> Counter {
+    let add = |values: Vec<Option<u64>>| {
+        values
+            .into_iter()
+            .try_fold(0u64, |sum, value| sum.checked_add(value?))
+    };
+    let recorded: Vec<_> = parts.iter().filter(|part| part.counted > 0).collect();
+    let known = recorded
+        .iter()
+        .map(|part| part.known_subtotal)
+        .collect::<Vec<_>>();
+    let known_subtotal = if recorded.is_empty() {
+        None
+    } else {
+        add(known)
+    };
+    let complete = !parts.is_empty() && parts.iter().all(|part| part.complete);
+    let at_most = if parts.is_empty() {
+        None
+    } else {
+        add(parts.iter().map(|part| part.at_most).collect())
+    };
+    Counter {
+        amount: if complete {
+            add(parts.iter().map(|part| part.amount).collect())
+        } else {
+            None
+        },
+        known_subtotal,
+        at_least: recorded
+            .iter()
+            .filter_map(|part| part.at_least)
+            .reduce(u64::saturating_add),
+        at_most,
+        counted: parts.iter().map(|part| part.counted).sum(),
+        missing: parts.iter().map(|part| part.missing).sum(),
+        complete,
+    }
+}
+
+/// A session's counters in disjoint categories under its harness's
+/// convention. A category is complete only when every native counter it is
+/// derived from is.
+#[derive(Clone, Debug, Serialize)]
+pub struct SessionDisjoint {
+    pub convention: TokenConvention,
+    pub categories: DisjointCounters,
+    /// Categories the native counters do not determine under the convention.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<&'static str>,
+}
+
+impl SessionDisjoint {
+    fn new(disjoint: &DisjointTokens, native: &Counters) -> Self {
+        let includes_cache = disjoint.convention.input == InputConvention::IncludesCacheRead;
+        let excludes_reasoning = disjoint.convention.output == OutputConvention::ExcludesReasoning;
+        let counter = |value: Option<u64>, from: &[&Counter]| {
+            let complete = value.is_some() && from.iter().all(|counter| counter.complete);
+            Counter {
+                amount: value.filter(|_| complete),
+                known_subtotal: value,
+                at_least: value,
+                at_most: value.filter(|_| complete),
+                counted: usize::from(value.is_some()),
+                missing: usize::from(value.is_none()),
+                complete,
+            }
+        };
+        let cache_write = disjoint.cache_write.map(|writes| writes.total());
+        let mut uncached = vec![&native.input];
+        if includes_cache {
+            uncached.extend([&native.cache_read, &native.cache_write]);
+        }
+        let mut output = vec![&native.output];
+        if excludes_reasoning {
+            output.push(&native.reasoning);
+        }
+        let mut total = vec![&native.input, &native.output, &native.cache_read];
+        total.push(&native.cache_write);
+        if excludes_reasoning {
+            total.push(&native.reasoning);
+        }
+        Self {
+            convention: disjoint.convention,
+            categories: DisjointCounters {
+                uncached_input: counter(disjoint.uncached_input, &uncached),
+                cache_read: counter(disjoint.cache_read, &[&native.cache_read]),
+                cache_write: counter(cache_write, &[&native.cache_write]),
+                output: counter(disjoint.output, &output),
+                reasoning: counter(disjoint.reasoning, &[&native.reasoning, &native.output]),
+                total: counter(disjoint.total, &total),
+            },
+            missing: disjoint.missing.clone(),
+        }
+    }
 }
 
 type TokenGetter = fn(Option<&Tokens>) -> Option<u64>;
@@ -1219,6 +1459,7 @@ fn fleet_usage_with(
     }
 
     let totals = harness_totals(selected, &sessions, &unmeasured);
+    let token_totals = across_harnesses(&totals);
     let groups = by
         .map(|by| {
             let mut keys: BTreeMap<Option<String>, Vec<&RetainedRun>> = BTreeMap::new();
@@ -1226,11 +1467,15 @@ fn fleet_usage_with(
                 keys.entry(by.of(run)).or_default().push(run);
             }
             keys.into_iter()
-                .map(|(key, runs)| FleetGroup {
-                    by,
-                    key,
-                    runs: runs.iter().map(|run| run.handle.clone()).collect(),
-                    totals: harness_totals(&runs, &sessions, &unmeasured),
+                .map(|(key, runs)| {
+                    let totals = harness_totals(&runs, &sessions, &unmeasured);
+                    FleetGroup {
+                        by,
+                        key,
+                        runs: runs.iter().map(|run| run.handle.clone()).collect(),
+                        token_totals: across_harnesses(&totals),
+                        totals,
+                    }
                 })
                 .collect()
         })
@@ -1241,6 +1486,7 @@ fn fleet_usage_with(
         by,
         groups,
         totals,
+        token_totals,
         sessions: sessions.into_values().collect(),
         unmeasured,
     }
@@ -1298,6 +1544,9 @@ struct HarnessSum {
     reasoning: Sum,
     cache_read: Sum,
     cache_write: Sum,
+    disjoint: DisjointSums,
+    convention: Option<TokenConvention>,
+    disjoint_missing: BTreeMap<&'static str, usize>,
     coverage: CoverageCounts,
     money: BTreeMap<(String, &'static str), MoneySum>,
     money_sessions: usize,
@@ -1305,6 +1554,40 @@ struct HarnessSum {
     cost_coverage: Option<CostCoverage>,
     models: BTreeSet<ModelKey>,
     notes: BTreeSet<String>,
+}
+
+/// A partition's sessions summed in each disjoint category.
+#[derive(Default)]
+struct DisjointSums {
+    uncached_input: Sum,
+    cache_read: Sum,
+    cache_write: Sum,
+    output: Sum,
+    reasoning: Sum,
+    total: Sum,
+}
+
+impl DisjointSums {
+    fn add(&mut self, session: &DisjointCounters) {
+        self.uncached_input.add(&session.uncached_input);
+        self.cache_read.add(&session.cache_read);
+        self.cache_write.add(&session.cache_write);
+        self.output.add(&session.output);
+        self.reasoning.add(&session.reasoning);
+        self.total.add(&session.total);
+    }
+
+    fn counters(&self, sessions: usize, scope_complete: bool, overlap: bool) -> DisjointCounters {
+        let counter = |sum: &Sum| sum.counter(sessions, scope_complete, overlap);
+        DisjointCounters {
+            uncached_input: counter(&self.uncached_input),
+            cache_read: counter(&self.cache_read),
+            cache_write: counter(&self.cache_write),
+            output: counter(&self.output),
+            reasoning: counter(&self.reasoning),
+            total: counter(&self.total),
+        }
+    }
 }
 
 /// One money kind and currency summed over a partition's sessions.
@@ -1421,6 +1704,19 @@ fn harness_totals(
         sum.reasoning.add(&measurement.counters.reasoning);
         sum.cache_read.add(&measurement.counters.cache_read);
         sum.cache_write.add(&measurement.counters.cache_write);
+        match &measurement.disjoint {
+            Some(disjoint) => {
+                sum.disjoint.add(&disjoint.categories);
+                sum.convention = Some(disjoint.convention);
+                for name in &disjoint.missing {
+                    *sum.disjoint_missing.entry(name).or_default() += 1;
+                }
+            }
+            None if measurement.tokens.is_some() => {
+                *sum.disjoint_missing.entry("convention").or_default() += 1;
+            }
+            None => {}
+        }
         sum.money_unpriced_sessions +=
             usize::from(measurement.money_status == MoneyStatus::Unpriced);
         sum.money_sessions += usize::from(!measurement.money.is_empty());
@@ -1479,6 +1775,7 @@ fn harness_totals(
                     .cache_write
                     .counter(sum.sessions, scope_complete, overlap),
             };
+            let disjoint = sum.disjoint.counters(sum.sessions, scope_complete, overlap);
             let tokens = Tokens {
                 input: counters.input.known_subtotal,
                 output: counters.output.known_subtotal,
@@ -1515,6 +1812,9 @@ fn harness_totals(
                     cache_write: sum.cache_write.counted,
                 },
                 counters,
+                disjoint,
+                convention: sum.convention,
+                disjoint_missing: sum.disjoint_missing,
                 tokens: any_tokens.then_some(tokens),
                 money,
                 money_missing_sessions: sum.sessions - sum.money_sessions,
@@ -1529,6 +1829,57 @@ fn harness_totals(
                 models: sum.models.into_iter().collect(),
                 notes: sum.notes.into_iter().collect(),
             }
+        })
+        .collect()
+}
+
+/// Each accounting basis's partitions added across harnesses through the
+/// disjoint categories. Partitions of different bases are never combined, and
+/// a run no measurement reached may belong to any of them.
+fn across_harnesses(totals: &[HarnessTotal]) -> Vec<TokenTotal> {
+    let mut unmeasured: BTreeMap<&str, usize> = BTreeMap::new();
+    for total in totals {
+        let count = unmeasured.entry(&total.harness).or_default();
+        *count = (*count).max(total.coverage.unmeasured_runs);
+    }
+    let unmeasured: usize = unmeasured.values().sum();
+    let mut bases: BTreeMap<&'static str, Vec<&HarnessTotal>> = BTreeMap::new();
+    for total in totals.iter().filter(|total| total.sessions > 0) {
+        bases
+            .entry(basis_label(total.basis))
+            .or_default()
+            .push(total);
+    }
+    bases
+        .into_values()
+        .map(|parts| {
+            let categories: Vec<_> = parts.iter().map(|part| &part.disjoint).collect();
+            let categories = DisjointCounters::combine(&categories);
+            let mut missing = BTreeMap::new();
+            for (name, count) in parts.iter().flat_map(|part| &part.disjoint_missing) {
+                *missing.entry(*name).or_default() += count;
+            }
+            let notes: BTreeSet<_> = parts
+                .iter()
+                .flat_map(|part| part.notes.iter().cloned())
+                .collect();
+            let mut total = TokenTotal {
+                basis: parts[0].basis,
+                harnesses: parts.iter().map(|part| part.harness.clone()).collect(),
+                conventions: parts
+                    .iter()
+                    .filter_map(|part| Some((part.harness.clone(), part.convention?)))
+                    .collect(),
+                sessions: parts.iter().map(|part| part.sessions).sum(),
+                runs: parts.iter().map(|part| part.runs).sum(),
+                unmeasured_runs: 0,
+                complete: categories.complete(),
+                categories,
+                missing,
+                notes: notes.into_iter().collect(),
+            };
+            total.qualify_unmeasured(unmeasured);
+            total
         })
         .collect()
 }
@@ -1557,6 +1908,9 @@ pub fn render_fleet_usage(fleet: &FleetUsage) -> String {
     for total in &fleet.totals {
         text.push_str(&render_total(total, ""));
     }
+    for total in &fleet.token_totals {
+        text.push_str(&render_token_total(total, ""));
+    }
     for session in &fleet.sessions {
         text.push_str(&render_run_usage(&RunUsage {
             observation: session.usage.observation,
@@ -1577,6 +1931,9 @@ pub fn render_fleet_usage(fleet: &FleetUsage) -> String {
         for total in &group.totals {
             text.push_str(&render_total(total, "  "));
         }
+        for total in &group.token_totals {
+            text.push_str(&render_token_total(total, "  "));
+        }
     }
     for entry in &fleet.unmeasured {
         text.push_str(&format!(
@@ -1587,6 +1944,53 @@ pub fn render_fleet_usage(fleet: &FleetUsage) -> String {
         ));
     }
     text
+}
+
+fn render_token_total(total: &TokenTotal, indent: &str) -> String {
+    let categories = &total.categories;
+    let mut parts = vec![format!(
+        "tokens across {} ({}): {} session{}",
+        total.harnesses.join("+"),
+        basis_label(total.basis),
+        total.sessions,
+        if total.sessions == 1 { "" } else { "s" },
+    )];
+    parts.extend(render_named(&[
+        ("uncached_input", &categories.uncached_input),
+        ("cache_read", &categories.cache_read),
+        ("cache_write", &categories.cache_write),
+        ("output", &categories.output),
+        ("reasoning", &categories.reasoning),
+        ("total", &categories.total),
+    ]));
+    parts.extend(
+        total
+            .conventions
+            .iter()
+            .map(|(harness, convention)| format!("{harness} {}", convention_label(convention))),
+    );
+    parts.extend(
+        total
+            .missing
+            .iter()
+            .map(|(name, sessions)| format!("{name} undetermined in {sessions}")),
+    );
+    parts.extend(total.notes.iter().cloned());
+    parts.push(if total.complete {
+        "complete".to_owned()
+    } else {
+        "incomplete".to_owned()
+    });
+    format!("{indent}{}\n", parts.join(" · "))
+}
+
+fn convention_label(convention: &TokenConvention) -> String {
+    let wire = serde_json::to_value(convention).unwrap_or_default();
+    format!(
+        "input {}, output {}",
+        wire["input"].as_str().unwrap_or("unestablished"),
+        wire["output"].as_str().unwrap_or("unestablished")
+    )
 }
 
 fn render_total(total: &HarnessTotal, indent: &str) -> String {
@@ -1899,5 +2303,96 @@ mod tests {
         assert!(counter.known_subtotal.is_none());
         assert!(counter.at_most.is_none());
         assert_eq!(counter.at_least, Some(u64::MAX));
+    }
+
+    fn counter(value: u64, complete: bool) -> Counter {
+        Counter {
+            amount: complete.then_some(value),
+            known_subtotal: Some(value),
+            at_least: Some(value),
+            at_most: complete.then_some(value),
+            counted: 1,
+            missing: 0,
+            complete,
+        }
+    }
+
+    #[test]
+    fn a_convention_that_counts_cache_in_input_maps_onto_disjoint_categories() {
+        let mut view = view();
+        view.tokens = Some(Tokens {
+            input: Some(100),
+            output: Some(20),
+            reasoning: Some(3),
+            cache_read: Some(40),
+            cache_write: Some(0),
+        });
+        view.disjoint = Some(DisjointTokens::from_native(
+            view.tokens.as_ref().unwrap(),
+            TokenConvention::of("codex").unwrap(),
+            None,
+        ));
+        let measurement = measurement("codex", view);
+        let categories = measurement.disjoint.unwrap().categories;
+        assert_eq!(categories.uncached_input.amount, Some(60));
+        assert_eq!(categories.cache_read.amount, Some(40));
+        assert_eq!(categories.total.amount, Some(120));
+    }
+
+    #[test]
+    fn a_category_derived_from_an_incomplete_native_counter_is_a_known_subtotal() {
+        let mut view = view();
+        view.accounting = Some(Accounting {
+            basis: AccountingBasis::SummedRequests,
+            coverage: AccountingCoverage::Session,
+            selection: None,
+        });
+        view.disjoint = view.disjoint.take().or_else(|| {
+            Some(DisjointTokens::from_native(
+                view.tokens.as_ref().unwrap(),
+                TokenConvention::of("claude").unwrap(),
+                None,
+            ))
+        });
+        let categories = measurement("claude", view).disjoint.unwrap().categories;
+        assert_eq!(categories.uncached_input.known_subtotal, Some(10));
+        assert!(!categories.uncached_input.complete);
+        assert!(categories.uncached_input.amount.is_none());
+        assert!(categories.total.amount.is_none());
+    }
+
+    #[test]
+    fn combined_counters_keep_overlap_and_absence_visible() {
+        let overlapping = Counter {
+            known_subtotal: None,
+            amount: None,
+            at_most: None,
+            complete: false,
+            ..counter(5, false)
+        };
+        let exact = counter(7, true);
+        let combined = combine_counters(&[&overlapping, &exact]);
+        assert_eq!(combined.at_least, Some(12));
+        assert!(combined.known_subtotal.is_none());
+        assert!(combined.amount.is_none() && combined.at_most.is_none());
+        let unrecorded = Counter {
+            counted: 0,
+            missing: 1,
+            ..counter(0, false)
+        };
+        let unrecorded = Counter {
+            known_subtotal: None,
+            at_least: None,
+            ..unrecorded
+        };
+        let combined = combine_counters(&[&exact, &unrecorded]);
+        assert_eq!(combined.known_subtotal, Some(7));
+        assert!(combined.at_most.is_none() && !combined.complete);
+        assert_eq!(combined.missing, 1);
+        let exact_sum = combine_counters(&[&exact, &counter(1, true)]);
+        assert_eq!(exact_sum.amount, Some(8));
+        let overflow = combine_counters(&[&counter(u64::MAX, true), &counter(1, true)]);
+        assert!(overflow.amount.is_none() && overflow.known_subtotal.is_none());
+        assert_eq!(overflow.at_least, Some(u64::MAX));
     }
 }

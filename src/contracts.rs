@@ -128,8 +128,11 @@ Served-model attribution is incomplete and never added to session figures.
 Recording paths and raw reader errors are replaced by fixed reason categories.
 list --usage [--label LABEL] [--change CHANGE | --journal FILE] [--by label|change]
 totals the selected runs' consumption as agent-delegate-usage/1: each backend
-session counted once, partitioned by harness and accounting basis; token
-categories are never summed across harnesses. Selected
+session counted once, partitioned by harness and accounting basis; raw input
+is never summed across harnesses, and token_totals (overall and per group, one
+per basis) add them through tapes' disjoint categories uncached_input,
+cache_read, cache_write, output, reasoning and total, naming each harness's
+convention and each category's own completeness. Selected
 sessions count whole, including history outside --since. Distinct sessions
 have unproven disjoint lineage: withhold exact union amounts and summed
 subtotals, preserve individual observations, and report lower/upper bounds.

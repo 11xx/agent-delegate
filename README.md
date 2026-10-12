@@ -1015,6 +1015,22 @@ change` adds the same partitions per group; groups can share a session, so
 the overall `totals` are computed independently of group totals. Activity
 events' `usage` rows are coalesced telemetry and never enter these totals.
 
+Raw `input` is never summed across harnesses, because harnesses count it
+differently: Codex counts cache reads inside `input`, the others do not.
+`token_totals`, overall and per group, add tokens across harnesses through
+tapes' disjoint categories: `uncached_input`, `cache_read`, `cache_write`
+(across TTLs) and `output`, with `reasoning` as a share of output and `total`
+as the four categories' sum. Each harness is converted from its own
+convention, named per harness in `conventions`, and `missing` counts the
+sessions whose counters a convention does not determine. There is one total
+per accounting basis, so `recorded-total` and `summed-requests` figures are
+never added together. Every category carries its own `complete`, `counted`,
+`missing`, `known_subtotal`, `at_least` and `at_most`: a category some session
+did not record is a known subtotal, a harness with more than one session
+withholds its exact figure and contributes only a lower bound, and a selected
+run no measurement reached, which may belong to any basis, qualifies every
+total with `unmeasured_runs`.
+
 Distinct sessions have no established disjoint lineage. Their union
 withholds an exact amount and a summed subtotal, including fork/origin and
 parent/child selections. Each session's own figure remains visible, and the
@@ -1028,6 +1044,8 @@ frontiers or unproven event coverage leave the upper bound unestablished.
   (`since`, `until`), which is null under `--all`, and `possibly_incomplete`;
 - `by`, and `groups`, each with `by`, `key`, `runs` and `totals`;
 - `totals`, one per harness and accounting `basis` over selected sessions;
+- `token_totals`, one per accounting `basis`, adding tokens across harnesses
+  through the disjoint categories (see above);
 - `sessions`: each session's `harness`, `session_id`, the selected `runs` that
   executed in it, and the `observation`, `scope` and `measurement` that
   `status --json` carries;
