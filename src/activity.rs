@@ -445,9 +445,14 @@ impl Tailer {
         let limit = if self.backend == "claude" {
             MAX_LINE as u64
         } else {
-            crate::exchange::activity_end(paths, &path).map_or(MAX_LINE as u64, |end| {
-                end.saturating_sub(self.offset).min(MAX_LINE as u64)
-            })
+            match crate::exchange::activity_end(paths, &path) {
+                Ok(end) => end.map_or(MAX_LINE as u64, |end| {
+                    end.saturating_sub(self.offset).min(MAX_LINE as u64)
+                }),
+                // Another run's span may overlap this one, so nothing is read
+                // until its start can be established.
+                Err(_) => return,
+            }
         };
         let mut bytes = Vec::new();
         if file.take(limit).read_to_end(&mut bytes).is_err() {

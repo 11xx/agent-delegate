@@ -15,7 +15,7 @@ use agent_tapes_core::backend::{self, Backend};
 use agent_tapes_core::event::{EventKind, ToolEvent};
 use agent_tapes_core::model::{AccountingBasis, Role, Transcript, Turn, TurnKind};
 use agent_tapes_core::{ResolveError, Selection};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Local, Utc};
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
@@ -50,8 +50,25 @@ pub struct RunCursor {
     inherited_found: bool,
     legacy_start: Option<DateTime<Utc>>,
     legacy_estimated: Option<bool>,
-    session: Option<agent_tapes_core::model::Session>,
+    located: Option<Located>,
     requested: Option<(String, String)>,
+}
+
+/// Runs found sharing one session, and what kept the scan from being complete.
+#[derive(Default)]
+struct PeerScan {
+    runs: Vec<(crate::RunPaths, crate::RunMeta)>,
+    unknown: Option<anyhow::Error>,
+}
+
+impl PeerScan {
+    /// The peers, or the failure that left the set unknown.
+    fn complete(self) -> Result<Vec<(crate::RunPaths, crate::RunMeta)>> {
+        match self.unknown {
+            Some(error) => Err(error),
+            None => Ok(self.runs),
+        }
+    }
 }
 
 /// The session stores an exchange is read from.
@@ -176,6 +193,89 @@ impl Stores {
     ) -> std::result::Result<agent_tapes_core::ResolvedSession, agent_tapes_core::ResolveError>
     {
         agent_tapes_core::resolve_session(self.harness_backends(harness), query)
+    }
+
+    /// The stores of `meta`'s harness, which must exist to read its runs.
+    fn run_backends(&self, meta: &crate::RunMeta) -> Result<&[Box<dyn Backend>]> {
+        let backends = self.harness_backends(&meta.backend);
+        anyhow::ensure!(
+            !backends.is_empty(),
+            "no {} session store is available",
+            meta.backend
+        );
+        Ok(backends)
+    }
+
+    fn origin_backend(&self, harness: &str, origin: &Origin) -> OriginBackend<'_> {
+        match origin {
+            Origin::Store(index) => {
+                OriginBackend::Store(self.harness_backends(harness)[*index].as_ref())
+            }
+            Origin::Claude(root) => {
+                OriginBackend::Claude(backend::claude::ClaudeBackend::new(root))
+            }
+        }
+    }
+
+    /// Whether the run `other` recorded into `located`'s session. Both
+    /// identities resolve through the same lookup, so an abbreviated and a
+    /// full session id of one recording compare equal. A peer whose identity
+    /// cannot be established is an error, never a different session.
+    fn shares_session(&self, located: &Located, other: &crate::RunMeta) -> Result<bool> {
+        let Some(id) = other.session_id.as_deref() else {
+            return Ok(false);
+        };
+        if id == located.session.id {
+            return Ok(true);
+        }
+        match locate_run_session(self.harness_backends(&other.backend), other) {
+            Ok(peer) => Ok(peer.session.id == located.session.id
+                || peer
+                    .session
+                    .locator()
+                    .is_some_and(|locator| located.session.locator() == Some(locator))),
+            Err(error) if is_unrecorded(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The other runs of `meta`'s backend that recorded into `located`'s
+    /// session, and the first failure to tell whether some run did.
+    fn session_peers(
+        &self,
+        paths: &crate::RunPaths,
+        meta: &crate::RunMeta,
+        located: &Located,
+    ) -> Result<PeerScan> {
+        let mut scan = PeerScan::default();
+        for candidate in store_of(paths)?.list_paths()? {
+            if candidate.handle == paths.handle || !candidate.meta.exists() {
+                continue;
+            }
+            let other = match candidate.read_meta() {
+                Ok(other) => other,
+                Err(error) => {
+                    scan.unknown.get_or_insert(
+                        error.context(format!("run {} metadata is unreadable", candidate.handle)),
+                    );
+                    continue;
+                }
+            };
+            if other.backend != meta.backend {
+                continue;
+            }
+            match self.shares_session(located, &other) {
+                Ok(true) => scan.runs.push((candidate, other)),
+                Ok(false) => {}
+                Err(error) => {
+                    scan.unknown.get_or_insert(error.context(format!(
+                        "cannot tell whether run {} shares this session",
+                        candidate.handle
+                    )));
+                }
+            }
+        }
+        Ok(scan)
     }
 
     /// One run's backend session read whole into tapes' usage view. The view
@@ -370,34 +470,80 @@ fn whole_usage(
     Ok(agent_tapes_core::usage::streamed(&whole, turns, &read))
 }
 
-/// A run's native recording remains readable across observer store overrides.
-fn locate_run_session(
-    backends: &[Box<dyn Backend>],
-    meta: &crate::RunMeta,
-) -> Result<agent_tapes_core::model::Session> {
-    let id = meta.session_id.as_deref().ok_or(NoExchangeRecorded)?;
-    match agent_tapes_core::resolve_session(backends, id) {
-        Ok(resolved) => return Ok(resolved.session),
-        Err(error @ agent_tapes_core::ResolveError::Ambiguous { .. }) => return Err(error.into()),
-        Err(_) => {}
-    }
-    if meta.backend == "claude" {
-        if let crate::status::SessionFileObservation::Found { path, .. } =
-            crate::status::locate_session_file(meta)
-        {
-            let root = path
-                .parent()
-                .and_then(std::path::Path::parent)
-                .ok_or(NoExchangeRecorded)?;
-            let canonical = path
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .ok_or(NoExchangeRecorded)?;
-            return backend::claude::ClaudeBackend::new(root)
-                .locate(canonical)
-                .map_err(|_| NoExchangeRecorded)?
-                .ok_or_else(|| NoExchangeRecorded.into());
+/// Where a run's session was found: a store of the run's harness group, by
+/// its position there, or a Claude store reached through the run's own
+/// recording when the observer's configured stores do not hold it.
+#[derive(Clone)]
+enum Origin {
+    Store(usize),
+    Claude(PathBuf),
+}
+
+/// A run's session with the store that resolved it.
+#[derive(Clone)]
+struct Located {
+    session: agent_tapes_core::model::Session,
+    origin: Origin,
+}
+
+enum OriginBackend<'a> {
+    Store(&'a dyn Backend),
+    Claude(backend::claude::ClaudeBackend),
+}
+
+impl OriginBackend<'_> {
+    fn get(&self) -> &dyn Backend {
+        match self {
+            Self::Store(backend) => *backend,
+            Self::Claude(backend) => backend,
         }
+    }
+}
+
+/// A run's native recording remains readable across observer store overrides.
+/// Only genuine absence falls through to the run's own recording; every other
+/// resolver failure is the caller's error.
+fn locate_run_session(backends: &[Box<dyn Backend>], meta: &crate::RunMeta) -> Result<Located> {
+    let id = meta.session_id.as_deref().ok_or(NoExchangeRecorded)?;
+    let truncated = match agent_tapes_core::resolve_session(backends, id) {
+        Ok(resolved) => {
+            return Ok(Located {
+                session: resolved.session,
+                origin: Origin::Store(resolved.backend_index),
+            })
+        }
+        Err(ResolveError::NotFound { truncated, .. }) => truncated,
+        Err(error) => return Err(error.into()),
+    };
+    if meta.backend == "claude" {
+        match crate::status::locate_session_file(meta) {
+            crate::status::SessionFileObservation::Found { path, .. } => {
+                let root = path
+                    .parent()
+                    .and_then(std::path::Path::parent)
+                    .ok_or_else(|| anyhow!("recording {} has no store root", path.display()))?;
+                let canonical = path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .ok_or_else(|| anyhow!("recording {} has no session id", path.display()))?;
+                if let Some(session) =
+                    backend::claude::ClaudeBackend::new(root).locate(canonical)?
+                {
+                    return Ok(Located {
+                        session,
+                        origin: Origin::Claude(root.to_path_buf()),
+                    });
+                }
+            }
+            crate::status::SessionFileObservation::Unavailable { detail } => {
+                bail!("session {id} could not be looked up: {detail}")
+            }
+            crate::status::SessionFileObservation::Missing { .. }
+            | crate::status::SessionFileObservation::NotApplicable => {}
+        }
+    }
+    if truncated {
+        bail!("session {id} was not found, but candidate coverage is incomplete");
     }
     Err(NoExchangeRecorded.into())
 }
@@ -486,10 +632,56 @@ fn run_boundary(paths: &crate::RunPaths, meta: &crate::RunMeta) -> Result<RunBou
                 ended_at: None,
             })
         }
-        Err(error) => {
-            Err(error).map_err(|error| anyhow!("run exchange boundary unavailable: {error}"))
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(BoundaryAbsent(format!("run exchange boundary unavailable: {error}")).into())
         }
+        Err(error) => Err(anyhow!("run exchange boundary unavailable: {error}")),
     }
+}
+
+/// The run has captured no boundary, as opposed to one that cannot be read.
+#[derive(Debug)]
+struct BoundaryAbsent(String);
+impl std::fmt::Display for BoundaryAbsent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for BoundaryAbsent {}
+
+fn is_boundary_absent(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<BoundaryAbsent>().is_some()
+        || error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound)
+        })
+}
+
+/// A peer's captured boundary, or none while it has captured nothing or
+/// belongs to another executor. A boundary that cannot be read is an error:
+/// the peer's span is unknown, not absent.
+fn peer_boundary(paths: &crate::RunPaths, meta: &crate::RunMeta) -> Result<Option<RunBoundary>> {
+    match run_boundary(paths, meta) {
+        Ok(boundary) => Ok(Some(boundary)),
+        Err(error)
+            if is_boundary_absent(&error) || error.downcast_ref::<ExecutorMismatch>().is_some() =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.context(format!("run {} exchange boundary", paths.handle))),
+    }
+}
+
+/// The run store holding `paths`.
+fn store_of(paths: &crate::RunPaths) -> Result<crate::RunStore> {
+    Ok(crate::RunStore::new(
+        paths
+            .dir
+            .parent()
+            .and_then(std::path::Path::parent)
+            .ok_or_else(|| anyhow!("run is not beneath a store"))?,
+    ))
 }
 
 fn record_id(value: &Value) -> Option<&str> {
@@ -566,21 +758,29 @@ pub(crate) fn activity_start(paths: &crate::RunPaths, path: &std::path::Path) ->
     bail!("inherited activity boundary is absent")
 }
 
-pub(crate) fn activity_end(paths: &crate::RunPaths, path: &std::path::Path) -> Option<u64> {
-    let meta = paths.read_meta().ok()?;
-    let boundary = run_boundary(paths, &meta).ok()?;
+/// The first later run's start in `path`, which bounds this run's span there.
+/// Runs are compared by recording, which is one canonical locator per session,
+/// so abbreviated and full session ids of a recording agree. A peer whose
+/// boundary cannot be read is an error: the bound is unknown, not absent.
+pub(crate) fn activity_end(paths: &crate::RunPaths, path: &std::path::Path) -> Result<Option<u64>> {
+    let meta = paths.read_meta()?;
+    let Some(boundary) = peer_boundary(paths, &meta)? else {
+        return Ok(None);
+    };
     let mut end = boundary
         .end
         .filter(|_| boundary.end_path.as_deref().is_none_or(|end| end == path));
-    let store = crate::RunStore::new(paths.dir.parent()?.parent()?);
-    for candidate in store.list_paths().ok()? {
-        let Ok(other) = candidate.read_meta() else {
-            continue;
-        };
-        if candidate.handle == paths.handle || other.backend != meta.backend {
+    for candidate in store_of(paths)?.list_paths()? {
+        if candidate.handle == paths.handle || !candidate.meta.exists() {
             continue;
         }
-        if let Ok(next) = run_boundary(&candidate, &other) {
+        let other = candidate
+            .read_meta()
+            .with_context(|| format!("run {} metadata is unreadable", candidate.handle))?;
+        if other.backend != meta.backend {
+            continue;
+        }
+        if let Some(next) = peer_boundary(&candidate, &other)? {
             let later = next.offset > boundary.offset
                 || next.started_at.unwrap_or(other.start_timestamp)
                     > boundary.started_at.unwrap_or(meta.start_timestamp);
@@ -589,7 +789,7 @@ pub(crate) fn activity_end(paths: &crate::RunPaths, path: &std::path::Path) -> O
             }
         }
     }
-    end
+    Ok(end)
 }
 
 #[derive(Debug)]
@@ -702,6 +902,8 @@ impl Stores {
     /// Retain a terminal source position separately from the mutable session.
     pub fn record_end(&self, paths: &crate::RunPaths, observed_at: DateTime<Utc>) -> Result<()> {
         let meta = paths.read_meta()?;
+        // A run without a readable boundary has no span to close; its
+        // readers report the boundary's absence or failure.
         let Ok(mut boundary) = run_boundary(paths, &meta) else {
             return Ok(());
         };
@@ -720,18 +922,33 @@ impl Stores {
                     Err(error) => return Err(error.into()),
                 }
             }
-            if let Some(path) = self.session_file(&meta.backend, session) {
-                let relocated = boundary.path.as_ref().is_some_and(|old| old != &path);
-                if relocated && boundary.after_record.is_none() {
-                    boundary.unavailable = Some(
-                        "executor recording changed without an inherited record boundary".into(),
-                    );
+            let mut identity = session.to_owned();
+            if meta.backend != "opencode" {
+                match self.boundary_session(&meta.backend, session) {
+                    Ok((canonical, path)) => {
+                        identity = canonical;
+                        if let Some(path) = path.filter(|path| path.is_file()) {
+                            let relocated = boundary.path.as_ref().is_some_and(|old| old != &path);
+                            if relocated && boundary.after_record.is_none() {
+                                boundary.unavailable = Some(
+                                    "executor recording changed without an inherited record boundary"
+                                        .into(),
+                                );
+                            }
+                            boundary.end_path = Some(path.clone());
+                            boundary.end = Some(std::fs::metadata(path)?.len());
+                        }
+                    }
+                    Err(ResolveError::NotFound { .. }) => {}
+                    Err(error) => {
+                        boundary.unavailable.get_or_insert(format!(
+                            "the run's end position could not be captured: {error}"
+                        ));
+                    }
                 }
-                boundary.end_path = Some(path.clone());
-                boundary.end = Some(std::fs::metadata(path)?.len());
             }
             // Fork identity is bound only after the executor reports it.
-            boundary.session_id = Some(session.into());
+            boundary.session_id = Some(identity);
         }
         boundary.ended_at = Some(observed_at);
         crate::store::write_json_atomic(&boundary_path(paths), &boundary)
@@ -785,23 +1002,19 @@ impl Stores {
                 let path = if cursor.legacy_estimated.is_some() {
                     cursor.path.clone().ok_or(NoExchangeRecorded)?
                 } else {
-                    let backend = self
-                        .backends
-                        .iter()
-                        .find(|backend| backend.harness() == meta.backend)
-                        .ok_or(NoExchangeRecorded)?;
-                    let session = locate_run_session(std::slice::from_ref(backend), &meta)?;
+                    let located = locate_run_session(self.run_backends(&meta)?, &meta)?;
                     if meta.backend == "opencode" {
                         return Err(IncrementalUnsupported.into());
                     }
-                    let path = session
+                    let path = located
+                        .session
                         .source
                         .location
                         .as_ref()
                         .map(|location| PathBuf::from(&location.locator))
                         .filter(|path| path.is_file())
                         .ok_or(NoExchangeRecorded)?;
-                    cursor.session = Some(session);
+                    cursor.located = Some(located);
                     cursor.requested = Some((meta.backend.clone(), id.to_owned()));
                     path
                 };
@@ -825,7 +1038,7 @@ impl Stores {
                         &meta,
                         limits,
                         Some(&mut estimated),
-                        cursor.session.as_ref(),
+                        cursor.located.as_ref(),
                     );
                     cursor.legacy_estimated = Some(estimated);
                     cursor.legacy_start = crate::events::read_recorded(paths)
@@ -857,22 +1070,20 @@ impl Stores {
                 }
             }
         };
-        let backend = self
-            .backends
-            .iter()
-            .find(|backend| backend.harness() == meta.backend)
-            .ok_or_else(|| anyhow!("no {} session store is available", meta.backend))?;
-        let mut session =
-            if let Some(cached) = cursor.as_ref().and_then(|cursor| cursor.session.as_ref()) {
+        let located =
+            if let Some(cached) = cursor.as_ref().and_then(|cursor| cursor.located.as_ref()) {
                 cached.clone()
             } else {
-                let session = locate_run_session(std::slice::from_ref(backend), &meta)?;
+                let located = locate_run_session(self.run_backends(&meta)?, &meta)?;
                 if let Some(cursor) = cursor.as_deref_mut() {
-                    cursor.session = Some(session.clone());
+                    cursor.located = Some(located.clone());
                     cursor.requested = Some((meta.backend.clone(), id.to_owned()));
                 }
-                session
+                located
             };
+        let backend = self.origin_backend(&meta.backend, &located.origin);
+        let backend = backend.get();
+        let mut session = located.session.clone();
         anyhow::ensure!(
             boundary
                 .session_id
@@ -885,14 +1096,7 @@ impl Stores {
             if cursor.is_some() {
                 return Err(IncrementalUnsupported.into());
             }
-            return self.read_record_span(
-                paths,
-                &meta,
-                backend.as_ref(),
-                &session,
-                &boundary,
-                limits,
-            );
+            return self.read_record_span(paths, &meta, backend, &located, &boundary, limits);
         }
         let path = PathBuf::from(
             session
@@ -940,24 +1144,9 @@ impl Stores {
         let ended_at = boundary
             .ended_at
             .or(paths.read_exit_unchecked()?.map(|exit| exit.end_timestamp));
-        let store = crate::RunStore::new(
-            paths
-                .dir
-                .parent()
-                .and_then(std::path::Path::parent)
-                .ok_or_else(|| anyhow!("run is not beneath a store"))?,
-        );
-        for candidate in store.list_paths()? {
-            if candidate.handle == paths.handle {
-                continue;
-            }
-            let Ok(other) = candidate.read_meta() else {
-                continue;
-            };
-            if other.backend != meta.backend || other.session_id.as_deref() != Some(id) {
-                continue;
-            }
-            if let Ok(next) = run_boundary(&candidate, &other) {
+        let store = store_of(paths)?;
+        for (candidate, other) in self.session_peers(paths, &meta, &located)?.complete()? {
+            if let Some(next) = peer_boundary(&candidate, &other)? {
                 let later = next.offset > start
                     || next.started_at.unwrap_or(other.start_timestamp)
                         > boundary.started_at.unwrap_or(meta.start_timestamp);
@@ -1179,64 +1368,25 @@ impl Stores {
         meta: &crate::RunMeta,
         limits: Limits,
         estimated: Option<&mut bool>,
-        cached: Option<&agent_tapes_core::model::Session>,
+        cached: Option<&Located>,
     ) -> Result<Exchange> {
-        let id = meta.session_id.as_deref().ok_or(NoExchangeRecorded)?;
-        let index = self
-            .backends
-            .iter()
-            .position(|backend| backend.harness() == meta.backend)
-            .ok_or(NoExchangeRecorded)?;
-        let backends = &self.backends[index..=index];
-        let backend = backends[0].as_ref();
-        let session = match cached {
-            Some(session) => session.clone(),
-            None => locate_run_session(backends, meta)?,
+        meta.session_id.as_deref().ok_or(NoExchangeRecorded)?;
+        let located = match cached {
+            Some(located) => located.clone(),
+            None => locate_run_session(self.run_backends(meta)?, meta)?,
         };
-        let store = crate::RunStore::new(
-            paths
-                .dir
-                .parent()
-                .and_then(std::path::Path::parent)
-                .ok_or(NoExchangeRecorded)?,
-        );
-        let peers = store.list_paths().map_err(|_| NoExchangeRecorded)?;
-        let mut shared = false;
-        for peer in peers {
-            if peer.handle == paths.handle {
-                continue;
-            }
-            let other = match peer.read_meta() {
-                Ok(meta) => meta,
-                Err(_) => {
-                    shared = true;
-                    break;
-                }
-            };
-            if other.backend != meta.backend {
-                continue;
-            }
-            let Some(other_id) = other.session_id.as_deref() else {
-                continue;
-            };
-            if other_id == id
-                || agent_tapes_core::resolve_session(backends, other_id).is_ok_and(|other| {
-                    other.session.id == session.id
-                        || (other.session.locator().is_some()
-                            && other.session.locator() == session.locator())
-                })
-            {
-                shared = true;
-                break;
-            }
-        }
+        let backend = self.origin_backend(&meta.backend, &located.origin);
+        let backend = backend.get();
+        let session = located.session.clone();
+        // A peer whose session cannot be established may share it, so the
+        // attribution is estimated rather than claimed exclusive.
+        let scan = self.session_peers(paths, meta, &located)?;
+        let shared = !scan.runs.is_empty() || scan.unknown.is_some();
         if let Some(estimated) = estimated {
             *estimated = shared;
         }
         if !shared {
-            let transcript = backend
-                .transcript(&session, limits.tail)
-                .map_err(|_| NoExchangeRecorded)?;
+            let transcript = backend.transcript(&session, limits.tail)?;
             let exchange = Exchange::from_transcript(transcript, limits);
             if exchange.entries.is_empty() {
                 return Err(NoExchangeRecorded.into());
@@ -1270,11 +1420,9 @@ impl Stores {
             total: 0,
             limit: limits.tail,
         };
-        backend
-            .stream_transcript(&session, None, &mut |turn| {
-                agent_tapes_core::TurnSink::turn(&mut sink, turn)
-            })
-            .map_err(|_| NoExchangeRecorded)?;
+        backend.stream_transcript(&session, None, &mut |turn| {
+            agent_tapes_core::TurnSink::turn(&mut sink, turn)
+        })?;
         if sink.total == 0 {
             return Err(NoExchangeRecorded.into());
         }
@@ -1301,29 +1449,14 @@ impl Stores {
         paths: &crate::RunPaths,
         meta: &crate::RunMeta,
         backend: &dyn Backend,
-        session: &agent_tapes_core::model::Session,
+        located: &Located,
         boundary: &RunBoundary,
         limits: Limits,
     ) -> Result<Exchange> {
-        let store = crate::RunStore::new(
-            paths
-                .dir
-                .parent()
-                .and_then(std::path::Path::parent)
-                .ok_or_else(|| anyhow!("run store is unavailable"))?,
-        );
+        let session = &located.session;
         let mut ends: BTreeSet<String> = boundary.end_record.iter().cloned().collect();
-        for candidate in store.list_paths()? {
-            let Ok(other) = candidate.read_meta() else {
-                continue;
-            };
-            if candidate.handle == paths.handle
-                || other.backend != meta.backend
-                || other.session_id != meta.session_id
-            {
-                continue;
-            }
-            if let Ok(next) = run_boundary(&candidate, &other) {
+        for (candidate, other) in self.session_peers(paths, meta, located)?.complete()? {
+            if let Some(next) = peer_boundary(&candidate, &other)? {
                 if next.started_at.unwrap_or(other.start_timestamp)
                     > boundary.started_at.unwrap_or(meta.start_timestamp)
                 {
@@ -2484,6 +2617,147 @@ mod tests {
                     .filter(|entry| matches!(entry.body, Body::Tool(_)))
                     .count(),
                 1
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An OpenCode store that holds no session, placed before the store that does.
+    struct EmptyRecordStore(Box<dyn Backend>);
+    impl Backend for EmptyRecordStore {
+        fn harness(&self) -> &'static str {
+            "opencode"
+        }
+        fn available(&self) -> bool {
+            true
+        }
+        fn list(&self, _query: &backend::Query) -> Result<backend::Listing> {
+            Ok(backend::Listing::default())
+        }
+        fn locate(&self, _id: &str) -> Result<Option<agent_tapes_core::model::Session>> {
+            Ok(None)
+        }
+        fn transcript(
+            &self,
+            _session: &agent_tapes_core::model::Session,
+            _tail: usize,
+        ) -> Result<Transcript> {
+            bail!("this store holds no sessions")
+        }
+        fn kinds(&self) -> agent_tapes_core::model::KindDeclaration {
+            self.0.kinds()
+        }
+    }
+
+    #[test]
+    fn record_runs_read_through_the_store_that_resolved_the_session() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/exchange-second-store-{}",
+            std::process::id()
+        ));
+        let recordings = root.join("recordings");
+        let project = recordings.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let stores = Stores {
+            native_stores: Vec::new(),
+            backends: vec![
+                Box::new(EmptyRecordStore(Box::new(
+                    backend::claude::ClaudeBackend::new(&recordings),
+                ))),
+                Box::new(RecordStore(Box::new(backend::claude::ClaudeBackend::new(
+                    &recordings,
+                )))),
+            ],
+        };
+        let paths = crate::RunStore::new(root.join("state"))
+            .create_run(Some("second-store"), "opencode")
+            .unwrap();
+        let time = Utc::now();
+        std::fs::write(&paths.meta, serde_json::json!({"route":{"backend":"opencode","model":"fixture-model","provider":"fixture","profile":"implement","effort":"low","route_version":"fixture","stability":"stable"},
+            "backend":"opencode","mode":"resume","program":"opencode","argv":[],"cwd":"/fixtures/project","brief_path":paths.brief,"brief_source":"fixture","label":"second-store",
+            "session_id":"second-store","start_timestamp":time,"first_output_deadline":time}).to_string()).unwrap();
+        std::fs::write(project.join("second-store.jsonl"), "").unwrap();
+        stores.record_start(&paths).unwrap();
+        std::fs::write(
+            project.join("second-store.jsonl"),
+            serde_json::json!({"type":"assistant","sessionId":"second-store","uuid":"m1",
+                "timestamp":"2026-01-01T10:00:00Z","cwd":"/fixtures/project",
+                "message":{"role":"assistant","content":[{"type":"text","text":"from the second store"}]}})
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+        stores.record_end(&paths, Utc::now()).unwrap();
+        let exchange = stores.read_run(&paths, Limits::default()).unwrap();
+        let texts: Vec<_> = exchange
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.body {
+                Body::Message(message) => Some(message.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["from the second store"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A store whose resolver fails for a reason other than absence.
+    struct UnreadableStore;
+    impl Backend for UnreadableStore {
+        fn harness(&self) -> &'static str {
+            "claude"
+        }
+        fn available(&self) -> bool {
+            true
+        }
+        fn list(&self, _query: &backend::Query) -> Result<backend::Listing> {
+            bail!("permission denied reading the store")
+        }
+        fn locate(&self, _id: &str) -> Result<Option<agent_tapes_core::model::Session>> {
+            bail!("permission denied reading the store")
+        }
+        fn transcript(
+            &self,
+            _session: &agent_tapes_core::model::Session,
+            _tail: usize,
+        ) -> Result<Transcript> {
+            bail!("permission denied reading the store")
+        }
+        fn kinds(&self) -> agent_tapes_core::model::KindDeclaration {
+            backend::claude::ClaudeBackend::new("unused").kinds()
+        }
+    }
+
+    #[test]
+    fn resolver_failures_are_errors_and_never_absence() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/exchange-resolver-failure-{}",
+            std::process::id()
+        ));
+        let stores = Stores::with_backend(Box::new(UnreadableStore));
+        for captured in [false, true] {
+            let paths = crate::RunStore::new(root.join(format!("state-{captured}")))
+                .create_run(Some("unreadable"), "claude")
+                .unwrap();
+            let time = Utc::now();
+            std::fs::write(&paths.meta, serde_json::json!({"route":{"backend":"claude","model":"fixture-model","provider":"fixture","profile":"implement","effort":"low","route_version":"fixture","stability":"stable"},
+                "backend":"claude","mode":"resume","program":"claude","argv":[],"cwd":"/fixtures/project","brief_path":paths.brief,"brief_source":"fixture","label":"unreadable",
+                "session_id":"unreadable-session","start_timestamp":time,"first_output_deadline":time}).to_string()).unwrap();
+            if captured {
+                std::fs::write(boundary_path(&paths), serde_json::json!({
+                    "schema":BOUNDARY_SCHEMA,"backend":"claude","session_id":"unreadable-session","path":null,"offset":0
+                }).to_string()).unwrap();
+            }
+            let read = stores.read_run(&paths, Limits::default()).unwrap_err();
+            assert!(!is_pending(&read), "captured={captured}: {read:#}");
+            assert!(read.to_string().contains("permission denied"), "{read:#}");
+            let update = stores
+                .read_updates(&paths, Limits::default(), &mut RunCursor::default())
+                .unwrap_err();
+            assert!(!is_pending(&update), "captured={captured}: {update:#}");
+            assert!(
+                update.to_string().contains("permission denied"),
+                "{update:#}"
             );
         }
         let _ = std::fs::remove_dir_all(root);

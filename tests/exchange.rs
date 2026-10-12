@@ -58,6 +58,17 @@ impl Fixture {
         }
     }
 
+    /// Moves a Claude recording to `$HOME/.claude`, which only the fallback
+    /// lookup reaches while `CLAUDE_CONFIG_DIR` names another store.
+    fn move_to_home_store(&mut self) {
+        let moved = self.root.join(format!(
+            "home/.claude/projects/-fixtures-project/{SESSION}.jsonl"
+        ));
+        fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        fs::rename(&self.recording, &moved).unwrap();
+        self.recording = moved;
+    }
+
     fn paths(&self, handle: &str) -> agent_delegate::RunPaths {
         RunStore::new(self.root.join("state/agent-delegate"))
             .paths(handle)
@@ -65,13 +76,25 @@ impl Fixture {
     }
 
     fn add_run(&self, handle: &str, start: u64, end: Option<u64>, captured: bool) {
+        self.add_run_as(handle, SESSION, start, end, captured);
+    }
+
+    /// A run recorded under `session`, which may abbreviate the recording's id.
+    fn add_run_as(
+        &self,
+        handle: &str,
+        session: &str,
+        start: u64,
+        end: Option<u64>,
+        captured: bool,
+    ) {
         let paths = self.paths(handle);
         fs::create_dir_all(&paths.dir).unwrap();
         fs::write(&paths.meta, json!({
             "route":{"backend":self.harness,"effort":"low","model":"fixture-model","profile":"implement","provider":"fixture","route_version":"fixture","stability":"stable"},
             "backend":self.harness,"mode":"resume","program":"fixture","argv":[],
             "cwd":"/fixtures/project","repo":"/fixtures/project","brief_path":"/fixtures/brief.md",
-            "label":"fixture","session_id":SESSION,"start_timestamp":"2026-01-01T10:00:01Z",
+            "label":"fixture","session_id":session,"start_timestamp":"2026-01-01T10:00:01Z",
             "first_output_deadline":"2026-01-01T10:01:01Z"
         }).to_string()).unwrap();
         // Exit is deliberately not folded into these lifecycle artifacts.
@@ -110,6 +133,7 @@ impl Fixture {
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("XDG_DATA_HOME", self.root.join("data"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("HOME", self.root.join("home"))
             .env("CLAUDE_CONFIG_DIR", self.root.join("claude"))
             .env("CODEX_HOME", self.root.join("codex"))
             .env("PI_CODING_AGENT_DIR", self.root.join("pi"))
@@ -335,6 +359,98 @@ fn snapshots_and_terminal_follows_isolate_resumed_runs_in_all_file_stores() {
             );
         }
     }
+}
+
+fn messages(rows: &[Value]) -> Vec<&str> {
+    content(rows)
+        .iter()
+        .map(|row| row["text"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn prefix_and_full_id_handles_on_one_session_do_not_read_each_other() {
+    for harness in ["claude", "codex", "pi"] {
+        for home_store in [false, true] {
+            if home_store && harness != "claude" {
+                continue;
+            }
+            for prefix_first in [true, false] {
+                let mut fixture = Fixture::new(harness);
+                let start = fixture.header.len() as u64;
+                fixture.append(&fixture.message("a", "user", "first prompt"));
+                fixture.append(&fixture.message("b", "assistant", "first reply"));
+                let next = fs::metadata(&fixture.recording).unwrap().len();
+                fixture.append(&fixture.message("c", "user", "second prompt"));
+                fixture.append(&fixture.message("d", "assistant", "second reply"));
+                if home_store {
+                    fixture.move_to_home_store();
+                }
+                let prefix = &SESSION[..28];
+                let (first, second) = if prefix_first {
+                    (prefix, SESSION)
+                } else {
+                    (SESSION, prefix)
+                };
+                fixture.add_run_as("first", first, start, None, true);
+                fixture.add_run_as("second", second, next, None, true);
+                for (handle, expected) in [
+                    ("first", ["first prompt", "first reply"]),
+                    ("second", ["second prompt", "second reply"]),
+                ] {
+                    let rows = output_rows(&fixture.output(handle, &["--json"]));
+                    assert_eq!(
+                        messages(&rows),
+                        expected,
+                        "{harness} home_store={home_store} prefix_first={prefix_first} {handle}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn claude_fallback_resolved_peers_make_attribution_shared() {
+    for prefix_first in [true, false] {
+        let mut fixture = Fixture::new("claude");
+        fixture.append(&fixture.message("a", "assistant", "shared message"));
+        fixture.move_to_home_store();
+        let prefix = &SESSION[..28];
+        let (first, second) = if prefix_first {
+            (prefix, SESSION)
+        } else {
+            (SESSION, prefix)
+        };
+        fixture.add_run_as("first", first, 0, None, false);
+        fixture.add_run_as("second", second, 0, None, false);
+        for handle in ["first", "second"] {
+            let rows = output_rows(&fixture.output(handle, &["--json"]));
+            assert_eq!(
+                rows[0]["estimated"], true,
+                "prefix_first={prefix_first} {handle}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_peer_with_an_unreadable_boundary_fails_the_read_instead_of_being_ignored() {
+    let fixture = Fixture::new("claude");
+    let start = fixture.header.len() as u64;
+    fixture.append(&fixture.message("a", "assistant", "first reply"));
+    fixture.add_run("first", start, None, true);
+    fixture.add_run("second", start, None, true);
+    fs::write(
+        fixture.paths("second").dir.join("exchange-boundary.json"),
+        "{ not json",
+    )
+    .unwrap();
+    let output = fixture.output("first", &["--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let rows = rows(std::str::from_utf8(&output.stdout).unwrap());
+    assert_eq!(rows[0]["availability"], "failed");
+    assert!(rows[1]["reason"].as_str().unwrap().contains("second"));
 }
 
 #[test]
