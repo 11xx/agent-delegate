@@ -1121,18 +1121,20 @@ fn combine_counters(parts: &[&Counter]) -> Counter {
     } else {
         add(known)
     };
-    let complete = !parts.is_empty() && parts.iter().all(|part| part.complete);
+    let amount = if parts.is_empty() || !parts.iter().all(|part| part.complete) {
+        None
+    } else {
+        add(parts.iter().map(|part| part.amount).collect())
+    };
+    // A figure whose amount cannot be stated is never complete.
+    let complete = amount.is_some();
     let at_most = if parts.is_empty() {
         None
     } else {
         add(parts.iter().map(|part| part.at_most).collect())
     };
     Counter {
-        amount: if complete {
-            add(parts.iter().map(|part| part.amount).collect())
-        } else {
-            None
-        },
+        amount,
         known_subtotal,
         at_least: recorded
             .iter()
@@ -2402,6 +2404,7 @@ mod tests {
         assert_eq!(exact_sum.amount, Some(8));
         let overflow = combine_counters(&[&counter(u64::MAX, true), &counter(1, true)]);
         assert!(overflow.amount.is_none() && overflow.known_subtotal.is_none());
+        assert!(!overflow.complete);
         assert_eq!(overflow.at_least, Some(u64::MAX));
     }
 }
