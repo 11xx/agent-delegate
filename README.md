@@ -1298,6 +1298,16 @@ run times. Missing sessions, empty exchanges and pending confirmed turns are
 normal absence. Missing recordings say `no exchange recorded for this run yet`;
 pending native turns name what remains unrecorded.
 
+Runs share a session when their session IDs resolve to one native recording,
+whether a handle holds an abbreviated or the full ID, so each isolates its span
+from the others. A run is read through the store that resolved its session: a
+later store of the same harness, such as OpenCode's second store, or for Claude
+the recording that status locates when the observer's configured stores do not
+hold it. Only a session the stores do not hold is absence. A resolver, store or
+recording failure is a read failure with `availability` `failed`, and a peer
+run whose metadata, boundary or session cannot be read fails a captured read and
+makes a legacy attribution estimated.
+
 `--tail N` retains the last N normalized backend **turns before tool pairing
 and omission**, default 200, range 1–2000. In follow mode it applies separately
 to the initial read and each batch of newly completed records; it is not a

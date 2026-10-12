@@ -202,6 +202,11 @@ or exclusive legacy sessions, and null until attribution is known.
 absence carries reason; note carries text. Missing recordings say
 no exchange recorded for this run yet. Pending confirmed turns name their
 missing recording; metadata distinguishes normal absence from failure.
+Runs share a session when their IDs, abbreviated or full, resolve to one
+recording, and each run reads through the store that resolved it. Only a
+session the stores do not hold is absence: resolver, store and recording
+failures fail the read, and a peer whose session or boundary cannot be read
+fails a captured read or makes a legacy attribution estimated.
 message carries stable opaque id, nullable RFC 3339 timestamp, role
 (operator|assistant), text, elided and omitted_chars. tool carries id,
 timestamp, name, input and result=null|{text,error,elided}. Pairing is within
