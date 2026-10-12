@@ -32,6 +32,7 @@ fn recording_id(index: u32) -> String {
 
 /// A unique prefix of the recording that runs under test point at.
 const TARGET_PREFIX: &str = "00000020";
+const ABSENT_ID: &str = "ffffffff-0000-4000-8000-000000000000";
 
 /// One synthetic Claude store shared by every test in this file. Resolving a
 /// prefix or an absent id walks all of its large transcripts.
@@ -287,5 +288,56 @@ fn rerun_refuses_a_run_whose_native_lookup_is_still_pending() {
         stderr(&output).contains("refused") && stderr(&output).contains("started"),
         "{}",
         stderr(&output)
+    );
+}
+
+/// Terminal publication is measured from the backend's last act to the exit
+/// record, which is stamped after every terminal step has run.
+const TERMINAL_BOUND: Duration = Duration::from_millis(1500);
+
+#[test]
+fn terminal_publication_with_an_absent_session_among_large_recordings_is_bounded() {
+    let backend = format!(
+        "#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{{\"type\":\"result\",\"session_id\":\"{ABSENT_ID}\",\"result\":\"done\"}}'\ndate +%s%N > \"$MARKER\"\n"
+    );
+    let fixture = Fixture::new(&backend);
+    let marker = fixture.root.join("backend-exited");
+    let mut command = fixture.command();
+    command.env("MARKER", &marker);
+    let output = command
+        .args([
+            "run",
+            "--profile",
+            "implement",
+            "--backend",
+            "claude",
+            "--repo",
+        ])
+        .arg(&fixture.task)
+        .arg("--brief")
+        .arg(&fixture.brief)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let handle = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: "))
+        .unwrap();
+    let paths = fixture.store().paths(handle).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let exit = loop {
+        if let Some(exit) = paths.read_exit().unwrap() {
+            break exit;
+        }
+        assert!(Instant::now() < deadline, "the exit was never published");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let exited_at: i128 = fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+    let published_at = exit.end_timestamp.timestamp_nanos_opt().unwrap() as i128;
+    let latency = Duration::from_nanos((published_at - exited_at).max(0) as u64);
+    assert!(
+        latency < TERMINAL_BOUND,
+        "the exit was published {latency:?} after the backend exited"
     );
 }

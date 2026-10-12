@@ -101,6 +101,19 @@ impl LookupCache {
     }
 }
 
+/// Run `work` on its own thread and stop waiting for it after `limit`. An
+/// abandoned worker finishes on its own and its result is dropped.
+pub(crate) fn bounded<T: Send + 'static>(
+    limit: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    receiver.recv_timeout(limit).ok()
+}
+
 pub(crate) fn unavailable(detail: &str) -> SessionFileObservation {
     SessionFileObservation::Unavailable {
         detail: detail.into(),
@@ -160,6 +173,17 @@ mod tests {
             }),
             found
         );
+    }
+
+    #[test]
+    fn bounded_work_returns_its_answer_or_gives_up_at_the_limit() {
+        assert_eq!(bounded(Duration::from_secs(5), || 7), Some(7));
+        let started = Instant::now();
+        let slow = bounded(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_millis(400));
+        });
+        assert_eq!(slow, None);
+        assert!(started.elapsed() < Duration::from_millis(300));
     }
 
     #[test]

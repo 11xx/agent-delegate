@@ -708,7 +708,7 @@ pub(crate) fn prepare_run(paths: &crate::RunPaths) -> Result<()> {
 pub(crate) fn finish_run(paths: &crate::RunPaths, observed_at: DateTime<Utc>) -> Result<()> {
     let meta = paths.read_meta()?;
     if meta.lifecycle.is_none() {
-        Stores::from_env().record_end(paths, observed_at)?;
+        Stores::from_env().record_terminal_end(paths, observed_at)?;
     }
     Ok(())
 }
@@ -808,6 +808,80 @@ impl Drop for Snapshot {
     }
 }
 
+/// How long the terminal path waits for a store read that has no retained
+/// answer.
+const TERMINAL_LOOKUP: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Close `boundary` at the current length of the recording at `path`.
+fn close_at(boundary: &mut RunBoundary, path: PathBuf) -> Result<()> {
+    let relocated = boundary.path.as_ref().is_some_and(|old| old != &path);
+    if relocated && boundary.after_record.is_none() {
+        boundary.unavailable =
+            Some("executor recording changed without an inherited record boundary".into());
+    }
+    boundary.end = Some(std::fs::metadata(&path)?.len());
+    boundary.end_path = Some(path);
+    Ok(())
+}
+
+/// The terminal counterpart of `Stores::capture_end`, which reads no store
+/// synchronously. The identity is the recorded one, or the canonical one the
+/// span was opened with when the recorded one abbreviates it.
+fn capture_terminal_end(
+    meta: &crate::RunMeta,
+    session: &str,
+    boundary: &mut RunBoundary,
+) -> String {
+    let unavailable = |boundary: &mut RunBoundary, what: &str, reason: String| {
+        boundary
+            .unavailable
+            .get_or_insert(format!("the run's {what} could not be captured: {reason}"));
+    };
+    if boundary.record_mode {
+        let (harness, query) = (meta.backend.clone(), session.to_owned());
+        match crate::native_lookup::bounded(TERMINAL_LOOKUP, move || {
+            Stores::from_env().end_record(&harness, &query)
+        }) {
+            Some(Ok(record)) => boundary.end_record = record,
+            Some(Err(error)) => unavailable(boundary, "end record", format!("{error:#}")),
+            None => unavailable(
+                boundary,
+                "end record",
+                format!("the store did not answer within {TERMINAL_LOOKUP:?}"),
+            ),
+        }
+    }
+    if meta.backend == "opencode" {
+        return session.to_owned();
+    }
+    let retained = boundary
+        .session_id
+        .clone()
+        .filter(|id| id.starts_with(session));
+    let identity = retained.clone().unwrap_or_else(|| session.to_owned());
+    let path = match (
+        retained,
+        boundary.path.clone().filter(|path| path.is_file()),
+    ) {
+        (Some(_), Some(path)) => Some(path),
+        _ => match crate::status::locate_session_file_bounded(meta) {
+            crate::status::SessionFileObservation::Found { path, .. } => Some(path),
+            crate::status::SessionFileObservation::Unavailable { detail } => {
+                unavailable(boundary, "end position", detail);
+                None
+            }
+            crate::status::SessionFileObservation::Missing { .. }
+            | crate::status::SessionFileObservation::NotApplicable => None,
+        },
+    };
+    if let Some(path) = path {
+        if let Err(error) = close_at(boundary, path) {
+            unavailable(boundary, "end position", error.to_string());
+        }
+    }
+    identity
+}
+
 impl Stores {
     /// Retain the run's start before delivering its brief. Missing source
     /// evidence remains explicit rather than claiming existing session turns.
@@ -901,6 +975,28 @@ impl Stores {
 
     /// Retain a terminal source position separately from the mutable session.
     pub fn record_end(&self, paths: &crate::RunPaths, observed_at: DateTime<Utc>) -> Result<()> {
+        self.close_span(paths, observed_at, false)
+    }
+
+    /// Retain the terminal position on the path that publishes a run's exit.
+    /// Publication never waits on a store read: the end position comes from
+    /// the locator retained since the span opened or from a lookup bounded by
+    /// its probe's wait, and whatever cannot be established in time is
+    /// recorded as unavailable with its reason.
+    fn record_terminal_end(
+        &self,
+        paths: &crate::RunPaths,
+        observed_at: DateTime<Utc>,
+    ) -> Result<()> {
+        self.close_span(paths, observed_at, true)
+    }
+
+    fn close_span(
+        &self,
+        paths: &crate::RunPaths,
+        observed_at: DateTime<Utc>,
+        terminal: bool,
+    ) -> Result<()> {
         let meta = paths.read_meta()?;
         // A run without a readable boundary has no span to close; its
         // readers report the boundary's absence or failure.
@@ -908,50 +1004,64 @@ impl Stores {
             return Ok(());
         };
         if let Some(session) = meta.session_id.as_deref() {
-            if boundary.record_mode {
-                match self.resolve_session(&meta.backend, session) {
-                    Ok(resolved) => {
-                        let backend = &self.harness_backends(&meta.backend)[resolved.backend_index];
-                        boundary.end_record = backend
-                            .transcript(&resolved.session, 1)?
-                            .turns
-                            .last()
-                            .and_then(|turn| turn.native_id.clone());
-                    }
-                    Err(agent_tapes_core::ResolveError::NotFound { .. }) => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            let mut identity = session.to_owned();
-            if meta.backend != "opencode" {
-                match self.boundary_session(&meta.backend, session) {
-                    Ok((canonical, path)) => {
-                        identity = canonical;
-                        if let Some(path) = path.filter(|path| path.is_file()) {
-                            let relocated = boundary.path.as_ref().is_some_and(|old| old != &path);
-                            if relocated && boundary.after_record.is_none() {
-                                boundary.unavailable = Some(
-                                    "executor recording changed without an inherited record boundary"
-                                        .into(),
-                                );
-                            }
-                            boundary.end_path = Some(path.clone());
-                            boundary.end = Some(std::fs::metadata(path)?.len());
-                        }
-                    }
-                    Err(ResolveError::NotFound { .. }) => {}
-                    Err(error) => {
-                        boundary.unavailable.get_or_insert(format!(
-                            "the run's end position could not be captured: {error}"
-                        ));
-                    }
-                }
-            }
+            let identity = if terminal {
+                capture_terminal_end(&meta, session, &mut boundary)
+            } else {
+                self.capture_end(&meta, session, &mut boundary)?
+            };
             // Fork identity is bound only after the executor reports it.
             boundary.session_id = Some(identity);
         }
         boundary.ended_at = Some(observed_at);
         crate::store::write_json_atomic(&boundary_path(paths), &boundary)
+    }
+
+    /// The last record of `session` as the harness's store holds it, or none
+    /// when the store does not have the session.
+    fn end_record(&self, harness: &str, session: &str) -> Result<Option<String>> {
+        match self.resolve_session(harness, session) {
+            Ok(resolved) => {
+                let backend = &self.harness_backends(harness)[resolved.backend_index];
+                Ok(backend
+                    .transcript(&resolved.session, 1)?
+                    .turns
+                    .last()
+                    .and_then(|turn| turn.native_id.clone()))
+            }
+            Err(ResolveError::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Resolve the session through the stores and capture where its recording
+    /// ends, returning the session's canonical identity.
+    fn capture_end(
+        &self,
+        meta: &crate::RunMeta,
+        session: &str,
+        boundary: &mut RunBoundary,
+    ) -> Result<String> {
+        if boundary.record_mode {
+            boundary.end_record = self.end_record(&meta.backend, session)?;
+        }
+        let mut identity = session.to_owned();
+        if meta.backend != "opencode" {
+            match self.boundary_session(&meta.backend, session) {
+                Ok((canonical, path)) => {
+                    identity = canonical;
+                    if let Some(path) = path.filter(|path| path.is_file()) {
+                        close_at(boundary, path)?;
+                    }
+                }
+                Err(ResolveError::NotFound { .. }) => {}
+                Err(error) => {
+                    boundary.unavailable.get_or_insert(format!(
+                        "the run's end position could not be captured: {error}"
+                    ));
+                }
+            }
+        }
+        Ok(identity)
     }
 
     /// Read the handle's recorded span, or degrade to its exclusive session
@@ -2760,6 +2870,36 @@ mod tests {
                 "{update:#}"
             );
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn terminal_capture_closes_a_resumed_span_at_its_retained_locator() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/exchange-retained-locator-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let recording = root.join("recording.jsonl");
+        std::fs::write(&recording, "0123456789\n").unwrap();
+        let canonical = "00000020-0000-4000-8000-000000000000";
+        let paths = crate::RunStore::new(root.join("state"))
+            .create_run(Some("retained"), "claude")
+            .unwrap();
+        let time = Utc::now();
+        std::fs::write(&paths.meta, serde_json::json!({"route":{"backend":"claude","model":"fixture-model","provider":"fixture","profile":"implement","effort":"low","route_version":"fixture","stability":"stable"},
+            "backend":"claude","mode":"resume","program":"claude","argv":[],"cwd":"/fixtures/project","brief_path":paths.brief,"brief_source":"fixture","label":"retained",
+            "session_id":"00000020","start_timestamp":time,"first_output_deadline":time}).to_string()).unwrap();
+        let mut boundary: RunBoundary = serde_json::from_value(serde_json::json!({
+            "schema":BOUNDARY_SCHEMA,"backend":"claude","session_id":canonical,"path":recording,"offset":4
+        }))
+        .unwrap();
+        // The retained locator answers; no store is consulted to find it.
+        let identity = capture_terminal_end(&paths.read_meta().unwrap(), "00000020", &mut boundary);
+        assert_eq!(identity, canonical);
+        assert_eq!(boundary.end, Some(11));
+        assert_eq!(boundary.end_path, Some(recording));
+        assert_eq!(boundary.unavailable, None);
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -610,7 +610,11 @@ run lifecycle
   undetermined: `wait` declares no stall and kills nothing, naming the
   unanswered probe on stderr, and `rerun` waits up to five seconds for the
   probes before it refuses. Only a run every probe answered for is absent; a
-  host with no `agent-status` command has no registry to ask.
+  host with no `agent-status` command has no registry to ask. Publishing a
+  run's exit never waits on a store read: its terminal exchange position comes
+  from the recording located when its span opened, or from the same bounded
+  lookup, and one that cannot be established in time is retained as
+  unavailable with its reason.
   `run --stall-after SECS` sets the unanswered-tool-call threshold (default
   600). An unanswered call appears beside other status signals.
   `wait --on-stall report` is the default;

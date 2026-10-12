@@ -1285,7 +1285,11 @@ wait at most 50 ms per probe, and reuse completed observations for one second.
 Pending lookups are unavailable, distinct from absence; store failures retain
 their diagnostics. Terminal discovery refreshes completed observations and
 allows at most one second for cache access and resolution before draining the
-available source.
+available source. Publishing a run's exit never waits on a store read: its
+terminal position comes from the recording located when the run's span opened,
+or from the same bounded lookup, and a position that cannot be established in
+time is retained as unavailable with its reason, which readers treat like a
+span without a captured boundary.
 
 Read a retained run's operator messages, assistant messages and compact tools:
 
