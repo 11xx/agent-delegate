@@ -913,11 +913,6 @@ fn an_unmeasured_run_qualifies_only_the_token_totals_holding_its_harness() {
         session: Some(PI_SESSION),
         ..Run::default()
     });
-    healthy.add(Run {
-        handle: "no-session",
-        session: None,
-        ..Run::default()
-    });
     let fleet = healthy.json(&["list", "--usage", "--all", "--json"]);
     let total = token_total(&fleet, "summed-requests");
     assert_eq!(total["unmeasured_runs"], 0, "{total}");
@@ -925,6 +920,70 @@ fn an_unmeasured_run_qualifies_only_the_token_totals_holding_its_harness() {
         total["categories"]["uncached_input"]["amount"], 11,
         "{total}"
     );
+}
+
+/// A run whose harness no token total holds has an unknown basis: it
+/// qualifies every total and keeps their known figures.
+fn assert_qualified_by_a_run_of_no_held_harness(fixture: &Fixture) {
+    for args in [
+        &["list", "--usage", "--all", "--json"][..],
+        &["list", "--usage", "--all", "--by", "label", "--json"][..],
+    ] {
+        let fleet = fixture.json(args);
+        let mut totals = vec![token_total(&fleet, "summed-requests")];
+        if let Some(group) = fleet["groups"].get(0) {
+            totals.push(token_total(group, "summed-requests"));
+        }
+        for total in totals {
+            assert_eq!(total["unmeasured_runs"], 1, "{total}");
+            assert_eq!(total["complete"], false, "{total}");
+            let input = &total["categories"]["uncached_input"];
+            assert!(
+                input["amount"].is_null() && input["at_most"].is_null(),
+                "{total}"
+            );
+            assert_eq!(input["known_subtotal"], 11, "{total}");
+        }
+    }
+}
+
+#[test]
+fn a_run_without_a_session_qualifies_every_token_total_when_its_harness_holds_none() {
+    let fixture = Fixture::new();
+    fixture.add(Run {
+        handle: "pi-run",
+        backend: "pi",
+        session: Some(PI_SESSION),
+        ..Run::default()
+    });
+    fixture.add(Run {
+        handle: "no-session",
+        session: None,
+        ..Run::default()
+    });
+    assert_qualified_by_a_run_of_no_held_harness(&fixture);
+}
+
+#[test]
+fn a_run_with_an_unreadable_exit_qualifies_every_token_total_when_its_harness_holds_none() {
+    let fixture = Fixture::new();
+    fixture.add(Run {
+        handle: "pi-run",
+        backend: "pi",
+        session: Some(PI_SESSION),
+        ..Run::default()
+    });
+    fixture.add(Run {
+        handle: "bad-exit",
+        session: Some(CLAUDE_SESSION),
+        ..Run::default()
+    });
+    fs::write(
+        fixture.state.join("agent-delegate/runs/bad-exit/exit"),
+        "invalid",
+    )
+    .unwrap();
+    assert_qualified_by_a_run_of_no_held_harness(&fixture);
 }
 
 #[test]

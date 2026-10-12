@@ -1838,7 +1838,9 @@ fn harness_totals(
 /// Each accounting basis's partitions added across harnesses through the
 /// disjoint categories. Partitions of different bases are never combined. A
 /// harness's unmeasured runs already withhold its own partitions' completeness,
-/// so they qualify only the totals that contain that harness.
+/// so they qualify only the totals that contain that harness. An unmeasured
+/// run of a harness no total holds has no known basis: it may belong to any
+/// total, so it qualifies every one of them.
 fn across_harnesses(totals: &[HarnessTotal]) -> Vec<TokenTotal> {
     let mut bases: BTreeMap<&'static str, Vec<&HarnessTotal>> = BTreeMap::new();
     for total in totals.iter().filter(|total| total.sessions > 0) {
@@ -1847,7 +1849,15 @@ fn across_harnesses(totals: &[HarnessTotal]) -> Vec<TokenTotal> {
             .or_default()
             .push(total);
     }
-    bases
+    let held: BTreeSet<_> = bases.values().flatten().map(|part| &part.harness).collect();
+    let mut unheld: BTreeMap<&String, usize> = BTreeMap::new();
+    for total in totals.iter().filter(|total| !held.contains(&total.harness)) {
+        // Every partition of a harness counts all of that harness's runs.
+        let count = unheld.entry(&total.harness).or_default();
+        *count = (*count).max(total.coverage.unmeasured_runs);
+    }
+    let unheld: usize = unheld.values().sum();
+    let mut token_totals: Vec<TokenTotal> = bases
         .into_values()
         .map(|parts| {
             let categories: Vec<_> = parts.iter().map(|part| &part.disjoint).collect();
@@ -1876,7 +1886,11 @@ fn across_harnesses(totals: &[HarnessTotal]) -> Vec<TokenTotal> {
                 notes: notes.into_iter().collect(),
             }
         })
-        .collect()
+        .collect();
+    for total in &mut token_totals {
+        total.qualify_unmeasured(unheld);
+    }
+    token_totals
 }
 
 /// The fleet view as text: one line per harness total, overall and per group.
