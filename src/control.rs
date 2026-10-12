@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::events::{capture_caller, emit_best_effort, Caller};
-use crate::status::{locate_session_file, SessionFileObservation};
+use crate::status::{locate_session_file_bounded, SessionFileObservation};
 use crate::{RunMeta, RunPaths};
 
 const POLL: Duration = Duration::from_millis(50);
@@ -464,8 +464,11 @@ pub(crate) fn close_codex_input(paths: &RunPaths) -> Result<()> {
     })
 }
 
+/// Whether the backend's recording shows the steering turn. A recording that
+/// cannot be located within the probe bound shows nothing yet, so the command
+/// stays accepted rather than applied.
 fn consumed_user_turn(meta: &RunMeta, text: &str, sent_at: chrono::DateTime<chrono::Utc>) -> bool {
-    let SessionFileObservation::Found { path, .. } = locate_session_file(meta) else {
+    let SessionFileObservation::Found { path, .. } = locate_session_file_bounded(meta) else {
         return false;
     };
     let Ok(contents) = tail_text(&path, 1_048_576) else {

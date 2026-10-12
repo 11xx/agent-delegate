@@ -2179,9 +2179,11 @@ fn run_computer_use_round(
             .context("computer-use run lost its lifecycle record")?;
         remember_log_artifact(paths)?;
         let reason = current_lifecycle.termination_reason.or_else(|| {
-            let has_output = fs::metadata(&paths.log)
-                .map(|metadata| metadata.len() > 0)
-                .unwrap_or(false);
+            // A log that cannot be read is not known to be empty.
+            let has_output = match fs::metadata(&paths.log) {
+                Ok(metadata) => metadata.len() > 0,
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            };
             if !has_output && Instant::now() >= first_output_deadline {
                 Some(WorkerTerminationReason::FirstOutputTimeout)
             } else if Instant::now() >= round_deadline {

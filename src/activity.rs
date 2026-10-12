@@ -269,7 +269,15 @@ fn codex_boundary(paths: &RunPaths) -> anyhow::Result<CodexActivityBoundary> {
 pub(crate) fn prepare_codex_thread(paths: &RunPaths, meta: &crate::RunMeta) -> anyhow::Result<()> {
     let path = match locate_session_file(meta) {
         SessionFileObservation::Found { path, .. } => Some(path),
-        _ => None,
+        // A new thread has no earlier turns to skip.
+        SessionFileObservation::Unavailable { .. } if meta.mode == crate::RunMode::Run => None,
+        SessionFileObservation::Missing { .. } | SessionFileObservation::NotApplicable => None,
+        // A continued thread whose recording could not be looked up may hold
+        // earlier turns, so starting at its beginning would attribute them to
+        // this run.
+        SessionFileObservation::Unavailable { detail } => {
+            anyhow::bail!("Codex recording could not be located: {detail}")
+        }
     };
     let offset = path
         .as_ref()
