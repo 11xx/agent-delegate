@@ -642,7 +642,7 @@ fn copied_fork_history_has_bounds_instead_of_a_consumption_sum() {
 }
 
 #[test]
-fn pi_rewind_warning_qualifies_status_and_fleet_measurements() {
+fn pi_rewind_counts_every_branch_through_typed_consumption() {
     let fixture = Fixture::new();
     let mut records: Vec<Value> = pi_recording()
         .lines()
@@ -661,50 +661,100 @@ fn pi_rewind_warning_qualifies_status_and_fleet_measurements() {
         session: Some(PI_SESSION),
         ..Run::default()
     });
-    let paths = agent_delegate::RunStore::new(fixture.state.join("agent-delegate"))
-        .paths("rewind")
-        .unwrap();
-    let source = agent_delegate::exchange::Stores::rooted("pi", fixture.state.join("pi/sessions"))
-        .unwrap()
-        .run_usage(&paths.read_meta().unwrap())
-        .unwrap();
-    assert_eq!(source.cost.unwrap().usd, 0.01);
-    assert!(source
-        .notes
-        .iter()
-        .any(|note| note.contains("abandoned branch")));
     let usage = fixture.usage("rewind");
-    assert_eq!(usage["measurement"]["money"][0]["amount"], 0.01, "{usage}");
-    assert_eq!(usage["measurement"]["complete"], false, "{usage}");
+    let measurement = &usage["measurement"];
+    assert_eq!(measurement["tokens"]["input"], 11, "{usage}");
+    assert_eq!(measurement["counters"]["input"]["amount"], 11, "{usage}");
+    let cost = measurement["money"][0]["amount"].as_f64().unwrap();
+    assert!((cost - 9.01).abs() < 1e-9, "{usage}");
+    assert_eq!(measurement["accounting"]["basis"], "summed-requests");
+    assert_eq!(measurement["accounting"]["selection"], "retained-branches");
+    assert_eq!(
+        measurement["consumption_events"],
+        json!({"counted":2,"active_branch":1,"other_branches":1,"repeats":0}),
+        "{usage}"
+    );
+    assert_eq!(measurement["complete"], true, "{usage}");
+    let notes = measurement["notes"].as_array().unwrap();
+    assert!(!notes.contains(&json!("abandoned-branch")), "{usage}");
+    assert!(!notes.contains(&json!("source-accounting-note")), "{usage}");
     assert!(
-        usage["measurement"]["notes"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("abandoned-branch")),
+        notes.contains(&json!("served-models-active-branch")),
         "{usage}"
     );
     let fleet = fixture.json(&["list", "--usage", "--json"]);
     let total = harness(&fleet["totals"], "pi");
-    assert_eq!(total["complete"], false, "{total}");
-    assert_eq!(total["money"][0]["complete"], false, "{total}");
-    for args in [vec!["status", "rewind"], vec!["list", "--usage"]] {
-        let text = fixture.text(&args);
-        assert!(text.contains("abandoned-branch"), "{text}");
-        assert!(text.contains("incomplete"), "{text}");
-    }
+    assert_eq!(total["complete"], true, "{total}");
+    assert_eq!(total["counters"]["input"]["amount"], 11, "{total}");
     let waited = fixture.json(&["wait", "rewind", "--json"]);
-    assert_eq!(waited["usage"]["measurement"]["complete"], false);
-    let followed = fixture.text(&["follow", "rewind", "--consumer", "rewind", "--json"]);
-    let summary: Value = followed
+    assert_eq!(waited["usage"]["measurement"]["tokens"]["input"], 11);
+}
+
+#[test]
+fn pi_consumption_keeps_a_missing_counter_a_known_subtotal() {
+    let fixture = Fixture::new();
+    let mut records: Vec<Value> = pi_recording()
         .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .find(|row| row["kind"] == "summary")
-        .unwrap();
-    assert_eq!(summary["usage"]["measurement"]["complete"], false);
-    assert!(summary["usage"]["measurement"]["notes"]
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    records[4]["message"]["usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("reasoning");
+    records[5]["parentId"] = json!("user-1");
+    fixture.record(
+        &format!("pi/sessions/project/2026-01-01T10-00-00-000Z_{PI_SESSION}.jsonl"),
+        &records.iter().map(|r| format!("{r}\n")).collect::<String>(),
+    );
+    fixture.add(Run {
+        handle: "gap",
+        backend: "pi",
+        session: Some(PI_SESSION),
+        ..Run::default()
+    });
+    let usage = fixture.usage("gap");
+    let counters = &usage["measurement"]["counters"];
+    assert_eq!(counters["reasoning"]["complete"], false, "{usage}");
+    assert_eq!(counters["reasoning"]["missing"], 1, "{usage}");
+    assert_eq!(counters["reasoning"]["counted"], 1, "{usage}");
+    assert!(counters["reasoning"]["amount"].is_null(), "{usage}");
+    assert_eq!(counters["reasoning"]["known_subtotal"], 1, "{usage}");
+    assert_eq!(counters["input"]["complete"], true, "{usage}");
+    assert_eq!(usage["measurement"]["complete"], false, "{usage}");
+}
+
+#[test]
+fn pi_consumption_qualifies_every_figure_when_a_record_cannot_be_read() {
+    let fixture = Fixture::new();
+    let mut recording = pi_recording();
+    recording.push_str("{not json\n");
+    fixture.record(
+        &format!("pi/sessions/project/2026-01-01T10-00-00-000Z_{PI_SESSION}.jsonl"),
+        &recording,
+    );
+    fixture.add(Run {
+        handle: "torn",
+        backend: "pi",
+        session: Some(PI_SESSION),
+        ..Run::default()
+    });
+    let usage = fixture.usage("torn");
+    let measurement = &usage["measurement"];
+    assert_eq!(measurement["complete"], false, "{usage}");
+    assert_eq!(measurement["source_complete"], false, "{usage}");
+    assert_eq!(
+        measurement["counters"]["input"]["complete"], false,
+        "{usage}"
+    );
+    assert_eq!(
+        measurement["counters"]["input"]["known_subtotal"], 11,
+        "{usage}"
+    );
+    assert_eq!(measurement["money"][0]["complete"], false, "{usage}");
+    assert!(measurement["notes"]
         .as_array()
         .unwrap()
-        .contains(&json!("abandoned-branch")));
+        .contains(&json!("source-consumption-incomplete")));
 }
 
 #[test]

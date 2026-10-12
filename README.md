@@ -775,13 +775,17 @@ prints the same usage as one `usage:` line with category qualifications.
 
 A final process observation does not establish complete accounting. Source
 bounds, read gaps, unrecognized records and accounting notes make
-measurements incomplete. Pi
-abandoned-branch warnings mean the reader measured only the active branch;
-its known amounts remain visible with that reason. For `summed-requests`,
-the reader does not establish that every event recorded each counter or
-cost, so those figures remain qualified known subtotals. A `recorded-total`
-category is complete only when every component model recorded it and the
-source covers the session.
+measurements incomplete. A recording that retains branches, as Pi's does when
+a session is rewound, reports tapes' typed `consumption`: every branch's
+requests counted once, `summed-requests` over `retained-branches`. Its
+`consumption_events` split the counted events between the active branch and
+the others; served models stay the active branch's, noted
+`served-models-active-branch`. An unreadable record, a stopped request or a
+partial read is `source-consumption-incomplete`. For `summed-requests`, a
+counter or cost that some counted events did not record is a qualified known
+subtotal, per category, and an unpriced event leaves money a known subtotal. A
+`recorded-total` category is complete only when every component model
+recorded it and the source covers the session.
 
 Claude terminal events carry `warnings` and `pending_background_work`. A
 `background-work-pending` warning lists unresolved work as objects with

@@ -118,9 +118,12 @@ one total per kind and currency, never added across kinds, with the sessions'
 cost_coverage combined. Each token
 category carries its own complete, counted, missing and known_subtotal or
 bounds. Source bounds, read gaps, unrecognized records and accounting notes
-withhold completeness. Pi abandoned-branch warnings qualify the active-branch
-measurement. Summed
-requests have unproven per-event counter/cost coverage and remain qualified.
+withhold completeness. A Pi recording reports tapes' typed consumption across
+every retained branch (summed-requests, retained-branches), with
+consumption_events naming the active and other branches; served models stay the
+active branch's. An unreadable record or partial read is
+source-consumption-incomplete. A counter or cost some counted events did not
+record is a known subtotal per category, never complete.
 Served-model attribution is incomplete and never added to session figures.
 Recording paths and raw reader errors are replaced by fixed reason categories.
 list --usage [--label LABEL] [--change CHANGE | --journal FILE] [--by label|change]

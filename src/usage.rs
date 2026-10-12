@@ -16,7 +16,7 @@ use agent_tapes_core::model::{
     Accounting, AccountingBasis, AccountingCoverage, Cost, CostCoverage, ModelObservationStatus,
     Tokens,
 };
-use agent_tapes_core::usage::{ObservationBasis, UsageView};
+use agent_tapes_core::usage::{Consumption, ConsumptionEvents, ObservationBasis, UsageView};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -149,6 +149,10 @@ pub struct Measurement {
     pub money: Vec<Money>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_coverage: Option<CostCoverage>,
+    /// Which branch holds the events a retained-branches figure counted;
+    /// served models and the lifecycle read the active branch alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consumption_events: Option<ConsumptionEvents>,
     pub frontier: Frontier,
     pub truncated: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -395,7 +399,18 @@ fn measure(stores: &Stores, run: &RetainedRun, peers: &[&RetainedRun]) -> RunUsa
     }
 }
 
-fn measurement(harness: &str, view: UsageView) -> Measurement {
+fn measurement(harness: &str, mut view: UsageView) -> Measurement {
+    // A recording that retains branches reports its figure across all of them
+    // as typed `consumption`; the view's own counters and notes describe only
+    // the active branch, so the figure replaces them.
+    let consumption = view.consumption.take();
+    if let Some(consumption) = &consumption {
+        view.accounting = Some(consumption.accounting.clone());
+        view.tokens = consumption.tokens.clone();
+        view.cost = consumption.cost.clone();
+        view.cost_coverage = consumption.cost_coverage.clone();
+        view.notes.clear();
+    }
     let coverage = view
         .accounting
         .as_ref()
@@ -403,14 +418,15 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
     let mut notes: BTreeSet<String> = view
         .notes
         .iter()
-        .map(|note| {
-            if note.contains("abandoned branch") {
-                "abandoned-branch".to_owned()
-            } else {
-                "source-accounting-note".to_owned()
-            }
-        })
+        .map(|_| "source-accounting-note".to_owned())
         .collect();
+    if consumption
+        .as_ref()
+        .is_some_and(|c| !consumption_read_complete(c))
+    {
+        notes.insert("source-consumption-incomplete".to_owned());
+    }
+
     if view.truncated || !view.truncation.is_empty() {
         notes.insert("source-bounded".to_owned());
     }
@@ -431,13 +447,29 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
         notes.insert("source-attribution-incomplete".to_owned());
     }
     let complete = notes.is_empty() && coverage == Some(AccountingCoverage::Session);
+    if consumption
+        .as_ref()
+        .is_some_and(|c| c.events.other_branches > 0)
+    {
+        notes.insert("served-models-active-branch".to_owned());
+    }
     let recorded_total = view
         .accounting
         .as_ref()
         .is_some_and(|a| a.basis == AccountingBasis::RecordedTotal);
-    if !recorded_total {
+    if !recorded_total && consumption.is_none() {
         notes.insert("event-counter-coverage-unavailable".to_owned());
     }
+    let money_basis_complete = match &consumption {
+        Some(consumption) => {
+            consumption_read_complete(consumption)
+                && consumption
+                    .measurement_coverage
+                    .get("cost")
+                    .is_some_and(|cost| cost.missing == 0 && cost.unpriced == 0)
+        }
+        None => recorded_total,
+    };
     let model_requests = view.by_model.as_ref().is_some_and(|models| {
         models
             .iter()
@@ -462,12 +494,16 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
         view.cost.as_ref(),
         view.cost_coverage.as_ref(),
         view.tokens.as_ref(),
-        model_zero_coverage
-            && (model_requests
-                || view
-                    .attribution
-                    .as_ref()
-                    .is_some_and(|a| a.basis == ObservationBasis::UsageRecord && a.counted > 0)),
+        match &consumption {
+            Some(consumption) => consumption.events.counted > 0,
+            None => {
+                model_zero_coverage
+                    && (model_requests
+                        || view.attribution.as_ref().is_some_and(|a| {
+                            a.basis == ObservationBasis::UsageRecord && a.counted > 0
+                        }))
+            }
+        },
         positive_model_usage,
     );
     if money_status == MoneyStatus::Unpriced
@@ -489,7 +525,7 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
                 currency: "USD",
                 amount: cost.usd,
                 complete: complete
-                    && recorded_total
+                    && money_basis_complete
                     && scope == "backend-session"
                     && priced_completely(cost_coverage),
                 pricing_basis: "unknown",
@@ -543,16 +579,19 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
             })
             .collect(),
     };
-    let counters = Counters::from_tokens(view.tokens.as_ref(), |get| {
-        complete
-            && recorded_total
-            && view.by_model.as_ref().is_none_or(|models| {
-                !models.is_empty()
-                    && models
-                        .iter()
-                        .all(|model| get(model.tokens.as_ref()).is_some())
-            })
-    });
+    let counters = match &consumption {
+        Some(consumption) => Counters::from_consumption(consumption, complete),
+        None => Counters::from_tokens(view.tokens.as_ref(), |get| {
+            complete
+                && recorded_total
+                && view.by_model.as_ref().is_none_or(|models| {
+                    !models.is_empty()
+                        && models
+                            .iter()
+                            .all(|model| get(model.tokens.as_ref()).is_some())
+                })
+        }),
+    };
     let session_money: Vec<_> = money(
         &view.cost,
         view.cost_coverage.as_ref(),
@@ -573,6 +612,7 @@ fn measurement(harness: &str, view: UsageView) -> Measurement {
         money_status,
         money: session_money,
         cost_coverage: view.cost_coverage,
+        consumption_events: consumption.map(|consumption| consumption.events),
         counters,
         source_complete: complete,
         complete: all_complete,
@@ -922,7 +962,51 @@ pub struct Counters {
 
 type TokenGetter = fn(Option<&Tokens>) -> Option<u64>;
 
+/// Whether tapes reached every event of the recording and could read all of
+/// it. `incomplete` also states each counter or price some events lack, so the
+/// read is complete when those are its only reasons.
+fn consumption_read_complete(consumption: &Consumption) -> bool {
+    let subtotals = consumption
+        .measurement_coverage
+        .values()
+        .filter(|coverage| coverage.missing > 0 || coverage.unpriced > 0)
+        .count();
+    consumption.accounting.coverage == AccountingCoverage::Session
+        && consumption.incomplete.len() == subtotals
+}
+
 impl Counters {
+    /// Counters over events tapes counted: a counter some counted events did
+    /// not record is a known subtotal, complete only over a complete read.
+    fn from_consumption(consumption: &Consumption, source_complete: bool) -> Self {
+        let read_complete = source_complete && consumption_read_complete(consumption);
+        let counter = |name: &str, get: TokenGetter| {
+            let value = get(consumption.tokens.as_ref());
+            let coverage = consumption
+                .measurement_coverage
+                .get(name)
+                .copied()
+                .unwrap_or_default();
+            let complete = value.is_some() && read_complete && coverage.missing == 0;
+            Counter {
+                amount: value.filter(|_| complete),
+                known_subtotal: value,
+                at_least: value,
+                at_most: value.filter(|_| complete),
+                counted: coverage.measured,
+                missing: coverage.missing,
+                complete,
+            }
+        };
+        Self {
+            input: counter("input", |t| t.and_then(|t| t.input)),
+            output: counter("output", |t| t.and_then(|t| t.output)),
+            reasoning: counter("reasoning", |t| t.and_then(|t| t.reasoning)),
+            cache_read: counter("cache_read", |t| t.and_then(|t| t.cache_read)),
+            cache_write: counter("cache_write", |t| t.and_then(|t| t.cache_write)),
+        }
+    }
+
     fn from_tokens(tokens: Option<&Tokens>, complete: impl Fn(TokenGetter) -> bool) -> Self {
         let counter = |get: TokenGetter| {
             let value = get(tokens);
