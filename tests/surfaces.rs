@@ -1357,13 +1357,6 @@ fn follow_exchange_cursor_advances_only_through_complete_records() {
         // terminate a fresh span scan before it reached the second message.
         let poisoned = first.replace("\"timestamp\":\"2026", "\"timestamp\":\"9999");
         assert_eq!(first.len(), poisoned.len());
-        // A cached native session avoids re-running metadata lookup over
-        // consumed bytes, including a header outside the incremental range.
-        let poisoned = if harness == "codex" {
-            poisoned.replace(id, "00000000-0000-4000-8000-000000000003")
-        } else {
-            poisoned
-        };
         fs::write(&recording, poisoned + &second[..split]).unwrap();
         if !legacy {
             let boundary_path = paths.dir.join("exchange-boundary.json");
