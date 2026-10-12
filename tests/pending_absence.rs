@@ -1,8 +1,7 @@
 //! A lookup that has not finished is never read as absence or completion.
 //!
-//! The fixtures are synthetic Claude stores whose transcripts are large enough
-//! that resolving a session id prefix, or an id no recording holds, decodes
-//! every candidate and takes far longer than a supervisor probe waits.
+//! The store is a few small recordings, and the lookup delay seam makes a
+//! native lookup outlast its probe wait on any machine.
 
 #[path = "common/executable.rs"]
 mod executable;
@@ -12,17 +11,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use agent_delegate::{RunPaths, RunStore};
-use serde_json::json;
+use serde_json::Value;
 
 static FIXTURE_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-const RECORDINGS: u32 = 192;
-const TRANSCRIPT_BYTES: usize = 4 * 1024 * 1024 - 2048;
 
 /// The id of recording `index`; its first segment is unique, so a prefix of
 /// it selects exactly one recording.
@@ -33,42 +28,7 @@ fn recording_id(index: u32) -> String {
 /// A unique prefix of the recording that runs under test point at.
 const TARGET_PREFIX: &str = "00000020";
 const ABSENT_ID: &str = "ffffffff-0000-4000-8000-000000000000";
-
-/// One synthetic Claude store shared by every test in this file. Resolving a
-/// prefix or an absent id walks all of its large transcripts.
-fn recordings() -> &'static Path {
-    static ROOT: OnceLock<PathBuf> = OnceLock::new();
-    static BUILD: Mutex<()> = Mutex::new(());
-    ROOT.get_or_init(|| {
-        let _building = BUILD.lock().unwrap();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/pending-absence-recordings");
-        let project = root.join("claude/projects/project");
-        let complete = root.join(format!("complete-{RECORDINGS}"));
-        if !complete.exists() {
-            let _ = fs::remove_dir_all(&root);
-            fs::create_dir_all(&project).unwrap();
-            for index in 1..=RECORDINGS {
-                let id = recording_id(index);
-                let message = json!({
-                    "type": "assistant", "sessionId": id, "uuid": "history",
-                    "timestamp": "2026-01-01T10:00:02Z", "cwd": "/fixtures/project",
-                    "message": {"role": "assistant", "content": [
-                        {"type": "text", "text": "x".repeat(TRANSCRIPT_BYTES)}
-                    ]}
-                });
-                fs::write(project.join(format!("{id}.jsonl")), format!("{message}\n")).unwrap();
-            }
-            fs::write(&complete, "").unwrap();
-        }
-        root
-    })
-}
-
-fn target_recording() -> PathBuf {
-    recordings()
-        .join("claude/projects/project")
-        .join(format!("{}.jsonl", recording_id(0x20)))
-}
+const TRANSCRIPT: &str = "a short recorded exchange";
 
 struct Fixture {
     root: PathBuf,
@@ -79,7 +39,8 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// A fixture whose Claude backend runs `backend` as a shell script.
+    /// A fixture whose Claude backend runs `backend` as a shell script, over a
+    /// store of a few small recordings.
     fn new(backend: &str) -> Self {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
             "target/pending-absence-{}-{}",
@@ -116,6 +77,17 @@ printf '{"backend":"%s","effort":"low","model":"fixture-model","profile":"%s","p
             "#!/bin/sh\nprintf '{\"threads\":[]}\\n'\n",
         );
         executable::write_executable(&bin.join("claude"), backend);
+        let project = root.join("claude/projects/project");
+        fs::create_dir_all(&project).unwrap();
+        for index in [1, 2, 3, 0x20] {
+            let id = recording_id(index);
+            let record = serde_json::json!({
+                "type": "assistant", "sessionId": id, "uuid": "history",
+                "timestamp": "2026-01-01T10:00:02Z", "cwd": "/fixtures/project",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": TRANSCRIPT}]}
+            });
+            fs::write(project.join(format!("{id}.jsonl")), format!("{record}\n")).unwrap();
+        }
         let brief = root.join("brief.md");
         fs::write(&brief, "Do the fixture task.\n").unwrap();
         Self {
@@ -127,6 +99,7 @@ printf '{"backend":"%s","effort":"low","model":"fixture-model","profile":"%s","p
         }
     }
 
+    /// A command whose native lookups take two seconds to start answering.
     fn command(&self) -> Command {
         let mut path = OsString::from(&self.bin);
         path.push(":");
@@ -136,7 +109,8 @@ printf '{"backend":"%s","effort":"low","model":"fixture-model","profile":"%s","p
             .env("PATH", path)
             .env("HOME", self.root.join("home"))
             .env("XDG_STATE_HOME", &self.state)
-            .env("CLAUDE_CONFIG_DIR", recordings().join("claude"))
+            .env("CLAUDE_CONFIG_DIR", self.root.join("claude"))
+            .env("AGENT_DELEGATE_LOOKUP_DELAY_MS", "2000")
             .env("CODEX_HOME", self.root.join("codex"))
             .env("PI_CODING_AGENT_DIR", self.root.join("pi"))
             .env("PI_CODING_AGENT_SESSION_DIR", self.root.join("pi/sessions"))
@@ -180,6 +154,12 @@ printf '{"backend":"%s","effort":"low","model":"fixture-model","profile":"%s","p
         RunStore::new(self.state.join("agent-delegate"))
     }
 
+    fn recording(&self, index: u32) -> PathBuf {
+        self.root
+            .join("claude/projects/project")
+            .join(format!("{}.jsonl", recording_id(index)))
+    }
+
     fn handles(&self) -> usize {
         fs::read_dir(self.state.join("agent-delegate/runs"))
             .map(|entries| entries.count())
@@ -188,8 +168,8 @@ printf '{"backend":"%s","effort":"low","model":"fixture-model","profile":"%s","p
 
     /// A launched run whose child is alive, has written nothing, and whose
     /// recorded session id is a prefix of an existing recording. The recording
-    /// is written after the run started, so it is the run's own artifact.
-    fn started_run_with_slow_recording(&self) -> (RunPaths, u32) {
+    /// is touched after the run started, so it is the run's own artifact.
+    fn started_run_with_recording(&self) -> (RunPaths, u32) {
         let paths = self.launch();
         let deadline = Instant::now() + Duration::from_secs(10);
         let pid = loop {
@@ -204,7 +184,7 @@ printf '{"backend":"%s","effort":"low","model":"fixture-model","profile":"%s","p
             .unwrap();
         let recording = fs::OpenOptions::new()
             .write(true)
-            .open(target_recording())
+            .open(self.recording(0x20))
             .unwrap();
         recording.set_modified(SystemTime::now()).unwrap();
         (paths, pid)
@@ -234,10 +214,28 @@ fn stderr(output: &Output) -> String {
 
 const SLEEPING_BACKEND: &str = "#!/bin/sh\nexec sleep 120\n";
 
+fn exiting_backend(session: &str) -> String {
+    format!(
+        "#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{{\"type\":\"result\",\"session_id\":\"{session}\",\"result\":\"done\"}}'\n"
+    )
+}
+
+fn await_exit(paths: &RunPaths) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while paths.read_exit().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the exit was never published");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn boundary(paths: &RunPaths) -> Value {
+    serde_json::from_slice(&fs::read(paths.dir.join("exchange-boundary.json")).unwrap()).unwrap()
+}
+
 #[test]
 fn wait_kill_on_stall_leaves_a_run_whose_native_lookup_is_still_pending() {
     let fixture = Fixture::new(SLEEPING_BACKEND);
-    let (paths, pid) = fixture.started_run_with_slow_recording();
+    let (paths, pid) = fixture.started_run_with_recording();
     let output = fixture
         .command()
         .args([
@@ -246,7 +244,7 @@ fn wait_kill_on_stall_leaves_a_run_whose_native_lookup_is_still_pending() {
             "--on-stall",
             "kill",
             "--timeout",
-            "6",
+            "3",
         ])
         .output()
         .unwrap();
@@ -266,9 +264,9 @@ fn wait_kill_on_stall_leaves_a_run_whose_native_lookup_is_still_pending() {
 }
 
 #[test]
-fn rerun_refuses_a_run_whose_native_lookup_is_still_pending() {
+fn rerun_waits_out_a_pending_native_lookup_before_it_decides() {
     let fixture = Fixture::new(SLEEPING_BACKEND);
-    let (paths, pid) = fixture.started_run_with_slow_recording();
+    let (paths, pid) = fixture.started_run_with_recording();
     let output = fixture
         .command()
         .args(["rerun", &paths.handle])
@@ -280,64 +278,29 @@ fn rerun_refuses_a_run_whose_native_lookup_is_still_pending() {
     stop(pid);
     assert!(survived, "the child was killed: {}", stderr(&output));
     assert!(!exited, "{}", stderr(&output));
-    assert!(!output.status.success(), "{}", stderr(&output));
     assert_eq!(handles, 1, "a rerun allocated a new run");
-    // Whether the lookup answered in time or not, the rerun refuses: either
-    // the recording shows the run started, or its absence is not established.
+    assert!(!output.status.success(), "{}", stderr(&output));
+    // The first answer was pending; the rerun refused on the answer it
+    // waited for, not on the absence of one.
     assert!(
-        stderr(&output).contains("refused") && stderr(&output).contains("started"),
+        stderr(&output).contains("already started; its first artifact was backend session file"),
         "{}",
         stderr(&output)
     );
 }
 
-/// Terminal publication is measured from the backend's last act to the exit
-/// record, which is stamped after every terminal step has run.
-const TERMINAL_BOUND: Duration = Duration::from_millis(1500);
-
 #[test]
-fn terminal_publication_with_an_absent_session_among_large_recordings_is_bounded() {
-    let backend = format!(
-        "#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{{\"type\":\"result\",\"session_id\":\"{ABSENT_ID}\",\"result\":\"done\"}}'\ndate +%s%N > \"$MARKER\"\n"
-    );
-    let fixture = Fixture::new(&backend);
-    let marker = fixture.root.join("backend-exited");
-    let mut command = fixture.command();
-    command.env("MARKER", &marker);
-    let output = command
-        .args([
-            "run",
-            "--profile",
-            "implement",
-            "--backend",
-            "claude",
-            "--repo",
-        ])
-        .arg(&fixture.task)
-        .arg("--brief")
-        .arg(&fixture.brief)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{}", stderr(&output));
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let handle = stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("handle: "))
-        .unwrap();
-    let paths = fixture.store().paths(handle).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let exit = loop {
-        if let Some(exit) = paths.read_exit().unwrap() {
-            break exit;
-        }
-        assert!(Instant::now() < deadline, "the exit was never published");
-        thread::sleep(Duration::from_millis(20));
-    };
-    let exited_at: i128 = fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
-    let published_at = exit.end_timestamp.timestamp_nanos_opt().unwrap() as i128;
-    let latency = Duration::from_nanos((published_at - exited_at).max(0) as u64);
+fn terminal_publication_records_a_pending_end_lookup_instead_of_waiting() {
+    let fixture = Fixture::new(&exiting_backend(ABSENT_ID));
+    let paths = fixture.launch();
+    await_exit(&paths);
+    let boundary = boundary(&paths);
+    assert_eq!(boundary["session_id"], ABSENT_ID);
+    assert!(boundary["end"].is_null(), "{boundary}");
+    assert!(boundary["ended_at"].is_string(), "{boundary}");
+    let reason = boundary["unavailable"].as_str().unwrap_or_default();
     assert!(
-        latency < TERMINAL_BOUND,
-        "the exit was published {latency:?} after the backend exited"
+        reason.contains("end position could not be captured") && reason.contains("pending"),
+        "{boundary}"
     );
 }

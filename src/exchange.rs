@@ -831,6 +831,7 @@ fn capture_terminal_end(
     meta: &crate::RunMeta,
     session: &str,
     boundary: &mut RunBoundary,
+    locate: impl FnOnce(&crate::RunMeta) -> crate::status::SessionFileObservation,
 ) -> String {
     let unavailable = |boundary: &mut RunBoundary, what: &str, reason: String| {
         boundary
@@ -864,7 +865,7 @@ fn capture_terminal_end(
         boundary.path.clone().filter(|path| path.is_file()),
     ) {
         (Some(_), Some(path)) => Some(path),
-        _ => match crate::status::locate_session_file_bounded(meta) {
+        _ => match locate(meta) {
             crate::status::SessionFileObservation::Found { path, .. } => Some(path),
             crate::status::SessionFileObservation::Unavailable { detail } => {
                 unavailable(boundary, "end position", detail);
@@ -1005,7 +1006,12 @@ impl Stores {
         };
         if let Some(session) = meta.session_id.as_deref() {
             let identity = if terminal {
-                capture_terminal_end(&meta, session, &mut boundary)
+                capture_terminal_end(
+                    &meta,
+                    session,
+                    &mut boundary,
+                    crate::status::locate_session_file_bounded,
+                )
             } else {
                 self.capture_end(&meta, session, &mut boundary)?
             };
@@ -2895,7 +2901,12 @@ mod tests {
         }))
         .unwrap();
         // The retained locator answers; no store is consulted to find it.
-        let identity = capture_terminal_end(&paths.read_meta().unwrap(), "00000020", &mut boundary);
+        let identity = capture_terminal_end(
+            &paths.read_meta().unwrap(),
+            "00000020",
+            &mut boundary,
+            |_| panic!("the retained locator needs no lookup"),
+        );
         assert_eq!(identity, canonical);
         assert_eq!(boundary.end, Some(11));
         assert_eq!(boundary.end_path, Some(recording));
@@ -2934,6 +2945,62 @@ mod tests {
                 .is_some_and(|reason| reason.contains("native lookup pending")),
             "{:?}",
             boundary.unavailable
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn terminal_capture_of_a_fresh_run_follows_its_bounded_lookup() {
+        use crate::status::SessionFileObservation;
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/exchange-bounded-end-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let recording = root.join("recording.jsonl");
+        std::fs::write(&recording, "0123456789\n").unwrap();
+        let paths = crate::RunStore::new(root.join("state"))
+            .create_run(Some("fresh"), "claude")
+            .unwrap();
+        let time = Utc::now();
+        std::fs::write(&paths.meta, serde_json::json!({"route":{"backend":"claude","model":"fixture-model","provider":"fixture","profile":"implement","effort":"low","route_version":"fixture","stability":"stable"},
+            "backend":"claude","mode":"run","program":"claude","argv":[],"cwd":"/fixtures/project","brief_path":paths.brief,"brief_source":"fixture","label":"fresh",
+            "session_id":"fresh-session","start_timestamp":time,"first_output_deadline":time}).to_string()).unwrap();
+        let meta = paths.read_meta().unwrap();
+        let open = || -> RunBoundary {
+            serde_json::from_value(serde_json::json!({
+                "schema":BOUNDARY_SCHEMA,"backend":"claude","session_id":null,"path":null,"offset":0
+            }))
+            .unwrap()
+        };
+
+        let mut found = open();
+        let observed = SessionFileObservation::Found {
+            path: recording.clone(),
+            age_secs: Some(0),
+        };
+        let identity = capture_terminal_end(&meta, "fresh-session", &mut found, |_| observed);
+        assert_eq!(identity, "fresh-session");
+        assert_eq!(found.end, Some(11));
+        assert_eq!(found.end_path, Some(recording));
+        assert_eq!(found.unavailable, None);
+
+        let mut missing = open();
+        let observed = SessionFileObservation::Missing {
+            expected: "recording.jsonl".into(),
+        };
+        capture_terminal_end(&meta, "fresh-session", &mut missing, |_| observed);
+        assert_eq!((missing.end, missing.unavailable), (None, None));
+
+        let mut pending = open();
+        let observed = SessionFileObservation::Unavailable {
+            detail: "native lookup pending".into(),
+        };
+        capture_terminal_end(&meta, "fresh-session", &mut pending, |_| observed);
+        assert_eq!(pending.end, None);
+        assert_eq!(
+            pending.unavailable.as_deref(),
+            Some("the run's end position could not be captured: native lookup pending")
         );
         let _ = std::fs::remove_dir_all(root);
     }

@@ -4,6 +4,17 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 const LOOKUP_WAIT: Duration = Duration::from_millis(50);
+/// Test seam: a whole number of milliseconds here delays every native lookup
+/// before it starts, so a lookup outlasts its probe wait on any machine
+/// instead of depending on how fast a store scan runs.
+const LOOKUP_DELAY_OVERRIDE: &str = "AGENT_DELEGATE_LOOKUP_DELAY_MS";
+
+fn lookup_delay() -> Duration {
+    std::env::var(LOOKUP_DELAY_OVERRIDE)
+        .ok()
+        .and_then(|millis| millis.parse().ok())
+        .map_or(Duration::ZERO, Duration::from_millis)
+}
 const RESULT_LIFETIME: Duration = Duration::from_secs(1);
 const MAX_LOOKUPS: usize = 32;
 
@@ -23,7 +34,7 @@ impl LookupCache {
         key: String,
         load: impl FnOnce() -> SessionFileObservation + Send + 'static,
     ) -> SessionFileObservation {
-        self.observe_with(key, load, true, Duration::from_millis(500))
+        self.observe_with(key, load, true, Duration::from_millis(500), lookup_delay())
     }
 
     pub(crate) fn observe(
@@ -31,7 +42,7 @@ impl LookupCache {
         key: String,
         load: impl FnOnce() -> SessionFileObservation + Send + 'static,
     ) -> SessionFileObservation {
-        self.observe_with(key, load, false, LOOKUP_WAIT)
+        self.observe_with(key, load, false, LOOKUP_WAIT, lookup_delay())
     }
 
     fn observe_with(
@@ -40,6 +51,7 @@ impl LookupCache {
         load: impl FnOnce() -> SessionFileObservation + Send + 'static,
         fresh: bool,
         wait: Duration,
+        delay: Duration,
     ) -> SessionFileObservation {
         self.entries.retain(|_, lookup| {
             // Harvest abandoned probes too, so finished workers release capacity.
@@ -72,6 +84,7 @@ impl LookupCache {
             }
             let (sender, receiver) = mpsc::channel();
             std::thread::spawn(move || {
+                std::thread::sleep(delay);
                 let _ = sender.send(load());
             });
             self.entries.insert(
@@ -173,6 +186,43 @@ mod tests {
             }),
             found
         );
+    }
+
+    #[test]
+    fn a_delayed_lookup_outlasts_its_probe_wait() {
+        let mut cache = LookupCache::default();
+        let found = SessionFileObservation::Found {
+            path: "recording.jsonl".into(),
+            age_secs: Some(0),
+        };
+        let load = {
+            let found = found.clone();
+            move || found
+        };
+        assert_eq!(
+            cache.observe_with(
+                "delayed".into(),
+                load,
+                false,
+                LOOKUP_WAIT,
+                Duration::from_millis(400)
+            ),
+            unavailable("native lookup pending")
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let observed = cache.observe_with(
+                "delayed".into(),
+                || panic!("lookup duplicated"),
+                false,
+                LOOKUP_WAIT,
+                Duration::ZERO,
+            );
+            if observed == found {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the lookup never finished");
+        }
     }
 
     #[test]
