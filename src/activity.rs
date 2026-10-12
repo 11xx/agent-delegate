@@ -252,6 +252,9 @@ struct CodexActivityBoundary {
     path: Option<PathBuf>,
     offset: u64,
     turn_id: Option<String>,
+    /// Why the thread's start position is not known; its readers estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unavailable: Option<String>,
 }
 
 fn codex_boundary(paths: &RunPaths) -> anyhow::Result<CodexActivityBoundary> {
@@ -267,16 +270,27 @@ fn codex_boundary(paths: &RunPaths) -> anyhow::Result<CodexActivityBoundary> {
 
 /// Capture the confirmed thread's rollout position before sending its brief.
 pub(crate) fn prepare_codex_thread(paths: &RunPaths, meta: &crate::RunMeta) -> anyhow::Result<()> {
-    let path = match locate_session_file(meta) {
+    capture_codex_thread(paths, meta, locate_session_file(meta))
+}
+
+pub(crate) fn capture_codex_thread(
+    paths: &RunPaths,
+    meta: &crate::RunMeta,
+    located: SessionFileObservation,
+) -> anyhow::Result<()> {
+    let mut unavailable = None;
+    let path = match located {
         SessionFileObservation::Found { path, .. } => Some(path),
         // A new thread has no earlier turns to skip.
         SessionFileObservation::Unavailable { .. } if meta.mode == crate::RunMode::Run => None,
         SessionFileObservation::Missing { .. } | SessionFileObservation::NotApplicable => None,
         // A continued thread whose recording could not be looked up may hold
-        // earlier turns, so starting at its beginning would attribute them to
-        // this run.
+        // earlier turns, so its start position is unknown rather than zero.
         SessionFileObservation::Unavailable { detail } => {
-            anyhow::bail!("Codex recording could not be located: {detail}")
+            unavailable = Some(format!(
+                "the thread's start position could not be captured: {detail}"
+            ));
+            None
         }
     };
     let offset = path
@@ -293,6 +307,7 @@ pub(crate) fn prepare_codex_thread(paths: &RunPaths, meta: &crate::RunMeta) -> a
         path,
         offset,
         turn_id: None,
+        unavailable,
     };
     crate::store::write_json_atomic(&paths.dir.join("codex-activity-boundary.json"), &boundary)
 }

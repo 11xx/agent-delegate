@@ -625,7 +625,7 @@ fn run_boundary(paths: &crate::RunPaths, meta: &crate::RunMeta) -> Result<RunBou
                 record_mode: false,
                 end_record: None,
                 started_at: Some(meta.start_timestamp),
-                unavailable: None,
+                unavailable: value["unavailable"].as_str().map(str::to_owned),
                 turn_id: value["turn_id"].as_str().map(str::to_owned),
                 end: None,
                 end_path: None,
@@ -2900,6 +2900,41 @@ mod tests {
         assert_eq!(boundary.end, Some(11));
         assert_eq!(boundary.end_path, Some(recording));
         assert_eq!(boundary.unavailable, None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_continued_codex_thread_that_cannot_be_located_starts_an_estimated_span() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/exchange-codex-start-{}",
+            std::process::id()
+        ));
+        let paths = crate::RunStore::new(root.join("state"))
+            .create_run(Some("continued"), "codex")
+            .unwrap();
+        let time = Utc::now();
+        std::fs::write(&paths.meta, serde_json::json!({"route":{"backend":"codex","model":"fixture-model","provider":"fixture","profile":"implement","effort":"low","route_version":"fixture","stability":"stable"},
+            "backend":"codex","mode":"resume","program":"codex","argv":["app-server"],"cwd":"/fixtures/project","brief_path":paths.brief,"brief_source":"fixture","label":"continued",
+            "session_id":"thread-1","start_timestamp":time,"first_output_deadline":time}).to_string()).unwrap();
+        let meta = paths.read_meta().unwrap();
+        crate::activity::capture_codex_thread(
+            &paths,
+            &meta,
+            crate::status::SessionFileObservation::Unavailable {
+                detail: "native lookup pending".into(),
+            },
+        )
+        .expect("a lookup that cannot be established never fails the start");
+        let boundary = run_boundary(&paths, &meta).unwrap();
+        assert_eq!(boundary.offset, 0);
+        assert!(
+            boundary
+                .unavailable
+                .as_deref()
+                .is_some_and(|reason| reason.contains("native lookup pending")),
+            "{:?}",
+            boundary.unavailable
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }
