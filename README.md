@@ -589,8 +589,22 @@ their own. Every Arc call is best effort. An `arc` that is missing, or that
 refuses `--journal` or `run bind`, prints a warning and never fails the run or
 changes its invocation. A failed bind is also kept in `meta.json` as
 `bind_failure` as a fixed reason category, since the background supervisor
-that often identifies the session has no visible stderr; the `status`,
-`wait` or `cancel` that records the run's Arc end prints that category.
+that often identifies the session has no visible stderr; a `status`, `wait`
+or `cancel` of the run prints that category while the run stays unbound.
+
+The supervisor records `arc run end` right after it writes the run's exit
+record, on every path that writes one, so no observer is needed. An observer
+that finds an exit with no recorded end records it too; the durable claim
+keeps concurrent callers to one attempt. A bind or an end counts as done
+(`bound_session`, `end_recorded`) only once `arc` succeeded. A failed attempt
+releases its claim, so the next observer attempts it again.
+
+Arc ceremonies run in the run's recorded repository while it exists. Dispatch
+also records the repository's main checkout, the worktree that owns the git
+common directory, as `main_checkout`; once the recorded repository is gone,
+as after `arc integrate` removes a change's worktree, `arc` runs there, where
+the ledger shared by every worktree of the repository is still reachable.
+Runs recorded without it fall back to the recorded repository alone.
 Arc diagnostics and terminal notes omit raw command/reader errors and private
 locators. Failure categories include `arc-command-unavailable`,
 `arc-command-failed`, `arc-bind-claim-failed` and `arc-bind-result-unrecorded`.
@@ -822,9 +836,9 @@ background-task lifecycle. These backends emit no pending-work warning.
 Stored version 1 events remain readable; new events and folded state use
 version 2. Existing terminal events retain their recorded evidence.
 
-When an Arc-enabled run has exited, the first `status` observation records its
-Arc end outcome. The call is best effort and never changes the status command's
-answer.
+An Arc-enabled run that has exited without a recorded end, as after a failed
+attempt, has it recorded by `status`. The call is best effort and never
+changes the status command's answer.
 
 ### `cancel`
 
@@ -931,8 +945,8 @@ may itself exit 3. A tool-call stall prints an advisory and does not end the
 wait. Once a first artifact exists, a run stalled for good can keep `wait`
 waiting indefinitely: coding runs have no supervisor round timeout, so a
 caller that needs a bound passes `--timeout`. A stalled run may be rerouted; a
-run that outlasted a `--timeout` may only be waited on again. The first
-`wait` observation of an Arc-enabled exit records the Arc end outcome.
+run that outlasted a `--timeout` may only be waited on again. `wait` records
+the Arc end outcome of an exit whose end is not yet recorded.
 Arc maps a zero exit to `completed`, a detected usage-limit, authentication,
 or model-capacity failure to `stopped` with the error as its note, and another non-zero exit to
 `unknown` with its status as the note.
@@ -1483,8 +1497,8 @@ control-follow-up-N.md   # retained automatic follow-up brief, when queued
 report                 # optional Codex report
 watch.json             # durable completion notification state, when armed
 exit                   # written after the child exits
-.arc-bind-claimed      # Arc-enabled runs only, after binding is claimed
-.arc-end-claimed       # Arc-enabled runs only, after end recording is claimed
+.arc-bind-claimed      # Arc-enabled runs only, while a bind is in flight or done
+.arc-end-claimed       # Arc-enabled runs only, while an end is in flight or done
 ```
 
 - `meta.json` records the resolved route, exact program and arguments, child
@@ -1492,7 +1506,7 @@ exit                   # written after the child exits
   isolation-related arguments, first-artifact observation, parent handle,
   reroute links, an optional stall reason, and optional Arc `change` or
   `journal` subject, `on_behalf_of`, `dispatch_event_id`, `bind_event_id`,
-  `bound_session`, `bind_failure`, and `end_recorded` state. Computer-use
+  `bound_session`, `bind_failure`, `main_checkout`, and `end_recorded` state. Computer-use
   lifecycle metadata also records any supervisor-owned playground identity,
   URL, readiness, lifetime, retention and cleanup state.
 - `events.jsonl` carries `agent-delegate-run-event/2` objects with per-run
@@ -1528,8 +1542,9 @@ exit                   # written after the child exits
   `queued` is not delivery; `notifying` and `failed` require an explicit rearm
   after inspection, and a retained uncertainty flag marks an attempt whose
   enqueue outcome is unknown.
-- `.arc-bind-claimed` and `.arc-end-claimed` are durable at-most-once
-  markers for the Arc bind and end ceremonies. They are not backend output.
+- `.arc-bind-claimed` and `.arc-end-claimed` are durable markers that keep
+  the Arc bind and end ceremonies to one concurrent attempt, and to one
+  success. A failed attempt removes its marker. They are not backend output.
 
 The store refuses `/tmp`, which is a shared temporary filesystem. Run files
 remain available for later `status`, `wait`, `log`, `resume`, `fork`, and

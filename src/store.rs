@@ -33,8 +33,9 @@ thread_local! {
     static DEFERRED_BINDINGS: RefCell<DeferredBindings> = RefCell::new(DeferredBindings::default());
 }
 
-/// Identification work leaves the locked operation before any bind is invoked.
-/// Nested cancellation locks defer it until the calling thread releases them all.
+/// Identification and exit work leaves the locked operation before any Arc
+/// ceremony is invoked. Nested cancellation locks defer it until the calling
+/// thread releases them all.
 struct CancellationLock {
     file: Option<File>,
 }
@@ -61,6 +62,9 @@ impl Drop for CancellationLock {
         if !std::thread::panicking() {
             for paths in runs {
                 crate::arc::bind_identified_executor(&paths);
+                if let Ok(Some(exit)) = paths.read_exit_unchecked() {
+                    crate::arc::record_arc_end(&paths, &exit);
+                }
             }
         }
     }
@@ -119,7 +123,10 @@ pub struct FirstArtifact {
 /// Optional Arc lifecycle data for a delegated run. `change` and `journal`
 /// are alternative dispatch subjects; `bound_session` is the backend session
 /// `arc run bind` recorded for the dispatch, and `bind_failure` the fixed
-/// reason category for a failed ceremony.
+/// reason category for a failed ceremony. `main_checkout` is the repository's
+/// main worktree at dispatch, where Arc can still reach the repository's
+/// ledger after the run's own worktree is removed. `end_recorded` is set only
+/// once `arc run end` succeeded.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
 pub struct ArcMeta {
     #[serde(default)]
@@ -141,6 +148,8 @@ pub struct ArcMeta {
     pub bind_failure: Option<String>,
     #[serde(default)]
     pub end_recorded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_checkout: Option<PathBuf>,
 }
 
 /// The host-owned lifecycle of an experimental computer-use worker.
@@ -1571,8 +1580,9 @@ impl RunPaths {
         Ok(meta.into())
     }
 
+    /// Write the exit record. The first one also records the run's Arc end.
     pub fn write_exit(&self, exit: &ExitRecord) -> Result<()> {
-        self.with_lifecycle_lock(|| {
+        let first = self.with_lifecycle_lock(|| {
             let previous = self.read_exit_unchecked()?;
             if let Some(previous) = &previous {
                 if self.events.exists() {
@@ -1590,6 +1600,7 @@ impl RunPaths {
                 .or(recorded.kind)
                 .or(Some("exited".into()));
             write_json_atomic(&self.exit, &recorded)?;
+            let first = previous.is_none();
             if self.events.exists() {
                 match previous {
                     Some(previous) if previous != recorded => {
@@ -1603,17 +1614,22 @@ impl RunPaths {
                     ),
                 }
             }
-            Ok(())
-        })
+            Ok(first.then_some(recorded))
+        })?;
+        if let Some(exit) = first {
+            self.record_arc_end_at_exit(&exit);
+        }
+        Ok(())
     }
 
     /// Record the first terminal result and preserve it on repeated cleanup.
+    /// The first one also records the run's Arc end.
     pub fn write_exit_once(&self, exit: &ExitRecord) -> Result<ExitRecord> {
         self.write_terminal_once(exit, "exited")
     }
 
     pub fn write_terminal_once(&self, exit: &ExitRecord, kind: &str) -> Result<ExitRecord> {
-        self.with_lifecycle_lock(|| {
+        let (recorded, first) = self.with_lifecycle_lock(|| {
             if let Some(existing) = self.read_exit_unchecked()? {
                 if self.events.exists() {
                     crate::events::terminal_best_effort(
@@ -1622,7 +1638,7 @@ impl RunPaths {
                         &existing,
                     );
                 }
-                return Ok(existing);
+                return Ok((existing, false));
             }
             let mut recorded = exit.clone();
             recorded.kind = Some(kind.into());
@@ -1630,8 +1646,21 @@ impl RunPaths {
             if self.events.exists() {
                 crate::events::terminal_best_effort(self, kind, &recorded);
             }
-            Ok(recorded)
-        })
+            Ok((recorded, true))
+        })?;
+        if first {
+            self.record_arc_end_at_exit(&recorded);
+        }
+        Ok(recorded)
+    }
+
+    /// The run has just exited. Arc's `run end` spawns `arc` and records its
+    /// answer through metadata, so it waits for any enclosing cancellation
+    /// lock to be released, like a bind.
+    fn record_arc_end_at_exit(&self, exit: &ExitRecord) {
+        if !self.defer_arc_bind() {
+            crate::arc::record_arc_end(self, exit);
+        }
     }
 
     pub fn read_exit(&self) -> Result<Option<ExitRecord>> {
@@ -1726,26 +1755,47 @@ impl RunPaths {
 
     /// Claim the one Arc end ceremony allowed for this run.
     pub fn claim_arc_end(&self) -> Result<bool> {
-        let claim = self.dir.join(".arc-end-claimed");
-        match OpenOptions::new().write(true).create_new(true).open(&claim) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(error) => {
-                Err(error).with_context(|| format!("claim Arc end ceremony {}", claim.display()))
-            }
-        }
+        self.claim_arc("end")
     }
 
     /// Claim the one Arc bind ceremony allowed for this run.
     pub fn claim_arc_bind(&self) -> Result<bool> {
-        let claim = self.dir.join(".arc-bind-claimed");
+        self.claim_arc("bind")
+    }
+
+    /// Whether a bind is claimed and has not yet recorded a binding.
+    pub(crate) fn arc_bind_in_flight(&self) -> bool {
+        self.dir.join(".arc-bind-claimed").exists()
+            && self
+                .read_meta()
+                .ok()
+                .and_then(|meta| meta.arc)
+                .is_some_and(|arc| arc.bound_session.is_none())
+    }
+
+    /// Give back a claimed end ceremony that did not succeed, so the next
+    /// observer attempts it again.
+    pub fn release_arc_end(&self) {
+        self.release_arc("end");
+    }
+
+    /// Give back a claimed bind ceremony that did not succeed.
+    pub fn release_arc_bind(&self) {
+        self.release_arc("bind");
+    }
+
+    fn claim_arc(&self, ceremony: &str) -> Result<bool> {
+        let claim = self.dir.join(format!(".arc-{ceremony}-claimed"));
         match OpenOptions::new().write(true).create_new(true).open(&claim) {
             Ok(_) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(error) => {
-                Err(error).with_context(|| format!("claim Arc bind ceremony {}", claim.display()))
-            }
+            Err(error) => Err(error)
+                .with_context(|| format!("claim Arc {ceremony} ceremony {}", claim.display())),
         }
+    }
+
+    fn release_arc(&self, ceremony: &str) {
+        let _ = fs::remove_file(self.dir.join(format!(".arc-{ceremony}-claimed")));
     }
 
     fn with_meta_lock<T, F>(&self, operation: F) -> Result<T>

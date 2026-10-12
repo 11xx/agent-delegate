@@ -12,13 +12,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_delegate::memory::{self, MemoryLimit};
 use agent_delegate::{
-    arc_outcome, arm_completion_watch, backend_contracts, bind_identified_executor,
+    arm_completion_watch, backend_contracts, bind_identified_executor,
     build_claude_invocation_with_steering, build_codex_invocation,
     build_codex_steerable_invocation, build_opencode_invocation, build_pi_invocation_with_steering,
     close_computer_use_playground, computer_use_contract, deadline_from,
     default_first_output_timeout, hand_off_playground, host_cleanup_pending,
     inspect_completion_watch, inspect_status, is_process_alive, kill_child, observe_first_artifact,
-    profile_is_write_shaped, reconcile_orphaned_computer_use_run, record_dispatch, record_end,
+    profile_is_write_shaped, reconcile_orphaned_computer_use_run, record_arc_end, record_dispatch,
     record_supervisor_failure, render_completion_watch, render_status, resolve_route,
     run_completion_watcher, run_queued_follow_up, run_supervisor, sandbox_for_profile,
     sanitize_label, spawn_detached, spawn_queue_keeper, validate_selection,
@@ -291,9 +291,10 @@ struct LaunchOptions {
     /// Keep the playground for an explicitly requested warm follow-up.
     #[arg(long)]
     retain_playground: bool,
-    /// Record Arc dispatch before backend startup and make one bind attempt at
-    /// executor identification after metadata and cancellation locks release.
-    /// An ID known in advance binds after startup. Forks pass --forked-from with the
+    /// Record Arc dispatch before backend startup, bind it at executor
+    /// identification after metadata and cancellation locks release, and record
+    /// the run's end when it exits. A failed bind or end is attempted again by
+    /// the next observer. An ID known in advance binds after startup. Forks pass --forked-from with the
     /// recorded origin session when known. Failures use fixed reason categories
     /// without raw errors or recording locators.
     #[arg(long)]
@@ -368,9 +369,10 @@ struct FollowOptions {
     /// Keep the playground for an explicitly requested warm follow-up.
     #[arg(long)]
     retain_playground: bool,
-    /// Record Arc dispatch before backend startup and make one bind attempt at
-    /// executor identification after metadata and cancellation locks release.
-    /// An ID known in advance binds after startup. Forks pass --forked-from with the
+    /// Record Arc dispatch before backend startup, bind it at executor
+    /// identification after metadata and cancellation locks release, and record
+    /// the run's end when it exits. A failed bind or end is attempted again by
+    /// the next observer. An ID known in advance binds after startup. Forks pass --forked-from with the
     /// recorded origin session when known. Failures use fixed reason categories
     /// without raw errors or recording locators.
     #[arg(long)]
@@ -1162,7 +1164,7 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     };
 
     let stalled_exit = kill_stalled_run(&original_paths, &original_meta)?;
-    maybe_record_arc_end(&original_paths, &stalled_exit);
+    record_arc_end(&original_paths, &stalled_exit);
     let new_paths = start_plan(&store, plan, brief, original_meta.brief_source.clone())?;
     RunPaths::link_rerouted_runs(&original_paths, &new_paths)?;
     println!("rerouted_from: {}", original_paths.handle);
@@ -1595,6 +1597,7 @@ fn start_plan(
                 OperationPlan::Fork { session_id } => Some(session_id.clone()),
                 _ => None,
             },
+            main_checkout: agent_delegate::main_checkout(&plan.repo),
             ..ArcMeta::default()
         }),
         lifecycle,
@@ -1947,7 +1950,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
         let _ = agent_delegate::reconcile_lost_executor(&paths);
         let inspection = inspect_status(&store, &paths.handle);
         if let Ok(Some(exit)) = paths.read_exit() {
-            maybe_record_arc_end(&paths, &exit);
+            record_arc_end(&paths, &exit);
         }
         match inspection {
             Ok(signals) => print!("{}", render_status(&signals)),
@@ -2008,7 +2011,7 @@ fn command_cancel(args: CancelArgs) -> Result<()> {
     });
     let outcome = agent_delegate::cancel_run(&paths, &command_id, args.reason.as_deref())?;
     if let Some(exit) = paths.read_exit()? {
-        maybe_record_arc_end(&paths, &exit);
+        record_arc_end(&paths, &exit);
     }
     if args.json {
         println!("{}", serde_json::to_string(&outcome)?);
@@ -2428,7 +2431,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
             if args.follow {
                 stream_log_delta(&paths, &mut log_offset)?;
             }
-            maybe_record_arc_end(&paths, &exit);
+            record_arc_end(&paths, &exit);
             collect_wait_result(&paths, &exit, args.follow, args.json)?;
             return Ok(Some(exit.caller_status()));
         }
@@ -2462,7 +2465,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
                 }
                 StallAction::Kill => {
                     let exit = kill_stalled_run(&paths, &meta)?;
-                    maybe_record_arc_end(&paths, &exit);
+                    record_arc_end(&paths, &exit);
                     collect_wait_result(&paths, &exit, args.follow, args.json)?;
                     return Ok(Some(exit.caller_status()));
                 }
@@ -4329,68 +4332,6 @@ fn follow_up_arc_options(
         journal,
         on_behalf_of: on_behalf_of.or_else(|| parent.on_behalf_of.clone()),
     })
-}
-
-fn maybe_record_arc_end(paths: &RunPaths, exit: &ExitRecord) {
-    let meta = match paths.read_meta() {
-        Ok(meta) => meta,
-        Err(_) => {
-            eprintln!("warning: arc-metadata-unreadable: run {}", paths.handle);
-            return;
-        }
-    };
-    let Some(arc) = meta.arc.as_ref() else {
-        return;
-    };
-    let Some(dispatch_event_id) = arc.dispatch_event_id.as_deref() else {
-        return;
-    };
-    if arc.end_recorded {
-        return;
-    }
-    let earlier_bind_failure = arc
-        .bind_failure
-        .clone()
-        .filter(|_| arc.bound_session.is_none());
-    // A binding may follow the end, but a session identified only at exit
-    // binds here rather than waiting for a later observer.
-    bind_identified_executor(paths);
-    match paths.claim_arc_end() {
-        Ok(true) => {}
-        Ok(false) => return,
-        Err(_) => {
-            eprintln!("warning: arc-end-claim-failed: run {}", paths.handle);
-            return;
-        }
-    }
-    if let Some(detail) = earlier_bind_failure {
-        agent_delegate::report_bind_failure(&detail);
-    }
-
-    let (outcome, note) = arc_outcome(exit);
-    let repo = if meta.repo.as_os_str().is_empty() {
-        meta.cwd.clone()
-    } else {
-        meta.repo.clone()
-    };
-    record_end(
-        &repo,
-        dispatch_event_id,
-        outcome,
-        note.as_deref(),
-        arc.on_behalf_of.as_deref(),
-    );
-
-    if paths
-        .modify_meta(|meta| {
-            if let Some(arc) = meta.arc.as_mut() {
-                arc.end_recorded = true;
-            }
-        })
-        .is_err()
-    {
-        eprintln!("warning: arc-end-result-unrecorded: run {}", paths.handle);
-    }
 }
 
 fn pi_options(

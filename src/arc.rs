@@ -1,7 +1,7 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::store::{ExitRecord, RunPaths};
+use crate::store::{ExitRecord, RunMeta, RunPaths};
 use crate::Route;
 
 /// The optional Arc arguments selected by the caller. `change` and `journal`
@@ -167,29 +167,163 @@ pub fn record_dispatch(
         })
 }
 
-/// Run the optional Arc end ceremony. Its result is deliberately ignored.
+/// The main worktree of the repository that owns `repo`: the worktree that
+/// holds the git common directory. Arc's ledger is shared by every worktree
+/// of a repository, so this directory stays a valid place to run `arc` after
+/// a linked worktree is removed. A bare repository, or a path that is not in
+/// one, has none.
+pub fn main_checkout(repo: &Path) -> Option<PathBuf> {
+    let output = Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(repo)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let listing = String::from_utf8_lossy(&output.stdout).into_owned();
+    let main = listing.split("\n\n").next()?;
+    if main.lines().any(|line| line == "bare") {
+        return None;
+    }
+    main.lines()
+        .find_map(|line| line.strip_prefix("worktree "))
+        .map(PathBuf::from)
+}
+
+/// Where an Arc ceremony runs: the run's recorded repository while it
+/// exists, else the repository's main checkout, else the recorded repository,
+/// where the command then fails to start and reports it.
+fn ceremony_dir(repo: &Path, main_checkout: Option<&Path>) -> PathBuf {
+    if repo.is_dir() {
+        return repo.to_owned();
+    }
+    main_checkout
+        .filter(|main| main.is_dir())
+        .unwrap_or(repo)
+        .to_owned()
+}
+
+/// The repository a run records its Arc ceremonies in.
+fn recorded_repo(meta: &RunMeta) -> &Path {
+    if meta.repo.as_os_str().is_empty() {
+        meta.cwd.as_path()
+    } else {
+        meta.repo.as_path()
+    }
+}
+
+/// Run the optional Arc end ceremony and report whether `arc run end`
+/// succeeded. A failure warns with a fixed category and never fails the run.
 pub fn record_end(
     repo: &Path,
+    main_checkout: Option<&Path>,
     dispatch_event_id: &str,
     outcome: ArcOutcome,
     note: Option<&str>,
     on_behalf_of: Option<&str>,
-) {
+) -> bool {
     let args = build_arc_end_args(dispatch_event_id, outcome, note, on_behalf_of);
     let output = match Command::new("arc")
         .args(&args)
-        .current_dir(repo)
+        .current_dir(ceremony_dir(repo, main_checkout))
         .stdin(Stdio::null())
         .output()
     {
         Ok(output) => output,
         Err(_) => {
             warn("arc run end", "arc-command-unavailable");
-            return;
+            return false;
         }
     };
     if !output.status.success() {
         warn("arc run end", "arc-command-failed");
+        return false;
+    }
+    true
+}
+
+/// How long an observer waits for a bind another caller is running.
+const BIND_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Wait until a bind claimed by another caller has recorded its result, as a
+/// binding or as a failure that released the claim.
+fn await_bind_in_flight(paths: &RunPaths) {
+    let deadline = std::time::Instant::now() + BIND_SETTLE;
+    while paths.arc_bind_in_flight() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Record the Arc end of an exited run. Whoever learns of the exit first calls
+/// this: the supervisor as it writes the exit record, or a later observer.
+/// The durable claim keeps concurrent callers to one attempt. A failed attempt
+/// releases its claim and leaves `end_recorded` false, so the next caller
+/// tries again.
+pub fn record_arc_end(paths: &RunPaths, exit: &ExitRecord) {
+    let meta = match paths.read_meta() {
+        Ok(meta) => meta,
+        Err(_) => {
+            eprintln!("warning: arc-metadata-unreadable: run {}", paths.handle);
+            return;
+        }
+    };
+    let Some(arc) = meta.arc.as_ref() else {
+        return;
+    };
+    let Some(dispatch_event_id) = arc.dispatch_event_id.as_deref() else {
+        return;
+    };
+    // A binding may follow the end, but a session identified only at exit
+    // binds here rather than waiting for a later observer. A failure the
+    // supervisor recorded without a visible stderr is reported by whichever
+    // foreground caller sees it next, once any bind in flight has settled.
+    if !bind_identified_executor(paths) {
+        await_bind_in_flight(paths);
+        if let Some(detail) = paths
+            .read_meta()
+            .ok()
+            .and_then(|meta| meta.arc)
+            .filter(|arc| arc.bound_session.is_none())
+            .and_then(|arc| arc.bind_failure)
+        {
+            report_bind_failure(&detail);
+        }
+    }
+    if arc.end_recorded {
+        return;
+    }
+    match paths.claim_arc_end() {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(_) => {
+            eprintln!("warning: arc-end-claim-failed: run {}", paths.handle);
+            return;
+        }
+    }
+
+    let (outcome, note) = arc_outcome(exit);
+    let recorded = record_end(
+        recorded_repo(&meta),
+        arc.main_checkout.as_deref(),
+        dispatch_event_id,
+        outcome,
+        note.as_deref(),
+        arc.on_behalf_of.as_deref(),
+    );
+    if !recorded {
+        paths.release_arc_end();
+        return;
+    }
+    if paths
+        .modify_meta(|meta| {
+            if let Some(arc) = meta.arc.as_mut() {
+                arc.end_recorded = true;
+            }
+        })
+        .is_err()
+    {
+        eprintln!("warning: arc-end-result-unrecorded: run {}", paths.handle);
     }
 }
 
@@ -227,42 +361,40 @@ pub fn record_bind(
 
 /// Bind an Arc-enabled run's dispatch to the backend session that executes it,
 /// once both are known. Every place that learns either half calls this; the
-/// durable claim keeps the ceremony to one attempt per run. The supervisor
-/// that often identifies the session has no visible stderr, so a failure is
-/// also kept in `bind_failure` for the end ceremony to report.
-pub fn bind_identified_executor(paths: &RunPaths) {
+/// durable claim keeps concurrent callers to one attempt. A failed attempt
+/// releases its claim, so the next caller tries again. The supervisor that
+/// often identifies the session has no visible stderr, so a failure is also
+/// kept in `bind_failure` for the end ceremony to report. Returns whether
+/// this call ran the ceremony.
+pub fn bind_identified_executor(paths: &RunPaths) -> bool {
     if paths.defer_arc_bind() {
-        return;
+        return false;
     }
     let Ok(meta) = paths.read_meta() else {
-        return;
+        return false;
     };
     let Some(arc) = meta.arc.as_ref() else {
-        return;
+        return false;
     };
     let (Some(dispatch_event_id), Some(session_id)) =
         (arc.dispatch_event_id.as_deref(), meta.session_id.as_deref())
     else {
-        return;
+        return false;
     };
     if arc.bound_session.is_some() {
-        return;
+        return false;
     }
     match paths.claim_arc_bind() {
         Ok(true) => {}
-        Ok(false) => return,
+        Ok(false) => return false,
         Err(_) => {
             warn("arc run bind", "arc-bind-claim-failed");
-            return;
+            return false;
         }
     }
-    let repo = if meta.repo.as_os_str().is_empty() {
-        meta.cwd.as_path()
-    } else {
-        meta.repo.as_path()
-    };
+    let repo = ceremony_dir(recorded_repo(&meta), arc.main_checkout.as_deref());
     let result = record_bind(
-        repo,
+        &repo,
         dispatch_event_id,
         &meta.backend,
         session_id,
@@ -282,6 +414,7 @@ pub fn bind_identified_executor(paths: &RunPaths) {
                     Ok(event_id) => {
                         arc.bind_event_id.clone_from(event_id);
                         arc.bound_session = Some(session_id.clone());
+                        arc.bind_failure = None;
                     }
                     Err(detail) => arc.bind_failure = Some(detail.clone()),
                 }
@@ -291,6 +424,10 @@ pub fn bind_identified_executor(paths: &RunPaths) {
     {
         warn("arc run bind", "arc-bind-result-unrecorded");
     }
+    if result.is_err() {
+        paths.release_arc_bind();
+    }
+    true
 }
 
 /// Report a bind failure recorded where no stderr was visible.

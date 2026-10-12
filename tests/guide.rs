@@ -203,6 +203,9 @@ fn guide_and_help_name_the_arc_journal_subject_and_executor_binding() {
         "--arc [--change CHANGE | --journal FILE]",
         "arc run bind DISPATCH --executor-harness BACKEND --executor-session SESSION --handle HANDLE [--forked-from SESSION]",
         "is its own dispatch and bind and inherits the parent's subject",
+        "The supervisor records arc run end as it writes the exit record",
+        "main checkout recorded at dispatch",
+        "keeps no claim",
     ] {
         assert!(guide.contains(required), "guide is missing {required:?}");
     }
@@ -215,6 +218,10 @@ fn guide_and_help_name_the_arc_journal_subject_and_executor_binding() {
         assert!(
             help.contains("--forked-from") && help.contains("recorded origin session"),
             "{command} --help is missing fork binding: {help}"
+        );
+        assert!(
+            help.contains("record the run's end when it exits"),
+            "{command} --help is missing the end ceremony: {help}"
         );
     }
 }

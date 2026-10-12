@@ -19,6 +19,7 @@ struct Fixture {
     repo: PathBuf,
     brief: PathBuf,
     arc_log: PathBuf,
+    arc_cwds: PathBuf,
 }
 
 impl Fixture {
@@ -46,7 +47,7 @@ impl Fixture {
         );
         executable::write_executable(
             &bin.join("arc"),
-            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$ARC_FIXTURE_LOG\"\n{arc_body}\n"),
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$ARC_FIXTURE_LOG\"\nprintf '%s %s\\n' \"$2\" \"$(pwd -P)\" >> \"$ARC_FIXTURE_CWDS\"\n{arc_body}\n"),
         );
         // The follow-up keeper launches `resume` through PATH.
         std::os::unix::fs::symlink(
@@ -55,6 +56,7 @@ impl Fixture {
         )
         .unwrap();
         let arc_log = root.join("arc.log");
+        let arc_cwds = root.join("arc.cwds");
         Self {
             root,
             bin,
@@ -62,6 +64,7 @@ impl Fixture {
             repo,
             brief,
             arc_log,
+            arc_cwds,
         }
     }
 
@@ -132,6 +135,8 @@ fi"#,
         command
             .env("PATH", path)
             .env("ARC_FIXTURE_LOG", &self.arc_log)
+            .env("ARC_FIXTURE_CWDS", &self.arc_cwds)
+            .env("ARC_FIXTURE_FAIL", self.root.join("fail"))
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("XDG_STATE_HOME", &self.state)
@@ -167,8 +172,12 @@ fi"#,
     }
 
     fn launch(&self, arc: &[&str]) -> (String, Output) {
+        self.launch_in(&self.repo, arc)
+    }
+
+    fn launch_in(&self, repo: &Path, arc: &[&str]) -> (String, Output) {
         let brief = self.brief.to_str().unwrap();
-        let repo = self.repo.to_str().unwrap();
+        let repo = repo.to_str().unwrap();
         let mut args = vec![
             "run",
             "--profile",
@@ -197,13 +206,111 @@ fi"#,
             .collect()
     }
 
+    fn run_dir(&self, handle: &str) -> PathBuf {
+        self.state.join("agent-delegate/runs").join(handle)
+    }
+
     fn meta(&self, handle: &str) -> serde_json::Value {
-        let path = self
-            .state
-            .join("agent-delegate/runs")
-            .join(handle)
-            .join("meta.json");
+        let path = self.run_dir(handle).join("meta.json");
         serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// Make every `arc` call of `ceremony` fail while the flag is set.
+    fn fail(&self, failing: bool) {
+        let flag = self.root.join("fail");
+        if failing {
+            fs::write(flag, "").unwrap();
+        } else {
+            let _ = fs::remove_file(flag);
+        }
+    }
+
+    /// The directory each `arc` call of `ceremony` ran in.
+    fn cwds(&self, ceremony: &str) -> Vec<PathBuf> {
+        fs::read_to_string(&self.arc_cwds)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.strip_prefix(&format!("{ceremony} ")))
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    /// A main checkout with one linked worktree, both canonical.
+    fn linked_worktree(&self) -> (PathBuf, PathBuf) {
+        let main = self.root.join("main");
+        let worktree = self.root.join("linked");
+        fs::create_dir_all(&main).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                ])
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+        };
+        git(&main, &["init", "--quiet"]);
+        git(
+            &main,
+            &["commit", "--quiet", "--allow-empty", "-m", "fixture"],
+        );
+        git(&main, &["worktree", "add", "--quiet", "../linked"]);
+        (
+            main.canonicalize().unwrap(),
+            worktree.canonicalize().unwrap(),
+        )
+    }
+
+    /// A claude that removes `worktree` before it exits.
+    fn claude_removing(&self, worktree: &Path) {
+        executable::write_executable(
+            &self.bin.join("claude"),
+            format!("#!/bin/sh\nrm -rf '{}'\nprintf '%s\\n' '{{\"type\":\"result\",\"session_id\":\"{SESSION}\",\"result\":\"done\"}}'\n", worktree.display()),
+        );
+    }
+
+    /// An `arc` that answers every ceremony, failing `run end` and
+    /// `run bind` while the fail flag is set, and holding a successful end.
+    fn flaky() -> Self {
+        Self::new(
+            "case \"$2\" in\n  dispatch) echo \"recorded event id: 01DISPATCH$(grep -c ' dispatch ' \"$ARC_FIXTURE_LOG\")\" ;;\n  bind) [ -e \"$ARC_FIXTURE_FAIL\" ] && exit 1; echo 01BIND ;;\n  end) [ -e \"$ARC_FIXTURE_FAIL\" ] && exit 1; sleep 1 ;;\nesac",
+        )
+    }
+
+    /// Wait until the supervisor's own ceremony attempt has settled: the
+    /// ceremony was invoked and its claim is not held.
+    fn settled(&self, handle: &str, ceremony: &str, attempts: usize) {
+        wait_for(&format!("{ceremony} to settle"), || {
+            calls(&self.arc_calls(), ceremony).len() >= attempts
+                && !self
+                    .run_dir(handle)
+                    .join(format!(".arc-{ceremony}-claimed"))
+                    .exists()
+        });
+    }
+
+    fn strip_main_checkout(&self, handle: &str) {
+        let path = self.run_dir(handle).join("meta.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(meta["arc"]["main_checkout"].is_string(), "{meta}");
+        meta["arc"].as_object_mut().unwrap().remove("main_checkout");
+        fs::write(path, meta.to_string()).unwrap();
+    }
+}
+
+fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !condition() {
+        assert!(std::time::Instant::now() < deadline, "timed out for {what}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
 
@@ -509,7 +616,7 @@ fn an_arc_without_bind_or_journal_warns_and_never_fails_the_run() {
     let (handle, launched) = fixture.launch(&["--arc", "--change", "fixture-change"]);
     let output = fixture.run(&["wait", &handle, "--timeout", "60"]);
     let log = fixture.arc_calls();
-    assert_eq!(calls(&log, "bind").len(), 1, "{log:?}");
+    assert!(!calls(&log, "bind").is_empty(), "{log:?}");
     let meta = fixture.meta(&handle);
     assert_eq!(meta["arc"]["dispatch_event_id"], "01OLD");
     assert!(meta["arc"].get("bound_session").is_none());
@@ -532,15 +639,11 @@ fn an_arc_without_bind_or_journal_warns_and_never_fails_the_run() {
             && stderr.contains("arc-command-failed"),
         "{stderr}"
     );
-    assert!(fixture
-        .state
-        .join("agent-delegate/runs")
-        .join(&handle)
-        .join(".arc-bind-claimed")
-        .is_file());
-    // The refused bind is attempted once and never retried by later observers.
+    // A refused bind keeps no claim: a later observer attempts it again.
+    assert!(!fixture.run_dir(&handle).join(".arc-bind-claimed").exists());
+    let attempts = calls(&fixture.arc_calls(), "bind").len();
     fixture.run(&["status", &handle]);
-    assert_eq!(calls(&fixture.arc_calls(), "bind").len(), 1);
+    assert_eq!(calls(&fixture.arc_calls(), "bind").len(), attempts + 1);
     assert!(output.status.success());
 }
 
@@ -776,5 +879,123 @@ fn arc_bind_failures_retain_fixed_categories_without_private_locators() {
     );
     assert!(stderr.contains("arc-command-failed"), "{stderr}");
     assert!(!stderr.contains("/home/private/"), "{stderr}");
-    assert_eq!(calls(&fixture.arc_calls(), "bind").len(), 1);
+    assert!(!calls(&fixture.arc_calls(), "bind").is_empty());
+}
+
+#[test]
+fn a_run_whose_worktree_is_gone_before_exit_records_its_end_without_an_observer() {
+    let fixture = Fixture::recording();
+    let (main, worktree) = fixture.linked_worktree();
+    fixture.claude_removing(&worktree);
+    let (handle, _) = fixture.launch_in(&worktree, &["--arc", "--change", "fixture-change"]);
+
+    wait_for("the end ceremony", || !fixture.cwds("end").is_empty());
+    assert!(!worktree.exists());
+    assert_eq!(fixture.cwds("end"), std::slice::from_ref(&main));
+    assert_eq!(
+        calls(&fixture.arc_calls(), "end"),
+        ["run end 01DISPATCH1 --outcome completed"]
+    );
+    wait_for("end_recorded", || {
+        fixture.meta(&handle)["arc"]["end_recorded"] == true
+    });
+    assert_eq!(
+        fixture.meta(&handle)["arc"]["main_checkout"],
+        main.to_str().unwrap()
+    );
+}
+
+#[test]
+fn a_failed_end_stays_retryable_and_a_later_observer_records_it() {
+    let fixture = Fixture::flaky();
+    fixture.fail(true);
+    let (handle, _) = fixture.launch(&["--arc"]);
+    fixture.settled(&handle, "end", 1);
+    assert_eq!(fixture.meta(&handle)["arc"]["end_recorded"], false);
+
+    fixture.fail(false);
+    fixture.run(&["status", &handle]);
+    assert_eq!(calls(&fixture.arc_calls(), "end").len(), 2);
+    assert_eq!(fixture.meta(&handle)["arc"]["end_recorded"], true);
+    assert!(fixture.run_dir(&handle).join(".arc-end-claimed").is_file());
+
+    fixture.run(&["status", &handle]);
+    assert_eq!(calls(&fixture.arc_calls(), "end").len(), 2);
+}
+
+#[test]
+fn concurrent_observers_record_the_end_once() {
+    let fixture = Fixture::flaky();
+    fixture.fail(true);
+    let (handle, _) = fixture.launch(&["--arc"]);
+    fixture.settled(&handle, "end", 1);
+
+    fixture.fail(false);
+    let observers: Vec<_> = (0..3)
+        .map(|_| {
+            fixture
+                .command()
+                .args(["status", &handle])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut observer in observers {
+        assert!(observer.wait().unwrap().success());
+    }
+    assert_eq!(calls(&fixture.arc_calls(), "end").len(), 2);
+    assert_eq!(fixture.meta(&handle)["arc"]["end_recorded"], true);
+}
+
+#[test]
+fn metadata_without_a_main_checkout_records_through_the_recorded_repo() {
+    let fixture = Fixture::flaky();
+    let (main, worktree) = fixture.linked_worktree();
+    fixture.fail(true);
+    let (handle, _) = fixture.launch_in(&worktree, &["--arc"]);
+    fixture.settled(&handle, "end", 1);
+    fixture.strip_main_checkout(&handle);
+
+    fixture.fail(false);
+    fixture.run(&["status", &handle]);
+    assert_eq!(fixture.cwds("end"), [worktree.clone(), worktree]);
+    assert_eq!(fixture.meta(&handle)["arc"]["end_recorded"], true);
+    assert!(main.exists());
+}
+
+#[test]
+fn metadata_without_a_main_checkout_and_a_gone_repo_stays_retryable() {
+    let fixture = Fixture::flaky();
+    let (_, worktree) = fixture.linked_worktree();
+    fixture.fail(true);
+    let (handle, _) = fixture.launch_in(&worktree, &["--arc"]);
+    fixture.settled(&handle, "end", 1);
+    fixture.strip_main_checkout(&handle);
+    fs::remove_dir_all(&worktree).unwrap();
+
+    fixture.fail(false);
+    let output = fixture.run(&["status", &handle]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("arc-command-unavailable"));
+    assert_eq!(calls(&fixture.arc_calls(), "end").len(), 1);
+    assert_eq!(fixture.meta(&handle)["arc"]["end_recorded"], false);
+    assert!(!fixture.run_dir(&handle).join(".arc-end-claimed").exists());
+}
+
+#[test]
+fn a_failed_bind_stays_retryable_and_a_later_observer_records_it() {
+    let fixture = Fixture::flaky();
+    fixture.fail(true);
+    let (handle, _) = fixture.launch(&["--arc"]);
+    fixture.settled(&handle, "end", 1);
+    fixture.settled(&handle, "bind", 1);
+    assert!(fixture.meta(&handle)["arc"].get("bound_session").is_none());
+
+    fixture.fail(false);
+    fixture.run(&["status", &handle]);
+    let meta = fixture.meta(&handle);
+    assert_eq!(meta["arc"]["bound_session"], SESSION, "{meta}");
+    assert_eq!(meta["arc"]["bind_event_id"], "01BIND");
+    assert!(fixture.run_dir(&handle).join(".arc-bind-claimed").is_file());
 }

@@ -40,9 +40,15 @@ different values refuse.
 A follow-up of an Arc-enabled handle, automatic follow-ups and reruns
 included, is its own dispatch and bind and inherits the parent's subject. Arc
 calls are best effort: a failure warns and never fails the run. Binding waits
-for metadata and cancellation locks to be released; each run has one attempt.
+for metadata and cancellation locks to be released.
 Bind failures are retained and surfaced as fixed categories; Arc diagnostics
 and terminal notes omit raw errors and private locators.
+The supervisor records arc run end as it writes the exit record, so no
+observer is needed; status, wait and cancel record it for an exit nobody else
+did. Arc runs in the run's repository while it exists, else in the repository's
+main checkout recorded at dispatch, since arc integrate removes a change's
+worktree. A bind or end that fails keeps no claim and is attempted again by the
+next observer; a run counts as bound or ended only once arc succeeded.
 
 events [--run HANDLE...] [--caller-session SESSION] [--after HANDLE#SEQ] [--cursor FILE]
        [--follow] [--until-terminal]
