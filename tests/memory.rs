@@ -524,7 +524,7 @@ fn scope_gives_descendant_oom_precedence_over_cancellation() {
 }
 
 #[test]
-fn unavailable_manager_runs_unbounded_and_records_why() {
+fn unavailable_manager_records_unknown_inherited_enforcement() {
     let deadline = Instant::now() + EVENT_WAIT;
     let fixture = Fixture::new(true);
     let config = fixture.root.join("config/agent-delegate");
@@ -537,14 +537,14 @@ fn unavailable_manager_runs_unbounded_and_records_why() {
     let (handle, stderr) = fixture.run("fast", None);
     let exit = fixture.wait_exit(&handle, deadline);
     assert_eq!(exit["status"], 0);
-    assert_eq!(stderr.matches("running unbounded").count(), 1);
+    assert_eq!(stderr.matches("inherited limit unknown").count(), 1);
     let inspected = fixture
         .command("fast")
         .args(["status", &handle])
         .output()
         .unwrap();
     assert!(inspected.status.success());
-    assert!(!String::from_utf8_lossy(&inspected.stderr).contains("running unbounded"));
+    assert!(!String::from_utf8_lossy(&inspected.stderr).contains("inherited limit unknown"));
     let paths = fixture.paths(&handle);
     let memory = paths.read_meta().unwrap().memory.unwrap();
     assert_eq!(memory.requested_bytes, 48 * 1024 * 1024);

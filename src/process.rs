@@ -914,9 +914,14 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             }
             memory::stop(unit);
             let reason =
-                "memory scope startup unavailable; backend launched without a limit".to_owned();
+                "memory scope startup unavailable; backend launched without a verified per-run limit".to_owned();
             paths.modify_meta(|meta| {
                 if let Some(memory) = meta.memory.as_mut() {
+                    memory.applied = false;
+                    memory.cgroup = None;
+                    memory.effective_bytes = None;
+                    memory.oom_kill = 0;
+                    memory.oom_kill_observed = false;
                     memory.unavailable_reason = Some(reason.clone());
                 }
             })?;
@@ -926,7 +931,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             install_new_session(&mut direct, computer_use)?;
             child = direct
                 .spawn()
-                .context("spawn unbounded backend after scope failure")?;
+                .context("spawn backend without a verified per-run limit after scope failure")?;
             child.id()
         }
     } else {
