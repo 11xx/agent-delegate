@@ -104,6 +104,7 @@ impl FirstArtifactObservation {
 /// for progress, and an unregistered harness session cannot stand in for death.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct StatusSignals {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<crate::memory::MemoryObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_bash_timeouts: Option<crate::ClaudeBashTimeouts>,

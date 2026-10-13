@@ -18,7 +18,8 @@ damaged run directory cannot occupy the shared validation worker indefinitely.
 
 ## Memory limits
 
-Status reports effective memory enforcement under `signals.memory`. The cap
+Status reports effective memory enforcement under the optional
+`signals.memory` observation. Existing status fields retain their meanings. The cap
 is the smallest readable `memory.max` along the scope's cgroup ancestry and
 is retained before the backend starts. An unreadable cap or OOM counter is
 `null` in JSON and `unknown` in text. A retained scope OOM count takes
@@ -784,7 +785,7 @@ authority answered without this session. The status line identifies whether
 the backend reports, does not report, or has an unknown reporting expectation.
 
 `status HANDLE --json` prints one object with schema
-`agent-delegate-status/4`, the same observations under `signals`, the
+`agent-delegate-status/3`, the same observations under `signals`, the
 backend session file under `backend_session_file`, retained follow-up outcomes
 under `signals.follow_up`, and the run's folded event state under `state`.
 `backend_session_file.state` is `found` with `path` and
