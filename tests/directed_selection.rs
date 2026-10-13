@@ -110,6 +110,10 @@ printf '%s\n' "{\"backend\":\"$backend\",\"backend_model\":\"directed-model-1\",
 "#,
         );
         executable::write_executable(
+            &bin.join("agent-status"),
+            "#!/bin/sh\nprintf '{\"threads\":[]}\\n'\n",
+        );
+        executable::write_executable(
             &bin.join("codex"),
             format!(
                 r#"#!/bin/sh
