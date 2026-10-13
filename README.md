@@ -1339,8 +1339,8 @@ keeping the last rows visible during owner contention or slow file reads.
 Quit keys and external signals remain available while checks or reads are
 pending; quitting discards pending checks before restoring the terminal.
 
-Colour comes from the terminal's own 16-colour palette; `NO_COLOR`, or
-`TERM=dumb`, keeps only bold, dim and reverse. The screen redraws on
+Status colours use the terminal palette; the running mark follows a slow
+RGB colour cycle. `NO_COLOR`, or `TERM=dumb`, keeps only bold, dim and reverse. The screen redraws on
 run-event changes, several times a second while a run is live and once a
 second otherwise, re-reading only the runs whose files changed and new run
 directories; every frame rewrites the whole screen, so nothing stale
