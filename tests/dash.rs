@@ -1889,8 +1889,7 @@ fn regression_owner_lock_admission_is_pending_then_refuses_and_recovers() {
 }
 
 #[test]
-fn regression_initial_row_file_read_keeps_quit_responsive() {
-    use std::os::unix::fs::OpenOptionsExt;
+fn regression_nonregular_row_state_keeps_quit_responsive() {
     let fixture = Fixture::new();
     let handle = fixture.launch("fifo", None);
     fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
@@ -1900,36 +1899,20 @@ fn regression_initial_row_file_read_keeps_quit_responsive() {
     let path = std::ffi::CString::new(paths.meta.as_os_str().as_encoded_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     let mut pty = Pty::start(&fixture);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let writer = loop {
-        match fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&paths.meta)
-        {
-            Ok(writer) => break writer,
-            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
-                assert!(Instant::now() < deadline, "row reader never opened FIFO");
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => panic!("FIFO writer: {error}"),
-        }
-    };
+    pty.wait_text("1 shown");
     pty.send(b"q");
     let responsive = pty.exited_within(Duration::from_secs(1));
     fs::remove_file(&paths.meta).unwrap();
     fs::write(&paths.meta, meta).unwrap();
-    drop(writer);
     if !responsive {
         assert!(pty.exited_within(Duration::from_secs(5)));
     }
     pty.assert_restored();
-    assert!(responsive, "initial row file IO blocked quit");
+    assert!(responsive, "nonregular row state blocked quit");
 }
 
 #[test]
-fn regression_action_file_read_expires_and_keeps_quit_responsive() {
-    use std::os::unix::fs::OpenOptionsExt;
+fn regression_nonregular_action_state_is_refused_and_keeps_quit_responsive() {
     let fixture = Fixture::new();
     let gate = fixture.root.join("gate");
     let mut release = ReleaseGate(gate.clone(), None);
@@ -1945,35 +1928,16 @@ fn regression_action_file_read_expires_and_keeps_quit_responsive() {
     let path = std::ffi::CString::new(control.as_os_str().as_encoded_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     pty.send(b"s");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let writer = loop {
-        match fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&control)
-        {
-            Ok(writer) => break writer,
-            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
-                assert!(
-                    Instant::now() < deadline,
-                    "control reader never opened FIFO"
-                );
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => panic!("FIFO writer: {error}"),
-        }
-    };
-    pty.wait_text("steer unavailable: run state is busy; try again");
+    pty.wait_text("steer unavailable: run state could not be read; try again");
     pty.send(b"q");
     let responsive = pty.exited_within(Duration::from_secs(1));
     fs::remove_file(&control).unwrap();
     fs::write(&control, "{}").unwrap();
-    drop(writer);
     if !responsive {
         assert!(pty.exited_within(Duration::from_secs(5)));
     }
     pty.assert_restored();
-    assert!(responsive, "control file IO blocked quit");
+    assert!(responsive, "nonregular control state blocked quit");
 }
 
 #[test]
