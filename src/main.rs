@@ -2823,7 +2823,20 @@ fn command_hook_codex() -> Result<()> {
             pending(CODEX_HOOK_CONSUMER),
             pending(agent_delegate::events::COLLECT_CONSUMER),
         ) {
-            (Ok(Some(terminal)), Ok(Some(_))) => finished.push((paths, terminal)),
+            (Ok(Some(terminal)), Ok(Some(_))) => {
+                match agent_delegate::control::follow_up_outcomes(&paths) {
+                    Ok(outcomes)
+                        if !outcomes.iter().any(|command| command.outcome == "accepted") =>
+                    {
+                        finished.push((paths, terminal, outcomes));
+                    }
+                    Ok(_) => {}
+                    Err(error) => eprintln!(
+                        "agent-delegate hook codex: defer {}: {error:#}",
+                        paths.handle
+                    ),
+                }
+            }
             (Err(error), _) | (_, Err(error)) => {
                 eprintln!(
                     "agent-delegate hook codex: skip {}: {error:#}",
@@ -2833,12 +2846,12 @@ fn command_hook_codex() -> Result<()> {
             _ => {}
         }
     }
-    finished.sort_by_key(|(_, terminal)| terminal.ts);
+    finished.sort_by_key(|(_, terminal, _)| terminal.ts);
 
     let mut output = String::new();
     let mut delivered = Vec::new();
-    for (paths, terminal) in &finished {
-        let block = codex_hook_block(paths, terminal);
+    for (paths, terminal, outcomes) in &finished {
+        let block = codex_hook_block(paths, terminal, outcomes);
         if output.len() + block.len() > CODEX_HOOK_OUTPUT_LIMIT {
             break;
         }
@@ -2873,7 +2886,11 @@ fn command_hook_codex() -> Result<()> {
     Ok(())
 }
 
-fn codex_hook_block(paths: &RunPaths, terminal: &agent_delegate::events::RunEvent) -> String {
+fn codex_hook_block(
+    paths: &RunPaths,
+    terminal: &agent_delegate::events::RunEvent,
+    outcomes: &[agent_delegate::control::ControlOutcome],
+) -> String {
     let status = terminal
         .data
         .get("status")
@@ -2897,11 +2914,9 @@ fn codex_hook_block(paths: &RunPaths, terminal: &agent_delegate::events::RunEven
         terminal.kind,
         report_path.display()
     );
-    if let Ok(outcomes) = agent_delegate::control::follow_up_outcomes(paths) {
-        block.push_str(&agent_delegate::control::render_follow_up_outcomes(
-            &outcomes,
-        ));
-    }
+    block.push_str(&agent_delegate::control::render_follow_up_outcomes(
+        outcomes,
+    ));
     if let Ok(report) = fs::read_to_string(&report_path) {
         let excerpt: String = report.chars().take(1500).collect();
         if !excerpt.is_empty() {

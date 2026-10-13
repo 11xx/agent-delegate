@@ -396,7 +396,14 @@ An active run retains follow-up briefs in submission order. The keeper resolves
 `agent-delegate` from `PATH` when launching `resume`, so replacing the installed
 executable during the parent run does not pin delivery to its starting binary.
 `status` and completion notices report each retained follow-up outcome,
-including rejection reasons. After the run exits and host cleanup finishes, one
+including rejection reasons. Each pending command retains its keeper's Linux
+process ID, boot ID and process start time. An exited keeper produces a retained
+rejection when outcomes are observed. If it dies during dispatch, the rejection
+marks delivery unverified; inspect the retained results before retrying. A
+terminal pending command without a keeper identity is rejected as unavailable.
+The Codex prompt hook defers completion acknowledgement while launch outcomes
+are pending or unreadable, and reports finalized outcomes on a later prompt.
+After the run exits and host cleanup finishes, one
 resumed child receives an ordered batch, with each brief labeled by its command
 ID. A terminal run dispatches immediately,
 including any pending briefs. Claude and Pi batches use
@@ -1611,7 +1618,8 @@ exit                   # written after the child exits
 - `queue.json` is the parent-owned ordered queue; it is not a general task
   scheduler or recipe engine.
 - `controls.json` records command IDs, digests, requesters and outcomes for
-  live steers and automatic follow-ups. A queued follow-up uses its retained
+  live steers and automatic follow-ups, including the process identity owning
+  each pending launch. A queued follow-up uses its retained
   `control-follow-up-N.md` brief when the keeper launches `resume`.
 - `playground.log` contains the foreground playground's announcement and
   diagnostics; its durable identity and cleanup state remain in `meta.json`.

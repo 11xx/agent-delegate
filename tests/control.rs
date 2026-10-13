@@ -1432,6 +1432,134 @@ fn queued_follow_up_uses_reinstalled_binary() {
     assert_eq!(outcome["new_handle"], "replacement-child");
 }
 
+fn settled_outcomes(
+    paths: &agent_delegate::RunPaths,
+) -> Vec<agent_delegate::control::ControlOutcome> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    agent_delegate::control::wait_for_follow_up_outcomes(paths, || Ok(Instant::now() < deadline))
+        .unwrap()
+        .expect("follow-up outcomes stayed pending")
+}
+
+#[test]
+fn keeper_exiting_at_startup_rejects_without_holding_completion() {
+    let fixture = Fixture::new("claude");
+    let handle = fixture.run("claude", false);
+    let installed = fixture.bin.join("agent-delegate");
+    fs::remove_file(&installed).unwrap();
+    executable::write_executable(&installed, "#!/bin/sh\nexit 17\n");
+    fixture.follow_up(&handle, &fixture.brief, "failed-keeper", None);
+    fs::write(&fixture.gate, "ready").unwrap();
+    let paths = fixture.paths(&handle);
+    fixture.wait_for(|| paths.read_exit().unwrap().is_some());
+    let outcomes = settled_outcomes(&paths);
+    assert_eq!(outcomes[0].outcome, "rejected");
+    assert!(outcomes[0].detail.as_ref().unwrap().contains("keeper"));
+    for command in ["wait-any", "follow", "wait"] {
+        let args = if command == "wait-any" {
+            vec![command, "--run", &handle, "--json"]
+        } else {
+            vec![command, &handle, "--json"]
+        };
+        let mut child = fixture
+            .command()
+            .args(args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{command} kept waiting after keeper failure");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{command}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("rejected"), "{command}: {text}");
+    }
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("launch.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn killed_queued_keeper_retains_one_rejection() {
+    let fixture = Fixture::new("claude");
+    let handle = fixture.run("claude", false);
+    fixture.follow_up(&handle, &fixture.brief, "killed-keeper", None);
+    let paths = fixture.paths(&handle);
+    assert_eq!(
+        agent_delegate::control::follow_up_outcomes(&paths).unwrap()[0].outcome,
+        "accepted"
+    );
+    let controls: Value =
+        serde_json::from_slice(&fs::read(paths.dir.join("controls.json")).unwrap()).unwrap();
+    let pid = controls["follow_up"][0]["keeper"]["pid"].as_u64().unwrap();
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+    let outcomes = settled_outcomes(&paths);
+    assert_eq!(outcomes[0].outcome, "rejected");
+    assert!(outcomes[0]
+        .detail
+        .as_ref()
+        .unwrap()
+        .contains("before dispatch"));
+    fs::write(&fixture.gate, "ready").unwrap();
+    fixture.wait_for(|| paths.read_exit().unwrap().is_some());
+    assert_eq!(settled_outcomes(&paths), outcomes);
+    assert_eq!(
+        events::read(&paths)
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == "follow-up" && event.data["outcome"] == "rejected")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn killed_dispatching_keeper_marks_delivery_unverified() {
+    let fixture = Fixture::new("claude");
+    let handle = fixture.run("claude", false);
+    fixture.follow_up(&handle, &fixture.brief, "killed-dispatch", None);
+    let installed = fixture.bin.join("agent-delegate");
+    fs::remove_file(&installed).unwrap();
+    executable::write_executable(
+        &installed,
+        r#"#!/bin/sh
+touch "$HOME/resume-started"
+while [ ! -e "$HOME/resume-release" ]; do sleep .02; done
+touch "$HOME/resume-exited"
+exit 1
+"#,
+    );
+    fs::write(&fixture.gate, "ready").unwrap();
+    fixture.wait_for(|| fixture.root.join("resume-started").exists());
+    let paths = fixture.paths(&handle);
+    let controls: Value =
+        serde_json::from_slice(&fs::read(paths.dir.join("controls.json")).unwrap()).unwrap();
+    assert_eq!(controls["follow_up"][0]["outcome"], "dispatching");
+    let pid = controls["follow_up"][0]["keeper"]["pid"].as_u64().unwrap();
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+    let outcomes = settled_outcomes(&paths);
+    fs::write(fixture.root.join("resume-release"), "ready").unwrap();
+    fixture.wait_for(|| fixture.root.join("resume-exited").exists());
+    assert_eq!(outcomes[0].outcome, "rejected");
+    assert!(outcomes[0]
+        .detail
+        .as_ref()
+        .unwrap()
+        .contains("delivery unverified"));
+    assert!(outcomes[0].new_handle.is_none());
+}
+
 fn rejected_fixture() -> (Fixture, String) {
     let fixture = Fixture::new("claude");
     let handle = fixture.run("claude", false);

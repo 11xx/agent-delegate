@@ -336,3 +336,57 @@ fn hook_context_includes_rejected_automatic_follow_up() {
         "{context}"
     );
 }
+
+#[test]
+fn hook_defers_live_launch_outcomes_and_delivers_the_final_rejection_once() {
+    for outcome in ["accepted", "dispatching"] {
+        let fixture = Fixture::new();
+        let handle = fixture.finished_run("T1");
+        let paths = fixture.paths(&handle);
+        let stat = fs::read_to_string(format!("/proc/{}/stat", std::process::id())).unwrap();
+        let start: u64 = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut controls = serde_json::json!({
+            "follow_up": [{"command_id": "pending-launch", "requester": null, "digest": "fixture", "outcome": outcome,
+                "detail": "launch pending", "keeper": {"pid": std::process::id(),
+                    "boot_id": fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim(),
+                    "start_time_ticks": start}}]
+        });
+        fs::write(paths.dir.join("controls.json"), controls.to_string()).unwrap();
+        let later = fixture.finished_run("T1");
+        assert_eq!(block_handles(&fixture.hook_stdout("T1")), vec![later]);
+        assert!(events::pending(&paths, "codex-hook").unwrap().is_some());
+        assert!(events::pending(&paths, COLLECT_CONSUMER).unwrap().is_some());
+        controls["follow_up"][0]["outcome"] = "rejected".into();
+        controls["follow_up"][0]["detail"] = "resume failed after parent exit".into();
+        fs::write(paths.dir.join("controls.json"), controls.to_string()).unwrap();
+        let context = fixture.hook_stdout("T1");
+        assert_eq!(block_handles(&context), vec![handle]);
+        assert!(
+            context.contains("follow-up pending-launch rejected: resume failed after parent exit")
+        );
+        assert!(events::pending(&paths, "codex-hook").unwrap().is_none());
+        assert_eq!(fixture.hook_stdout("T1"), "");
+    }
+}
+
+#[test]
+fn hook_keeps_completion_pending_when_follow_up_outcomes_are_unreadable() {
+    let fixture = Fixture::new();
+    let handle = fixture.finished_run("T1");
+    let paths = fixture.paths(&handle);
+    fs::write(paths.dir.join("controls.json"), "{broken").unwrap();
+    let output = fixture.hook("{\"session_id\":\"T1\"}");
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains(&format!("defer {handle}")));
+    assert!(events::pending(&paths, "codex-hook").unwrap().is_some());
+}

@@ -321,7 +321,11 @@ was delivered to a launched resume, with new_handle and the ordered command_ids
 of every brief that child received. It does not confirm the worker acted on them.
 Each command has its own queue, dispatch and delivery events. A rejected command
 names the failure; an explicitly superseded command has outcome superseded and
-superseded_by. Cancelling the parent ends its run; queued briefs still resume
+superseded_by. Pending launches retain the keeper's Linux process ID, boot ID
+and process start time. Observing an exited keeper records rejection; a death
+during dispatch marks delivery unverified, so inspect retained results before
+retrying. Terminal pending commands without keeper identity are rejected as
+unavailable. Cancelling the parent ends its run; queued briefs still resume
 after exit and cleanup. This command-id queue is distinct from computer-use
 resume/fork --supersedes, which names a queued round's handle.
 
@@ -355,6 +359,8 @@ followed by retained automatic follow-up outcomes and rejection reasons.
 Notification waits for queued automatic follow-up launch attempts to finish.
 Results arrive as `hookSpecificOutput.additionalContext` developer context
 from `agent-delegate hook codex`,
+which defers completion acknowledgement while launch outcomes are pending or
+unreadable and reports finalized outcomes on a later prompt,
 installed as a UserPromptSubmit hook in ~/.codex/hooks.json:
   {"hooks":[{"command":"agent-delegate hook codex","timeout":5,"type":"command"}]}
 Without the hook, run the command the wake line names. A caller explicitly

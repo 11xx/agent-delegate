@@ -35,6 +35,8 @@ struct ControlCommand {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    keeper: Option<FollowUpKeeper>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     author: Option<String>,
     command_id: String,
     requester: Option<Caller>,
@@ -55,6 +57,60 @@ struct ControlCommand {
     supersedes: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     superseded_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FollowUpKeeper {
+    pid: u32,
+    boot_id: String,
+    start_time_ticks: u64,
+}
+
+impl FollowUpKeeper {
+    fn boot_id() -> Result<String> {
+        let id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .context("read follow-up keeper boot identity")?;
+        anyhow::ensure!(
+            !id.trim().is_empty(),
+            "follow-up keeper boot identity is empty"
+        );
+        Ok(id.trim().to_owned())
+    }
+
+    fn process(pid: u32) -> Result<Option<(u64, bool)>> {
+        let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("read follow-up keeper process identity"),
+        };
+        let (_, fields) = stat
+            .rsplit_once(')')
+            .context("malformed keeper process identity")?;
+        let fields: Vec<_> = fields.split_whitespace().collect();
+        let start = fields
+            .get(19)
+            .context("keeper has no process start time")?
+            .parse()?;
+        let live = !matches!(fields.first(), Some(&"Z" | &"X" | &"x"));
+        Ok(Some((start, live)))
+    }
+
+    fn capture(pid: u32) -> Result<Self> {
+        let boot_id = Self::boot_id()?;
+        let (start_time_ticks, _) =
+            Self::process(pid)?.context("follow-up keeper exited at startup")?;
+        Ok(Self {
+            pid,
+            boot_id,
+            start_time_ticks,
+        })
+    }
+
+    fn is_live(&self) -> Result<bool> {
+        Ok(Self::boot_id()? == self.boot_id
+            && Self::process(self.pid)?
+                .is_some_and(|(start, live)| live && start == self.start_time_ticks))
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -98,11 +154,55 @@ fn read_controls(paths: &RunPaths) -> Result<Controls> {
 
 /// Retained automatic follow-up outcomes, in submission order.
 pub fn follow_up_outcomes(paths: &RunPaths) -> Result<Vec<ControlOutcome>> {
-    Ok(read_controls(paths)?
+    let mut controls = read_controls(paths)?;
+    if controls.follow_up.iter().any(follow_up_pending) {
+        controls = paths.with_cancel_lock(|| {
+            let mut controls = read_controls(paths)?;
+            reconcile_follow_ups(paths, &mut controls)?;
+            Ok(controls)
+        })?;
+    }
+    Ok(controls
         .follow_up
         .iter()
         .map(|command| result(paths, command))
         .collect())
+}
+
+fn follow_up_pending(command: &ControlCommand) -> bool {
+    matches!(command.outcome.as_str(), "accepted" | "dispatching")
+}
+
+fn reconcile_follow_ups(paths: &RunPaths, controls: &mut Controls) -> Result<()> {
+    let mut rejected = Vec::new();
+    for command in controls
+        .follow_up
+        .iter_mut()
+        .filter(|command| follow_up_pending(command))
+    {
+        let live = match &command.keeper {
+            Some(keeper) => keeper.is_live()?,
+            None if paths.read_exit()?.is_none() => continue,
+            None => false,
+        };
+        if !live {
+            let detail = if command.outcome == "dispatching" {
+                "follow-up keeper ended before recording the launch outcome; delivery unverified, inspect retained results before retrying"
+            } else {
+                "follow-up keeper unavailable before dispatch"
+            };
+            command.outcome = "rejected".into();
+            command.detail = Some(detail.into());
+            rejected.push(command.clone());
+        }
+    }
+    if !rejected.is_empty() {
+        write_controls(paths, controls)?;
+        for command in rejected {
+            event(paths, "follow-up", &command);
+        }
+    }
+    Ok(())
 }
 
 /// Wait for queued launch attempts while the caller still authorizes observation.
@@ -295,6 +395,7 @@ pub fn request_steer(paths: &RunPaths, command_id: &str, text: &str) -> Result<C
         let reason = steer_reason(paths, &meta, &controls)?;
         let command = ControlCommand {
             attachments: Vec::new(),
+            keeper: None,
             author: None,
             command_id: command_id.into(),
             requester,
@@ -719,14 +820,15 @@ pub fn request_follow_up_with_images(
     }
     let hash = digest(brief)?;
     let (requester, _) = capture_caller(None, None);
-    let (queued, selected) = paths.with_cancel_lock(|| {
+    let selected = paths.with_cancel_lock(|| {
         let mut controls = read_controls(paths)?;
+        reconcile_follow_ups(paths, &mut controls)?;
         if controls
             .follow_up
             .iter()
             .any(|entry| entry.command_id == command_id)
         {
-            return Ok((false, Vec::new()));
+            return Ok(Vec::new());
         }
         if controls.follow_up.iter().any(|entry| entry.outcome == "accepted"
             && Some(entry.command_id.as_str()) != supersedes && entry.author.as_deref() != author) {
@@ -751,8 +853,9 @@ pub fn request_follow_up_with_images(
             old.superseded_by = Some(command_id.into());
             old.clone()
         });
-        let command = ControlCommand {
+        let mut command = ControlCommand {
             attachments,
+            keeper: None,
             author: author.map(str::to_owned),
             command_id: command_id.into(),
             requester,
@@ -774,6 +877,29 @@ pub fn request_follow_up_with_images(
             supersedes: supersedes.map(str::to_owned),
             superseded_by: None,
         };
+        if !terminal && rejection.is_none() {
+            let started = (|| -> Result<FollowUpKeeper> {
+                let mut child = Command::new("agent-delegate")
+                    .arg("__follow_up_keeper")
+                    .arg("--run-dir")
+                    .arg(&paths.dir)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .context("start follow-up keeper")?;
+                let keeper = FollowUpKeeper::capture(child.id());
+                thread::spawn(move || { let _ = child.wait(); });
+                keeper
+            })();
+            match started {
+                Ok(keeper) => command.keeper = Some(keeper),
+                Err(error) => {
+                    command.outcome = "rejected".into();
+                    command.detail = Some(format!("start follow-up keeper: {error:#}"));
+                }
+            }
+        }
         controls.follow_up.push(command.clone());
         write_controls(paths, &controls)?;
         if let Some(old) = displaced {
@@ -785,29 +911,8 @@ pub fn request_follow_up_with_images(
         } else {
             Vec::new()
         };
-        Ok((!terminal && rejection.is_none(), selected))
+        Ok(selected)
     })?;
-    if queued {
-        let started = Command::new("agent-delegate")
-            .arg("__follow_up_keeper")
-            .arg("--run-dir")
-            .arg(&paths.dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("start follow-up keeper");
-        if let Err(error) = started {
-            update_follow_ups(
-                paths,
-                &[command_id.into()],
-                "accepted",
-                "rejected",
-                &format!("start follow-up keeper: {error:#}"),
-                None,
-            )?;
-        }
-    }
     if !selected.is_empty() {
         dispatch_follow_ups(paths, &selected)?;
     }
@@ -830,6 +935,7 @@ fn claim_follow_ups(paths: &RunPaths, controls: &mut Controls) -> Result<Vec<Str
     if ids.is_empty() {
         return Ok(ids);
     }
+    let keeper = FollowUpKeeper::capture(std::process::id())?;
     let mut claimed = Vec::new();
     for command in controls
         .follow_up
@@ -837,6 +943,7 @@ fn claim_follow_ups(paths: &RunPaths, controls: &mut Controls) -> Result<Vec<Str
         .filter(|command| command.outcome == "accepted")
     {
         command.outcome = "dispatching".into();
+        command.keeper = Some(keeper.clone());
         command.detail = Some("dispatching queued briefs in order".into());
         command.command_ids = ids.clone();
         claimed.push(command.clone());
@@ -1001,4 +1108,34 @@ pub fn run_follow_up_keeper(run_dir: &Path) -> Result<()> {
         dispatch_follow_ups(&paths, &selected)?;
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod keeper_tests {
+    use super::*;
+
+    #[test]
+    fn keeper_liveness_requires_the_recorded_boot_and_start_time() {
+        let keeper = FollowUpKeeper::capture(std::process::id()).unwrap();
+        assert!(keeper.is_live().unwrap());
+        let mut reused_pid = keeper.clone();
+        reused_pid.start_time_ticks += 1;
+        assert!(!reused_pid.is_live().unwrap());
+        let mut previous_boot = keeper;
+        previous_boot.boot_id.push_str("-previous");
+        assert!(!previous_boot.is_live().unwrap());
+    }
+
+    #[test]
+    fn an_unreaped_exited_keeper_is_dead() {
+        let mut child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let keeper = FollowUpKeeper::capture(child.id()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while keeper.is_live().unwrap() && Instant::now() < deadline {
+            thread::sleep(POLL);
+        }
+        let live = keeper.is_live().unwrap();
+        child.wait().unwrap();
+        assert!(!live, "a zombie keeper kept its command pending");
+    }
 }
