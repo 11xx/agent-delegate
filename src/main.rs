@@ -1740,7 +1740,7 @@ fn start_plan(
         Some(child_pid)
     };
     let mut recorded_meta = paths.read_meta()?;
-    warn_unbounded_once(&paths);
+    warn_unverified_memory_once(&paths);
     if plan.arc.is_some() {
         // Known session IDs bind after startup; fresh IDs bind when observed.
         bind_identified_executor(&paths);
@@ -1971,7 +1971,7 @@ fn print_started(
     Ok(())
 }
 
-fn warn_unbounded_once(paths: &RunPaths) {
+fn warn_unverified_memory_once(paths: &RunPaths) {
     let reason = paths
         .read_meta()
         .ok()
@@ -1998,7 +1998,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
     if args.json {
         let handle = args.handle.context("status --json requires a handle")?;
         let paths = store.paths(&handle)?;
-        warn_unbounded_once(&paths);
+        warn_unverified_memory_once(&paths);
         let _ = reconcile_orphaned_computer_use_run(&paths);
         let _ = agent_delegate::reconcile_lost_executor(&paths);
         let signals = inspect_status(&store, &paths.handle)?;
@@ -2031,7 +2031,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
         return Ok(());
     }
     for paths in paths {
-        warn_unbounded_once(&paths);
+        warn_unverified_memory_once(&paths);
         let _ = reconcile_orphaned_computer_use_run(&paths);
         let _ = agent_delegate::reconcile_lost_executor(&paths);
         let inspection = inspect_status(&store, &paths.handle);
@@ -2497,7 +2497,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
             let _ = agent_delegate::reconcile_lost_executor(&paths);
         }
         if let Some(exit) = paths.read_exit()? {
-            warn_unbounded_once(&paths);
+            warn_unverified_memory_once(&paths);
             let cleanup_pending = computer_use
                 && paths
                     .read_meta()?
@@ -2958,7 +2958,7 @@ fn command_wait_any(args: WaitAnyArgs) -> Result<Option<i32>> {
             }
         }
         if let Some((paths, terminal)) = earliest {
-            warn_unbounded_once(&paths);
+            warn_unverified_memory_once(&paths);
             let exit = paths.read_exit()?.with_context(|| {
                 format!("run {} has a terminal event but no exit", paths.handle)
             })?;
