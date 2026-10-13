@@ -62,7 +62,7 @@ else:
     print(json.dumps({'type':'result','session_id':'00000000-0000-4000-8000-000000000001','result':'done'}), flush=True)
 "#;
         let pi = r#"#!/usr/bin/env python3
-import json, os, sys, datetime
+import json, os, sys, datetime, time
 args = sys.argv[1:]
 with open(os.environ['FAKE_LAUNCH_LOG'], 'a') as f: f.write(json.dumps(args) + '\n')
 sid = args[args.index('--session-id') + 1]
@@ -80,6 +80,7 @@ with open(os.environ['FAKE_INPUT_LOG'], 'a') as f: f.write(json.dumps(second) + 
 with open(recording, 'a') as f:
     f.write(json.dumps({'type':'message','timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),'message':{'role':'user','content':[{'type':'text','text':second['message']}]}}) + '\n')
 print(json.dumps({'type':'response','id':second['id'],'command':'steer','success':True}), flush=True)
+while not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
 print(json.dumps({'type':'agent_settled'}), flush=True)
 "#;
         let codex = r#"#!/usr/bin/env python3
@@ -412,11 +413,6 @@ fn fake_streamed_backends_deliver_once_and_record_outcome() {
         let paths = RunStore::new(fixture.state.join("agent-delegate"))
             .paths(&handle)
             .unwrap();
-        fixture.wait_for(|| paths.read_exit().unwrap().is_some());
-        let events = events::read(&paths).unwrap();
-        assert!(events
-            .iter()
-            .any(|event| event.kind == "steer" && event.data["outcome"] == "accepted"));
         if backend == "pi" {
             fixture.wait_for(|| {
                 events::read(&paths)
@@ -424,7 +420,13 @@ fn fake_streamed_backends_deliver_once_and_record_outcome() {
                     .iter()
                     .any(|event| event.kind == "steer" && event.data["outcome"] == "applied")
             });
+            fs::write(&fixture.gate, "ready").unwrap();
         }
+        fixture.wait_for(|| paths.read_exit().unwrap().is_some());
+        let events = events::read(&paths).unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event.kind == "steer" && event.data["outcome"] == "accepted"));
     }
 }
 

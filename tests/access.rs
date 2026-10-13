@@ -513,7 +513,10 @@ fn codex_images_reach_fresh_resume_and_fork_in_non_git_workspaces() {
         ]);
         let child = handle(&output);
         let args = argv(&fixture.meta(&child));
-        assert_eq!(agent_delegate::codex_images(&args), [image.clone()]);
+        assert_eq!(
+            agent_delegate::codex_images(&args).as_slice(),
+            std::slice::from_ref(&image)
+        );
         assert!(
             args.iter().position(|arg| arg == "-i").unwrap()
                 > args.iter().position(|arg| arg == mode).unwrap()
