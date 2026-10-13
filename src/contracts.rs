@@ -464,7 +464,7 @@ codex --codex-daemon
   No owned executor process group, per-run memory scope or OS exit status.
   Explicit --memory-max and computer-use refuse. Cancellation is logical:
   turn/interrupt can leave tools running, and cancelled requires the matching
-  interrupted notification. Connection loss or the notification deadline
+  interrupted notification. Connection or supervisor loss, or the notification deadline,
   produces executor-lost with an unknown turn outcome, without retry.
   Completed/failed turns map to 0/1; cancellation or loss maps to 126.
   Terminal event data includes status_source=codex-turn and native_exit_status=null.

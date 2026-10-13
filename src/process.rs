@@ -2714,21 +2714,14 @@ pub fn reconcile_lost_executor(paths: &RunPaths) -> Result<Option<ExitRecord>> {
         return paths.read_exit();
     }
     if !recorded_process_gone(meta.supervisor_pid, meta.supervisor_start_time_ticks)
-        || !recorded_process_gone(
-            meta.codex_daemon
-                .as_ref()
-                .and_then(|daemon| daemon.proxy_pid)
-                .or(meta.child_pid),
-            meta.codex_daemon
-                .as_ref()
-                .and_then(|daemon| daemon.proxy_start_time_ticks)
-                .or(meta.child_start_time_ticks),
-        )
+        || (meta.codex_daemon.is_none()
+            && !recorded_process_gone(meta.child_pid, meta.child_start_time_ticks))
     {
         return Ok(None);
     }
     let reason = if meta.codex_daemon.is_some() {
-        "executor-lost: shared daemon subscription and supervisor disappeared; turn and tool outcomes are unknown".into()
+        "executor-lost: shared daemon supervisor disappeared; turn and tool outcomes are unknown"
+            .into()
     } else {
         format!(
             "executor-lost: supervisor {:?} and child {:?} disappeared before recording an exit",

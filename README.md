@@ -348,7 +348,7 @@ archives the owned thread once; a failed archive is recorded as unconfirmed.
 The proxy owns only transport. The shared executor has no owned process
 group, per-run memory scope or OS exit status. Explicit `--memory-max` and
 computer-use runs are refused in daemon mode. The first-output timeout is a
-notification deadline; losing the connection or deadline records
+notification deadline; connection loss, supervisor loss or the deadline records
 `executor-lost` with an unknown turn outcome and never retries. Logical
 cancellation sends `turn/interrupt` and requires a matching interrupted
 terminal notification. Tool commands can outlive that notification.

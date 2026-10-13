@@ -7,6 +7,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
@@ -62,7 +64,7 @@ for line in sys.stdin:
         if mode == 'unrelated':
             emit({'method':'turn/completed','params':{'threadId':'foreign','turn':{'id':turn_id,'status':'completed'}}})
             notice('turn/completed', turn={'id':'old-turn','status':'completed'})
-        if mode not in ['held','silent']:
+        if mode not in ['held','silent','held-linger']:
             notice('item/agentMessage/delta',turnId=turn_id,delta='report')
             done('failed' if mode == 'failed' else 'completed')
     elif method == 'turn/interrupt':
@@ -70,6 +72,7 @@ for line in sys.stdin:
         done('interrupted')
     elif method == 'thread/archive':
         emit({'id':q['id'],'error':{'code':-1,'message':'fixture archive refused'}} if mode == 'archive-failed' else {'id':q['id'],'result':{}})
+if mode == 'held-linger': time.sleep(30)
 "#,
         );
         Self {
@@ -309,6 +312,46 @@ fn logical_cancel_waits_for_the_interrupted_notification() {
         .requests()
         .iter()
         .any(|r| r["method"] == "turn/interrupt"));
+}
+
+#[test]
+fn supervisor_loss_is_unknown_even_while_the_proxy_survives() {
+    let fixture = Fixture::new("held-linger");
+    let handle = fixture.launch();
+    let paths = fixture.paths(&handle);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let meta = loop {
+        let meta = paths.read_meta().unwrap();
+        if meta
+            .codex_daemon
+            .as_ref()
+            .is_some_and(|daemon| !daemon.turn_ids.is_empty())
+        {
+            break meta;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    };
+    let proxy = meta.codex_daemon.unwrap().proxy_pid.unwrap();
+    assert!(agent_delegate::is_process_alive(proxy));
+    assert!(Command::new("kill")
+        .args(["-KILL", &meta.supervisor_pid.unwrap().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let exit = loop {
+        if let Some(exit) = agent_delegate::reconcile_lost_executor(&paths).unwrap() {
+            break exit;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(exit.kind.as_deref(), Some("executor-lost"));
+    assert!(exit.reason.unwrap().contains("unknown"));
+    assert!(agent_delegate::is_process_alive(proxy));
+    let _ = Command::new("kill")
+        .args(["-KILL", &proxy.to_string()])
+        .status();
 }
 
 #[test]
