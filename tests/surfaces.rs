@@ -225,7 +225,7 @@ fn wait_json_prints_the_report_and_collects_once() {
     let output = run(&fixture, &["wait", &handle, "--timeout", "10", "--json"]);
     assert_eq!(output.status.code(), Some(0));
     let object = json_out(&output);
-    assert_eq!(object["schema"], "agent-delegate-wait/1");
+    assert_eq!(object["schema"], "agent-delegate-wait/2");
     assert_eq!(object["handle"], handle.as_str());
     assert_eq!(object["terminal"], "exited");
     assert_eq!(object["status"], 0);
@@ -459,7 +459,7 @@ fn wait_any_collects_the_earliest_then_the_next() {
     );
     assert_eq!(second.status.code(), Some(0));
     let object = json_out(&second);
-    assert_eq!(object["schema"], "agent-delegate-wait/1");
+    assert_eq!(object["schema"], "agent-delegate-wait/2");
     assert_eq!(object["handle"], late.as_str());
 
     let started = Instant::now();
@@ -1817,4 +1817,74 @@ fn native_follow_merges_source_time_and_closes_tool_counts_before_turn_end() {
         .collect();
     assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
     assert_eq!(text.matches("first output").count(), 1);
+}
+
+#[test]
+fn empty_report_collection_bounds_and_normalizes_logs_without_changing_exit_or_ack() {
+    for missing in [false, true] {
+        let fixture = Fixture::new();
+        executable::write_executable(
+            &fixture.bin.join("claude"),
+            r#"#!/usr/bin/env python3
+import json, sys
+sys.stdin.read()
+print(json.dumps({'type':'assistant','message':{'content':[{'type':'thinking','thinking':'opaque','signature':'signature-'+('x'*200000)}]}}))
+print(json.dumps({'type':'assistant','message':{'content':[{'type':'text','text':'useful diagnostic'}, {'type':'tool_use','input':{'payload':'verbose-tool-payload'}}, {'type':'thinking','signature':'hidden-signature'}]}}))
+print('error: executor ended')
+sys.exit(137)
+"#,
+        );
+        let handle = fixture.launch(&caller("empty-report"), None);
+        fixture.await_terminal(&handle);
+        let paths = fixture.paths(&handle);
+        if missing {
+            let _ = fs::remove_file(&paths.report);
+        } else {
+            fs::write(&paths.report, "").unwrap();
+        }
+        let original_log = fs::read(&paths.log).unwrap();
+        let output = run(&fixture, &["wait", &handle, "--timeout", "10"]);
+        assert_eq!(output.status.code(), Some(137));
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.len() < 8192, "{} bytes", text.len());
+        for expected in [
+            "status 137",
+            "report unavailable:",
+            "full log:",
+            "useful diagnostic",
+            "executor ended",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        for hidden in ["signature-", "hidden-signature", "verbose-tool-payload"] {
+            assert!(!text.contains(hidden), "{text}");
+        }
+        let output = run(&fixture, &["wait", &handle, "--json"]);
+        assert_eq!(output.status.code(), Some(137));
+        let object = json_out(&output);
+        assert_eq!(object["schema"], "agent-delegate-wait/2");
+        assert_eq!(object["report_available"], false);
+        assert!(object["report"].is_null());
+        assert_eq!(object["log_path"], paths.log.to_str().unwrap());
+        assert!(object["log_excerpt"].as_str().unwrap().len() <= 4096);
+        assert_eq!(fs::read(&paths.log).unwrap(), original_log);
+        assert_eq!(acknowledgements(&fixture, &handle, "collect"), 1);
+    }
+}
+
+#[test]
+fn terminal_excerpt_is_byte_bounded_for_multibyte_text() {
+    let fixture = Fixture::new();
+    let log = fixture.root.join("excerpt.log");
+    fs::write(&log, format!("{}\n", "界".repeat(10_000))).unwrap();
+    let excerpt = agent_delegate::log_excerpt(&log).unwrap();
+    assert!(!excerpt.is_empty());
+    assert!(excerpt.len() <= 4096);
+    assert!(excerpt.chars().all(|character| character == '界'));
+    fs::write(
+        &log,
+        format!("{{\"signature\":\"{}\"}}", "x".repeat(200_000)),
+    )
+    .unwrap();
+    assert!(agent_delegate::log_excerpt(&log).unwrap().is_empty());
 }

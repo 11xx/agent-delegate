@@ -2645,27 +2645,34 @@ fn collect_wait_result(
     Ok(())
 }
 
-fn wait_json(paths: &RunPaths, exit: &ExitRecord) -> Result<serde_json::Value> {
-    let terminal = agent_delegate::events::read(paths)
+fn terminal_kind(paths: &RunPaths) -> String {
+    agent_delegate::events::read(paths)
         .ok()
         .and_then(|events| {
             events
                 .into_iter()
                 .find(|event| agent_delegate::events::is_terminal(&event.kind))
         })
-        .map_or_else(|| "exited".to_owned(), |event| event.kind);
+        .map_or_else(|| "exited".to_owned(), |event| event.kind)
+}
+
+fn wait_json(paths: &RunPaths, exit: &ExitRecord) -> Result<serde_json::Value> {
+    let terminal = terminal_kind(paths);
     let report = match fs::read(&paths.report) {
         Ok(report) if !report.is_empty() => Some(String::from_utf8_lossy(&report).into_owned()),
         _ => None,
     };
     Ok(serde_json::json!({
-        "schema": "agent-delegate-wait/1",
+        "schema": "agent-delegate-wait/2",
         "follow_up": agent_delegate::control::follow_up_outcomes(paths)?,
         "handle": paths.handle,
         "terminal": terminal,
         "status": exit.status,
         "reason": exit.reason,
         "report_path": paths.report,
+        "report_available": report.is_some(),
+        "log_path": paths.log,
+        "log_excerpt": if report.is_none() { agent_delegate::log_excerpt(&paths.log).unwrap_or_default() } else { String::new() },
         "report": report,
         "usage": agent_delegate::usage::run_usage(paths),
     }))
@@ -2679,7 +2686,7 @@ fn print_wait_outcome(
 ) -> Result<()> {
     if json {
         let mut object = serde_json::json!({
-            "schema": "agent-delegate-wait/1",
+            "schema": "agent-delegate-wait/2",
             "handle": paths.handle,
             "outcome": outcome,
         });
@@ -2915,13 +2922,21 @@ fn print_final_output(paths: &RunPaths, exit: &ExitRecord, log_followed: bool) -
         io::stdout()
             .write_all(&report)
             .context("write backend report")?;
-    } else if !log_followed {
-        println!("log tail:");
-        let log =
-            fs::read(&paths.log).with_context(|| format!("read log {}", paths.log.display()))?;
-        io::stdout()
-            .write_all(&tail_bytes(&log, 100))
-            .context("write log tail")?;
+    } else {
+        println!(
+            "run {}: {} status {}",
+            paths.handle,
+            terminal_kind(paths),
+            exit.status
+        );
+        println!("report unavailable: {}", paths.report.display());
+        println!("full log: {}", paths.log.display());
+        if !log_followed {
+            let excerpt = agent_delegate::log_excerpt(&paths.log).unwrap_or_default();
+            if !excerpt.is_empty() {
+                println!("log excerpt (at most 4096 bytes):\n{excerpt}");
+            }
+        }
     }
     Ok(())
 }

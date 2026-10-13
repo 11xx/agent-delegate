@@ -617,6 +617,10 @@ run lifecycle
   unavailable with its reason.
   `run --stall-after SECS` sets the unanswered-tool-call threshold (default
   600). An unanswered call appears beside other status signals.
+  With an empty or missing report, wait prints terminal status, report and log
+  paths, and at most 4096 UTF-8 bytes of normalized log text. It reads only the
+  final 64 KiB, omits opaque thinking, signatures and tool payloads, and leaves
+  full logs on disk for explicit log inspection.
   `wait --on-stall report` is the default;
   `--on-stall kill` is an explicit caller decision when no first artifact
   appears by the deadline; neither acts while a first-artifact probe is

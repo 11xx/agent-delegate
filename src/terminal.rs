@@ -1,5 +1,87 @@
 use serde::{Deserialize, Serialize};
 
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+/// Maximum UTF-8 bytes returned by automatic terminal log collection.
+pub const EXCERPT_BYTES: usize = 4096;
+const LOG_WINDOW_BYTES: u64 = 65_536;
+
+/// Read a bounded log suffix, retaining text messages and plain diagnostics.
+pub fn log_excerpt(path: &Path) -> anyhow::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let start = size.saturating_sub(LOG_WINDOW_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(LOG_WINDOW_BYTES).read_to_end(&mut bytes)?;
+    let bytes = if start > 0 {
+        bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(&[][..], |end| &bytes[end + 1..])
+    } else {
+        bytes.as_slice()
+    };
+    let text = String::from_utf8_lossy(bytes);
+    let mut excerpt = String::new();
+    for line in text.lines().rev() {
+        let line = line.trim();
+        let message = if line.starts_with('{') || line.starts_with('[') {
+            let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            record_text(&record)
+        } else {
+            line.to_owned()
+        };
+        let mut message = crate::exchange::sanitize(&message);
+        let remaining = EXCERPT_BYTES.saturating_sub(excerpt.len() + 1);
+        truncate_utf8(&mut message, remaining);
+        if message.is_empty() {
+            continue;
+        }
+        if !excerpt.is_empty() {
+            message.push('\n');
+        }
+        message.push_str(&excerpt);
+        excerpt = message;
+        if excerpt.len() >= EXCERPT_BYTES - 1 {
+            break;
+        }
+    }
+    Ok(excerpt)
+}
+
+fn truncate_utf8(text: &mut String, limit: usize) {
+    let mut end = text.len().min(limit);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+}
+
+fn record_text(record: &serde_json::Value) -> String {
+    match record["type"].as_str() {
+        Some("result") => record["result"].as_str().unwrap_or_default().to_owned(),
+        Some("error") => record["message"].as_str().unwrap_or_default().to_owned(),
+        Some("item.completed") if record["item"]["type"] == "agent_message" => record["item"]
+            ["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        Some("assistant" | "message_end") => record["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
 /// A backend failure that makes retrying or changing route unsafe.
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
 pub struct TerminalError {

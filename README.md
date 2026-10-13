@@ -896,7 +896,7 @@ cleanup in the run state.
 
 ### `wait`
 
-Wait for a run and print its final report or log tail:
+Wait for a run and print its final report or a bounded log excerpt:
 
 ```sh
 agent-delegate wait implement-20260828T120000Z-01ab --timeout 3600
@@ -910,7 +910,11 @@ when no report exists, the streamed log is already the output:
 agent-delegate wait implement-20260828T120000Z-01ab --follow
 ```
 
-It prints the Codex or Claude report when one exists, otherwise a log tail. Terminal
+It prints the Codex or Claude report when one exists. With an empty or missing
+report, it prints retained terminal status, report and log paths, and at most
+4096 UTF-8 bytes of normalized text from the final 64 KiB of the log. Opaque
+thinking, signatures and tool payloads are omitted; full logs remain on disk
+for explicit `log` inspection. Terminal
 usage-limit, authentication, and model-capacity errors are printed on stderr. The detector
 requires a non-zero child exit and reads only backend error channels: Codex's
 final report and error-bearing log, or the trailing merged log for Claude, Pi,
@@ -961,16 +965,17 @@ or model-capacity failure to `stopped` with the error as its note, and another n
 `unknown` with its status as the note.
 
 `--json` changes only the output, never the exit status. A terminal result
-prints one `agent-delegate-wait/1` object with `handle`, `terminal` (the
+prints one `agent-delegate-wait/2` object with `handle`, `terminal` (the
 terminal event kind), `status` (the retained child status, not the caller exit),
-`reason`, `report_path`, `report` (the report text or null), `follow_up`
+`reason`, `report_path`, `report_available`, `report` (the report text or null),
+`log_path`, `log_excerpt` (at most 4096 UTF-8 bytes, empty when a report exists), `follow_up`
 (the retained automatic follow-up outcomes), and `usage` (the object
 `status --json` carries). Terminal collection waits for
 queued automatic follow-up launch attempts and includes rejection reasons in
 text output. `--timeout` bounds waiting for the parent exit; collecting its
 follow-up launch outcomes can take longer. `wait-any` uses the same collection
 rule. A timeout prints
-`{"schema":"agent-delegate-wait/1",
+`{"schema":"agent-delegate-wait/2",
 "handle":…, "outcome":"timeout"}`, and a first-output stall prints
 `"outcome":"stall"` with its `evidence`. The watch refusal keeps its stderr
 object.

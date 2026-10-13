@@ -1624,7 +1624,7 @@ fn assert_terminal_callers(fixture: &StoreFixture, paths: &RunPaths, expected: i
                     if command == "follow" {
                         "agent-delegate-follow/1"
                     } else {
-                        "agent-delegate-wait/1"
+                        "agent-delegate-wait/2"
                     }
                 );
             } else if command == "follow" {
@@ -4315,7 +4315,7 @@ fn wait_collects_a_terminal_run_even_when_a_watch_targets_this_thread() {
         .unwrap();
     assert_eq!(output.status.code(), Some(3));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("completion-watch-active"));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("log tail:"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("full log:"));
     let _ = wait_for_watch(&paths);
 }
 
@@ -4455,7 +4455,7 @@ fn wait_does_not_confuse_a_child_status_three_with_a_watch_refusal() {
         .unwrap();
     assert_eq!(output.status.code(), Some(3));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("agent-delegate-wait-refusal/2"));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("log tail:"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("full log:"));
 }
 
 #[test]
