@@ -1636,7 +1636,11 @@ fn render_detail(
         };
     };
     let detail = detail.filter(|detail| same_source(&detail.row, row));
-    // Row refreshes remain authoritative while a detail read is pending.
+    let row = if pane == Pane::Progress {
+        row
+    } else {
+        detail.map_or(row, |detail| &detail.row)
+    };
 
     let status = match row.ended {
         Some(ended) => format!(
