@@ -245,6 +245,7 @@ pub enum CodexSandbox {
     ReadOnly,
     WorkspaceWrite,
     DangerFullAccess,
+    AutoReview,
 }
 
 impl CodexSandbox {
@@ -252,6 +253,7 @@ impl CodexSandbox {
         match self {
             Self::ReadOnly => "read-only",
             Self::WorkspaceWrite => "workspace-write",
+            Self::AutoReview => "workspace-write",
             Self::DangerFullAccess => "danger-full-access",
         }
     }
@@ -300,17 +302,20 @@ pub fn build_codex_invocation(
 ) -> Result<Invocation> {
     ensure_backend(route, Backend::Codex)?;
     let prompt = prompt.into();
-    let mut args = vec![
-        "exec".to_owned(),
-        "-s".to_owned(),
-        sandbox.as_str().to_owned(),
-        "-C".to_owned(),
-        path_argument(repo),
-    ];
+    let mut args = vec!["exec".to_owned()];
+    if sandbox == CodexSandbox::AutoReview {
+        args.push("--approve-for-me".to_owned());
+    } else {
+        args.extend(["-s".to_owned(), sandbox.as_str().to_owned()]);
+    }
+    args.extend(["-C".to_owned(), path_argument(repo)]);
 
     args.push("--skip-git-repo-check".to_owned());
 
-    if sandbox == CodexSandbox::WorkspaceWrite {
+    if matches!(
+        sandbox,
+        CodexSandbox::WorkspaceWrite | CodexSandbox::AutoReview
+    ) {
         if let Some(common_dir) = linked_worktree_git_common_dir(repo) {
             args.extend(["--add-dir".to_owned(), path_argument(&common_dir)]);
         }
@@ -400,6 +405,13 @@ pub fn codex_images(args: &[String]) -> Vec<PathBuf> {
 
 /// Read the sandbox declared by an exec or app-server invocation.
 pub fn codex_sandbox(argv: &[String]) -> Option<CodexSandbox> {
+    if argv.iter().any(|arg| arg == "--approve-for-me")
+        || argv
+            .windows(2)
+            .any(|pair| pair[0] == "-c" && pair[1] == "approvals_reviewer=\"auto_review\"")
+    {
+        return Some(CodexSandbox::AutoReview);
+    }
     argv.windows(2).find_map(|pair| {
         let value = if pair[0] == "-s" {
             pair[1].as_str()
@@ -432,10 +444,20 @@ pub fn build_codex_steerable_invocation(
         "-c".into(),
         format!("sandbox_mode=\"{}\"", sandbox.as_str()),
         "-c".into(),
-        "approval_policy=\"never\"".into(),
+        format!(
+            "approval_policy=\"{}\"",
+            if sandbox == CodexSandbox::AutoReview {
+                "on-request"
+            } else {
+                "never"
+            }
+        ),
         "-c".into(),
         format!("model_reasoning_effort=\"{}\"", route.effort),
     ];
+    if sandbox == CodexSandbox::AutoReview {
+        args.extend(["-c".into(), "approvals_reviewer=\"auto_review\"".into()]);
+    }
     if let Some(root) = exec
         .args
         .windows(2)
@@ -575,6 +597,7 @@ pub fn build_claude_invocation_with_steering(
         CodexSandbox::ReadOnly => format!("{CLAUDE_HEADLESS_INSTRUCTION} {READ_ONLY_INSTRUCTION}"),
         CodexSandbox::WorkspaceWrite => CLAUDE_HEADLESS_INSTRUCTION.to_owned(),
         CodexSandbox::DangerFullAccess => bail!("danger-full-access is a Codex-specific mode"),
+        CodexSandbox::AutoReview => bail!("approve-for-me is a Codex-specific mode"),
     };
     let mut args = vec![
         "-p".to_owned(),
@@ -682,7 +705,9 @@ impl PiOperationOptions {
     ) -> Self {
         let mode = match sandbox_for_profile(profile, explicit_sandbox) {
             CodexSandbox::ReadOnly => PiMode::ReadOnly,
-            CodexSandbox::WorkspaceWrite | CodexSandbox::DangerFullAccess => PiMode::Write,
+            CodexSandbox::WorkspaceWrite
+            | CodexSandbox::DangerFullAccess
+            | CodexSandbox::AutoReview => PiMode::Write,
         };
         let context = if clean_room {
             PiContext::CleanRoom
@@ -927,6 +952,58 @@ mod tests {
             stdin: StdinSource::Null,
         };
         assert!(neither.validate_prompt_channel("brief").is_err());
+    }
+
+    #[test]
+    fn codex_auto_review_survives_exec_and_app_server_follow_ups() {
+        for mode in [
+            CodexMode::Fresh,
+            CodexMode::Resume {
+                session: CodexSession::Id("parent".into()),
+            },
+            CodexMode::Fork {
+                session_id: "parent".into(),
+            },
+        ] {
+            let invocation = build_codex_invocation(
+                &route("codex"),
+                Path::new("/task"),
+                CodexSandbox::AutoReview,
+                mode.clone(),
+                None,
+                "brief",
+            )
+            .unwrap();
+            assert!(invocation.args.contains(&"--approve-for-me".into()));
+            assert!(!invocation.args.contains(&"-s".into()));
+            assert!(invocation.args.contains(&"--skip-git-repo-check".into()));
+            assert!(!invocation
+                .args
+                .contains(&"--dangerously-bypass-approvals-and-sandbox".into()));
+            assert_eq!(
+                codex_sandbox(&invocation.args),
+                Some(CodexSandbox::AutoReview)
+            );
+            let server = build_codex_steerable_invocation(
+                &route("codex"),
+                Path::new("/task"),
+                CodexSandbox::AutoReview,
+                mode,
+                "brief",
+            )
+            .unwrap();
+            assert!(server
+                .args
+                .contains(&"sandbox_mode=\"workspace-write\"".into()));
+            assert!(server
+                .args
+                .contains(&"approval_policy=\"on-request\"".into()));
+            assert!(server
+                .args
+                .contains(&"approvals_reviewer=\"auto_review\"".into()));
+            assert!(!server.args.contains(&"approval_policy=\"never\"".into()));
+            assert_eq!(codex_sandbox(&server.args), Some(CodexSandbox::AutoReview));
+        }
     }
 
     #[test]

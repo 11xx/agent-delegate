@@ -488,7 +488,8 @@ codex
   steer: supported with run --steerable (app-server stdio turn/steer)
   Steerable runs own a dedicated codex app-server process. The client
   initializes it, starts or resumes the persistent thread with the recorded
-  model, effort, cwd, sandbox and approvalPolicy=never, then starts the brief
+  model, effort, cwd and sandbox, then starts the brief. Approval policy is
+  never unless --sandbox approve-for-me selects on-request and auto_review
   as a turn. Requested context is retained separately from the executor
   identity confirmed by the thread response. An unconfirmed run has no
   executor session, native session file or harness registry match.
@@ -510,7 +511,11 @@ codex
   The sandbox defaults to danger-full-access, the unfenced user access every
   Claude and Pi run has. All exec runs pass --skip-git-repo-check, so task
   directories need not be Git work trees. --sandbox read-only or workspace-write
-  narrows a run; computer-use accepts only full access. The directory is supplied with -C and the brief is supplied
+  narrows a run; --sandbox approve-for-me selects workspace-write with
+  on-request approvals routed to auto_review. It uses --approve-for-me for exec
+  and matching config and thread settings for app-server. Same-backend
+  follow-ups retain this mode; changing backend requires an explicit sandbox.
+  Computer-use accepts only full access. The directory is supplied with -C and the brief is supplied
   on stdin through the final '-'.
   run, resume, fork and follow-up accept repeatable --attach FILE for Codex
   exec prompts. Each readable regular file is resolved from the caller cwd
@@ -751,7 +756,7 @@ rerouting
 
 preconditions
   Codex runs with full access unless `--sandbox read-only` or
-  `workspace-write` narrows it, and a full-access run requires an explicit
+  `workspace-write` or `approve-for-me` narrows it, and a full-access run requires an explicit
   `--repo`. A workspace-write run requires its repository inside a Git work
   tree. Claude and Pi take the profile's shape when `--sandbox` is omitted: a
   read-only run carries the read-only instruction, and a write run requires an

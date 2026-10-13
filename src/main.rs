@@ -170,6 +170,8 @@ enum Command {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum SandboxArg {
+    #[value(name = "approve-for-me")]
+    AutoReview,
     #[value(name = "read-only")]
     ReadOnly,
     #[value(name = "workspace-write")]
@@ -181,6 +183,7 @@ enum SandboxArg {
 impl SandboxArg {
     fn as_str(self) -> &'static str {
         match self {
+            Self::AutoReview => "approve-for-me",
             Self::ReadOnly => "read-only",
             Self::WorkspaceWrite => "workspace-write",
             Self::DangerFullAccess => "danger-full-access",
@@ -189,6 +192,7 @@ impl SandboxArg {
 
     fn into_codex_sandbox(self) -> CodexSandbox {
         match self {
+            Self::AutoReview => CodexSandbox::AutoReview,
             Self::ReadOnly => CodexSandbox::ReadOnly,
             Self::WorkspaceWrite => CodexSandbox::WorkspaceWrite,
             Self::DangerFullAccess => CodexSandbox::DangerFullAccess,
@@ -4261,6 +4265,9 @@ fn rerun_sandbox(
     match explicit {
         Some(sandbox) => sandbox_for_backend(backend, profile, Some(sandbox)),
         None if backend == original_backend => recorded_sandbox(backend, original),
+        None if recorded_sandbox(original_backend, original)? == Some(CodexSandbox::AutoReview) => {
+            bail!("approve-for-me cannot be preserved on another backend; choose --sandbox explicitly")
+        }
         // Only an explicit flag chooses a Codex sandbox. Another backend's
         // read-only was an instruction, and its write mode unfenced access.
         None if backend == Backend::Codex => sandbox_for_backend(backend, profile, None),
@@ -4301,6 +4308,9 @@ fn sandbox_for_backend(
     let desktop = split_profile(profile).0 == "computer-use";
     if explicit == Some(CodexSandbox::DangerFullAccess) && backend != Backend::Codex {
         bail!("--sandbox danger-full-access is only supported for codex");
+    }
+    if explicit == Some(CodexSandbox::AutoReview) && backend != Backend::Codex {
+        bail!("--sandbox approve-for-me is only supported for codex");
     }
     if backend == Backend::Codex
         && desktop
@@ -4359,6 +4369,7 @@ fn sandbox_profile_mismatch(
         CodexSandbox::ReadOnly => "read-only",
         CodexSandbox::WorkspaceWrite => "write-capable",
         CodexSandbox::DangerFullAccess => "full access",
+        CodexSandbox::AutoReview => "workspace access with automatic approval review",
     };
     Some(format!(
         "{shape} profile {profile:?} is dispatched {access} via --sandbox {}; the explicit flag overrides the profile default",

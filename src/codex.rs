@@ -30,11 +30,15 @@ fn input(text: &str) -> Value {
 }
 
 fn thread_request(meta: &RunMeta, requested_thread: Option<&str>) -> Result<Value> {
-    let sandbox = crate::codex_sandbox(&meta.argv)
-        .context("app-server invocation has no sandbox mode")?
-        .as_str();
+    let mode =
+        crate::codex_sandbox(&meta.argv).context("app-server invocation has no sandbox mode")?;
+    let sandbox = mode.as_str();
+    let auto_review = mode == crate::CodexSandbox::AutoReview;
     let mut params = json!({"model":meta.route.model,"cwd":meta.repo,"sandbox":sandbox,
-        "approvalPolicy":"never","config":{"model_reasoning_effort":meta.route.effort}});
+        "approvalPolicy":if auto_review { "on-request" } else { "never" },"config":{"model_reasoning_effort":meta.route.effort}});
+    if auto_review {
+        params["approvalsReviewer"] = json!("auto_review");
+    }
     let method = match meta.mode {
         RunMode::Run => {
             params["ephemeral"] = json!(false);
@@ -458,6 +462,25 @@ mod request_tests {
             "start_timestamp":"2026-01-01T00:00:00Z","first_output_deadline":"2026-01-01T00:00:05Z"
         })).unwrap()).unwrap();
         paths.read_meta().unwrap()
+    }
+
+    #[test]
+    fn auto_review_thread_settings_are_explicit_for_every_operation() {
+        let mut meta = meta();
+        meta.argv = vec![
+            "app-server".into(),
+            "-c".into(),
+            "sandbox_mode=\"workspace-write\"".into(),
+            "-c".into(),
+            "approvals_reviewer=\"auto_review\"".into(),
+        ];
+        for mode in [RunMode::Run, RunMode::Resume, RunMode::Fork] {
+            meta.mode = mode;
+            let request = thread_request(&meta, Some("parent")).unwrap();
+            assert_eq!(request["params"]["sandbox"], "workspace-write");
+            assert_eq!(request["params"]["approvalPolicy"], "on-request");
+            assert_eq!(request["params"]["approvalsReviewer"], "auto_review");
+        }
     }
 
     #[test]
