@@ -1245,7 +1245,7 @@ window only as far as it must.
 
 | Mark | Label | Meaning |
 | --- | --- | --- |
-| spinner | `running` | not terminal |
+| `⠋` | `running` | not terminal; a subtle eight-second colour cycle |
 | `!` | `stalled` | the latest `stalled` has no later `stall-cleared` |
 | `✓` | `ready` | exited 0 and pending for `collect` |
 | `·` | `collected` | exited 0 and acknowledged by `collect` |
@@ -1254,16 +1254,27 @@ window only as far as it must.
 | `?` | `?` | the event log is unreadable |
 
 `Enter` opens the selected run. The detail view names the run, its status,
-route and Arc change in a header, and holds two panes a `Tab` apart. The
-**exchange** is the handle's recorded span of its backend session, read
+route and Arc change in a header. Its default **progress** pane uses only
+the run's event log: the current phase, completed turns and tool count, the
+age of the latest activity, and one trimmed assistant line. Events without
+an assistant preview show `no assistant line yet`. Runs with no activity show whether their first output has arrived. Opening a run does not
+read or discover its native session. `e` opens the **exchange**, and `p`
+returns to progress. `Tab` opens the exchange from progress and switches
+between exchange and report.
+
+The **exchange** is the handle's recorded span of its backend session, read
 through tapes from the session `status --json` names as
 `backend_session_file`: operator and assistant messages, including the intermediate and summary messages the
 agent writes while it works, and its tool calls paired with their results on
 one compact line each. Codex command rows use the native command and its
 result; code-mode wrappers and their receipts are folded into a count.
 Reasoning, harness commands and notices are also folded into a count. The exchange follows its end while the run is live and is
-read in a worker whenever the backend session file changes (every two seconds
-for a harness whose session leaves no file). Wrapping and layout also run in
+loaded on request in a worker whenever the backend session file changes
+(every two seconds for a harness whose session leaves no file). File-backed
+sessions retain a window bounded by 200 normalized turns and 4 MiB, and read
+only appended records after their first load; tool results complete retained calls. Native
+record-boundary sources without incremental support use background snapshots.
+Wrapping and layout also run in
 the worker. Input and redraws continue with the last prepared content while a
 read or resize is pending; activity and report updates
 reuse an unchanged recording. Scrolling up holds an entry and its text offset
@@ -1292,9 +1303,10 @@ Keys:
 - `Enter`, `l` or the right arrow opens the selected run; `Esc`,
   `Backspace`, `Enter`, `h` or the left arrow return to the list with the
   selection kept.
-- `Tab` switches between the exchange and the report, keeping each pane's
-  scroll position and follow state. Prepared viewports are available for both
-  panes before navigation keys are processed.
+- `e` opens the exchange; `p` opens progress. `Tab` opens the exchange from
+  progress, then switches between exchange and report. Each pane keeps its
+  scroll position and follow state; prepared viewports are available before
+  navigation keys are processed.
 - `c` cancels after a `y/N` confirmation; declining restores the screen
   exactly. The selection, detail and confirmation stay tied to the run's
   handle across sorting and refreshes; a missing run is shown as unavailable.

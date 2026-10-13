@@ -52,6 +52,69 @@ pub struct RunCursor {
     legacy_estimated: Option<bool>,
     located: Option<Located>,
     requested: Option<(String, String)>,
+    retained: Option<Vec<(Turn, usize)>>,
+    earlier: usize,
+}
+
+impl RunCursor {
+    /// Retain a bounded window of normalized turns across file appends.
+    /// Tool results can then complete calls from an earlier read.
+    pub fn retaining() -> Self {
+        Self {
+            retained: Some(Vec::new()),
+            ..Self::default()
+        }
+    }
+}
+
+fn from_updates(
+    mut transcript: Transcript,
+    limits: Limits,
+    cursor: Option<&mut RunCursor>,
+) -> Exchange {
+    let mut earlier = None;
+    if let Some(cursor) = cursor {
+        if let Some(retained) = &mut cursor.retained {
+            cursor.earlier += transcript
+                .truncation
+                .window
+                .as_ref()
+                .map_or(0, |window| window.omitted);
+            for turn in transcript.turns {
+                let id = entry_id(&turn);
+                let bytes = serde_json::to_vec(&turn)
+                    .map_or(RECORDING_BYTES as usize + 1, |encoded| encoded.len());
+                if let Some(previous) = retained
+                    .iter_mut()
+                    .find(|(previous, _)| entry_id(previous) == id)
+                {
+                    *previous = (turn, bytes);
+                } else {
+                    retained.push((turn, bytes));
+                }
+            }
+            let mut bytes = 0usize;
+            let kept = retained
+                .iter()
+                .rev()
+                .take(limits.tail)
+                .take_while(|(_, size)| {
+                    bytes = bytes.saturating_add(*size);
+                    bytes <= RECORDING_BYTES as usize
+                })
+                .count();
+            let dropped = retained.len() - kept;
+            retained.drain(..dropped);
+            cursor.earlier += dropped;
+            transcript.turns = retained.iter().map(|(turn, _)| turn.clone()).collect();
+            earlier = Some(cursor.earlier);
+        }
+    }
+    let mut exchange = Exchange::from_transcript(transcript, limits);
+    if let Some(earlier) = earlier {
+        exchange.earlier = earlier;
+    }
+    exchange
 }
 
 /// Runs found sharing one session, and what kept the scan from being complete.
@@ -1149,12 +1212,14 @@ impl Stores {
                             length.saturating_sub(tail.len() as u64) + last as u64 + 1
                         });
                     let mut estimated = false;
+                    let located = cursor.located.clone();
                     let exchange = self.read_legacy_run_from(
                         paths,
                         &meta,
                         limits,
                         Some(&mut estimated),
-                        cursor.located.as_ref(),
+                        located.as_ref(),
+                        Some(cursor),
                     );
                     cursor.legacy_estimated = Some(estimated);
                     cursor.legacy_start = crate::events::read_recorded(paths)
@@ -1442,7 +1507,7 @@ impl Stores {
                 }
             }
         }
-        let mut exchange = Exchange::from_transcript(transcript, limits);
+        let mut exchange = from_updates(transcript, limits, cursor.as_deref_mut());
         exchange.model = None;
         if cursor
             .as_ref()
@@ -1475,7 +1540,7 @@ impl Stores {
         meta: &crate::RunMeta,
         limits: Limits,
     ) -> Result<Exchange> {
-        self.read_legacy_run_from(paths, meta, limits, None, None)
+        self.read_legacy_run_from(paths, meta, limits, None, None, None)
     }
 
     fn read_legacy_run_from(
@@ -1485,6 +1550,7 @@ impl Stores {
         limits: Limits,
         estimated: Option<&mut bool>,
         cached: Option<&Located>,
+        mut cursor: Option<&mut RunCursor>,
     ) -> Result<Exchange> {
         meta.session_id.as_deref().ok_or(NoExchangeRecorded)?;
         let located = match cached {
@@ -1503,7 +1569,7 @@ impl Stores {
         }
         if !shared {
             let transcript = backend.transcript(&session, limits.tail)?;
-            let exchange = Exchange::from_transcript(transcript, limits);
+            let exchange = from_updates(transcript, limits, cursor);
             if exchange.entries.is_empty() {
                 return Err(NoExchangeRecorded.into());
             }
@@ -1550,7 +1616,13 @@ impl Stores {
             None,
             Vec::new(),
         );
-        let mut exchange = Exchange::from_transcript(transcript, limits);
+        if let Some(cursor) = cursor
+            .as_deref_mut()
+            .filter(|cursor| cursor.retained.is_some())
+        {
+            cursor.earlier += earlier;
+        }
+        let mut exchange = from_updates(transcript, limits, cursor);
         exchange.earlier = earlier;
         exchange.model = None;
         exchange.estimated = true;

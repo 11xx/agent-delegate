@@ -1,8 +1,8 @@
 #[path = "common/executable.rs"]
 mod executable;
 use agent_delegate::dash::{
-    self, Action, DashState, Detail, ExchangeView, Indicator, Key, Mode, Pane, Row, Scope, Scroll,
-    SteerSupport, Theme,
+    self, Action, DashState, Detail, ExchangeView, Indicator, Key, Mode, Pane, Progress, Row,
+    Scope, Scroll, SteerSupport, Theme,
 };
 use agent_delegate::events;
 use agent_delegate::exchange::{self, Body, Limits, Speaker, Stores};
@@ -567,6 +567,7 @@ fn row(handle: &str, indicator: Indicator) -> Row {
             "⚙ Bash".into()
         },
         session: Some("session-claude".into()),
+        progress: Progress::default(),
         steer: if indicator.live() {
             SteerSupport::Ready
         } else {
@@ -654,8 +655,8 @@ fn list_renders_glyphs_columns_and_truncation_at_several_widths() {
     let spinning = dash::render(&rows, &state, None, 100, 12, 1, Theme::COLOUR);
     assert_eq!(
         plain(&spinning)[1].chars().nth(1),
-        Some('⠙'),
-        "the spinner turns with the tick"
+        Some('⠋'),
+        "the running mark is stable across redraws"
     );
 
     let narrow = plain(&dash::render(&rows, &state, None, 40, 12, 0, Theme::PLAIN));
@@ -740,6 +741,7 @@ fn detail_renders_the_exchange_and_the_report_a_key_away() {
     let detail = detail(Indicator::Running);
     let mut state = DashState::default();
     state.handle(Key::Enter, &rows);
+    state.handle(Key::Char('e'), &rows);
     let frame = dash::render(&rows, &state, Some(&detail), 80, 16, 0, Theme::COLOUR);
     let lines = plain(&frame);
     assert_eq!(lines.len(), 16);
@@ -748,7 +750,7 @@ fn detail_renders_the_exchange_and_the_report_a_key_away() {
         "{}",
         lines[0]
     );
-    assert_eq!(lines[1], "▸ exchange     report");
+    assert_eq!(lines[1], "  progress [p]   ▸ exchange [e]     report");
     let body = lines[2..15].join("\n");
     assert!(body.contains("operator"), "{body}");
     assert!(body.contains("  Inspect the fixture."), "{body}");
@@ -762,7 +764,7 @@ fn detail_renders_the_exchange_and_the_report_a_key_away() {
         "{body}"
     );
     assert!(
-        lines[15].starts_with("esc back  tab report  j/k scroll"),
+        lines[15].contains("tab report") && lines[15].contains("j/k scroll"),
         "{}",
         lines[15]
     );
@@ -778,7 +780,7 @@ fn detail_renders_the_exchange_and_the_report_a_key_away() {
         0,
         Theme::PLAIN,
     ));
-    assert_eq!(report[1], "  exchange   ▸ report");
+    assert_eq!(report[1], "  progress [p]     exchange [e]   ▸ report");
     assert!(
         report[2..]
             .iter()
@@ -845,6 +847,7 @@ fn detail_wraps_scrolls_and_fits_small_screens() {
     let detail = detail(Indicator::Running);
     let mut state = DashState::default();
     state.handle(Key::Enter, &rows);
+    state.handle(Key::Char('e'), &rows);
     for (width, height) in [(80, 6), (30, 8), (20, 4), (12, 3), (5, 2)] {
         let frame = dash::render(
             &rows,
@@ -977,7 +980,7 @@ fn list_keys_move_open_and_act() {
     assert_eq!(
         state.mode,
         Mode::Detail {
-            pane: Pane::Exchange,
+            pane: Pane::Progress,
             scroll: Scroll::Follow
         }
     );
@@ -1052,6 +1055,7 @@ fn detail_keys_scroll_switch_panes_and_return_to_the_list() {
     let mut state = DashState::default();
     state.handle(Key::Char('j'), &rows);
     state.handle(Key::Enter, &rows);
+    state.handle(Key::Char('e'), &rows);
     state.pane_extent = (40, 10);
     let opened = state.clone();
     assert_eq!(state.handle(Key::Char('k'), &rows), None);
@@ -1114,6 +1118,7 @@ fn cancel_asks_first_and_declining_restores_the_state_exactly() {
         state.handle(Key::Char('j'), &rows);
         if open {
             state.handle(Key::Enter, &rows);
+            state.handle(Key::Char('e'), &rows);
             state.handle(Key::Tab, &rows);
         }
         let before = state.clone();
@@ -1189,6 +1194,7 @@ fn frames_keep_their_shape_across_mode_changes() {
     let list = dash::render(&rows, &state, None, 80, 12, 0, Theme::PLAIN);
     state.fit(&list);
     state.handle(Key::Enter, &rows);
+    state.handle(Key::Char('e'), &rows);
     let opened = dash::render(&rows, &state, Some(&detail), 80, 12, 1, Theme::PLAIN);
     state.fit(&opened);
     state.handle(Key::Tab, &rows);
@@ -1236,11 +1242,17 @@ fn assert_terminal_safe(text: &str) {
     while let Some(index) = rest.find('\x1b') {
         assert!(rest[..index].chars().all(|ch| !ch.is_control()), "{text:?}");
         rest = &rest[index..];
-        let allowed = [
+        let mut allowed: Vec<String> = [
             "\x1b[0m", "\x1b[1m", "\x1b[2m", "\x1b[7m", "\x1b[31m", "\x1b[32m", "\x1b[33m",
             "\x1b[34m", "\x1b[35m", "\x1b[36m",
-        ];
-        let style = allowed.iter().find(|style| rest.starts_with(**style));
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        allowed.extend((160..=176).map(|green| format!("\x1b[38;2;96;{green};{}m", green + 16)));
+        let style = allowed
+            .iter()
+            .find(|style| rest.starts_with(style.as_str()));
         assert!(style.is_some(), "run text emitted an escape: {text:?}");
         rest = &rest[style.unwrap().len()..];
     }
@@ -1257,6 +1269,7 @@ fn regression_all_run_text_is_terminal_safe() {
     run.effort = HOSTILE.into();
     run.arc = Some(HOSTILE.into());
     run.activity = HOSTILE.into();
+    run.progress.assistant = Some(HOSTILE.into());
     let runs = vec![run.clone()];
     let mut state = DashState::default();
     for line in dash::render(&runs, &state, None, 500, 10, 0, Theme::COLOUR).lines {
@@ -1287,7 +1300,8 @@ fn regression_all_run_text_is_terminal_safe() {
         assert_terminal_safe(&exchange.latest(500).unwrap());
     }
     state.handle(Key::Enter, &runs);
-    for pane in [Pane::Exchange, Pane::Report] {
+    state.handle(Key::Char('e'), &runs);
+    for pane in [Pane::Progress, Pane::Exchange, Pane::Report] {
         state.mode = Mode::Detail {
             pane,
             scroll: Scroll::At(0),
@@ -1379,6 +1393,7 @@ fn regression_detail_and_cancel_keep_identity_when_rows_change() {
     let mut runs = rows();
     let mut state = DashState::default();
     state.handle(Key::Enter, &runs);
+    state.handle(Key::Char('e'), &runs);
     runs.swap(0, 1);
     state.handle(Key::Char('c'), &runs);
     assert_eq!(state.confirm.as_deref(), Some("implement-1"));
@@ -1449,6 +1464,7 @@ fn regression_panes_keep_independent_scroll() {
     let runs = rows();
     let mut state = DashState::default();
     state.handle(Key::Enter, &runs);
+    state.handle(Key::Char('e'), &runs);
     state.pane_extent = (40, 10);
     state.handle(Key::Char('g'), &runs);
     state.handle(Key::Down, &runs);
@@ -1514,6 +1530,7 @@ fn regression_confirmation_disappearance_never_retargets() {
     let mut runs = rows();
     let mut state = DashState::default();
     state.handle(Key::Enter, &runs);
+    state.handle(Key::Char('e'), &runs);
     state.handle(Key::Char('c'), &runs);
     runs.swap(0, 1);
     assert_eq!(
@@ -1972,6 +1989,18 @@ fn regression_detail_io_keeps_quit_responsive() {
     let mut pty = Pty::start(&fixture);
     pty.wait_text("enter open");
     pty.send(b"\r");
+    pty.wait_text("no assistant line yet");
+    let idle = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&paths.report)
+        .unwrap_err();
+    assert_eq!(
+        idle.raw_os_error(),
+        Some(libc::ENXIO),
+        "progress opened the report reader"
+    );
+    pty.send(b"e");
     let deadline = Instant::now() + EVENT_WAIT;
     let writer = loop {
         match fs::OpenOptions::new()
@@ -2039,6 +2068,7 @@ fn regression_held_exchange_survives_rolling_window() {
     let runs = rows();
     let mut state = DashState::default();
     state.handle(Key::Enter, &runs);
+    state.handle(Key::Char('e'), &runs);
     let recordings = Recordings::new();
     let detail = window_detail(&recordings, 10, 210);
     let frame = dash::render(&runs, &state, Some(&detail), 35, 10, 0, Theme::PLAIN);
@@ -2072,6 +2102,7 @@ fn regression_held_offset_survives_resize_hidden_pane_and_eviction() {
     let runs = vec![detail.row.clone()];
     let mut state = DashState::default();
     state.handle(Key::Enter, &runs);
+    state.handle(Key::Char('e'), &runs);
     state.fit(&dash::render(
         &runs,
         &state,
@@ -2276,6 +2307,7 @@ fn regression_tab_then_scroll_uses_the_destination_viewport() {
     let runs = rows();
     let mut state = DashState::default();
     state.handle(Key::Enter, &runs);
+    state.handle(Key::Char('e'), &runs);
     state.pane_extent = (40, 10);
     state.handle(Key::Char('g'), &runs);
     for _ in 0..5 {
@@ -2767,6 +2799,7 @@ fn legacy_exchange_case(harness: &str, case: &str) {
         let rows = vec![detail.row.clone()];
         let mut state = DashState::default();
         state.handle(Key::Enter, &rows);
+        state.handle(Key::Char('e'), &rows);
         let screen = plain(&dash::render(
             &rows,
             &state,
@@ -2821,6 +2854,7 @@ fn legacy_exchange_case(harness: &str, case: &str) {
     let rows = vec![row];
     let mut state = DashState::default();
     state.handle(Key::Enter, &rows);
+    state.handle(Key::Char('e'), &rows);
     let frame = plain(&dash::render(
         &rows,
         &state,
@@ -2987,6 +3021,7 @@ fn regression_empty_recorded_span_uses_the_common_absence_wording() {
     let rows = vec![detail.row.clone()];
     let mut state = DashState::default();
     state.handle(Key::Enter, &rows);
+    state.handle(Key::Char('e'), &rows);
     let screen = plain(&dash::render(
         &rows,
         &state,
@@ -3024,6 +3059,7 @@ fn regression_first_report_visit_batched_keys_use_its_prepared_viewport() {
     let rows = vec![detail.row.clone()];
     let mut state = DashState::default();
     state.handle(Key::Enter, &rows);
+    state.handle(Key::Char('e'), &rows);
     let frame = dash::render(&rows, &state, Some(&detail), 100, 12, 0, Theme::PLAIN);
     state.fit(&frame);
     for key in [Key::Tab, Key::Char('g'), Key::Down, Key::Down, Key::Down] {
@@ -3056,7 +3092,7 @@ fn regression_first_report_visit_batches_navigation_in_the_loop() {
     .unwrap();
     let mut pty = Pty::start(&fixture);
     pty.wait_text("enter open");
-    pty.send(b"\r");
+    pty.send(b"\re");
     pty.wait_text("no exchange recorded for this run yet");
     pty.send(b"\tgjjj");
     pty.wait_text("report line 03");
