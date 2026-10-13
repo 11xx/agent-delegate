@@ -628,7 +628,7 @@ agent-delegate run --profile implement --backend claude \
 `--sandbox approve-for-me` is a Codex-only opt-in: exec uses
 `--approve-for-me`, and steerable runs use `workspace-write`,
 `approval_policy="on-request"` and `approvals_reviewer="auto_review"` with
-matching thread settings. The task directory must be inside a Git work tree.
+matching thread settings.
 Approval requests go to Codex's automatic action reviewer; this does not
 supply independent code review. Same-backend resumes, forks and reruns retain
 the selection. A reroute to another backend requires an explicit sandbox
