@@ -50,7 +50,8 @@ Optional defaults live in
 The run record and dispatch event carry the selected cap. Cancellation still
 targets the scoped backend's process group. When a user systemd manager or
 delegated memory controller is unavailable, the
-backend runs without a limit; the run record gives the reason and launch or
+backend has no verified per-run limit; inherited caps may still apply. The
+run record gives the reason and launch or
 first collection warns once on stderr.
 
 With no arguments, the CLI prints the workflow guide. Harness adapters use
