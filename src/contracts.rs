@@ -553,7 +553,8 @@ pi
 opencode
   steer: unsupported (no verified live input channel)
   follow-up: supported (supervised resume after exit)
-  Fresh: opencode2 run -m <provider>/<model> <prompt>
+  Fresh: opencode2 run -m <provider>/<model> -- <prompt>
+  The -- marker preserves flag-like brief text as one literal argument.
   Argument prompts must be smaller than 64 KiB (65536 UTF-8 bytes); larger
   prompts are refused before launch.
   OpenCode v2 has no --dir flag, so the child cwd is the repository. Its

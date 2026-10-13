@@ -784,6 +784,7 @@ pub fn build_opencode_invocation(
             args.extend(["--session".to_owned(), session_id, "--fork".to_owned()]);
         }
     }
+    args.push("--".to_owned());
     args.push(prompt.clone());
 
     Invocation::from_argument_prompt(OPENCODE_PROGRAM, args, Some(repo.to_path_buf()), prompt)
@@ -1511,7 +1512,7 @@ mod tests {
         assert_eq!(invocation.cwd, Some(Path::new("/repo").to_path_buf()));
         assert_eq!(
             invocation.args,
-            ["run", "-m", "opencode-go/fixture-model", "brief"]
+            ["run", "-m", "opencode-go/fixture-model", "--", "brief"]
         );
         assert_eq!(invocation.stdin, StdinSource::Null);
         assert_prompt(&invocation, "brief");
@@ -1548,6 +1549,31 @@ mod tests {
             .windows(3)
             .any(|window| window == ["--session", "fork-session", "--fork"]));
         assert_prompt(&fork, "fork brief");
+    }
+
+    #[test]
+    fn opencode_preserves_flag_like_prompts_in_every_mode() {
+        for brief in ["- Fix the parser", "---\ntitle: Task\n---", "--help", "--"] {
+            for mode in [
+                OpenCodeMode::Fresh,
+                OpenCodeMode::Resume {
+                    session_id: "resume-session".into(),
+                },
+                OpenCodeMode::Fork {
+                    session_id: "fork-session".into(),
+                },
+            ] {
+                let invocation = build_opencode_invocation(
+                    &opencode_route("default"),
+                    Path::new("/repo"),
+                    mode,
+                    brief,
+                )
+                .unwrap();
+                assert_eq!(&invocation.args[invocation.args.len() - 2..], ["--", brief]);
+                invocation.validate_prompt_channel(brief).unwrap();
+            }
+        }
     }
 
     #[test]
