@@ -524,6 +524,75 @@ fn scope_gives_descendant_oom_precedence_over_cancellation() {
 }
 
 #[test]
+fn status_reports_retained_oom_evidence_separately_from_the_dispatch_request() {
+    let fixture = Fixture::new(true);
+    let (handle, _) = fixture.run("fast", Some("48M"));
+    fixture.wait_exit(&handle, Instant::now() + EVENT_WAIT);
+    let paths = fixture.paths(&handle);
+    paths
+        .modify_meta(|meta| {
+            let memory = meta.memory.as_mut().unwrap();
+            memory.applied = true;
+            memory.effective_bytes = Some(32 * 1024 * 1024);
+            memory.oom_kill = 0;
+            memory.oom_kill_observed = false;
+        })
+        .unwrap();
+    fs::write(
+        paths.dir.join("scope-status"),
+        r#"{"status":137,"oom_kill":1}"#,
+    )
+    .unwrap();
+    paths
+        .write_exit(&agent_delegate::ExitRecord {
+            kind: None,
+            signal: None,
+            status: 137,
+            end_timestamp: chrono::Utc::now(),
+            reason: None,
+        })
+        .unwrap();
+    let inspect = || {
+        let output = fixture
+            .command("fast")
+            .args(["status", &handle, "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let status = inspect();
+    assert_eq!(status["schema"], "agent-delegate-status/3");
+    assert_eq!(status["state"]["dispatch"]["memory"]["applied"], false);
+    assert_eq!(status["signals"]["memory"]["applied"], true);
+    assert_eq!(
+        status["signals"]["memory"]["effective_bytes"],
+        32 * 1024 * 1024
+    );
+    assert_eq!(status["signals"]["memory"]["oom_kill"], 1);
+    assert!(status["signals"]["exit"]
+        .as_str()
+        .unwrap()
+        .contains("memory-limit:"));
+    paths
+        .modify_meta(|meta| meta.memory.as_mut().unwrap().effective_bytes = None)
+        .unwrap();
+    fs::write(
+        paths.dir.join("scope-status"),
+        r#"{"status":137,"oom_kill":0}"#,
+    )
+    .unwrap();
+    let unknown = inspect();
+    assert!(unknown["signals"]["memory"]["effective_bytes"].is_null());
+    assert!(unknown["signals"]["memory"]["oom_kill"].is_null());
+    assert!(unknown["signals"]["memory"]["terminal_reason"].is_null());
+}
+
+#[test]
 fn unavailable_manager_records_unknown_inherited_enforcement() {
     let deadline = Instant::now() + EVENT_WAIT;
     let fixture = Fixture::new(true);
