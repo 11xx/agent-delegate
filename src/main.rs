@@ -1570,7 +1570,10 @@ fn start_plan(
             }
         });
     }
+    let claude_bash_timeouts =
+        (plan.backend == Backend::Claude).then(agent_delegate::ClaudeBashTimeouts::default);
     let meta = RunMeta {
+        claude_bash_timeouts,
         memory: Some(plan.memory.clone()),
         route: plan.route.clone(),
         backend: plan.backend.as_str().to_owned(),
@@ -1595,7 +1598,9 @@ fn start_plan(
         start_timestamp,
         first_output_deadline: deadline_from(start_timestamp, plan.first_output_timeout_secs),
         first_output_timeout_secs: plan.first_output_timeout_secs,
-        stall_after_secs: plan.stall_after_secs,
+        stall_after_secs: claude_bash_timeouts.map_or(plan.stall_after_secs, |timeouts| {
+            plan.stall_after_secs.max(timeouts.max_ms / 1000)
+        }),
         first_artifact: None,
         parent_handle: plan.parent_handle.clone(),
         rerouted_from: plan.rerouted_from,
@@ -4752,6 +4757,7 @@ mod tests {
     fn recorded_meta(backend: Backend, profile: &str, argv: &[&str]) -> RunMeta {
         let start_timestamp = Utc::now();
         RunMeta {
+            claude_bash_timeouts: None,
             memory: None,
             route: resolved_test_route(
                 profile,
@@ -5018,6 +5024,7 @@ mod tests {
         let paths = store.create_run(Some("run"), "pi").unwrap();
         let start_timestamp = Utc::now() - Duration::from_secs(120);
         let meta = RunMeta {
+            claude_bash_timeouts: None,
             memory: None,
             route: resolved_test_route(
                 "extract",

@@ -105,6 +105,8 @@ impl FirstArtifactObservation {
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct StatusSignals {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_bash_timeouts: Option<crate::ClaudeBashTimeouts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review: Option<serde_json::Value>,
@@ -210,6 +212,12 @@ pub fn render_status(signals: &StatusSignals) -> String {
             review["independence"].as_str().unwrap_or("unverified")
         ));
     }
+    if let Some(timeouts) = signals.claude_bash_timeouts {
+        report.push_str(&format!(
+            "Claude Bash timeouts: default={} ms maximum={} ms\n",
+            timeouts.default_ms, timeouts.max_ms
+        ));
+    }
     if let Some(stall) = &signals.stall {
         report.push_str(&format!("stall: {stall}\n"));
     }
@@ -291,6 +299,7 @@ fn build_status_signals(
         .map(crate::watch::render_completion_watch);
 
     Ok(StatusSignals {
+        claude_bash_timeouts: meta.claude_bash_timeouts,
         author: meta.route.author.clone(),
         review: meta.route.review.clone(),
         handle: paths.handle.clone(),
@@ -1094,6 +1103,7 @@ mod tests {
         let start = Utc::now();
         paths
             .write_meta(&RunMeta {
+                claude_bash_timeouts: None,
                 memory: None,
                 route: Route {
                     validated: Default::default(),

@@ -233,6 +233,65 @@ fn assert_unfenced_pi(meta: &Value, read_only: bool) {
 }
 
 #[test]
+fn claude_foreground_budget_survives_launch_and_status() {
+    let fixture = AccessFixture::new();
+    executable::write_executable(
+        &fixture.bin.join("claude"),
+        r#"#!/bin/sh
+set -eu
+# A foreground gate lasting 15 minutes must fit without an explicit override.
+requested_ms=900000
+test "$BASH_DEFAULT_TIMEOUT_MS" -ge "$requested_ms"
+test "$BASH_MAX_TIMEOUT_MS" -ge "$BASH_DEFAULT_TIMEOUT_MS"
+printf '{"type":"system","subtype":"init","session_id":"11111111-1111-4111-8111-111111111111"}\n'
+sleep "${DELEGATE_FOREGROUND_PROBE_SECONDS:-0.02}"
+printf '{"type":"result","result":"foreground gate finished","is_error":false}\n'
+"#,
+    );
+    let handle = fixture.run("implement", "claude");
+    let paths = RunStore::new(fixture.state.join("agent-delegate"))
+        .paths(&handle)
+        .unwrap();
+    let wait = fixture
+        .command()
+        .args(["wait", &handle, "--timeout", "1800", "--json"])
+        .output()
+        .unwrap();
+    assert!(wait.status.success(), "{wait:?}");
+    assert_eq!(paths.read_exit().unwrap().unwrap().status, 0);
+    let meta = fixture.meta(&handle);
+    assert_eq!(meta["claude_bash_timeouts"]["default_ms"], 1800000);
+    assert_eq!(meta["claude_bash_timeouts"]["max_ms"], 7200000);
+    assert_eq!(meta["stall_after_secs"], 7200);
+    let argv = argv(&meta);
+    let settings = argv
+        .windows(2)
+        .find(|pair| pair[0] == "--settings")
+        .unwrap();
+    let settings: Value = serde_json::from_str(&settings[1]).unwrap();
+    assert_eq!(settings["env"]["BASH_DEFAULT_TIMEOUT_MS"], "1800000");
+    assert_eq!(settings["env"]["BASH_MAX_TIMEOUT_MS"], "7200000");
+    let status = fixture
+        .command()
+        .args(["status", &handle, "--json"])
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(
+        status["signals"]["claude_bash_timeouts"],
+        meta["claude_bash_timeouts"]
+    );
+    let human = fixture
+        .command()
+        .args(["status", &handle])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&human.stdout)
+        .contains("Claude Bash timeouts: default=1800000 ms maximum=7200000 ms"));
+}
+
+#[test]
 fn tools_is_a_usage_error_on_every_launching_command() {
     let fixture = AccessFixture::new();
     let brief = fixture.brief.to_str().unwrap();

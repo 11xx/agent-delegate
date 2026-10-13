@@ -473,7 +473,33 @@ pub fn build_claude_invocation(
 /// System-prompt text every Claude run carries. The process exits when the
 /// model ends its turn, so work parked on a background notification is
 /// silently abandoned.
-pub const CLAUDE_HEADLESS_INSTRUCTION: &str = "This session is non-interactive and ends when your turn ends; no notification or background task will resume it. Run every command in the foreground with a generous timeout, and never end a turn while waiting on background work.";
+pub const CLAUDE_HEADLESS_INSTRUCTION: &str = "This session is non-interactive and ends when your turn ends; no notification or background task will resume it. Bash defaults to a 30-minute foreground timeout and accepts an explicit timeout up to 7200000 ms (2 hours). Size each command's timeout for the full gate, including any build-slot wait. Run every command in the foreground, and never end a turn while waiting on background work.";
+
+/// Foreground Bash budgets pinned by each Claude launch.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ClaudeBashTimeouts {
+    pub default_ms: u64,
+    pub max_ms: u64,
+}
+
+impl Default for ClaudeBashTimeouts {
+    fn default() -> Self {
+        Self {
+            default_ms: 30 * 60 * 1000,
+            max_ms: 2 * 60 * 60 * 1000,
+        }
+    }
+}
+
+impl ClaudeBashTimeouts {
+    fn settings(self) -> String {
+        serde_json::json!({"env": {
+            "BASH_DEFAULT_TIMEOUT_MS": self.default_ms.to_string(),
+            "BASH_MAX_TIMEOUT_MS": self.max_ms.to_string(),
+        }})
+        .to_string()
+    }
+}
 
 /// System-prompt text a read-only run carries. Read-only is this sentence and
 /// nothing more: the run keeps full access, so it can still write the records
@@ -520,6 +546,8 @@ pub fn build_claude_invocation_with_steering(
         "bypassPermissions".to_owned(),
         "--append-system-prompt".to_owned(),
         system_prompt,
+        "--settings".to_owned(),
+        ClaudeBashTimeouts::default().settings(),
     ];
 
     match mode {
@@ -1091,6 +1119,14 @@ mod tests {
                 .args
                 .windows(2)
                 .any(|pair| pair == ["--disallowedTools", "Agent"]));
+            let settings = invocation
+                .args
+                .windows(2)
+                .find(|pair| pair[0] == "--settings")
+                .unwrap();
+            let settings: serde_json::Value = serde_json::from_str(&settings[1]).unwrap();
+            assert_eq!(settings["env"]["BASH_DEFAULT_TIMEOUT_MS"], "1800000");
+            assert_eq!(settings["env"]["BASH_MAX_TIMEOUT_MS"], "7200000");
             assert_eq!(invocation.stdin, StdinSource::Prompt("brief".into()));
             assert_prompt(&invocation, "brief");
         }

@@ -242,6 +242,7 @@ impl Fixture {
         ];
         paths
             .write_meta(&RunMeta {
+                claude_bash_timeouts: None,
                 memory: None,
                 route: common::resolved_route(
                     "implement",

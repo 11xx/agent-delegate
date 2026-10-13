@@ -14,6 +14,13 @@ writable. --sandbox overrides the profile's shape: read-only adds the
 instruction on Claude and Pi and workspace-write omits it; on Codex it selects
 the OS sandbox, which no profile chooses.
 
+Claude launches set BASH_DEFAULT_TIMEOUT_MS=1800000 (30 minutes) and
+BASH_MAX_TIMEOUT_MS=7200000 (two hours), in both the child environment and
+the --settings env block. Every launch shape carries the headless instruction
+with these budgets. meta.json and status expose claude_bash_timeouts
+{default_ms, max_ms}; older records omit it. Claude's stall threshold is at
+least the maximum Bash timeout, including for follow-ups.
+
 run, resume, fork and rerun accept --memory-max SIZE (bytes, K, M or G).
 Each backend runs in a user systemd scope with MemoryMax (default 6G),
 MemorySwapMax=0 and OOMPolicy=continue. agent-delegate.slice bounds all runs
@@ -500,6 +507,7 @@ claude
          --no-chrome --disallowedTools Agent
          --permission-mode bypassPermissions
          --append-system-prompt <headless-notice>[ <read-only-instruction>]
+         --settings <bash-timeout-settings>
          --
   The brief is on plain-text stdin. Claude has no -C flag, so the child cwd is the repository. Every run uses
   bypassPermissions and has unfenced user access. A read-only profile, or an

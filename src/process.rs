@@ -1132,6 +1132,10 @@ fn backend_command(
         Stdio::null()
     });
     scrub_caller_private_env(&mut command);
+    if let Some(timeouts) = meta.claude_bash_timeouts {
+        command.env("BASH_DEFAULT_TIMEOUT_MS", timeouts.default_ms.to_string());
+        command.env("BASH_MAX_TIMEOUT_MS", timeouts.max_ms.to_string());
+    }
     if let Some(lifecycle) = &meta.lifecycle {
         command.env(OWNER_TOKEN_ENV, &lifecycle.ownership_token);
         if let Some(session) = &lifecycle.cu_session_id {
@@ -3685,6 +3689,7 @@ mod tests {
         let mut lifecycle = ComputerUseLifecycle::new(30, deadline, ownership_token.to_owned());
         lifecycle.process_group_id = Some(process_group_id);
         RunMeta {
+            claude_bash_timeouts: None,
             memory: None,
             route: crate::Route {
                 validated: Validated,
@@ -3883,6 +3888,7 @@ mod tests {
         paths.write_brief("playground test\n").unwrap();
         paths
             .write_meta(&RunMeta {
+                claude_bash_timeouts: None,
                 memory: None,
                 route: route.clone(),
                 backend: "pi".to_owned(),
@@ -3971,6 +3977,7 @@ mod tests {
         child_paths.write_brief("warm follow-up\n").unwrap();
         child_paths
             .write_meta(&RunMeta {
+                claude_bash_timeouts: None,
                 memory: None,
                 route,
                 backend: "pi".to_owned(),

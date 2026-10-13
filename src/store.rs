@@ -871,6 +871,8 @@ pub struct CancelSignal {
 #[derive(Debug, Clone, Serialize, Eq, PartialEq)]
 pub struct RunMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_bash_timeouts: Option<crate::ClaudeBashTimeouts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<crate::memory::MemoryLimit>,
     pub route: Route,
     pub backend: String,
@@ -940,6 +942,8 @@ pub struct RunMeta {
 #[derive(Deserialize)]
 struct RunMetaJson {
     #[serde(default)]
+    claude_bash_timeouts: Option<crate::ClaudeBashTimeouts>,
+    #[serde(default)]
     memory: Option<crate::memory::MemoryLimit>,
     route: RouteJson,
     backend: String,
@@ -1002,6 +1006,7 @@ struct RunMetaJson {
 impl From<RunMetaJson> for RunMeta {
     fn from(meta: RunMetaJson) -> Self {
         Self {
+            claude_bash_timeouts: meta.claude_bash_timeouts,
             memory: meta.memory,
             route: meta.route.into(),
             backend: meta.backend,
@@ -2088,6 +2093,7 @@ mod tests {
         let paths = store.create_run(Some("round-trip"), "pi").unwrap();
         let start_timestamp = Utc::now();
         let meta = RunMeta {
+            claude_bash_timeouts: None,
             memory: None,
             route: route(),
             backend: "pi".to_owned(),
@@ -2137,6 +2143,7 @@ mod tests {
         let rerouted = store.create_run(Some("rerouted"), "pi").unwrap();
         let start_timestamp = Utc::now();
         let meta = RunMeta {
+            claude_bash_timeouts: None,
             memory: None,
             route: route(),
             backend: "pi".to_owned(),
@@ -2175,6 +2182,7 @@ mod tests {
         original.write_meta(&meta).unwrap();
         rerouted
             .write_meta(&RunMeta {
+                claude_bash_timeouts: None,
                 memory: None,
                 brief_path: rerouted.brief.clone(),
                 label: "rerouted".to_owned(),
