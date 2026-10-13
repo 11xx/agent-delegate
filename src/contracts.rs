@@ -545,7 +545,8 @@ pi
   read, grep, find and ls reads as read-only, and its follow-ups launch with
   the instruction and no allowlist. Clean-room mode is opt-in and adds --no-extensions,
   --no-skills, and --no-context-files. Resume uses --session; fork uses
-  --fork. Every invocation excludes the subagent tool with --exclude-tools
+  --fork. Noninteractive forks use JSON output for the child session header;
+  RPC forks request get_state for their child identity. Every invocation excludes the subagent tool with --exclude-tools
   subagent while default extensions remain loaded for registry reporting. The
   default also loads skills and context files.
 
