@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-const REFUSAL: &str = "error: refused: codex --sandbox workspace-write needs --repo inside a git work tree; {} is not one. Pass a repository, or use --sandbox read-only.";
 const NOTE: &str = "note:    Codex keeps git metadata read-only; the executor cannot stage or commit, so commit its changes yourself.";
 
 struct Fixture {
@@ -314,32 +313,41 @@ fn handle_of(output: &Output) -> String {
         .to_owned()
 }
 
-fn assert_refused(fixture: &Fixture, output: &Output, repo: &Path) {
-    assert_eq!(
-        output.status.code(),
-        Some(1),
+fn assert_workspace_round(fixture: &Fixture, output: &Output, repo: &Path) -> String {
+    assert!(
+        output.status.success(),
         "stdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let canonical = fs::canonicalize(repo).unwrap();
-    let expected = REFUSAL.replacen("{}", &canonical.display().to_string(), 1);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains(&expected), "stderr: {stderr}");
-    assert!(!fixture.codex_log.exists(), "codex must not launch");
+    let handle = handle_of(output);
+    let meta = fixture.store().paths(&handle).unwrap().read_meta().unwrap();
+    assert_eq!(meta.repo, fs::canonicalize(repo).unwrap());
+    assert!(meta.argv.iter().any(|arg| arg == "--skip-git-repo-check"));
+    assert!(meta
+        .argv
+        .windows(2)
+        .any(|pair| pair == ["-s", "workspace-write"]));
+    fixture.finish(&handle);
+    handle
 }
 
 #[test]
-fn workspace_write_refuses_repositories_outside_a_git_work_tree() {
+fn workspace_write_accepts_directories_outside_a_git_work_tree() {
     let fixture = Fixture::new();
     for repo in [&fixture.plain, &fixture.bare] {
         let output = fixture.run_codex(repo, "workspace-write");
-        assert_refused(&fixture, &output, repo);
+        let handle = assert_workspace_round(&fixture, &output, repo);
+        assert!(!fixture
+            .store()
+            .paths(&handle)
+            .unwrap()
+            .read_meta()
+            .unwrap()
+            .argv
+            .iter()
+            .any(|arg| arg == "--add-dir"));
     }
-    assert!(
-        fixture.store().list_paths().unwrap().is_empty(),
-        "a refused dispatch creates no run directory"
-    );
 }
 
 #[test]
@@ -411,78 +419,72 @@ fn read_only_accepts_a_directory_outside_git_and_skips_the_repo_check() {
 }
 
 #[test]
-fn rerun_refuses_a_stored_workspace_write_run_before_stalling_it() {
+fn rerun_preserves_images_in_a_stored_non_git_workspace() {
     let fixture = Fixture::new();
     let paths = fixture.stored_codex_run(
         "stored-rerun",
         &fixture.plain,
         "00000000-0000-4000-8000-000000000010",
     );
-    let before = fixture.store().list_paths().unwrap().len();
-
+    let image = fixture.plain.join("reference.png");
+    fs::write(&image, "fixture image").unwrap();
+    paths
+        .modify_meta(|meta| {
+            let end = meta.argv.len() - 1;
+            meta.argv.splice(
+                end..end,
+                ["-i".to_owned(), image.to_str().unwrap().to_owned()],
+            );
+        })
+        .unwrap();
     let output = fixture
         .command()
         .args(["rerun", &paths.handle])
         .output()
         .unwrap();
-    assert_refused(&fixture, &output, &fixture.plain);
-
+    let handle = assert_workspace_round(&fixture, &output, &fixture.plain);
     assert_eq!(
-        fixture.store().list_paths().unwrap().len(),
-        before,
-        "a refused rerun allocates no new run"
+        agent_delegate::codex_images(
+            &fixture
+                .store()
+                .paths(&handle)
+                .unwrap()
+                .read_meta()
+                .unwrap()
+                .argv
+        ),
+        [fs::canonicalize(image).unwrap()]
     );
-    assert!(
-        paths.read_meta().unwrap().stall_reason.is_none(),
-        "a refused rerun must not record stall handling"
-    );
-    assert!(
-        paths.read_exit().unwrap().is_none(),
-        "a refused rerun must not write an exit record"
+    assert_eq!(
+        paths.read_meta().unwrap().rerouted_to.as_deref(),
+        Some(handle.as_str())
     );
 }
 
 #[test]
-fn stored_handle_resume_and_fork_refuse_outside_git() {
+fn stored_handle_resume_and_fork_accept_non_git_workspaces() {
     let fixture = Fixture::new();
     let paths = fixture.stored_codex_run(
         "stored-follow-up",
         &fixture.plain,
         "00000000-0000-4000-8000-000000000011",
     );
-    let before = fixture.store().list_paths().unwrap().len();
     let parent = paths.read_meta().unwrap();
     for mode in ["resume", "fork"] {
         let output = fixture.follow_handle(mode, &paths.handle);
-        assert_refused(&fixture, &output, &fixture.plain);
-        assert_eq!(
-            fixture.store().list_paths().unwrap().len(),
-            before,
-            "a refused {mode} allocates no run directory"
-        );
-        assert_eq!(
-            paths.read_meta().unwrap(),
-            parent,
-            "a refused {mode} leaves the parent record untouched"
-        );
-        assert!(
-            paths.read_exit().unwrap().is_none(),
-            "a refused {mode} writes no exit record"
-        );
+        assert_workspace_round(&fixture, &output, &fixture.plain);
+        assert_eq!(paths.read_meta().unwrap(), parent);
+        assert!(paths.read_exit().unwrap().is_none());
     }
 }
 
 #[test]
-fn raw_session_resume_and_fork_refuse_outside_git() {
+fn raw_session_resume_and_fork_accept_non_git_workspaces() {
     let fixture = Fixture::new();
     let session = "00000000-0000-4000-8000-000000000012";
     for mode in ["resume", "fork"] {
         let output = fixture.follow_raw(mode, session, &fixture.plain, "workspace-write");
-        assert_refused(&fixture, &output, &fixture.plain);
-        assert!(
-            fixture.store().list_paths().unwrap().is_empty(),
-            "a refused {mode} allocates no run directory"
-        );
+        assert_workspace_round(&fixture, &output, &fixture.plain);
     }
 }
 

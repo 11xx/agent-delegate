@@ -1582,3 +1582,61 @@ fn small_claude_follow_up_briefs_use_stdin() {
 fn small_pi_follow_up_briefs_use_stdin() {
     assert_queued_stdin_batch("pi", 10);
 }
+
+#[test]
+fn queued_codex_follow_up_keeps_its_images_and_deduplicates_the_receipt() {
+    let fixture = Fixture::new("codex");
+    let handle = fixture.run("codex", false);
+    let image = fixture.root.join("reference image.png");
+    fs::write(&image, "fixture image").unwrap();
+    let output = fixture
+        .command()
+        .args(["follow-up", &handle, "--brief"])
+        .arg(&fixture.brief)
+        .arg("--attach")
+        .arg(&image)
+        .args(["--command-id", "image-command", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let queued: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(queued["outcome"], "accepted");
+    fs::write(&fixture.gate, "ready").unwrap();
+    let paths = fixture.paths(&handle);
+    fixture.wait_for(|| {
+        events::read(&paths).unwrap().iter().any(|event| {
+            event.kind == "follow-up"
+                && event.data["command_id"] == "image-command"
+                && matches!(event.data["outcome"].as_str(), Some("applied" | "rejected"))
+        })
+    });
+    let applied = fixture.follow_up(&handle, &fixture.brief, "image-command", None);
+    assert_eq!(applied["outcome"], "applied", "{applied}");
+    let child = fixture.paths(applied["new_handle"].as_str().unwrap());
+    fixture.wait_for(|| child.read_exit().unwrap().is_some());
+    assert_eq!(
+        agent_delegate::codex_images(&child.read_meta().unwrap().argv),
+        [fs::canonicalize(&image).unwrap()]
+    );
+    fs::remove_file(&image).unwrap();
+    let output = fixture
+        .command()
+        .args(["follow-up", &handle, "--brief"])
+        .arg(&fixture.brief)
+        .arg("--attach")
+        .arg(&image)
+        .args(["--command-id", "image-command", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let repeated: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(repeated["new_handle"], applied["new_handle"]);
+}

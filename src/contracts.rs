@@ -477,14 +477,18 @@ codex
          [--add-dir <git-common-dir>] -m <model>
          -c model_reasoning_effort="<effort>" [-o <report>] -
   The sandbox defaults to danger-full-access, the unfenced user access every
-  Claude and Pi run has. Full-access and read-only runs pass
-  --skip-git-repo-check: full access is unfenced, so the trust check has no
-  boundary to guard, and a read-only run cannot write to the task directory,
-  so a repository boundary protects nothing. --sandbox read-only or
-  workspace-write narrows a run; computer-use accepts only full access. A
-  workspace-write run refuses a repository that is not inside a Git work tree
-  before launch. The directory is supplied with -C and the brief is supplied
+  Claude and Pi run has. All exec runs pass --skip-git-repo-check, so task
+  directories need not be Git work trees. --sandbox read-only or workspace-write
+  narrows a run; computer-use accepts only full access. The directory is supplied with -C and the brief is supplied
   on stdin through the final '-'.
+  run, resume, fork and follow-up accept repeatable --attach FILE for Codex
+  exec prompts. Each readable regular file is resolved from the caller cwd
+  to a canonical UTF-8 path and passed as -i FILE after resume or fork.
+  Paths containing commas are refused because Codex uses comma-separated images.
+  Attachments belong to their submitted prompt; resumed prompts do not
+  reattach prior images. Queued batches carry every command's attachments,
+  and same-backend rerun preserves the original images. Other backends and
+  --steerable launches reject attachments.
   A workspace-write linked worktree receives exactly one canonical Git common
   directory through --add-dir so Git objects, refs, and the Arc store remain
   writable. Read-only runs and ordinary repositories whose Git directory is

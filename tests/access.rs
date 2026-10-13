@@ -466,3 +466,103 @@ fn a_reroute_to_codex_inherits_no_fence_from_a_read_only_run() {
         );
     }
 }
+
+#[test]
+fn codex_images_reach_fresh_resume_and_fork_in_non_git_workspaces() {
+    let fixture = AccessFixture::new();
+    let image = fixture.task.join("reference image.png");
+    let second = fixture.task.join("second.png");
+    fs::write(&image, "fixture image").unwrap();
+    fs::write(&second, "second fixture image").unwrap();
+    let image = fs::canonicalize(image).unwrap();
+    let second = fs::canonicalize(second).unwrap();
+    let original = fixture.run_with(
+        "implement",
+        "codex",
+        &[
+            "--sandbox",
+            "workspace-write",
+            "--attach",
+            image.to_str().unwrap(),
+            "--attach",
+            second.to_str().unwrap(),
+        ],
+    );
+    fixture.finish(&original);
+    let mut meta = fixture.meta(&original);
+    meta["session_id"] = json!("00000000-0000-4000-8000-000000000001");
+    fs::write(fixture.meta_path(&original), meta.to_string()).unwrap();
+    let original_args = argv(&meta);
+    assert!(original_args
+        .iter()
+        .any(|arg| arg == "--skip-git-repo-check"));
+    assert!(meta["prompt_on_stdin"].as_bool().unwrap());
+    assert_eq!(
+        agent_delegate::codex_images(&original_args),
+        [image.clone(), second]
+    );
+    assert!(!fixture.task.join(".git").exists());
+    for mode in ["resume", "fork"] {
+        let output = fixture.succeed(&[
+            mode,
+            &original,
+            "--brief",
+            fixture.brief.to_str().unwrap(),
+            "--attach",
+            image.to_str().unwrap(),
+        ]);
+        let child = handle(&output);
+        let args = argv(&fixture.meta(&child));
+        assert_eq!(agent_delegate::codex_images(&args), [image.clone()]);
+        assert!(
+            args.iter().position(|arg| arg == "-i").unwrap()
+                > args.iter().position(|arg| arg == mode).unwrap()
+        );
+        assert_eq!(args.last().unwrap(), "-");
+        fixture.finish(&child);
+    }
+    let plain = handle(&fixture.succeed(&[
+        "resume",
+        &original,
+        "--brief",
+        fixture.brief.to_str().unwrap(),
+    ]));
+    assert!(agent_delegate::codex_images(&argv(&fixture.meta(&plain))).is_empty());
+    fixture.finish(&plain);
+}
+
+#[test]
+fn image_validation_refuses_invalid_and_unsupported_attachments_before_launch() {
+    let fixture = AccessFixture::new();
+    let image = fixture.task.join("image.png");
+    fs::write(&image, "fixture image").unwrap();
+    for (backend, path, extra) in [
+        ("codex", fixture.task.join("absent.png"), vec![]),
+        ("codex", fixture.task.clone(), vec![]),
+        ("claude", image.clone(), vec![]),
+        ("pi", image.clone(), vec![]),
+        ("codex", image.clone(), vec!["--steerable"]),
+    ] {
+        let before = fixture.handles();
+        let output = fixture
+            .command()
+            .args([
+                "run",
+                "--profile",
+                "implement",
+                "--backend",
+                backend,
+                "--repo",
+            ])
+            .arg(&fixture.task)
+            .arg("--brief")
+            .arg(&fixture.brief)
+            .arg("--attach")
+            .arg(path)
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(fixture.handles(), before);
+    }
+}

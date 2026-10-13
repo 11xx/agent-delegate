@@ -32,6 +32,8 @@ pub struct ControlOutcome {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ControlCommand {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     author: Option<String>,
     command_id: String,
@@ -292,6 +294,7 @@ pub fn request_steer(paths: &RunPaths, command_id: &str, text: &str) -> Result<C
         let meta = paths.read_meta()?;
         let reason = steer_reason(paths, &meta, &controls)?;
         let command = ControlCommand {
+            attachments: Vec::new(),
             author: None,
             command_id: command_id.into(),
             requester,
@@ -684,6 +687,30 @@ pub fn request_follow_up_with_author(
     supersedes: Option<&str>,
     author: Option<&str>,
 ) -> Result<ControlOutcome> {
+    request_follow_up_with_images(paths, command_id, brief, supersedes, author, &[])
+}
+
+pub fn request_follow_up_with_images(
+    paths: &RunPaths,
+    command_id: &str,
+    brief: &str,
+    supersedes: Option<&str>,
+    author: Option<&str>,
+    images: &[PathBuf],
+) -> Result<ControlOutcome> {
+    if let Some(command) = read_controls(paths)?
+        .follow_up
+        .iter()
+        .find(|entry| entry.command_id == command_id)
+    {
+        return Ok(result(paths, command));
+    }
+    let meta = paths.read_meta()?;
+    let attachments = crate::invocation::resolve_codex_images(
+        meta.backend.parse().map_err(anyhow::Error::msg)?,
+        false,
+        images,
+    )?;
     if let Some(author) = author {
         paths.read_meta()?.route.resolve_review_author(author)?;
     }
@@ -725,6 +752,7 @@ pub fn request_follow_up_with_author(
             old.clone()
         });
         let command = ControlCommand {
+            attachments,
             author: author.map(str::to_owned),
             command_id: command_id.into(),
             requester,
@@ -898,6 +926,15 @@ fn dispatch_follow_ups(paths: &RunPaths, ids: &[String]) -> Result<()> {
             .and_then(|entry| entry.author.as_deref())
         {
             command.args(["--author", author]);
+        }
+        for entry in controls
+            .follow_up
+            .iter()
+            .filter(|entry| ids.contains(&entry.command_id))
+        {
+            for image in &entry.attachments {
+                command.arg("--attach").arg(image);
+            }
         }
         let output = command
             .arg(&paths.handle)

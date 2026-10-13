@@ -245,6 +245,9 @@ struct FollowArgs {
 
 #[derive(Debug, Args, Clone)]
 struct LaunchOptions {
+    /// Attach an image to this Codex exec prompt; repeat for multiple images.
+    #[arg(long = "attach", value_name = "FILE", conflicts_with = "steerable")]
+    attachments: Vec<PathBuf>,
     /// Diff author model#effort for review profiles and variants. Without it,
     /// review independence is unverified. Cannot accompany a directed tuple.
     #[arg(long, value_name = "MODEL#EFFORT")]
@@ -315,6 +318,9 @@ struct LaunchOptions {
 
 #[derive(Debug, Args, Clone)]
 struct FollowOptions {
+    /// Attach an image to this Codex exec prompt; repeat for multiple images.
+    #[arg(long = "attach", value_name = "FILE", conflicts_with = "steerable")]
+    attachments: Vec<PathBuf>,
     /// Diff author model#effort for review profiles and variants. Raw sessions
     /// without it have unverified independence; retained handles reuse their
     /// recorded result. Cannot accompany a directed tuple.
@@ -732,6 +738,9 @@ struct SteerArgs {
 
 #[derive(Debug, Args)]
 struct FollowUpControlArgs {
+    /// Attach an image to the queued Codex exec prompt; repeatable.
+    #[arg(long = "attach", value_name = "FILE")]
+    attachments: Vec<PathBuf>,
     /// Diff author model#effort for a retained review profile or variant.
     /// Without it, reuse the recorded result (unverified when no author was
     /// checked). Cannot accompany a directed tuple.
@@ -767,6 +776,7 @@ struct WaitGuardianArgs {
 
 #[derive(Debug, Clone)]
 struct LaunchPlan {
+    attachments: Vec<PathBuf>,
     memory: MemoryLimit,
     caller: Option<agent_delegate::events::Caller>,
     caller_candidates: Vec<agent_delegate::events::Caller>,
@@ -1002,6 +1012,7 @@ fn command_run(args: RunArgs) -> Result<()> {
         args.options.caller_session.as_deref(),
     );
     let plan = LaunchPlan {
+        attachments: args.options.attachments.clone(),
         memory: memory::selected(args.options.memory_max.as_deref())?,
         caller,
         caller_candidates,
@@ -1144,7 +1155,13 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
         args.caller_harness.as_deref(),
         args.caller_session.as_deref(),
     );
+    let attachments = agent_delegate::resolve_codex_images(
+        backend,
+        false,
+        &agent_delegate::codex_images(&original_meta.argv),
+    )?;
     let plan = LaunchPlan {
+        attachments,
         memory: memory::selected(args.memory_max.as_deref())?,
         caller,
         caller_candidates,
@@ -1349,6 +1366,7 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         args.options.caller_session.as_deref(),
     );
     let plan = LaunchPlan {
+        attachments: args.options.attachments.clone(),
         memory: memory::selected(args.options.memory_max.as_deref())?,
         caller,
         caller_candidates,
@@ -1449,6 +1467,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         args.options.caller_session.as_deref(),
     );
     let plan = LaunchPlan {
+        attachments: args.options.attachments.clone(),
         memory: memory::selected(args.options.memory_max.as_deref())?,
         caller,
         caller_candidates,
@@ -1486,7 +1505,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
 
 fn start_plan(
     store: &RunStore,
-    plan: LaunchPlan,
+    mut plan: LaunchPlan,
     brief: String,
     brief_source: String,
 ) -> Result<RunPaths> {
@@ -1496,6 +1515,8 @@ fn start_plan(
     {
         bail!("live steering is unsupported for this backend or computer-use round");
     }
+    plan.attachments =
+        agent_delegate::resolve_codex_images(plan.backend, plan.steerable, &plan.attachments)?;
     let paths = store.create_run(Some(&plan.label), plan.backend.as_str())?;
     let brief = match plan.context.as_ref() {
         Some(context) => with_computer_use_context(&brief, context)?,
@@ -1506,12 +1527,15 @@ fn start_plan(
     let fresh_session_id = (plan.backend == Backend::Pi
         && matches!(plan.operation, OperationPlan::Fresh))
     .then(|| paths.handle.clone());
-    let invocation = build_invocation(
+    let mut invocation = build_invocation(
         &plan,
         report_path.as_deref(),
         &brief,
         fresh_session_id.as_deref(),
     )?;
+    if !plan.attachments.is_empty() {
+        agent_delegate::attach_codex_images(&mut invocation, &plan.attachments);
+    }
     let cwd = effective_cwd(&invocation)?;
     let start_timestamp = Utc::now();
     let session_id = match (&plan.backend, &plan.operation) {
@@ -2118,12 +2142,13 @@ fn command_follow_up_control(args: FollowUpControlArgs) -> Result<()> {
         .command_id
         .unwrap_or_else(|| control_command_id("follow-up"));
     print_control_outcome(
-        &agent_delegate::control::request_follow_up_with_author(
+        &agent_delegate::control::request_follow_up_with_images(
             &paths,
             &id,
             &brief,
             args.supersedes.as_deref(),
             args.author.as_deref(),
+            &args.attachments,
         )?,
         args.json,
     )
@@ -4261,7 +4286,7 @@ fn sandbox_profile_mismatch(
 fn check_preconditions(
     backend: Backend,
     sandbox: Option<CodexSandbox>,
-    repo: &Path,
+    _repo: &Path,
     repo_supplied: bool,
     clean_room: bool,
 ) -> Result<()> {
@@ -4270,12 +4295,6 @@ fn check_preconditions(
             if sandbox == Some(CodexSandbox::DangerFullAccess) && !repo_supplied {
                 bail!(
                     "refused: a full-access codex run requires --repo; pass --sandbox read-only or workspace-write to narrow it instead"
-                )
-            }
-            if sandbox == Some(CodexSandbox::WorkspaceWrite) && !repo_is_git_work_tree(repo) {
-                bail!(
-                    "refused: codex --sandbox workspace-write needs --repo inside a git work tree; {} is not one. Pass a repository, or use --sandbox read-only.",
-                    repo.display()
                 )
             }
             if clean_room {
@@ -4310,20 +4329,6 @@ fn check_preconditions(
         }
     }
     Ok(())
-}
-
-fn repo_is_git_work_tree(repo: &Path) -> bool {
-    let Ok(output) = process::Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return false;
-    };
-    output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
 }
 
 fn check_opencode_auth() -> Result<()> {

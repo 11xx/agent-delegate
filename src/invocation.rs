@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -308,12 +308,7 @@ pub fn build_codex_invocation(
         path_argument(repo),
     ];
 
-    // Codex's trust check guards write access to the task directory. Full
-    // access is unfenced user access and a read-only run cannot write there,
-    // so neither is fenced by the check and neither needs a Git repository.
-    if sandbox != CodexSandbox::WorkspaceWrite {
-        args.push("--skip-git-repo-check".to_owned());
-    }
+    args.push("--skip-git-repo-check".to_owned());
 
     if sandbox == CodexSandbox::WorkspaceWrite {
         if let Some(common_dir) = linked_worktree_git_common_dir(repo) {
@@ -352,6 +347,55 @@ pub fn build_codex_invocation(
     }
 
     Invocation::from_stdin_prompt("codex", args, None, prompt)
+}
+
+/// Validate image references before retaining or launching a Codex exec round.
+pub fn resolve_codex_images(
+    backend: Backend,
+    steerable: bool,
+    files: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    if !files.is_empty() && (backend != Backend::Codex || steerable) {
+        bail!("--attach requires the codex exec backend; omit --steerable");
+    }
+    files
+        .iter()
+        .map(|path| {
+            let path = fs::canonicalize(path)
+                .with_context(|| format!("resolve attachment {}", path.display()))?;
+            if !path.is_file() {
+                bail!("attachment must be a regular file: {}", path.display());
+            }
+            fs::File::open(&path).with_context(|| format!("read attachment {}", path.display()))?;
+            let text = path.to_str().context("attachment path must be UTF-8")?;
+            if text.contains(',') {
+                bail!(
+                    "attachment path cannot contain Codex's comma separator: {}",
+                    path.display()
+                );
+            }
+            Ok(path)
+        })
+        .collect()
+}
+
+/// Add per-prompt image flags after any exec resume or fork subcommand.
+pub fn attach_codex_images(invocation: &mut Invocation, files: &[PathBuf]) {
+    let position = invocation.args.len() - 1;
+    invocation.args.splice(
+        position..position,
+        files
+            .iter()
+            .flat_map(|file| ["-i".to_owned(), path_argument(file)]),
+    );
+}
+
+/// Read image paths retained in a Codex exec invocation.
+pub fn codex_images(args: &[String]) -> Vec<PathBuf> {
+    args.windows(2)
+        .filter(|pair| pair[0] == "-i")
+        .map(|pair| PathBuf::from(&pair[1]))
+        .collect()
 }
 
 /// Read the sandbox declared by an exec or app-server invocation.
@@ -883,7 +927,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_skips_the_git_repo_check_outside_the_workspace_sandbox() {
+    fn codex_skips_the_git_repo_check_in_every_sandbox() {
         for mode in [
             CodexMode::Fresh,
             CodexMode::Resume {
@@ -893,7 +937,11 @@ mod tests {
                 session_id: "session-2".to_owned(),
             },
         ] {
-            for sandbox in [CodexSandbox::ReadOnly, CodexSandbox::DangerFullAccess] {
+            for sandbox in [
+                CodexSandbox::ReadOnly,
+                CodexSandbox::WorkspaceWrite,
+                CodexSandbox::DangerFullAccess,
+            ] {
                 let invocation = build_codex_invocation(
                     &route("codex"),
                     Path::new("/task"),
@@ -919,14 +967,14 @@ mod tests {
             "test",
         )
         .unwrap();
-        assert!(!workspace.args.iter().any(|p| p == "--skip-git-repo-check"));
+        assert!(workspace.args.iter().any(|p| p == "--skip-git-repo-check"));
     }
 
     #[test]
     fn codex_fresh_emits_each_required_sandbox_and_reads_stdin() {
         for (sandbox, expected, skip) in [
             (CodexSandbox::ReadOnly, "read-only", true),
-            (CodexSandbox::WorkspaceWrite, "workspace-write", false),
+            (CodexSandbox::WorkspaceWrite, "workspace-write", true),
         ] {
             let invocation = build_codex_invocation(
                 &route("codex"),

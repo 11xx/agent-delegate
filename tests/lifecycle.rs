@@ -630,9 +630,7 @@ fn expected_codex_args(
         "-C".to_owned(),
         repo.to_string_lossy().into_owned(),
     ];
-    if sandbox != CodexSandbox::WorkspaceWrite {
-        args.push("--skip-git-repo-check".to_owned());
-    }
+    args.push("--skip-git-repo-check".to_owned());
     if let Some(common_dir) = common_dir {
         args.extend([
             "--add-dir".to_owned(),
