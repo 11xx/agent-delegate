@@ -325,7 +325,9 @@ superseded_by. Pending launches retain the keeper's Linux process ID, boot ID
 and process start time. Observing an exited keeper records rejection; a death
 during dispatch marks delivery unverified, so inspect retained results before
 retrying. Terminal pending commands without keeper identity are rejected as
-unavailable. Cancelling the parent ends its run; queued briefs still resume
+unavailable. follow-up-keepers.json retains ownership independently of control
+writers that omit the inline identity. Such a batch stays pending while any
+recorded keeper is live. Cancelling the parent ends its run; queued briefs still resume
 after exit and cleanup. This command-id queue is distinct from computer-use
 resume/fork --supersedes, which names a queued round's handle.
 

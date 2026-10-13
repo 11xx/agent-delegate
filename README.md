@@ -401,6 +401,9 @@ process ID, boot ID and process start time. An exited keeper produces a retained
 rejection when outcomes are observed. If it dies during dispatch, the rejection
 marks delivery unverified; inspect the retained results before retrying. A
 terminal pending command without a keeper identity is rejected as unavailable.
+Keeper identities also reside in `follow-up-keepers.json`, so control writers
+that omit the inline field cannot erase ownership. A batch with omitted inline
+identities remains pending while any of its recorded keepers is live.
 The Codex prompt hook defers completion acknowledgement while launch outcomes
 are pending or unreadable, and reports finalized outcomes on a later prompt.
 After the run exits and host cleanup finishes, one
@@ -1583,6 +1586,7 @@ context.json             # versioned caller-managed computer-use context
 follow-up.json           # ordered parent/supersession link, when queued
 queue.json               # parent-owned ordered follow-up entries
 controls.json            # steer and automatic follow-up command outcomes
+follow-up-keepers.json   # automatic follow-up keeper identities by command ID
 control-follow-up-N.md   # retained automatic follow-up brief, when queued
 report                 # optional Codex report
 watch.json             # durable completion notification state, when armed

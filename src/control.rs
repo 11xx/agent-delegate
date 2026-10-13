@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -173,7 +174,16 @@ fn follow_up_pending(command: &ControlCommand) -> bool {
     matches!(command.outcome.as_str(), "accepted" | "dispatching")
 }
 
+fn read_keepers(paths: &RunPaths) -> Result<BTreeMap<String, FollowUpKeeper>> {
+    match fs::read(paths.dir.join("follow-up-keepers.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).context("parse follow-up keeper identities"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error).context("read follow-up keeper identities"),
+    }
+}
+
 fn reconcile_follow_ups(paths: &RunPaths, controls: &mut Controls) -> Result<()> {
+    let keepers = read_keepers(paths)?;
     let mut rejected = Vec::new();
     for command in controls
         .follow_up
@@ -182,8 +192,20 @@ fn reconcile_follow_ups(paths: &RunPaths, controls: &mut Controls) -> Result<()>
     {
         let live = match &command.keeper {
             Some(keeper) => keeper.is_live()?,
-            None if paths.read_exit()?.is_none() => continue,
-            None => false,
+            None => {
+                let mut known = false;
+                let mut live = false;
+                for id in std::iter::once(&command.command_id).chain(&command.command_ids) {
+                    if let Some(keeper) = keepers.get(id) {
+                        known = true;
+                        live |= keeper.is_live()?;
+                    }
+                }
+                if !known && paths.read_exit()?.is_none() {
+                    continue;
+                }
+                live
+            }
         };
         if !live {
             let detail = if command.outcome == "dispatching" {
@@ -242,6 +264,19 @@ pub fn render_follow_up_outcomes(outcomes: &[ControlOutcome]) -> String {
 }
 
 fn write_controls(paths: &RunPaths, controls: &Controls) -> Result<()> {
+    if controls
+        .follow_up
+        .iter()
+        .any(|command| command.keeper.is_some())
+    {
+        let mut keepers = read_keepers(paths)?;
+        for command in &controls.follow_up {
+            if let Some(keeper) = &command.keeper {
+                keepers.insert(command.command_id.clone(), keeper.clone());
+            }
+        }
+        crate::store::write_json_atomic(&paths.dir.join("follow-up-keepers.json"), &keepers)?;
+    }
     let target = control_path(paths);
     let temporary = paths.dir.join(format!(
         ".controls-{}-{}.json",

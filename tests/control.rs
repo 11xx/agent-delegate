@@ -1561,6 +1561,53 @@ exit 1
     assert!(outcomes[0].new_handle.is_none());
 }
 
+#[test]
+fn legacy_control_writers_cannot_erase_a_live_batch_keeper_identity() {
+    let fixture = Fixture::new("claude");
+    let handle = fixture.run("claude", false);
+    fixture.follow_up(&handle, &fixture.brief, "one", None);
+    fixture.follow_up(&handle, &fixture.brief, "two", None);
+    let paths = fixture.paths(&handle);
+    let owners_path = paths.dir.join("follow-up-keepers.json");
+    let initial_owners = fs::read(&owners_path).unwrap();
+    let installed = fixture.bin.join("agent-delegate");
+    fs::remove_file(&installed).unwrap();
+    executable::write_executable(
+        &installed,
+        r#"#!/usr/bin/env python3
+import os, time
+root = os.environ['HOME']
+open(os.path.join(root, 'resume-started'), 'w').close()
+while not os.path.exists(os.path.join(root, 'resume-release')): time.sleep(.02)
+print('handle: legacy-writer-child')
+"#,
+    );
+    fs::write(&fixture.gate, "ready").unwrap();
+    fixture.wait_for(|| fixture.root.join("resume-started").exists());
+    paths
+        .with_cancel_lock(|| {
+            let mut controls: Value =
+                serde_json::from_slice(&fs::read(paths.dir.join("controls.json"))?)?;
+            for command in controls["follow_up"].as_array_mut().unwrap() {
+                assert_eq!(command["outcome"], "dispatching");
+                command.as_object_mut().unwrap().remove("keeper");
+            }
+            fs::write(paths.dir.join("controls.json"), controls.to_string())?;
+            fs::write(&owners_path, &initial_owners)?;
+            Ok(())
+        })
+        .unwrap();
+    let pending = agent_delegate::control::follow_up_outcomes(&paths).unwrap();
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().all(|command| command.outcome == "accepted"));
+    fs::write(fixture.root.join("resume-release"), "ready").unwrap();
+    let outcomes = settled_outcomes(&paths);
+    assert!(outcomes.iter().all(|command| command.outcome == "applied"));
+    assert!(outcomes
+        .iter()
+        .all(|command| command.new_handle.as_deref() == Some("legacy-writer-child")));
+}
+
 fn rejected_fixture() -> (Fixture, String) {
     let fixture = Fixture::new("claude");
     let handle = fixture.run("claude", false);
