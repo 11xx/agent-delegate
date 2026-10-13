@@ -210,7 +210,7 @@ fn status_json_reports_signals_and_folded_state() {
     let output = run(&fixture, &["status", &handle, "--json"]);
     assert!(output.status.success());
     let object = json_out(&output);
-    assert_eq!(object["schema"], "agent-delegate-status/3");
+    assert_eq!(object["schema"], "agent-delegate-status/4");
     assert!(object["backend_session_file"]["state"].is_string());
     assert_eq!(object["signals"]["handle"], handle.as_str());
     assert!(object["signals"]["exit"].is_string());
@@ -261,7 +261,7 @@ fn claude_background_warning_reaches_terminal_events_and_status() {
             String::from_utf8_lossy(&output.stderr)
         );
         let status = json_out(&output);
-        assert_eq!(status["schema"], "agent-delegate-status/3");
+        assert_eq!(status["schema"], "agent-delegate-status/4");
         assert_eq!(status["state"]["schema"], "agent-delegate-run-state/2");
         assert_eq!(status["state"]["terminal"], "exited");
         assert_eq!(status["state"]["exit"]["status"], 0);

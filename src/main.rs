@@ -407,7 +407,7 @@ struct StatusArgs {
     /// Print retained follow-up outcomes, including rejection reasons, and the
     /// run's signals, its structured backend session file, its
     /// folded event state and, once it has finished, the usage its backend
-    /// session recorded as one agent-delegate-status/3 JSON object.
+    /// session recorded as one agent-delegate-status/4 JSON object.
     /// Unreadable peers qualify membership and lifecycle while preserving the
     /// named session's measurement; known unrelated peers do not qualify it.
     /// A written zero without usage evidence is unmeasured; beside positive
@@ -2006,7 +2006,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
         )?;
         let usage = agent_delegate::usage::run_usage(&paths);
         let object = serde_json::json!({
-            "schema": "agent-delegate-status/3",
+            "schema": "agent-delegate-status/4",
             "signals": signals,
             "backend_session_file": signals.backend_session,
             "state": state,

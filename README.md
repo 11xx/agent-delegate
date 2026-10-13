@@ -18,6 +18,14 @@ damaged run directory cannot occupy the shared validation worker indefinitely.
 
 ## Memory limits
 
+Status reports effective memory enforcement under `signals.memory`. The cap
+is the smallest readable `memory.max` along the scope's cgroup ancestry and
+is retained before the backend starts. An unreadable cap or OOM counter is
+`null` in JSON and `unknown` in text. A retained scope OOM count takes
+precedence over a missing observation; exit 137 with a positive count has a
+`memory-limit` terminal reason. `state.dispatch.memory` records the initial
+request, before the scope starts, and does not describe effective enforcement.
+
 Every backend runs in a transient user systemd scope with `MemorySwapMax=0`
 and `OOMPolicy=continue`, so the scope helper survives when the kernel kills
 an over-limit process. When the scope's `memory.events` `oom_kill` count rises
@@ -775,7 +783,7 @@ authority answered without this session. The status line identifies whether
 the backend reports, does not report, or has an unknown reporting expectation.
 
 `status HANDLE --json` prints one object with schema
-`agent-delegate-status/3`, the same observations under `signals`, the
+`agent-delegate-status/4`, the same observations under `signals`, the
 backend session file under `backend_session_file`, retained follow-up outcomes
 under `signals.follow_up`, and the run's folded event state under `state`.
 `backend_session_file.state` is `found` with `path` and

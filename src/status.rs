@@ -104,6 +104,7 @@ impl FirstArtifactObservation {
 /// for progress, and an unregistered harness session cannot stand in for death.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct StatusSignals {
+    pub memory: Option<crate::memory::MemoryObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_bash_timeouts: Option<crate::ClaudeBashTimeouts>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -216,6 +217,17 @@ pub fn render_status(signals: &StatusSignals) -> String {
         signals.backend_session_file,
         signals.exit,
     );
+    if let Some(memory) = &signals.memory {
+        report.push_str(&format!(
+            "memory: effective MemoryMax={} bytes; oom_kill={}\n",
+            memory
+                .effective_bytes
+                .map_or_else(|| "unknown".into(), |value| value.to_string()),
+            memory
+                .oom_kill
+                .map_or_else(|| "unknown".into(), |value| value.to_string())
+        ));
+    }
     if let Some(review) = &signals.review {
         report.push_str(&format!(
             "review: author={} independence={}\n",
@@ -261,6 +273,7 @@ fn build_status_signals(
     session_file: SessionFileObservation,
 ) -> Result<StatusSignals> {
     let now = Utc::now();
+    let memory = crate::memory::observe(paths, meta, exit.map(|exit| exit.status));
     let log_metadata = fs::metadata(&paths.log).ok();
     let log_size = log_metadata.as_ref().map(Metadata::len).unwrap_or(0);
     let log_age = log_metadata
@@ -304,7 +317,7 @@ fn build_status_signals(
         }
     };
 
-    let exit = match exit {
+    let mut exit = match exit {
         Some(exit) => match &exit.reason {
             Some(reason) => format!(
                 "status {}; ended {}; reason: {reason}",
@@ -319,12 +332,21 @@ fn build_status_signals(
         },
         None => "not recorded".to_owned(),
     };
+    if let Some(reason) = memory
+        .as_ref()
+        .and_then(|memory| memory.terminal_reason.as_ref())
+    {
+        if !exit.contains("memory-limit:") {
+            exit.push_str(&format!("; reason: {reason}"));
+        }
+    }
     let completion_watch = paths
         .read_completion_watch()?
         .as_ref()
         .map(crate::watch::render_completion_watch);
 
     Ok(StatusSignals {
+        memory,
         claude_bash_timeouts: meta.claude_bash_timeouts,
         codex_daemon: meta.codex_daemon.clone(),
         author: meta.route.author.clone(),

@@ -46,6 +46,8 @@ struct ScopeChild {
 struct ScopeStatus {
     status: i32,
     oom_kill: u64,
+    #[serde(default)]
+    oom_kill_observed: bool,
 }
 
 pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
@@ -75,6 +77,14 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
     {
         anyhow::bail!("scoped memory and swap limits do not match the requested budgets");
     }
+    let effective_bytes = memory::effective_limit(Path::new("/sys/fs/cgroup"), &path);
+    paths.modify_meta(|meta| {
+        if let Some(memory) = meta.memory.as_mut() {
+            memory.applied = true;
+            memory.cgroup = Some(cgroup.clone());
+            memory.effective_bytes = effective_bytes;
+        }
+    })?;
     // Publish atomically: the supervisor may poll the file at any time, and
     // an empty or partial read must never look like the scope's cgroup.
     let cgroup_file = paths.dir.join("scope-cgroup");
@@ -91,7 +101,9 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
         thread::sleep(Duration::from_millis(2));
     }
     let mut events = fs::File::open(path.join("memory.events")).ok();
-    let initial_oom = events.as_mut().and_then(read_oom_kill).unwrap_or(0);
+    let initial_count = events.as_mut().and_then(read_oom_kill);
+    let initial_oom = initial_count.unwrap_or(0);
+    let mut oom_kill_observed = initial_count.is_some();
     let mut command = Command::new(&meta.program);
     command
         .args(&meta.argv)
@@ -131,7 +143,9 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
     let (status, oom_kill) = match events.as_mut() {
         Some(events) => loop {
             if let Some(status) = child.try_wait()? {
-                let kills = read_oom_kill(events).unwrap_or(0);
+                let count = read_oom_kill(events);
+                oom_kill_observed |= count.is_some();
+                let kills = count.unwrap_or(initial_oom);
                 if kills > initial_oom {
                     // The kernel killed a process in this scope. A memory
                     // limit is the run's cause of death even when the backend
@@ -140,7 +154,9 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
                 }
                 break (exit_status_code(status), kills);
             }
-            let kills = read_oom_kill(events).unwrap_or(0);
+            let count = read_oom_kill(events);
+            oom_kill_observed |= count.is_some();
+            let kills = count.unwrap_or(initial_oom);
             if kills > initial_oom {
                 // A killed descendant cannot leave the backend waiting on a
                 // live-looking scope. Signal before reaping: the process
@@ -156,7 +172,11 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
     };
     fs::write(
         paths.dir.join("scope-status"),
-        serde_json::to_vec(&ScopeStatus { status, oom_kill })?,
+        serde_json::to_vec(&ScopeStatus {
+            status,
+            oom_kill,
+            oom_kill_observed,
+        })?,
     )?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while !paths.dir.join("scope-release").exists() && Instant::now() < deadline {
@@ -168,6 +188,7 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
 struct MemoryMonitor {
     stop: Arc<AtomicBool>,
     count: Arc<AtomicU64>,
+    observed: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
     unit: String,
 }
@@ -181,22 +202,27 @@ impl MemoryMonitor {
             fs::File::open(&path).with_context(|| format!("open {}", path.display()))?;
         let stop = Arc::new(AtomicBool::new(false));
         let count = Arc::new(AtomicU64::new(0));
+        let observed = Arc::new(AtomicBool::new(false));
+        let thread_observed = Arc::clone(&observed);
         let thread_stop = Arc::clone(&stop);
         let thread_count = Arc::clone(&count);
         let thread = thread::spawn(move || {
             while !thread_stop.load(Ordering::Acquire) {
                 if let Some(value) = read_oom_kill(&mut events) {
+                    thread_observed.store(true, Ordering::Release);
                     thread_count.fetch_max(value, Ordering::AcqRel);
                 }
                 thread::sleep(Duration::from_millis(5));
             }
             if let Some(value) = read_oom_kill(&mut events) {
+                thread_observed.store(true, Ordering::Release);
                 thread_count.fetch_max(value, Ordering::AcqRel);
             }
         });
         Ok(Self {
             stop,
             count,
+            observed,
             thread: Some(thread),
             unit,
         })
@@ -216,6 +242,7 @@ impl MemoryMonitor {
         paths.modify_meta(|meta| {
             if let Some(memory) = meta.memory.as_mut() {
                 memory.oom_kill = count;
+                memory.oom_kill_observed = self.observed.load(Ordering::Acquire);
             }
         })?;
         fs::write(paths.dir.join("scope-release"), b"release")?;
@@ -2062,6 +2089,15 @@ fn finish_run_locked(
         remember_log_artifact(paths)?;
     }
     let meta = paths.modify_meta(|meta| {
+        if let Some(observation) = memory::observe(paths, meta, Some(exit_status_code(status))) {
+            if let Some(memory) = meta.memory.as_mut() {
+                memory.effective_bytes = observation.effective_bytes;
+                if let Some(count) = observation.oom_kill {
+                    memory.oom_kill = count;
+                    memory.oom_kill_observed = true;
+                }
+            }
+        }
         if meta.session_id.is_none() && !crate::codex::is_app_server(meta) {
             meta.session_id = extract_backend_session_id(&meta.backend, &log_output);
         }
@@ -2131,10 +2167,13 @@ fn finish_run_locked(
 
 fn memory_oom_reason(meta: &RunMeta, status: i32) -> Option<String> {
     let memory = meta.memory.as_ref()?;
-    (status == 137 && memory.applied && memory.oom_kill > 0).then(|| {
+    (status == 137 && memory.oom_kill > 0).then(|| {
         format!(
             "memory-limit: MemoryMax={} bytes; scope memory.events oom_kill={}; exit status 137",
-            memory.requested_bytes, memory.oom_kill
+            memory
+                .effective_bytes
+                .map_or_else(|| "unknown".into(), |bytes| bytes.to_string()),
+            memory.oom_kill
         )
     })
 }
@@ -3826,6 +3865,8 @@ mod tests {
             unit: None,
             cgroup: None,
             oom_kill: 0,
+            oom_kill_observed: false,
+            effective_bytes: None,
         });
         let command = backend_command(&paths, &meta, false, Some("fixture-scope")).unwrap();
         let args: Vec<_> = command.get_args().collect();
