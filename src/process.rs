@@ -641,6 +641,9 @@ fn prepare_queued_context(predecessor: &RunPaths, child_paths: &RunPaths) -> Res
 pub fn run_supervisor(run_dir: &Path) -> Result<()> {
     let paths = paths_for_directory(run_dir)?;
     let initial_meta = paths.read_meta()?;
+    if initial_meta.codex_daemon.is_some() {
+        return crate::daemon::supervise(&paths);
+    }
     let computer_use = initial_meta.lifecycle.is_some();
     if !computer_use {
         return run_supervisor_round(&paths);
@@ -1098,7 +1101,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
     }
 }
 
-fn backend_command(
+pub(crate) fn backend_command(
     paths: &RunPaths,
     meta: &RunMeta,
     piped_stdin: bool,
@@ -2711,14 +2714,27 @@ pub fn reconcile_lost_executor(paths: &RunPaths) -> Result<Option<ExitRecord>> {
         return paths.read_exit();
     }
     if !recorded_process_gone(meta.supervisor_pid, meta.supervisor_start_time_ticks)
-        || !recorded_process_gone(meta.child_pid, meta.child_start_time_ticks)
+        || !recorded_process_gone(
+            meta.codex_daemon
+                .as_ref()
+                .and_then(|daemon| daemon.proxy_pid)
+                .or(meta.child_pid),
+            meta.codex_daemon
+                .as_ref()
+                .and_then(|daemon| daemon.proxy_start_time_ticks)
+                .or(meta.child_start_time_ticks),
+        )
     {
         return Ok(None);
     }
-    let reason = format!(
-        "executor-lost: supervisor {:?} and child {:?} disappeared before recording an exit",
-        meta.supervisor_pid, meta.child_pid
-    );
+    let reason = if meta.codex_daemon.is_some() {
+        "executor-lost: shared daemon subscription and supervisor disappeared; turn and tool outcomes are unknown".into()
+    } else {
+        format!(
+            "executor-lost: supervisor {:?} and child {:?} disappeared before recording an exit",
+            meta.supervisor_pid, meta.child_pid
+        )
+    };
     paths.write_terminal_once(
         &ExitRecord {
             kind: None,
@@ -2758,6 +2774,9 @@ pub fn cancel_run(
     command_id: &str,
     reason: Option<&str>,
 ) -> Result<CancelOutcome> {
+    if paths.read_meta()?.codex_daemon.is_some() {
+        return crate::daemon::cancel(paths, command_id, reason);
+    }
     if command_id.trim().is_empty() {
         bail!("command id must not be empty");
     }
@@ -3741,6 +3760,7 @@ mod tests {
         lifecycle.process_group_id = Some(process_group_id);
         RunMeta {
             claude_bash_timeouts: None,
+            codex_daemon: None,
             memory: None,
             route: crate::Route {
                 validated: Validated,
@@ -3940,6 +3960,7 @@ mod tests {
         paths
             .write_meta(&RunMeta {
                 claude_bash_timeouts: None,
+                codex_daemon: None,
                 memory: None,
                 route: route.clone(),
                 backend: "pi".to_owned(),
@@ -4029,6 +4050,7 @@ mod tests {
         child_paths
             .write_meta(&RunMeta {
                 claude_bash_timeouts: None,
+                codex_daemon: None,
                 memory: None,
                 route,
                 backend: "pi".to_owned(),

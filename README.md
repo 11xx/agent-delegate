@@ -335,6 +335,32 @@ agent-delegate steer HANDLE --message 'Use the corrected premise' \
 agent-delegate steer HANDLE --brief correction.md
 ```
 
+`run --backend codex --codex-daemon` starts a fresh persistent thread on
+an existing shared Codex daemon through `codex app-server proxy`, which owns
+the local WebSocket `/rpc` transport. This mode is opt-in; ordinary Codex
+runs use their own processes. It sends `thread/start` and `turn/start` with
+the route, repository, sandbox, approval policy and delegation labels.
+`turn/started`, output-bearing item notifications and `turn/completed`
+establish the run lifecycle. The run records the daemon version, native
+thread, turn IDs and logical turn status. Collection by consumer `collect`
+archives the owned thread once; a failed archive is recorded as unconfirmed.
+
+The proxy owns only transport. The shared executor has no owned process
+group, per-run memory scope or OS exit status. Explicit `--memory-max` and
+computer-use runs are refused in daemon mode. The first-output timeout is a
+notification deadline; losing the connection or deadline records
+`executor-lost` with an unknown turn outcome and never retries. Logical
+cancellation sends `turn/interrupt` and requires a matching interrupted
+terminal notification. Tool commands can outlive that notification.
+Daemon updates and restarts can lose terminal notifications. A completed
+turn maps to caller status 0, a failed turn to 1, and cancellation or loss to
+126; event data names `status_source=codex-turn` and `native_exit_status=null`.
+Status distinguishes proxy liveness from executor ownership. Live steering
+is rejected; collected native threads can be followed up through ordinary
+Codex resume or fork. Only a lead on the daemon with `multi_agent_v2` can
+use its native thread waiting; completion watches remain available to other
+leads.
+
 Steering delivers one message to a running run's input channel when launched
 with `--steerable`. Codex uses a dedicated `codex app-server` process and
 `turn/steer` with the live turn ID; Claude uses stream-json input and Pi uses

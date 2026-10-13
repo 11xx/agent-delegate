@@ -107,6 +107,8 @@ pub struct StatusSignals {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_bash_timeouts: Option<crate::ClaudeBashTimeouts>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_daemon: Option<crate::daemon::DaemonRun>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review: Option<serde_json::Value>,
@@ -151,14 +153,27 @@ pub fn inspect_status(store: &RunStore, handle: &str) -> Result<StatusSignals> {
             }
         }
     }
-    let process_alive = meta.child_pid.map(is_process_alive).unwrap_or(false);
+    let process_alive = meta
+        .codex_daemon
+        .as_ref()
+        .and_then(|daemon| daemon.proxy_pid)
+        .or(meta.child_pid)
+        .map(is_process_alive)
+        .unwrap_or(false);
     let harness = query_harness_status(&meta);
     let session_file = locate_session_file(&meta);
-    remember_first_artifact(
-        &paths,
-        &meta,
-        &detect_first_artifact_since(&paths, Some(meta.start_timestamp), &harness, &session_file),
-    )?;
+    if meta.codex_daemon.is_none() {
+        remember_first_artifact(
+            &paths,
+            &meta,
+            &detect_first_artifact_since(
+                &paths,
+                Some(meta.start_timestamp),
+                &harness,
+                &session_file,
+            ),
+        )?;
+    }
     inspect_status_with_observations(store, handle, process_alive, harness, session_file)
 }
 
@@ -218,6 +233,10 @@ pub fn render_status(signals: &StatusSignals) -> String {
             timeouts.default_ms, timeouts.max_ms
         ));
     }
+    if let Some(daemon) = &signals.codex_daemon {
+        report.push_str(&format!("Codex daemon: turn={} archive={}; cancellation is logical, OS exit status and executor memory scope are unavailable\n",
+            daemon.turn_status.as_deref().unwrap_or("pending"), daemon.archive_outcome.as_deref().unwrap_or("pending collection")));
+    }
     if let Some(stall) = &signals.stall {
         report.push_str(&format!("stall: {stall}\n"));
     }
@@ -250,12 +269,19 @@ fn build_status_signals(
         .map(|modified| age_since(modified, SystemTime::now()))
         .unwrap_or_else(|| "unknown".to_owned());
 
-    let process = match meta.child_pid {
+    let process = if meta.codex_daemon.is_some() {
+        format!(
+            "proxy transport {}; daemon executor has no owned process group",
+            if process_alive { "alive" } else { "gone" }
+        )
+    } else {
+        match meta.child_pid {
         Some(pid) => format!(
             "pid {pid} is {}; this says nothing about progress; healthy network-bound runs can burn about a second of CPU",
             if process_alive { "alive" } else { "not alive" }
         ),
         None => "child pid is not recorded".to_owned(),
+    }
     };
     let log = format!("{log_size} bytes; last write age {log_age}");
     let first_output = match &meta.first_artifact {
@@ -300,6 +326,7 @@ fn build_status_signals(
 
     Ok(StatusSignals {
         claude_bash_timeouts: meta.claude_bash_timeouts,
+        codex_daemon: meta.codex_daemon.clone(),
         author: meta.route.author.clone(),
         review: meta.route.review.clone(),
         handle: paths.handle.clone(),
@@ -512,6 +539,14 @@ fn detect_first_artifact_since(
     harness: &HarnessObservation,
     session_file: &SessionFileObservation,
 ) -> FirstArtifactObservation {
+    if let Ok(meta) = paths.read_meta() {
+        if meta.codex_daemon.is_some() {
+            return meta.first_artifact.map_or_else(
+                || FirstArtifactObservation::Undetermined { reason: "shared-daemon output notification pending; the supervisor owns its notification deadline".into() },
+                FirstArtifactObservation::Found,
+            );
+        }
+    }
     let now = Utc::now();
     let mut candidates = Vec::new();
 
@@ -1104,6 +1139,7 @@ mod tests {
         paths
             .write_meta(&RunMeta {
                 claude_bash_timeouts: None,
+                codex_daemon: None,
                 memory: None,
                 route: Route {
                     validated: Default::default(),

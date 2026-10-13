@@ -5,6 +5,7 @@ mod codex;
 mod contracts;
 pub mod control;
 mod cu;
+pub mod daemon;
 pub mod dash;
 pub mod events;
 pub mod exchange;

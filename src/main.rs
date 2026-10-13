@@ -248,6 +248,9 @@ struct LaunchOptions {
     /// Attach an image to this Codex exec prompt; repeat for multiple images.
     #[arg(long = "attach", value_name = "FILE", conflicts_with = "steerable")]
     attachments: Vec<PathBuf>,
+    /// Run a fresh Codex thread on the existing shared daemon. Cancellation is logical.
+    #[arg(long)]
+    codex_daemon: bool,
     /// Diff author model#effort for review profiles and variants. Without it,
     /// review independence is unverified. Cannot accompany a directed tuple.
     #[arg(long, value_name = "MODEL#EFFORT")]
@@ -777,6 +780,7 @@ struct WaitGuardianArgs {
 #[derive(Debug, Clone)]
 struct LaunchPlan {
     attachments: Vec<PathBuf>,
+    codex_daemon: bool,
     memory: MemoryLimit,
     caller: Option<agent_delegate::events::Caller>,
     caller_candidates: Vec<agent_delegate::events::Caller>,
@@ -991,6 +995,13 @@ fn command_run(args: RunArgs) -> Result<()> {
         repo_supplied,
         args.options.clean_room,
     )?;
+    if args.options.codex_daemon
+        && (args.backend != Backend::Codex
+            || split_profile(&args.profile).0 == "computer-use"
+            || args.options.memory_max.is_some())
+    {
+        bail!("--codex-daemon requires a fresh Codex run without computer-use or --memory-max; the shared executor has no per-run memory scope");
+    }
     let route = requested_route(&args)?;
     let round_timeout_secs = selected_round_timeout(&route, args.options.round_timeout, None)?;
     let playground = selected_playground_plan(
@@ -1013,6 +1024,7 @@ fn command_run(args: RunArgs) -> Result<()> {
     );
     let plan = LaunchPlan {
         attachments: args.options.attachments.clone(),
+        codex_daemon: args.options.codex_daemon,
         memory: memory::selected(args.options.memory_max.as_deref())?,
         caller,
         caller_candidates,
@@ -1045,7 +1057,7 @@ fn command_run(args: RunArgs) -> Result<()> {
         context,
         queue_parent: None,
         supersedes: None,
-        steerable: args.options.steerable,
+        steerable: args.options.steerable || args.options.codex_daemon,
     };
     start_plan(
         &store,
@@ -1069,6 +1081,9 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     let store = RunStore::from_env()?;
     let original_paths = store.paths(&args.handle)?;
     let original_meta = original_paths.read_meta()?;
+    if original_meta.codex_daemon.is_some() && original_paths.read_exit()?.is_none() {
+        bail!("a shared-daemon turn must reach a terminal notification before rerun; killing its proxy cannot stop its tools");
+    }
     let first_artifact = settle_first_artifact(&store, &args.handle, RERUN_LOOKUP_PATIENCE)?;
     ensure_rerun_eligible(&args.handle, &original_meta, &first_artifact)?;
 
@@ -1162,6 +1177,7 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     )?;
     let plan = LaunchPlan {
         attachments,
+        codex_daemon: false,
         memory: memory::selected(args.memory_max.as_deref())?,
         caller,
         caller_candidates,
@@ -1367,6 +1383,7 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
     );
     let plan = LaunchPlan {
         attachments: args.options.attachments.clone(),
+        codex_daemon: false,
         memory: memory::selected(args.options.memory_max.as_deref())?,
         caller,
         caller_candidates,
@@ -1468,6 +1485,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
     );
     let plan = LaunchPlan {
         attachments: args.options.attachments.clone(),
+        codex_daemon: false,
         memory: memory::selected(args.options.memory_max.as_deref())?,
         caller,
         caller_candidates,
@@ -1598,6 +1616,7 @@ fn start_plan(
         (plan.backend == Backend::Claude).then(agent_delegate::ClaudeBashTimeouts::default);
     let meta = RunMeta {
         claude_bash_timeouts,
+        codex_daemon: plan.codex_daemon.then(Default::default),
         memory: Some(plan.memory.clone()),
         route: plan.route.clone(),
         backend: plan.backend.as_str().to_owned(),
@@ -1712,7 +1731,7 @@ fn start_plan(
             }
         };
         let recorded = paths.modify_meta(|meta| {
-            if meta.child_pid.is_none() {
+            if meta.codex_daemon.is_none() && meta.child_pid.is_none() {
                 meta.child_pid = Some(child_pid);
             }
         })?;
@@ -1740,6 +1759,17 @@ fn build_invocation(
 ) -> Result<Invocation> {
     match plan.backend {
         Backend::Codex => {
+            if plan.codex_daemon {
+                let mut invocation = build_codex_steerable_invocation(
+                    &plan.route,
+                    &plan.repo,
+                    plan.sandbox.context("Codex needs a sandbox")?,
+                    CodexMode::Fresh,
+                    brief,
+                )?;
+                invocation.args.insert(1, "proxy".into());
+                return Ok(invocation);
+            }
             let sandbox = plan
                 .sandbox
                 .context("codex invocation requires a sandbox mode")?;
@@ -1871,7 +1901,14 @@ fn print_started(
         );
     }
     if let Some(child_pid) = child_pid {
-        println!("child pid: {child_pid}");
+        println!(
+            "{} pid: {child_pid}",
+            if meta.codex_daemon.is_some() {
+                "proxy"
+            } else {
+                "child"
+            }
+        );
     } else {
         let follow_up = paths.read_follow_up()?;
         println!(
@@ -3462,6 +3499,14 @@ fn list_state(run: &ListedRun, meta: &RunMeta) -> String {
             .as_ref()
             .map(|lifecycle| lifecycle.state.as_str().to_owned())
             .unwrap_or_else(|| "unknown".to_owned()),
+        None if meta
+            .codex_daemon
+            .as_ref()
+            .and_then(|daemon| daemon.proxy_pid)
+            .is_some_and(is_process_alive) =>
+        {
+            "running".to_owned()
+        }
         None if meta.child_pid.is_some_and(is_process_alive) => "running".to_owned(),
         None => "unknown".to_owned(),
     }
@@ -3503,6 +3548,15 @@ fn list_json(run: &ListedRun) -> serde_json::Value {
             .as_ref()
             .map(|lifecycle| lifecycle.state.as_str())
             .unwrap_or("unknown"),
+        (None, Some(meta))
+            if meta
+                .codex_daemon
+                .as_ref()
+                .and_then(|daemon| daemon.proxy_pid)
+                .is_some_and(is_process_alive) =>
+        {
+            "running"
+        }
         (None, Some(meta)) if meta.child_pid.is_some_and(is_process_alive) => "running",
         (None, _) => "unknown",
     };
@@ -4763,6 +4817,7 @@ mod tests {
         let start_timestamp = Utc::now();
         RunMeta {
             claude_bash_timeouts: None,
+            codex_daemon: None,
             memory: None,
             route: resolved_test_route(
                 profile,
@@ -5030,6 +5085,7 @@ mod tests {
         let start_timestamp = Utc::now() - Duration::from_secs(120);
         let meta = RunMeta {
             claude_bash_timeouts: None,
+            codex_daemon: None,
             memory: None,
             route: resolved_test_route(
                 "extract",

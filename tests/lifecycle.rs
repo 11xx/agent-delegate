@@ -898,6 +898,7 @@ fn stored_codex_metadata_preserves_the_linked_worktree_root_for_followups() {
     paths
         .write_meta(&RunMeta {
             claude_bash_timeouts: None,
+            codex_daemon: None,
             memory: None,
             route: route.clone(),
             backend: "codex".to_owned(),
@@ -999,6 +1000,7 @@ fn detached_supervisor_runs_a_local_command_and_records_exit() {
     paths
         .write_meta(&RunMeta {
             claude_bash_timeouts: None,
+            codex_daemon: None,
             memory: None,
             route: common::resolved_route(
                 "extract",
@@ -1087,6 +1089,7 @@ impl StoreFixture {
         paths
             .write_meta(&RunMeta {
                 claude_bash_timeouts: None,
+                codex_daemon: None,
                 memory: None,
                 route: common::resolved_route(
                     "extract",

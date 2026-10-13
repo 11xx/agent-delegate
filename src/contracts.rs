@@ -453,6 +453,24 @@ task profile and whether to start, resume, or fork; agent-routing owns route
 policy, agent-status owns registry observations, and tapes owns transcript
 recovery.
 
+codex --codex-daemon
+  Fresh run only: an existing shared daemon is reached with codex app-server
+  proxy, using its local WebSocket /rpc transport. No daemon is installed,
+  started or restarted. thread/start and turn/start carry the route and
+  delegation labels. Native thread/turn notifications establish started,
+  first-output and terminal events. meta.json and status retain codex_daemon
+  with the daemon version, turn IDs, logical turn status and archive outcome.
+  collect archives the owned thread once; acceptance is transport evidence.
+  No owned executor process group, per-run memory scope or OS exit status.
+  Explicit --memory-max and computer-use refuse. Cancellation is logical:
+  turn/interrupt can leave tools running, and cancelled requires the matching
+  interrupted notification. Connection loss or the notification deadline
+  produces executor-lost with an unknown turn outcome, without retry.
+  Completed/failed turns map to 0/1; cancellation or loss maps to 126.
+  Terminal event data includes status_source=codex-turn and native_exit_status=null.
+  Ordinary Codex runs own their executor processes. Native wait_threads
+  needs a daemon lead with multi_agent_v2. Live steering is rejected.
+
 codex
   steer: supported with run --steerable (app-server stdio turn/steer)
   Steerable runs own a dedicated codex app-server process. The client

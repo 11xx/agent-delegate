@@ -492,6 +492,11 @@ pub fn append(paths: &RunPaths, kind: &str, data: Value) -> Result<Option<RunEve
 fn exit_data(paths: &RunPaths, exit: &ExitRecord) -> Value {
     let meta = paths.read_meta().ok();
     let mut data = json!({"status": exit.status, "signal": exit.signal, "reason": exit.reason, "end_timestamp": exit.end_timestamp, "report_path": meta.as_ref().and_then(|meta| meta.report_path.as_ref())});
+    if let Some(daemon) = meta.as_ref().and_then(|meta| meta.codex_daemon.as_ref()) {
+        data["status_source"] = json!("codex-turn");
+        data["native_exit_status"] = Value::Null;
+        data["codex_daemon"] = json!(daemon);
+    }
     let pending = meta
         .as_ref()
         .filter(|meta| meta.backend == "claude")
@@ -634,7 +639,11 @@ fn transition(
 }
 
 pub fn dispatch(paths: &RunPaths, meta: &RunMeta) -> Result<()> {
-    let data = json!({"route": meta.route, "backend": meta.backend, "mode": meta.mode, "parent_handle": meta.parent_handle, "rerouted_from": meta.rerouted_from, "label": meta.label, "repo": meta.repo, "caller": meta.caller, "caller_candidates": meta.caller_candidates, "arc_change": meta.arc.as_ref().and_then(|arc| arc.change.clone()), "memory": meta.memory});
+    let mut data = json!({"route": meta.route, "backend": meta.backend, "mode": meta.mode, "parent_handle": meta.parent_handle, "rerouted_from": meta.rerouted_from, "label": meta.label, "repo": meta.repo, "caller": meta.caller, "caller_candidates": meta.caller_candidates, "arc_change": meta.arc.as_ref().and_then(|arc| arc.change.clone()), "memory": meta.memory});
+    if meta.codex_daemon.is_some() {
+        data["execution"] = json!("codex-daemon");
+        data["process_ownership"] = json!("transport-only");
+    }
     transition(paths, Some(("dispatched", data)), true, None)?;
     Ok(())
 }
@@ -956,11 +965,23 @@ pub fn acknowledge(paths: &RunPaths, consumer: &str) -> Result<Option<RunEvent>>
         "acknowledged",
         json!({"consumer": consumer, "through_seq": terminal.seq}),
     )?;
+    if consumer == COLLECT_CONSUMER {
+        crate::daemon::archive_collected(paths)?;
+    }
     Ok(Some(terminal))
 }
 
 /// `acknowledge` for callers whose output must not depend on the event log.
 pub fn acknowledge_best_effort(paths: &RunPaths, consumer: &str) {
+    if consumer == COLLECT_CONSUMER
+        && paths
+            .read_meta()
+            .ok()
+            .is_some_and(|meta| meta.codex_daemon.is_some())
+    {
+        let _ = acknowledge(paths, consumer);
+        return;
+    }
     if let Ok(Some(terminal)) = pending(paths, consumer) {
         emit_best_effort(
             paths,
