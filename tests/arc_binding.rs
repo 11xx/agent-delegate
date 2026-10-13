@@ -43,7 +43,7 @@ impl Fixture {
         executable::write_executable(&bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"claude\",\"effort\":\"low\",\"model\":\"fixture-model\",\"profile\":\"implement\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n");
         executable::write_executable(
             &bin.join("claude"),
-            format!("#!/bin/sh\nprintf '%s\\n' '{{\"type\":\"result\",\"session_id\":\"{SESSION}\",\"result\":\"done\"}}'\n"),
+            format!("#!/bin/sh\nprintf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{SESSION}\"}}' '{{\"type\":\"result\",\"session_id\":\"{SESSION}\",\"result\":\"done\"}}'\n"),
         );
         executable::write_executable(
             &bin.join("arc"),
@@ -103,7 +103,7 @@ fi"#,
             ""
         };
         executable::write_executable(&self.bin.join("claude"), format!(
-            "#!/bin/sh\necho backend-start >> \"$ARC_FIXTURE_LOG\"\n{stall}printf '%s\\n' '{{\"type\":\"result\",\"session_id\":\"{SESSION}\",\"result\":\"done\"}}'\n"
+            "#!/bin/sh\necho backend-start >> \"$ARC_FIXTURE_LOG\"\n{stall}printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{SESSION}\"}}' '{{\"type\":\"result\",\"session_id\":\"{SESSION}\",\"result\":\"done\"}}'\n"
         ));
     }
 
@@ -272,7 +272,7 @@ fi"#,
     fn claude_removing(&self, worktree: &Path) {
         executable::write_executable(
             &self.bin.join("claude"),
-            format!("#!/bin/sh\nrm -rf '{}'\nprintf '%s\\n' '{{\"type\":\"result\",\"session_id\":\"{SESSION}\",\"result\":\"done\"}}'\n", worktree.display()),
+            format!("#!/bin/sh\nrm -rf '{}'\nprintf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{SESSION}\"}}' '{{\"type\":\"result\",\"session_id\":\"{SESSION}\",\"result\":\"done\"}}'\n", worktree.display()),
         );
     }
 
@@ -437,7 +437,7 @@ fn a_claude_fork_binds_with_its_recorded_origin_session() {
     fixture.wait(&parent);
     executable::write_executable(
         &fixture.bin.join("claude"),
-        format!("#!/bin/sh\ncase \"$*\" in *\"--resume {SESSION} --fork-session\"*) ;; *) exit 1 ;; esac\nprintf '%s\\n' '{{\"type\":\"result\",\"session_id\":\"{FORK_SESSION}\",\"result\":\"done\"}}'\n"),
+        format!("#!/bin/sh\ncase \"$*\" in *\"--resume {SESSION} --fork-session\"*) ;; *) exit 1 ;; esac\nprintf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{FORK_SESSION}\"}}' '{{\"type\":\"result\",\"session_id\":\"{FORK_SESSION}\",\"result\":\"done\"}}'\n"),
     );
     let child =
         handle(&fixture.run(&["fork", &parent, "--brief", fixture.brief.to_str().unwrap()]));
