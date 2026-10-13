@@ -107,7 +107,7 @@ fn context_flags_advertise_only_what_they_accept() {
 fn the_guide_and_help_state_read_only_as_an_instruction_not_a_fence() {
     let guide = guide();
     for required in [
-        "No run is fenced",
+        "Default runs use unfenced access",
         "read-only instruction",
         "change no repository or configuration file",
         "journal entries (arc journal ...)",
