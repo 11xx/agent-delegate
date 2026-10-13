@@ -1020,6 +1020,14 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             let backend = initial_meta.backend.clone();
             let stop = Arc::clone(&stream_stop);
             thread::spawn(move || {
+                if backend == "pi"
+                    && writer_paths
+                        .read_meta()
+                        .is_ok_and(|meta| meta.mode == crate::RunMode::Fork)
+                {
+                    let _ = stdin
+                        .write_all(b"{\"type\":\"get_state\",\"id\":\"delegate-fork-session\"}\n");
+                }
                 if let Ok(line) = crate::control::stream_prompt(&backend, &prompt) {
                     if stdin.write_all(line.as_bytes()).is_ok() {
                         crate::control::serve_steers(writer_paths, backend, stdin, stop);
@@ -3489,9 +3497,17 @@ fn extract_backend_session_id(backend: &str, output: &str) -> Option<String> {
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .find_map(|record| {
-                (record["type"] == "session")
-                    .then(|| record["id"].as_str().map(str::to_owned))
-                    .flatten()
+                if record["type"] == "session" {
+                    record["id"].as_str().map(str::to_owned)
+                } else if record["type"] == "response"
+                    && record["command"] == "get_state"
+                    && record["id"] == "delegate-fork-session"
+                    && record["success"] == true
+                {
+                    record["data"]["sessionId"].as_str().map(str::to_owned)
+                } else {
+                    None
+                }
             }),
         _ => None,
     }
@@ -3633,6 +3649,40 @@ pub fn record_supervisor_failure(run_dir: &Path, error: &anyhow::Error) -> Resul
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pi_fork_completion_records_the_child_and_rpc_identity() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/pi-fork-identity-{}", std::process::id()));
+        let paths = crate::RunStore::new(&root)
+            .create_run(Some("fork"), "pi")
+            .unwrap();
+        let mut meta = orphan_meta(0, "fixture");
+        meta.lifecycle = None;
+        meta.mode = RunMode::Fork;
+        meta.session_id = None;
+        meta.argv = vec!["--fork".into(), "parent-session".into()];
+        paths.write_meta(&meta).unwrap();
+        fs::write(&paths.log, r#"{"type":"session","id":"child-session"}"#).unwrap();
+        finish_run(&paths, ExitStatus::from_raw(0)).unwrap();
+        assert_eq!(
+            paths.read_meta().unwrap().session_id.as_deref(),
+            Some("child-session")
+        );
+        let response = r#"{"type":"response","id":"delegate-fork-session","command":"get_state","success":true,"data":{"sessionId":"rpc-child-session"}}"#;
+        assert_eq!(
+            extract_backend_session_id("pi", response).as_deref(),
+            Some("rpc-child-session")
+        );
+        assert_eq!(
+            extract_backend_session_id(
+                "pi",
+                &response.replace("delegate-fork-session", "unrelated-request")
+            ),
+            None
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn pi_executor_identity_requires_a_native_session_header() {
         assert_eq!(

@@ -699,6 +699,9 @@ pub fn build_pi_invocation_with_steering(
         }
         PiOperation::Fork { session_id } => {
             required_session_id(&session_id)?;
+            if !steerable {
+                args.extend(["--mode".to_owned(), "json".to_owned()]);
+            }
             args.extend(["--fork".to_owned(), session_id]);
         }
     }
@@ -1429,6 +1432,29 @@ mod tests {
             assert!(clean.args.iter().any(|arg| arg == flag));
         }
         assert_prompt(&clean, "clean brief");
+    }
+
+    #[test]
+    fn pi_forks_emit_the_child_header_without_pin_to_the_parent() {
+        let invocation = build_pi_invocation(
+            &route("pi"),
+            Path::new("/task"),
+            PiOperationOptions::read_only(),
+            PiOperation::Fork {
+                session_id: "parent-session".into(),
+            },
+            "brief",
+        )
+        .unwrap();
+        assert!(invocation
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--mode", "json"]));
+        assert!(invocation
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--fork", "parent-session"]));
+        assert!(!invocation.args.contains(&"--session-id".into()));
     }
 
     #[test]

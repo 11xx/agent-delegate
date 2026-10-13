@@ -6,6 +6,12 @@ detaching, retaining, and inspecting that run. A caller supplies the task
 profile and backend; the resolved route and the child invocation are retained
 as facts.
 
+Pi fork runs begin without an executor session ID. Noninteractive forks use
+JSON output to retain the child's native session header; steerable forks
+request their own session identity through RPC `get_state`. A later resume
+uses that confirmed child ID. Recording lookup uses the configured native
+stores across project directories, independently of the dispatch directory.
+
 ## Memory limits
 
 Every backend runs in a transient user systemd scope with `MemorySwapMax=0`
