@@ -58,6 +58,10 @@ done
 printf '{"backend":"%s","effort":"low","model":"fixture-model","profile":"%s","provider":"fixture-provider","route_version":"fixture","stability":"stable"}\n' "$backend" "$profile"
 "#,
         );
+        executable::write_executable(
+            &bin.join("agent-status"),
+            "#!/bin/sh\nprintf '{\"threads\":[]}\\n'\n",
+        );
         for name in ["pi", "codex", "claude"] {
             executable::write_executable(&bin.join(name), "#!/bin/sh\ncat > /dev/null\nexit 0\n");
         }
