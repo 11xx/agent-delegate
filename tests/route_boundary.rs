@@ -63,7 +63,8 @@ fn main() {
     }
 
     fn cargo(&self, command: &str) -> Output {
-        Command::new(env!("CARGO"))
+        Command::new("cargo")
+            .env_remove("CARGO_MAKEFLAGS")
             .env("RUSTC", Path::new(env!("CARGO")).with_file_name("rustc"))
             .args([
                 command,
