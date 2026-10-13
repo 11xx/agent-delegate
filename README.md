@@ -1274,7 +1274,7 @@ window only as far as it must.
 
 | Mark | Label | Meaning |
 | --- | --- | --- |
-| `⠋` | `running` | not terminal; a subtle eight-second colour cycle |
+| `⣿` | `running` | not terminal; cycles colour every 2.4 seconds, or alternates `⣾` and `⣽` every 0.75 seconds without truecolor |
 | `!` | `stalled` | the latest `stalled` has no later `stall-cleared` |
 | `✓` | `ready` | exited 0 and pending for `collect` |
 | `·` | `collected` | exited 0 and acknowledged by `collect` |
@@ -1368,8 +1368,11 @@ keeping the last rows visible during owner contention or slow file reads.
 Quit keys and external signals remain available while checks or reads are
 pending; quitting discards pending checks before restoring the terminal.
 
-Status colours use the terminal palette; the running mark follows a slow
-RGB colour cycle. `NO_COLOR`, or `TERM=dumb`, keeps only bold, dim and reverse. The screen redraws on
+Status colours use the terminal palette. Where `COLORTERM` is `truecolor` or
+`24bit`, the running mark follows an RGB colour cycle; otherwise it alternates
+two braille frames in the palette colour. Both follow the wall clock, so the
+redraw rate never changes their pace. `NO_COLOR`, or `TERM=dumb`, keeps only
+bold, dim and reverse. The screen redraws on
 run-event changes, several times a second while a run is live and once a
 second otherwise, re-reading only the runs whose files changed and new run
 directories; every frame rewrites the whole screen, so nothing stale

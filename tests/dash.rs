@@ -596,7 +596,7 @@ fn plain(frame: &dash::Frame) -> Vec<String> {
 fn list_renders_glyphs_columns_and_truncation_at_several_widths() {
     let rows = rows();
     let state = DashState::default();
-    let frame = dash::render(&rows, &state, None, 100, 12, 0, Theme::COLOUR);
+    let frame = dash::render(&rows, &state, None, 100, 12, Theme::COLOUR);
     let lines = plain(&frame);
     assert_eq!(lines.len(), 12);
     assert!(lines[0].starts_with("delegated runs"), "{}", lines[0]);
@@ -605,7 +605,7 @@ fn list_renders_glyphs_columns_and_truncation_at_several_widths() {
         .iter()
         .map(|line| line.chars().nth(1).unwrap())
         .collect();
-    assert_eq!(marks, vec!['⠋', '!', '✓', '·', '✗', '⊘', '?']);
+    assert_eq!(marks, vec!['⣿', '!', '✓', '·', '✗', '⊘', '?']);
     assert!(
         lines[1].starts_with('›'),
         "the selected row is marked: {}",
@@ -652,14 +652,14 @@ fn list_renders_glyphs_columns_and_truncation_at_several_widths() {
         lines[11]
     );
 
-    let spinning = dash::render(&rows, &state, None, 100, 12, 1, Theme::COLOUR);
+    let spinning = dash::render(&rows, &state, None, 100, 12, Theme::COLOUR);
     assert_eq!(
         plain(&spinning)[1].chars().nth(1),
-        Some('⠋'),
-        "the running mark is stable across redraws"
+        Some('⣿'),
+        "the truecolor running mark keeps its shape"
     );
 
-    let narrow = plain(&dash::render(&rows, &state, None, 40, 12, 0, Theme::PLAIN));
+    let narrow = plain(&dash::render(&rows, &state, None, 40, 12, Theme::PLAIN));
     for line in &narrow {
         assert!(line.chars().count() <= 40, "{line:?}");
     }
@@ -672,7 +672,7 @@ fn list_renders_glyphs_columns_and_truncation_at_several_widths() {
 
     let mut long = rows.clone();
     long[0].label = "a-very-long-label-that-cannot-fit-the-column".into();
-    let truncated = plain(&dash::render(&long, &state, None, 60, 12, 0, Theme::PLAIN));
+    let truncated = plain(&dash::render(&long, &state, None, 60, 12, Theme::PLAIN));
     assert!(
         truncated[1].contains("a-very-long… claude"),
         "a long label gives way before the route: {}",
@@ -684,7 +684,7 @@ fn list_renders_glyphs_columns_and_truncation_at_several_widths() {
 fn list_bounds_the_rows_and_counts_the_hidden_ones() {
     let rows = rows();
     let mut state = DashState::default();
-    let frame = dash::render(&rows, &state, None, 80, 6, 0, Theme::PLAIN);
+    let frame = dash::render(&rows, &state, None, 80, 6, Theme::PLAIN);
     let lines = plain(&frame);
     assert_eq!(lines.len(), 6);
     assert_eq!(
@@ -701,14 +701,14 @@ fn list_bounds_the_rows_and_counts_the_hidden_ones() {
     for _ in 0..4 {
         state.handle(Key::Char('j'), &rows);
     }
-    let scrolled = plain(&dash::render(&rows, &state, None, 80, 6, 0, Theme::PLAIN));
+    let scrolled = plain(&dash::render(&rows, &state, None, 80, 6, Theme::PLAIN));
     assert!(
         scrolled[3].starts_with('›'),
         "selection stays on screen: {scrolled:#?}"
     );
     assert!(scrolled[3].contains("implement"), "{}", scrolled[3]);
     assert_eq!(scrolled[4], "… 4 more runs");
-    let tiny = plain(&dash::render(&rows, &state, None, 80, 3, 0, Theme::PLAIN));
+    let tiny = plain(&dash::render(&rows, &state, None, 80, 3, Theme::PLAIN));
     assert_eq!(tiny.len(), 3, "no title below four lines: {tiny:#?}");
     assert!(tiny[0].starts_with('›'), "{tiny:#?}");
     assert_eq!(tiny[1], "… 6 more runs");
@@ -718,7 +718,6 @@ fn list_bounds_the_rows_and_counts_the_hidden_ones() {
         None,
         80,
         5,
-        0,
         Theme::PLAIN,
     ));
     assert_eq!(empty[1], "no runs");
@@ -742,11 +741,11 @@ fn detail_renders_the_exchange_and_the_report_a_key_away() {
     let mut state = DashState::default();
     state.handle(Key::Enter, &rows);
     state.handle(Key::Char('e'), &rows);
-    let frame = dash::render(&rows, &state, Some(&detail), 80, 16, 0, Theme::COLOUR);
+    let frame = dash::render(&rows, &state, Some(&detail), 80, 16, Theme::COLOUR);
     let lines = plain(&frame);
     assert_eq!(lines.len(), 16);
     assert!(
-        lines[0].starts_with("⠋ implement-1  running · 2m  claude fixture-model#low  dash-fixture"),
+        lines[0].starts_with("⣿ implement-1  running · 2m  claude fixture-model#low  dash-fixture"),
         "{}",
         lines[0]
     );
@@ -777,7 +776,6 @@ fn detail_renders_the_exchange_and_the_report_a_key_away() {
         Some(&detail),
         80,
         16,
-        0,
         Theme::PLAIN,
     ));
     assert_eq!(report[1], "  progress [p]     exchange [e]   ▸ report");
@@ -801,7 +799,6 @@ fn detail_renders_the_exchange_and_the_report_a_key_away() {
         Some(&waiting),
         80,
         8,
-        0,
         Theme::PLAIN,
     ));
     assert_eq!(
@@ -815,7 +812,6 @@ fn detail_renders_the_exchange_and_the_report_a_key_away() {
         Some(&waiting),
         80,
         8,
-        0,
         Theme::PLAIN,
     ));
     assert_eq!(lines[2], "no report yet; the run is still going");
@@ -831,13 +827,12 @@ fn detail_renders_the_exchange_and_the_report_a_key_away() {
         Some(&done),
         80,
         8,
-        0,
         Theme::PLAIN,
     ));
     assert!(lines[0].contains("ready · 1m · 30s ago"), "{}", lines[0]);
     assert_eq!(lines[2], "no report");
 
-    let loading = plain(&dash::render(&rows, &state, None, 80, 8, 0, Theme::PLAIN));
+    let loading = plain(&dash::render(&rows, &state, None, 80, 8, Theme::PLAIN));
     assert_eq!(loading[2], "loading…");
 }
 
@@ -849,15 +844,7 @@ fn detail_wraps_scrolls_and_fits_small_screens() {
     state.handle(Key::Enter, &rows);
     state.handle(Key::Char('e'), &rows);
     for (width, height) in [(80, 6), (30, 8), (20, 4), (12, 3), (5, 2)] {
-        let frame = dash::render(
-            &rows,
-            &state,
-            Some(&detail),
-            width,
-            height,
-            0,
-            Theme::COLOUR,
-        );
+        let frame = dash::render(&rows, &state, Some(&detail), width, height, Theme::COLOUR);
         assert_eq!(frame.lines.len(), height, "{width}x{height}");
         for line in &frame.lines {
             assert!(
@@ -866,7 +853,7 @@ fn detail_wraps_scrolls_and_fits_small_screens() {
             );
         }
     }
-    let frame = dash::render(&rows, &state, Some(&detail), 30, 10, 0, Theme::PLAIN);
+    let frame = dash::render(&rows, &state, Some(&detail), 30, 10, Theme::PLAIN);
     let lines = plain(&frame);
     assert!(
         lines[2..9].iter().any(|line| line.ends_with("…")),
@@ -880,7 +867,6 @@ fn detail_wraps_scrolls_and_fits_small_screens() {
         Some(&detail),
         30,
         10,
-        0,
         Theme::PLAIN,
     ));
     assert!(top[2].starts_with("("), "the fold note leads: {top:#?}");
@@ -895,7 +881,6 @@ fn detail_wraps_scrolls_and_fits_small_screens() {
         Some(&detail),
         30,
         10,
-        0,
         Theme::PLAIN,
     ));
     assert_eq!(down[2], top[3], "one line down");
@@ -913,9 +898,9 @@ fn detail_wraps_scrolls_and_fits_small_screens() {
 fn themes_keep_the_palette_or_only_attributes() {
     let rows = rows();
     let state = DashState::default();
-    let colour = dash::render(&rows, &state, None, 80, 10, 0, Theme::COLOUR);
+    let colour = dash::render(&rows, &state, None, 80, 10, Theme::COLOUR);
     assert!(colour.lines.iter().any(|line| line.contains("\x1b[32m")));
-    let plain_theme = dash::render(&rows, &state, None, 80, 10, 0, Theme::PLAIN);
+    let plain_theme = dash::render(&rows, &state, None, 80, 10, Theme::PLAIN);
     assert!(
         !plain_theme.lines.iter().any(|line| line.contains("\x1b[3")),
         "no colour under NO_COLOR"
@@ -928,10 +913,16 @@ fn themes_keep_the_palette_or_only_attributes() {
         plain_theme.lines[3].contains("\x1b[1m"),
         "ready rows stay bold"
     );
+    let shape = |frame: &dash::Frame| -> Vec<String> {
+        plain(frame)
+            .iter()
+            .map(|line| line.replace(['⣿', '⣾', '⣽'], "•"))
+            .collect()
+    };
     assert_eq!(
-        plain(&colour),
-        plain(&plain_theme),
-        "styling changes no text"
+        shape(&colour),
+        shape(&plain_theme),
+        "styling changes no text beyond the running mark's frame"
     );
 }
 
@@ -1191,16 +1182,16 @@ fn frames_keep_their_shape_across_mode_changes() {
     let rows = rows();
     let detail = detail(Indicator::Running);
     let mut state = DashState::default();
-    let list = dash::render(&rows, &state, None, 80, 12, 0, Theme::PLAIN);
+    let list = dash::render(&rows, &state, None, 80, 12, Theme::PLAIN);
     state.fit(&list);
     state.handle(Key::Enter, &rows);
     state.handle(Key::Char('e'), &rows);
-    let opened = dash::render(&rows, &state, Some(&detail), 80, 12, 1, Theme::PLAIN);
+    let opened = dash::render(&rows, &state, Some(&detail), 80, 12, Theme::PLAIN);
     state.fit(&opened);
     state.handle(Key::Tab, &rows);
-    let report = dash::render(&rows, &state, Some(&detail), 80, 12, 2, Theme::PLAIN);
+    let report = dash::render(&rows, &state, Some(&detail), 80, 12, Theme::PLAIN);
     state.handle(Key::Esc, &rows);
-    let back = dash::render(&rows, &state, None, 80, 12, 0, Theme::PLAIN);
+    let back = dash::render(&rows, &state, None, 80, 12, Theme::PLAIN);
     for frame in [&list, &opened, &report, &back] {
         assert_eq!(frame.lines.len(), 12);
     }
@@ -1231,7 +1222,7 @@ fn hints_compact_to_the_width() {
         "j/k move enter open c cancel a collect s steer f queue r refresh q quit"
     );
     assert_eq!(state.footer(&rows, 30), "j/k enter c a s f r q");
-    let frame = dash::render(&rows, &state, None, 30, 5, 0, Theme::PLAIN);
+    let frame = dash::render(&rows, &state, None, 30, 5, Theme::PLAIN);
     assert_eq!(plain(&frame)[4], "j/k enter c a s f r q");
 }
 
@@ -1249,7 +1240,13 @@ fn assert_terminal_safe(text: &str) {
         .into_iter()
         .map(str::to_owned)
         .collect();
-        allowed.extend((160..=176).map(|green| format!("\x1b[38;2;96;{green};{}m", green + 16)));
+        if let Some(rgb) = rest.strip_prefix("\x1b[38;2;") {
+            let end = rgb.find('m').unwrap_or(0);
+            let channels: Vec<&str> = rgb[..end].split(';').collect();
+            if channels.len() == 3 && channels.iter().all(|value| value.parse::<u8>().is_ok()) {
+                allowed.push(format!("\x1b[38;2;{}m", &rgb[..end]));
+            }
+        }
         let style = allowed
             .iter()
             .find(|style| rest.starts_with(style.as_str()));
@@ -1272,7 +1269,7 @@ fn regression_all_run_text_is_terminal_safe() {
     run.progress.assistant = Some(HOSTILE.into());
     let runs = vec![run.clone()];
     let mut state = DashState::default();
-    for line in dash::render(&runs, &state, None, 500, 10, 0, Theme::COLOUR).lines {
+    for line in dash::render(&runs, &state, None, 500, 10, Theme::COLOUR).lines {
         assert_terminal_safe(&line);
     }
     assert_terminal_safe(&dash::plain_line(&run, Utc::now()));
@@ -1306,7 +1303,7 @@ fn regression_all_run_text_is_terminal_safe() {
             pane,
             scroll: Scroll::At(0),
         };
-        for line in dash::render(&runs, &state, Some(&detail), 500, 100, 0, Theme::COLOUR).lines {
+        for line in dash::render(&runs, &state, Some(&detail), 500, 100, Theme::COLOUR).lines {
             assert_terminal_safe(&line);
         }
     }
@@ -1319,21 +1316,21 @@ fn regression_all_run_text_is_terminal_safe() {
             pane: Pane::Exchange,
             scroll: Scroll::Follow,
         };
-        for line in dash::render(&runs, &state, Some(&detail), 500, 10, 0, Theme::COLOUR).lines {
+        for line in dash::render(&runs, &state, Some(&detail), 500, 10, Theme::COLOUR).lines {
             assert_terminal_safe(&line);
         }
     }
     state.notify(HOSTILE);
-    for line in dash::render(&runs, &state, Some(&detail), 500, 10, 0, Theme::COLOUR).lines {
+    for line in dash::render(&runs, &state, Some(&detail), 500, 10, Theme::COLOUR).lines {
         assert_terminal_safe(&line);
     }
     state.notice = None;
     state.progress.insert("safe-1".into(), HOSTILE.into());
-    for line in dash::render(&runs, &state, Some(&detail), 500, 10, 0, Theme::COLOUR).lines {
+    for line in dash::render(&runs, &state, Some(&detail), 500, 10, Theme::COLOUR).lines {
         assert_terminal_safe(&line);
     }
     state.confirm = Some(HOSTILE.into());
-    for line in dash::render(&runs, &state, Some(&detail), 500, 10, 0, Theme::COLOUR).lines {
+    for line in dash::render(&runs, &state, Some(&detail), 500, 10, Theme::COLOUR).lines {
         assert_terminal_safe(&line);
     }
 }
@@ -1371,7 +1368,6 @@ fn regression_wide_and_combining_text_fits_tiny_frames() {
                 Some(&detail),
                 width,
                 30,
-                0,
                 Theme::COLOUR,
             )) {
                 let cells: usize = line
@@ -1402,7 +1398,7 @@ fn regression_detail_and_cancel_keep_identity_when_rows_change() {
         Some(Action::Cancel("implement-1".into()))
     );
     runs.retain(|run| run.handle != "implement-1");
-    let frame = plain(&dash::render(&runs, &state, None, 100, 10, 0, Theme::PLAIN));
+    let frame = plain(&dash::render(&runs, &state, None, 100, 10, Theme::PLAIN));
     assert!(
         frame
             .iter()
@@ -2035,7 +2031,7 @@ fn regression_held_exchange_survives_rolling_window() {
     state.handle(Key::Char('e'), &runs);
     let recordings = Recordings::new();
     let detail = window_detail(&recordings, 10, 210);
-    let frame = dash::render(&runs, &state, Some(&detail), 35, 10, 0, Theme::PLAIN);
+    let frame = dash::render(&runs, &state, Some(&detail), 35, 10, Theme::PLAIN);
     state.fit(&frame);
     state.handle(Key::Char('g'), &runs);
     let target = match &detail.exchange {
@@ -2051,11 +2047,11 @@ fn regression_held_exchange_survives_rolling_window() {
     for _ in 0..target {
         state.handle(Key::Down, &runs);
     }
-    let frame = dash::render(&runs, &state, Some(&detail), 35, 10, 0, Theme::PLAIN);
+    let frame = dash::render(&runs, &state, Some(&detail), 35, 10, Theme::PLAIN);
     state.fit(&frame);
     let held = plain(&frame)[2..9].to_vec();
     let grown = window_detail(&recordings, 13, 213);
-    let changed = dash::render(&runs, &state, Some(&grown), 35, 10, 0, Theme::PLAIN);
+    let changed = dash::render(&runs, &state, Some(&grown), 35, 10, Theme::PLAIN);
     assert_eq!(plain(&changed)[2..9], held);
 }
 
@@ -2073,7 +2069,6 @@ fn regression_held_offset_survives_resize_hidden_pane_and_eviction() {
         Some(&detail),
         35,
         10,
-        0,
         Theme::PLAIN,
     ));
     state.handle(Key::Char('g'), &runs);
@@ -2096,7 +2091,6 @@ fn regression_held_offset_survives_resize_hidden_pane_and_eviction() {
         Some(&detail),
         35,
         10,
-        0,
         Theme::PLAIN,
     ));
     let anchor = state.pane_anchors[0].clone().unwrap();
@@ -2109,11 +2103,10 @@ fn regression_held_offset_survives_resize_hidden_pane_and_eviction() {
         Some(&grown),
         20,
         10,
-        0,
         Theme::PLAIN,
     ));
     state.handle(Key::Tab, &runs);
-    let resized = dash::render(&runs, &state, Some(&grown), 20, 10, 0, Theme::PLAIN);
+    let resized = dash::render(&runs, &state, Some(&grown), 20, 10, Theme::PLAIN);
     let position = &resized.pane_positions[resized.pane_start];
     assert_eq!(position.entry, anchor.entry);
     assert_eq!(position.part, anchor.part);
@@ -2121,13 +2114,13 @@ fn regression_held_offset_survives_resize_hidden_pane_and_eviction() {
     assert!(resized.pane_positions[resized.pane_start + 1].offset > anchor.offset);
     state.fit(&resized);
     assert_eq!(state.pane_anchors[0].as_ref(), Some(&anchor));
-    let restored_width = dash::render(&runs, &state, Some(&grown), 35, 10, 0, Theme::PLAIN);
+    let restored_width = dash::render(&runs, &state, Some(&grown), 35, 10, Theme::PLAIN);
     assert_eq!(
         &restored_width.pane_positions[restored_width.pane_start],
         &anchor
     );
     let evicted = window_detail(&recordings, 20, 220);
-    let oldest = dash::render(&runs, &state, Some(&evicted), 20, 10, 0, Theme::PLAIN);
+    let oldest = dash::render(&runs, &state, Some(&evicted), 20, 10, Theme::PLAIN);
     assert_eq!(oldest.pane_start, 0);
     assert_eq!(
         state.mode,
@@ -2770,7 +2763,6 @@ fn legacy_exchange_case(harness: &str, case: &str) {
             Some(&detail),
             160,
             12,
-            0,
             Theme::PLAIN,
         ));
         assert!(screen
@@ -2784,7 +2776,6 @@ fn legacy_exchange_case(harness: &str, case: &str) {
             Some(&detail),
             160,
             12,
-            0,
             Theme::PLAIN,
         ));
         assert!(screen.iter().any(|line| line == "report remains available"));
@@ -2825,7 +2816,6 @@ fn legacy_exchange_case(harness: &str, case: &str) {
         Some(&detail),
         160,
         12,
-        0,
         Theme::PLAIN,
     ));
     assert_eq!(
@@ -2841,7 +2831,6 @@ fn legacy_exchange_case(harness: &str, case: &str) {
         Some(&detail),
         160,
         12,
-        0,
         Theme::PLAIN,
     ));
     assert!(report
@@ -2992,7 +2981,6 @@ fn regression_empty_recorded_span_uses_the_common_absence_wording() {
         Some(&detail),
         100,
         12,
-        0,
         Theme::PLAIN,
     ));
     assert!(screen
@@ -3005,7 +2993,6 @@ fn regression_empty_recorded_span_uses_the_common_absence_wording() {
         Some(&detail),
         100,
         12,
-        0,
         Theme::PLAIN
     ))
     .iter()
@@ -3024,7 +3011,7 @@ fn regression_first_report_visit_batched_keys_use_its_prepared_viewport() {
     let mut state = DashState::default();
     state.handle(Key::Enter, &rows);
     state.handle(Key::Char('e'), &rows);
-    let frame = dash::render(&rows, &state, Some(&detail), 100, 12, 0, Theme::PLAIN);
+    let frame = dash::render(&rows, &state, Some(&detail), 100, 12, Theme::PLAIN);
     state.fit(&frame);
     for key in [Key::Tab, Key::Char('g'), Key::Down, Key::Down, Key::Down] {
         state.handle(key, &rows);
@@ -3035,7 +3022,6 @@ fn regression_first_report_visit_batched_keys_use_its_prepared_viewport() {
         Some(&detail),
         100,
         12,
-        0,
         Theme::PLAIN,
     ));
     assert_eq!(screen[2], "report line 03");

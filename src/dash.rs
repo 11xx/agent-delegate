@@ -46,6 +46,14 @@ pub enum Scope {
     All,
 }
 
+/// Running-mark colour cycle on truecolor terminals.
+const RUNNING_CYCLE_MS: i64 = 2400;
+const RUNNING_DIM: [u8; 3] = [48, 120, 140];
+const RUNNING_BRIGHT: [u8; 3] = [120, 220, 240];
+/// Running-mark frames without truecolor: neighbours in the braille rotation.
+const RUNNING_FRAMES: [&str; 2] = ["⣾", "⣽"];
+const RUNNING_FRAME_MS: i64 = 750;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Indicator {
     Running,
@@ -58,10 +66,16 @@ pub enum Indicator {
 }
 
 impl Indicator {
-    /// The row mark is stable across redraws.
-    pub fn glyph(self, _tick: usize) -> &'static str {
+    /// The row mark at a wall-clock time. On a truecolor terminal a running
+    /// mark keeps its shape and cycles colour; elsewhere it alternates two
+    /// neighbouring braille frames.
+    pub fn glyph_at(self, now: DateTime<Utc>, theme: Theme) -> &'static str {
         match self {
-            Self::Running => "⠋",
+            Self::Running if theme.truecolor => "⣿",
+            Self::Running => {
+                RUNNING_FRAMES[(now.timestamp_millis().div_euclid(RUNNING_FRAME_MS) as usize)
+                    % RUNNING_FRAMES.len()]
+            }
             Self::Stalled => "!",
             Self::Ready => "✓",
             Self::Collected => "·",
@@ -98,15 +112,18 @@ impl Indicator {
         }
     }
 
-    fn colour_at(self, now: DateTime<Utc>) -> String {
-        if self != Self::Running {
+    fn colour_at(self, now: DateTime<Utc>, theme: Theme) -> String {
+        if self != Self::Running || !theme.truecolor {
             return self.colour().into();
         }
-        let phase = now.timestamp_millis().rem_euclid(8000) as f64 / 8000.0;
+        let phase =
+            now.timestamp_millis().rem_euclid(RUNNING_CYCLE_MS) as f64 / RUNNING_CYCLE_MS as f64;
         let shade = (phase * std::f64::consts::TAU).cos() * 0.5 + 0.5;
-        let green = 160 + (shade * 16.0).round() as u8;
-        let blue = 176 + (shade * 16.0).round() as u8;
-        format!("\x1b[38;2;96;{green};{blue}m")
+        let [red, green, blue] = std::array::from_fn::<u8, 3, _>(|channel| {
+            let (dim, bright) = (RUNNING_DIM[channel], RUNNING_BRIGHT[channel]);
+            (dim as f64 + shade * (bright as f64 - dim as f64)).round() as u8
+        });
+        format!("\x1b[38;2;{red};{green};{blue}m")
     }
 }
 
@@ -607,22 +624,38 @@ const BLUE: &str = "\x1b[34m";
 const MAGENTA: &str = "\x1b[35m";
 const CYAN: &str = "\x1b[36m";
 
-/// Status colours use the terminal palette, with a subtle RGB cycle for
-/// running marks. `NO_COLOR` or a dumb terminal keeps bold, dim and reverse.
+/// Status colours use the terminal palette, with an RGB cycle for running
+/// marks where `COLORTERM` advertises truecolor. `NO_COLOR` or a dumb
+/// terminal keeps bold, dim and reverse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     pub colour: bool,
+    pub truecolor: bool,
 }
 
 impl Theme {
-    pub const PLAIN: Theme = Theme { colour: false };
-    pub const COLOUR: Theme = Theme { colour: true };
+    pub const PLAIN: Theme = Theme {
+        colour: false,
+        truecolor: false,
+    };
+    pub const PALETTE: Theme = Theme {
+        colour: true,
+        truecolor: false,
+    };
+    pub const COLOUR: Theme = Theme {
+        colour: true,
+        truecolor: true,
+    };
 
     pub fn from_env() -> Self {
         let no_colour = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
         let dumb = std::env::var("TERM").is_ok_and(|term| term == "dumb");
+        let truecolor =
+            std::env::var("COLORTERM").is_ok_and(|value| value == "truecolor" || value == "24bit");
+        let colour = !no_colour && !dumb;
         Self {
-            colour: !no_colour && !dumb,
+            colour,
+            truecolor: colour && truecolor,
         }
     }
 
@@ -750,12 +783,11 @@ fn row_line(
     columns: &Columns,
     selected: bool,
     now: DateTime<Utc>,
-    tick: usize,
     theme: Theme,
     width: usize,
 ) -> String {
     let marker = if selected { "›" } else { " " };
-    let glyph = row.indicator.glyph(tick);
+    let glyph = row.indicator.glyph_at(now, theme);
     let text = fit(
         &row_text(row, columns, now),
         width.saturating_sub(ROW_PREFIX),
@@ -764,7 +796,7 @@ fn row_line(
         return format!(
             "{}{}{}",
             theme.paint(REVERSE, "", marker),
-            theme.paint(REVERSE, &row.indicator.colour_at(now), glyph),
+            theme.paint(REVERSE, &row.indicator.colour_at(now, theme), glyph),
             theme.paint(REVERSE, "", &format!(" {text}"))
         );
     }
@@ -775,7 +807,7 @@ fn row_line(
     };
     format!(
         "{marker}{} {}",
-        theme.paint(attrs, &row.indicator.colour_at(now), glyph),
+        theme.paint(attrs, &row.indicator.colour_at(now, theme), glyph),
         theme.paint(attrs, "", &text)
     )
 }
@@ -1279,10 +1311,9 @@ pub fn render(
     detail: Option<&Detail>,
     width: usize,
     height: usize,
-    tick: usize,
     theme: Theme,
 ) -> Frame {
-    render_at(rows, state, detail, width, height, tick, theme, Utc::now())
+    render_at(rows, state, detail, width, height, theme, Utc::now())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1292,11 +1323,10 @@ fn render_at(
     detail: Option<&Detail>,
     width: usize,
     height: usize,
-    tick: usize,
     theme: Theme,
     now: DateTime<Utc>,
 ) -> Frame {
-    render_cached_at(rows, state, detail, None, width, height, tick, theme, now)
+    render_cached_at(rows, state, detail, None, width, height, theme, now)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1307,14 +1337,13 @@ fn render_cached_at(
     layout: Option<&DetailLayout>,
     width: usize,
     height: usize,
-    tick: usize,
     theme: Theme,
     now: DateTime<Utc>,
 ) -> Frame {
     let mut frame = match state.mode {
-        Mode::List => render_list(rows, state, width, height, tick, theme, now),
+        Mode::List => render_list(rows, state, width, height, theme, now),
         Mode::Detail { pane, scroll } => render_detail(
-            rows, state, detail, layout, pane, scroll, width, height, tick, theme, now,
+            rows, state, detail, layout, pane, scroll, width, height, theme, now,
         ),
     };
     frame.lines.truncate(height.saturating_sub(1));
@@ -1351,7 +1380,6 @@ fn render_list(
     state: &DashState,
     width: usize,
     height: usize,
-    tick: usize,
     theme: Theme,
     now: DateTime<Utc>,
 ) -> Frame {
@@ -1391,7 +1419,6 @@ fn render_list(
             &columns,
             Some(index) == selected,
             now,
-            tick,
             theme,
             width,
         ));
@@ -1618,7 +1645,6 @@ fn render_detail(
     scroll: Scroll,
     width: usize,
     height: usize,
-    tick: usize,
     theme: Theme,
     now: DateTime<Utc>,
 ) -> Frame {
@@ -1663,8 +1689,8 @@ fn render_detail(
         "{} {}",
         theme.paint(
             BOLD,
-            &row.indicator.colour_at(now),
-            row.indicator.glyph(tick)
+            &row.indicator.colour_at(now, theme),
+            row.indicator.glyph_at(now, theme)
         ),
         theme.paint(BOLD, "", &fit(&header, width.saturating_sub(2)))
     ));
@@ -2691,8 +2717,8 @@ pub fn run_interactive(store: &RunStore, scope: &Scope) -> Result<()> {
     result.map(|_| ())
 }
 
-/// Refresh live colours and pending actions promptly; otherwise update
-/// elapsed times once a second.
+/// Animate running marks and refresh pending actions promptly; otherwise
+/// update elapsed times once a second.
 fn poll_timeout(rows: &[Row], jobs: &Jobs) -> libc::c_int {
     if !jobs.is_empty() {
         100
@@ -2749,7 +2775,6 @@ fn dash_loop(
             current.map(|loaded| &*loaded.layout),
             width,
             height,
-            0,
             theme,
             Utc::now(),
         );
@@ -2829,7 +2854,6 @@ fn dash_loop(
                             Some(&loaded.layout),
                             width,
                             height,
-                            0,
                             theme,
                             Utc::now(),
                         );
@@ -3056,35 +3080,85 @@ mod tests {
         assert_eq!(duration(seconds(-5)), "0s");
     }
 
+    fn rgb(colour: &str) -> [i32; 3] {
+        let fields: Vec<i32> = colour
+            .trim_start_matches("\x1b[38;2;")
+            .trim_end_matches('m')
+            .split(';')
+            .map(|field| field.parse().unwrap())
+            .collect();
+        [fields[0], fields[1], fields[2]]
+    }
+
     #[test]
-    fn running_mark_tracks_time_across_irregular_redraws() {
+    fn truecolor_running_mark_keeps_its_shape_and_cycles_colour_by_time() {
         let now = DateTime::from_timestamp(0, 0).unwrap();
+        let at = |ms| now + chrono::Duration::milliseconds(ms);
         let rows = vec![sample("running", Indicator::Running)];
         let mut state = DashState::default();
-        for elapsed in [0, 17, 123, 1400, 4000, 8017] {
-            let time = now + chrono::Duration::milliseconds(elapsed);
-            let frame = render_at(&rows, &state, None, 80, 8, 0, Theme::COLOUR, time);
-            for tick in [1, 41, 2000] {
-                assert_eq!(
-                    frame,
-                    render_at(&rows, &state, None, 80, 8, tick, Theme::COLOUR, time)
-                );
-            }
-            assert!(strip(&frame.lines[1]).contains('⠋'));
+        for elapsed in [0, 17, 123, 750, 1400, 2399, 4000, 8017] {
+            let frame = render_at(&rows, &state, None, 80, 8, Theme::COLOUR, at(elapsed));
+            assert!(strip(&frame.lines[1]).contains('⣿'), "{:?}", frame.lines[1]);
+            assert!(
+                frame.lines[1].contains(&Indicator::Running.colour_at(at(elapsed), Theme::COLOUR))
+            );
         }
-        assert_ne!(
-            Indicator::Running.colour_at(now),
-            Indicator::Running.colour_at(now + chrono::Duration::seconds(4))
-        );
-        assert_eq!(
-            Indicator::Running.colour_at(now),
-            Indicator::Running.colour_at(now + chrono::Duration::seconds(8))
-        );
+        let colour = |ms| Indicator::Running.colour_at(at(ms), Theme::COLOUR);
+        for ms in [0, 300, 1200, 2000] {
+            assert_eq!(colour(ms), colour(ms + RUNNING_CYCLE_MS));
+        }
+        let (bright, dim) = (rgb(&colour(0)), rgb(&colour(RUNNING_CYCLE_MS / 2)));
+        let spread = (0..3)
+            .map(|channel| (bright[channel] - dim[channel]).abs())
+            .max();
+        assert!(spread >= Some(60), "{bright:?} vs {dim:?}");
+        assert!((2000..=3000).contains(&RUNNING_CYCLE_MS));
+
         state.handle(Key::Enter, &rows);
-        let frame = render_at(&rows, &state, None, 80, 8, 99, Theme::COLOUR, now);
-        assert!(frame.lines[0].contains(&Indicator::Running.colour_at(now)));
-        let frame = render_at(&rows, &state, None, 80, 8, 99, Theme::PLAIN, now);
+        let frame = render_at(&rows, &state, None, 80, 8, Theme::COLOUR, now);
+        assert!(frame.lines[0].contains(&colour(0)));
+        assert!(strip(&frame.lines[0]).starts_with('⣿'));
+    }
+
+    #[test]
+    fn fallback_running_mark_alternates_two_frames_by_time() {
+        let now = DateTime::from_timestamp(0, 0).unwrap();
+        let rows = vec![sample("running", Indicator::Running)];
+        let state = DashState::default();
+        let mark = |theme, ms| {
+            let time = now + chrono::Duration::milliseconds(ms);
+            let frame = render_at(&rows, &state, None, 80, 8, theme, time);
+            strip(&frame.lines[1]).chars().nth(1).unwrap()
+        };
+        let expected = |ms: i64| if (ms / 750) % 2 == 0 { '⣾' } else { '⣽' };
+        for theme in [Theme::PALETTE, Theme::PLAIN] {
+            for redraws in [
+                vec![0, 125, 250, 375, 500, 625, 749, 750, 875, 1499, 1500, 2250],
+                vec![0, 17, 749, 760, 1600, 3000, 3749, 3750],
+                vec![2250, 30, 1499, 751],
+            ] {
+                for ms in redraws {
+                    assert_eq!(mark(theme, ms), expected(ms), "{theme:?} at {ms}ms");
+                }
+            }
+        }
+        let frame = render_at(&rows, &state, None, 80, 8, Theme::PALETTE, now);
+        assert!(frame.lines[1].contains(CYAN));
         assert!(!frame.lines.join("").contains("38;2"));
+        let frame = render_at(&rows, &state, None, 80, 8, Theme::PLAIN, now);
+        assert!(!frame.lines.join("").contains(CYAN));
+    }
+
+    #[test]
+    fn running_rows_redraw_on_a_steady_timer() {
+        let jobs = Jobs::default();
+        let running = vec![sample("live", Indicator::Running)];
+        assert!((125..=250).contains(&poll_timeout(&running, &jobs)));
+        let settled = vec![
+            sample("stalled", Indicator::Stalled),
+            sample("ready", Indicator::Ready),
+        ];
+        assert_eq!(poll_timeout(&settled, &jobs), 1000);
     }
 
     #[test]
@@ -3139,7 +3213,7 @@ mod tests {
             assert!(cache
                 .get(row, Pane::Progress, 100, Theme::PLAIN, Instant::now())
                 .is_none());
-            let frame = render(&rows, &state, None, 100, 8, 0, Theme::PLAIN);
+            let frame = render(&rows, &state, None, 100, 8, Theme::PLAIN);
             let text = frame.lines.join("\n");
             assert!(text.contains("2 turns complete · 17 tools"));
             assert!(text.contains("assistant: Checking the narrow gate."));
@@ -3162,7 +3236,7 @@ mod tests {
         assert!(cache
             .get(&rows[0], Pane::Progress, 100, Theme::PLAIN, Instant::now())
             .is_none());
-        assert!(render(&rows, &state, None, 100, 8, 0, Theme::PLAIN)
+        assert!(render(&rows, &state, None, 100, 8, Theme::PLAIN)
             .lines
             .join("\n")
             .contains("18 tools"));
@@ -3342,7 +3416,7 @@ mod tests {
             .collect();
         let state = DashState::default();
         for (width, height) in [(120, 24), (60, 8), (20, 4), (8, 3), (3, 2), (1, 1)] {
-            let frame = render(&rows, &state, None, width, height, 0, Theme::COLOUR);
+            let frame = render(&rows, &state, None, width, height, Theme::COLOUR);
             assert_eq!(frame.lines.len(), height, "{width}x{height}");
             for line in &frame.lines {
                 assert!(
@@ -3507,7 +3581,7 @@ mod tests {
         let mut state = DashState::default();
         state.handle(Key::Enter, &rows);
         state.handle(Key::Char('e'), &rows);
-        let frame = render(&rows, &state, Some(&detail.detail), 80, 10, 0, Theme::PLAIN);
+        let frame = render(&rows, &state, Some(&detail.detail), 80, 10, Theme::PLAIN);
         assert!(frame.lines.iter().any(|line| line.contains("frame 0")));
         assert_eq!(state.handle(Key::CtrlC, &rows), Some(Action::Quit));
         release.send(()).unwrap();
@@ -3662,7 +3736,6 @@ mod tests {
             Some(&layout),
             5,
             10,
-            0,
             Theme::PLAIN,
             now,
         );
@@ -3678,7 +3751,7 @@ mod tests {
         ));
         assert_eq!(
             frame,
-            render_at(&rows, &state, Some(&detail), 5, 10, 0, Theme::PLAIN, now)
+            render_at(&rows, &state, Some(&detail), 5, 10, Theme::PLAIN, now)
         );
         assert_eq!(state.handle(Key::Char('q'), &rows), Some(Action::Quit));
     }
