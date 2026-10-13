@@ -59,7 +59,7 @@ for line in sys.stdin:
         assert q['params']['turnTrigger'] == 'delegation'
         assert q['params']['approvalPolicy'] if 'approvalPolicy' in q['params'] else True
         emit({'id':q['id'],'result':{'turn':{'id':turn_id,'status':'inProgress'}}})
-        notice('turn/started', turn={'id':turn_id,'status':'inProgress'})
+        if mode != 'no-start-notification': notice('turn/started', turn={'id':turn_id,'status':'inProgress'})
         if mode == 'lost': sys.exit(0)
         if mode == 'unrelated':
             emit({'method':'turn/completed','params':{'threadId':'foreign','turn':{'id':turn_id,'status':'completed'}}})
@@ -210,10 +210,22 @@ fn disconnect_is_an_unknown_executor_outcome_without_retry() {
             .count(),
         1
     );
-    assert!(!fixture
-        .requests()
-        .iter()
-        .any(|r| r["method"] == "thread/archive"));
+    assert_eq!(
+        fixture
+            .requests()
+            .iter()
+            .filter(|r| r["method"] == "thread/archive")
+            .count(),
+        1
+    );
+    assert!(fixture
+        .paths(&handle)
+        .read_meta()
+        .unwrap()
+        .codex_daemon
+        .unwrap()
+        .turn_status
+        .is_none());
 }
 
 #[test]
@@ -232,6 +244,23 @@ fn failed_turn_is_not_a_successful_proxy_exit() {
             .turn_status
             .as_deref(),
         Some("failed")
+    );
+}
+
+#[test]
+fn confirmed_turn_identity_survives_a_missing_start_notification() {
+    let fixture = Fixture::new("no-start-notification");
+    let handle = fixture.launch();
+    assert!(fixture.wait(&handle).status.success());
+    assert_eq!(
+        fixture
+            .paths(&handle)
+            .read_meta()
+            .unwrap()
+            .codex_daemon
+            .unwrap()
+            .turn_ids,
+        vec!["turn-1"]
     );
 }
 

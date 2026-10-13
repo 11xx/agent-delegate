@@ -247,7 +247,17 @@ fn run(paths: &RunPaths, connection: &mut Connection) -> Result<String> {
                     if turn["status"] != "inProgress" {
                         bail!("daemon did not start an active turn");
                     }
-                    turn_id = turn["id"].as_str().map(str::to_owned);
+                    let id = turn["id"].as_str().context("turn response has no id")?;
+                    if turn_id.as_deref().is_some_and(|expected| expected != id) {
+                        bail!("turn response does not match its started notification");
+                    }
+                    turn_id = Some(id.into());
+                    paths.modify_meta(|meta| {
+                        let daemon = meta.codex_daemon.as_mut().unwrap();
+                        if !daemon.turn_ids.iter().any(|turn| turn == id) {
+                            daemon.turn_ids.push(id.into());
+                        }
+                    })?;
                     confirmed = true;
                 }
                 let params = &record["params"];
@@ -492,10 +502,12 @@ pub(crate) fn archive_collected(paths: &RunPaths) -> Result<()> {
         let Some(daemon) = &meta.codex_daemon else {
             return Ok(None);
         };
-        if daemon.archive_outcome.is_some() || daemon.turn_status.is_none() {
+        if daemon.archive_outcome.is_some() {
             return Ok(None);
         }
-        let id = meta.session_id.context("daemon has no confirmed thread")?;
+        let Some(id) = meta.session_id else {
+            return Ok(None);
+        };
         paths.modify_meta(|meta| {
             meta.codex_daemon.as_mut().unwrap().archive_outcome = Some("in-flight".into());
         })?;
