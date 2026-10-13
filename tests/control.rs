@@ -68,13 +68,16 @@ with open(os.environ['FAKE_LAUNCH_LOG'], 'a') as f: f.write(json.dumps(args) + '
 sid = args[args.index('--session-id') + 1]
 first = json.loads(sys.stdin.readline())
 with open(os.environ['FAKE_INPUT_LOG'], 'a') as f: f.write(json.dumps(first) + '\n')
-second = json.loads(sys.stdin.readline())
-with open(os.environ['FAKE_INPUT_LOG'], 'a') as f: f.write(json.dumps(second) + '\n')
 slug = '--' + os.getcwd().strip('/').replace('/', '-') + '--'
 directory = os.path.join(os.environ['HOME'], '.pi', 'agent', 'sessions', slug)
 os.makedirs(directory, exist_ok=True)
-with open(os.path.join(directory, '2026-01-01T10-00-00_' + sid + '.jsonl'), 'w') as f:
+recording = os.path.join(directory, '2026-01-01T10-00-00_' + sid + '.jsonl')
+with open(recording, 'w') as f:
     f.write(json.dumps({'type':'session','version':3,'id':sid,'timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),'cwd':os.getcwd()}) + '\n')
+    f.write(json.dumps({'type':'message','timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),'message':{'role':'user','content':[{'type':'text','text':first['message']}]}}) + '\n')
+second = json.loads(sys.stdin.readline())
+with open(os.environ['FAKE_INPUT_LOG'], 'a') as f: f.write(json.dumps(second) + '\n')
+with open(recording, 'a') as f:
     f.write(json.dumps({'type':'message','timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),'message':{'role':'user','content':[{'type':'text','text':second['message']}]}}) + '\n')
 print(json.dumps({'type':'response','id':second['id'],'command':'steer','success':True}), flush=True)
 print(json.dumps({'type':'agent_settled'}), flush=True)
@@ -241,12 +244,22 @@ for line in sys.stdin:
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        String::from_utf8(output.stdout)
+        let handle = String::from_utf8(output.stdout)
             .unwrap()
             .lines()
             .find_map(|line| line.strip_prefix("handle: "))
             .unwrap()
-            .into()
+            .to_owned();
+        if backend == "pi" && steerable {
+            let paths = self.paths(&handle);
+            self.wait_for(|| {
+                events::read(&paths)
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.kind == "activity")
+            });
+        }
+        handle
     }
 
     fn control(&self, args: &[&str]) -> Value {
