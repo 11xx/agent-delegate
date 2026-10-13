@@ -176,7 +176,7 @@ fn launch_help_and_guide_describe_stdin_prompt_transport() {
     assert!(guide.contains("Claude and Pi batches use plain-text stdin without a prompt argument"));
     let backends = stdout_of(&["backends"]);
     assert!(backends.contains("Prompts use plain-text stdin with no prompt argument at every size"));
-    assert!(backends.contains("The size is measured in UTF-8 bytes"));
+    assert!(backends.contains("65536 UTF-8 bytes"));
     assert!(backends.contains("Argument prompts must be smaller than 64 KiB"));
     for command in ["run", "resume", "fork", "rerun", "follow-up"] {
         let help = stdout_of(&[command, "--help"]);
