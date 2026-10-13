@@ -97,14 +97,28 @@ fi"#,
     }
 
     fn trace_backend(&self, stall_first: bool) {
-        let stall = if stall_first {
-            "if [ \"$(grep -c '^backend-start$' \"$ARC_FIXTURE_LOG\")\" = 1 ]; then sleep 60; fi\n"
-        } else {
-            ""
-        };
-        executable::write_executable(&self.bin.join("claude"), format!(
-            "#!/bin/sh\necho backend-start >> \"$ARC_FIXTURE_LOG\"\n{stall}printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{SESSION}\"}}' '{{\"type\":\"result\",\"session_id\":\"{SESSION}\",\"result\":\"done\"}}'\n"
-        ));
+        executable::write_executable(
+            &self.bin.join("claude"),
+            format!(
+                r#"#!/usr/bin/env python3
+import json, os, time
+blocked = False
+if {stall_first}:
+    try:
+        fd = os.open(os.environ['ARC_FIXTURE_STALL'], os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        os.close(fd)
+        blocked = True
+with open(os.environ['ARC_FIXTURE_LOG'], 'a') as log: log.write('backend-start\n')
+while blocked and os.path.exists(os.environ['ARC_FIXTURE_STALL']): time.sleep(.02)
+print(json.dumps({{'type':'system','subtype':'init','session_id':'{SESSION}'}}), flush=True)
+print(json.dumps({{'type':'result','session_id':'{SESSION}','result':'done'}}), flush=True)
+"#,
+                stall_first = if stall_first { "True" } else { "False" }
+            ),
+        );
     }
 
     fn assert_dispatch_before_spawn(&self, handle: &str) {
@@ -137,6 +151,7 @@ fi"#,
             .env("ARC_FIXTURE_LOG", &self.arc_log)
             .env("ARC_FIXTURE_CWDS", &self.arc_cwds)
             .env("ARC_FIXTURE_FAIL", self.root.join("fail"))
+            .env("ARC_FIXTURE_STALL", self.root.join("stall"))
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("XDG_STATE_HOME", &self.state)

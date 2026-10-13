@@ -420,6 +420,7 @@ fn fake_streamed_backends_deliver_once_and_record_outcome() {
                     .iter()
                     .any(|event| event.kind == "steer" && event.data["outcome"] == "applied")
             });
+            assert!(paths.read_exit().unwrap().is_none());
             fs::write(&fixture.gate, "ready").unwrap();
         }
         fixture.wait_for(|| paths.read_exit().unwrap().is_some());
