@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -314,7 +315,9 @@ fn lock(path: &Path, deadline: Option<Instant>) -> Result<File> {
         .truncate(false)
         .read(true)
         .write(true)
+        .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
+    crate::state_file::require_regular(&file)?;
     let operation = libc::LOCK_EX | if deadline.is_some() { libc::LOCK_NB } else { 0 };
     loop {
         if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
@@ -340,7 +343,7 @@ fn lock(path: &Path, deadline: Option<Instant>) -> Result<File> {
 }
 
 fn read_complete(paths: &RunPaths) -> Result<(Vec<RunEvent>, u64)> {
-    let bytes = fs::read(&paths.events)?;
+    let bytes = crate::state_file::read(&paths.events)?;
     let complete = bytes
         .iter()
         .rposition(|byte| *byte == b'\n')
@@ -381,7 +384,7 @@ fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 
 fn repair_snapshot(paths: &RunPaths, events: &[RunEvent]) -> Result<RunState> {
     let folded = projected_state(paths, events)?;
-    let current = fs::read(&paths.state)
+    let current = crate::state_file::read(&paths.state)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<RunState>(&bytes).ok());
     if current.as_ref() != Some(&folded) {

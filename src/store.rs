@@ -1580,8 +1580,8 @@ impl RunPaths {
     }
 
     pub fn read_meta(&self) -> Result<RunMeta> {
-        let bytes =
-            fs::read(&self.meta).with_context(|| format!("read {}", self.meta.display()))?;
+        let bytes = crate::state_file::read(&self.meta)
+            .with_context(|| format!("read {}", self.meta.display()))?;
         let meta: RunMetaJson = serde_json::from_slice(&bytes)
             .with_context(|| format!("parse {}", self.meta.display()))?;
         Ok(meta.into())
@@ -1932,7 +1932,8 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
-    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let bytes =
+        crate::state_file::read(path).with_context(|| format!("read {}", path.display()))?;
     serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
 }
 

@@ -16,6 +16,7 @@ pub mod memory;
 mod native_lookup;
 mod process;
 mod route;
+mod state_file;
 mod status;
 mod store;
 mod terminal;

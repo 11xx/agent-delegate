@@ -131,7 +131,7 @@ fn control_path(paths: &RunPaths) -> PathBuf {
 }
 
 fn tail_text(path: &Path, limit: u64) -> Result<String> {
-    let mut file = fs::File::open(path)?;
+    let mut file = crate::state_file::open(path)?;
     let length = file.metadata()?.len();
     let offset = length.saturating_sub(limit);
     file.seek(SeekFrom::Start(offset))?;
@@ -146,7 +146,7 @@ fn tail_text(path: &Path, limit: u64) -> Result<String> {
 }
 
 fn read_controls(paths: &RunPaths) -> Result<Controls> {
-    match fs::read(control_path(paths)) {
+    match crate::state_file::read(&control_path(paths)) {
         Ok(bytes) => serde_json::from_slice(&bytes).context("parse run controls"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Controls::default()),
         Err(error) => Err(error).context("read run controls"),

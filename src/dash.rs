@@ -3743,6 +3743,83 @@ mod tests {
     }
 
     #[test]
+    fn nonregular_state_does_not_strand_action_validation() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/dash-nonregular-state-{}",
+            std::process::id()
+        ));
+        let store = RunStore::new(&root);
+        let bad = store.create_run(Some("damaged"), "claude").unwrap();
+        let healthy = store.create_run(Some("healthy"), "claude").unwrap();
+        for paths in [&bad, &healthy] {
+            std::fs::write(&paths.meta, serde_json::json!({
+                "route":{"backend":"claude","provider":"fixture","model":"fixture-model","effort":"low","profile":"implement","route_version":"fixture","stability":"stable"},
+                "backend":"claude","mode":"run","program":"claude","argv":["--input-format","stream-json"],
+                "cwd":"/fixtures/project","brief_path":paths.brief,"brief_source":"fixture","label":"fixture",
+                "session_id":"fixture-session","supervisor_pid":std::process::id(),"start_timestamp":Utc::now(),"first_output_deadline":Utc::now()
+            }).to_string()).unwrap();
+            events::dispatch(paths, &paths.read_meta().unwrap()).unwrap();
+        }
+        let validations = Validations::new(store);
+        for path in [
+            bad.dir.join("controls.json"),
+            bad.events.clone(),
+            bad.meta.clone(),
+            bad.exit.clone(),
+            bad.dir.join(".lifecycle.lock"),
+        ] {
+            let saved = std::fs::read(&path).ok();
+            let _ = std::fs::remove_file(&path);
+            let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            for (id, handle) in [(0, &bad.handle), (1, &healthy.handle)] {
+                validations
+                    .request
+                    .send(ValidationRequest {
+                        id,
+                        action: Action::Steer(handle.clone()),
+                        deadline: Instant::now() + Duration::from_secs(10),
+                    })
+                    .unwrap();
+                let (_, outcome) = validations
+                    .result
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                if id == 0 {
+                    assert!(outcome.is_err(), "{}: {outcome:?}", path.display());
+                } else {
+                    assert_eq!(outcome.unwrap(), None);
+                }
+            }
+            std::fs::remove_file(&path).unwrap();
+            if let Some(bytes) = saved {
+                std::fs::write(&path, bytes).unwrap();
+            }
+            validations
+                .request
+                .send(ValidationRequest {
+                    id: 2,
+                    action: Action::Steer(bad.handle.clone()),
+                    deadline: Instant::now() + Duration::from_secs(10),
+                })
+                .unwrap();
+            assert_eq!(
+                validations
+                    .result
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .1
+                    .unwrap(),
+                None
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn editor_rechecks_closed_channels_after_a_cached_ready_decision() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
             "target/dash-action-preflight-{}",

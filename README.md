@@ -12,6 +12,10 @@ request their own session identity through RPC `get_state`. A later resume
 uses that confirmed child ID. Recording lookup uses the configured native
 stores across project directories, independently of the dispatch directory.
 
+Run metadata, controls, event logs and state snapshots must be regular files.
+Dashboard action validation rejects FIFOs and devices before reading, so a
+damaged run directory cannot occupy the shared validation worker indefinitely.
+
 ## Memory limits
 
 Every backend runs in a transient user systemd scope with `MemorySwapMax=0`
