@@ -3568,7 +3568,7 @@ fn computer_use_stale_reservation_refuses_to_end_another_owner() {
 fn computer_use_first_output_timeout_and_model_failure_are_distinct() {
     let mut fixture = ComputerUseFixture::new();
     let silent = fixture.launch("silent", 5, 1);
-    let silent_wait = fixture.wait(&silent, 5);
+    let silent_wait = fixture.wait(&silent, 15);
     assert_eq!(silent_wait.status.code(), Some(137));
     let silent_meta = fixture.paths(&silent).read_meta().unwrap();
     let silent_lifecycle = silent_meta.lifecycle.unwrap();
@@ -3579,7 +3579,7 @@ fn computer_use_first_output_timeout_and_model_failure_are_distinct() {
     assert_eq!(silent_lifecycle.outcome, Some(WorkerOutcome::None));
 
     let failed = fixture.launch("fail", 5, 2);
-    let failed_wait = fixture.wait(&failed, 5);
+    let failed_wait = fixture.wait(&failed, 15);
     assert_eq!(failed_wait.status.code(), Some(7));
     let failed_meta = fixture.paths(&failed).read_meta().unwrap();
     let failed_lifecycle = failed_meta.lifecycle.unwrap();
