@@ -331,17 +331,14 @@ impl ComputerUseContext {
     /// Make a conservative context for a plain brief that carries no JSON
     /// envelope. The missing scope is retained as an explicit omission.
     pub fn from_brief(brief: &str) -> Self {
-        let intent = brief.trim().to_owned();
+        use sha2::{Digest, Sha256};
+
         Self {
             version: COMPUTER_USE_CONTEXT_VERSION,
-            operator_intent: if intent.is_empty() {
-                "operator intent was not supplied".to_owned()
-            } else {
-                intent.clone()
-            },
+            operator_intent: "see supplied brief (the only task context)".to_owned(),
             lead_resolved_assumptions: Vec::new(),
             current_scope: ComputerUseScope {
-                container: "unspecified container".to_owned(),
+                container: "see supplied brief".to_owned(),
                 application: None,
                 window: None,
                 pane: None,
@@ -349,11 +346,7 @@ impl ComputerUseContext {
             },
             permitted_targets: Vec::new(),
             permitted_effects: Vec::new(),
-            task_id: if intent.is_empty() {
-                "brief-without-task-id".to_owned()
-            } else {
-                intent
-            },
+            task_id: format!("brief-sha256:{:x}", Sha256::digest(brief.as_bytes())),
             task_version: 1,
             attempt: 1,
             verified_completed_prefix: Vec::new(),
@@ -361,8 +354,7 @@ impl ComputerUseContext {
             requested_postconditions: Vec::new(),
             resource_references: Vec::new(),
             omitted_assumptions: vec![
-                "current application, window, pane, and document identity were not supplied"
-                    .to_owned(),
+                "envelope fields were not extracted; use the supplied brief for scope, targets, effects and postconditions".to_owned(),
             ],
         }
     }
@@ -467,13 +459,18 @@ impl ComputerUseContext {
     /// Render only durable, task-scoped context. Host runtime bindings are
     /// appended separately by the supervisor for the one live round.
     pub fn render_brief(&self) -> String {
-        fn values(values: &[String]) -> String {
+        let brief_only = self.operator_intent == "see supplied brief (the only task context)";
+        let values = |values: &[String]| {
             if values.is_empty() {
-                "none recorded".to_owned()
+                if brief_only {
+                    "see supplied brief".to_owned()
+                } else {
+                    "none recorded".to_owned()
+                }
             } else {
                 values.join("; ")
             }
-        }
+        };
 
         let scope = &self.current_scope;
         let scope_details = [
@@ -2239,6 +2236,22 @@ mod tests {
         assert_eq!(paths.write_exit_once(&first).unwrap(), first);
         assert_eq!(paths.write_exit_once(&second).unwrap(), first);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn plain_brief_is_the_only_context_and_has_a_compact_identity() {
+        let brief = "Operator intent: adjust the queue\nCurrent container: player\nPermitted targets: current queue\n";
+        let context = ComputerUseContext::from_brief(brief);
+        let prompt = with_computer_use_context(brief, &context).unwrap();
+        assert_eq!(prompt.matches(brief).count(), 1);
+        assert!(!context.operator_intent.contains('\n'));
+        assert!(!context.task_id.contains('\n'));
+        assert!(prompt.contains("the only task context"));
+        assert!(prompt.contains("Permitted targets: see supplied brief"));
+        assert!(prompt.contains("Current container: see supplied brief"));
+        assert_eq!(context, ComputerUseContext::from_brief(brief));
+        let changed = ComputerUseContext::from_brief("adjust another queue");
+        assert!(!context.can_reuse_completed_prefix(&changed));
     }
 
     #[test]

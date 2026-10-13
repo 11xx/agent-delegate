@@ -177,7 +177,10 @@ agent-delegate run --profile computer-use --backend claude \
 The optional versioned context envelope carries operator intent, lead-resolved
 assumptions, current container identity, permitted targets/effects, task
 version/attempt, evidence-backed completed effects, pending exceptions,
-postconditions and stable resource references. The supervisor appends the
+postconditions and stable resource references. Without `--context`, the brief
+is the only task context: the envelope refers to it for scope and permissions
+and uses its SHA-256 digest as the task identity. The prompt contains the brief
+once. The supervisor appends the
 current `CU_SESSION=<id>` as host runtime data to the retained brief and sets
 the same value in the backend environment. When requested, it also binds
 `CU_PLAYGROUND_ID`, `CU_PLAYGROUND_URL` and the bounded lifetime deadline in

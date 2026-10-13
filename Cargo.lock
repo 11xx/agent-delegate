@@ -14,6 +14,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "sha2",
  "unicode-segmentation",
  "unicode-width",
 ]
