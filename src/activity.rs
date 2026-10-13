@@ -53,6 +53,14 @@ impl Activity {
         }
         self
     }
+
+    fn message(mut self, text: Option<&str>) -> Self {
+        if let Some(text) = text {
+            // Bound before sanitizing so previews cannot scan an entire message.
+            self.data["summary"] = json!(bounded(&crate::exchange::collapse(&bounded(text))));
+        }
+        self
+    }
 }
 
 fn bounded(value: &str) -> String {
@@ -85,7 +93,9 @@ pub fn normalize(backend: &str, line: &str) -> Vec<Activity> {
                             Activity::new("tool-call", &record)
                                 .tool(block["name"].as_str(), block["id"].as_str()),
                         ),
-                        Some("text") => result.push(Activity::new("message", &record)),
+                        Some("text") => result.push(
+                            Activity::new("message", &record).message(block["text"].as_str()),
+                        ),
                         _ => {}
                     }
                 }
@@ -149,7 +159,10 @@ pub fn normalize(backend: &str, line: &str) -> Vec<Activity> {
                     Activity::new("tool-result", &record).tool(None, payload["call_id"].as_str()),
                 ),
                 (Some("response_item"), Some("message")) if payload["role"] == "assistant" => {
-                    result.push(Activity::new("message", &record))
+                    let text = payload["content"]
+                        .as_array()
+                        .and_then(|blocks| blocks.iter().find_map(|block| block["text"].as_str()));
+                    result.push(Activity::new("message", &record).message(text))
                 }
                 _ => {}
             }
@@ -173,7 +186,9 @@ pub fn normalize(backend: &str, line: &str) -> Vec<Activity> {
                                 Activity::new("tool-call", &record)
                                     .tool(block["name"].as_str(), block["id"].as_str()),
                             ),
-                            Some("text") => result.push(Activity::new("message", &record)),
+                            Some("text") => result.push(
+                                Activity::new("message", &record).message(block["text"].as_str()),
+                            ),
                             _ => {}
                         }
                     }

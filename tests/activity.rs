@@ -2,7 +2,7 @@ use agent_delegate::activity::normalize;
 use serde_json::Value;
 
 #[test]
-fn recorded_backend_shapes_normalize_without_content() {
+fn recorded_backend_shapes_keep_arguments_and_results_out_of_activity() {
     for (backend, fixture, expected) in [
         (
             "claude",
@@ -51,6 +51,7 @@ fn recorded_backend_shapes_normalize_without_content() {
         assert!(
             activities
                 .iter()
+                .filter(|activity| activity.data["type"] != "message")
                 .all(|activity| !activity.data.to_string().contains("[redacted]")),
             "{backend}"
         );
@@ -80,4 +81,32 @@ fn tool_summary_is_bounded() {
     assert!(event.data["summary"].as_str().unwrap().chars().count() <= 200);
     assert!(event.data["tool"].as_str().unwrap().chars().count() <= 200);
     assert_eq!(event.data["input"], Value::Null);
+}
+
+#[test]
+fn assistant_previews_are_bounded_and_terminal_safe() {
+    let text = format!("Checking\n\x1b[31mthe gate {}", "x".repeat(10_000));
+    for (backend, record) in [
+        (
+            "claude",
+            serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":text}]}}),
+        ),
+        (
+            "codex",
+            serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}}),
+        ),
+        (
+            "pi",
+            serde_json::json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":text}]}}),
+        ),
+    ] {
+        let event = normalize(backend, &record.to_string()).remove(0);
+        let summary = event.data["summary"].as_str().unwrap();
+        assert!(summary.starts_with("Checking "), "{backend}: {summary}");
+        assert!(summary.chars().count() <= 200);
+        assert!(!summary.contains('\n') && !summary.contains('\x1b'));
+        assert_eq!(event.data["text"], Value::Null);
+    }
+    let user = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}});
+    assert!(normalize("codex", &user.to_string()).is_empty());
 }

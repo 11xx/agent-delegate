@@ -471,8 +471,10 @@ seconds, taking the Codex session id from the head of the run log. OpenCode
 has no structured activity source. Activity data has `type` (`turn-start`, `turn-end`, `tool-call`,
 `tool-result`, `message`, or `usage`), optional bounded `tool`, `summary` (at
 most 200 characters), `call_id`, `tokens` (`input`, `cached_input`, `output`),
-and backend `source_ts` when present. Tool arguments, output, and message text
-stay in backend transcripts. Usage is coalesced to at most one event per turn.
+and backend `source_ts` when present. Assistant message events carry a
+sanitized one-line preview in `summary`, bounded to 200 characters. Full
+message text, tool arguments and output stay in backend transcripts. Usage is
+coalesced to at most one event per turn.
 Tool results pair with their calls by `call_id`, and a turn boundary closes
 every open call. When the oldest unanswered tool call is older than the run's
 stall threshold, it emits one `stalled` event with `signal:
