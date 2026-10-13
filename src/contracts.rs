@@ -462,7 +462,7 @@ codex --codex-daemon
   with the daemon version, turn IDs, logical turn status and archive outcome.
   collect archives the owned thread once; acceptance is transport evidence.
   No owned executor process group, per-run memory scope or OS exit status.
-  Explicit --memory-max and computer-use refuse. Cancellation is logical:
+  Explicit --memory-max, --attach and computer-use refuse. Cancellation is logical:
   turn/interrupt can leave tools running, and cancelled requires the matching
   interrupted notification. Connection or supervisor loss, or the notification deadline,
   produces executor-lost with an unknown turn outcome, without retry.

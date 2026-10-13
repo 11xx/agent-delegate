@@ -346,8 +346,8 @@ thread, turn IDs and logical turn status. Collection by consumer `collect`
 archives the owned thread once; a failed archive is recorded as unconfirmed.
 
 The proxy owns only transport. The shared executor has no owned process
-group, per-run memory scope or OS exit status. Explicit `--memory-max` and
-computer-use runs are refused in daemon mode. The first-output timeout is a
+group, per-run memory scope or OS exit status. Explicit `--memory-max`,
+`--attach` and computer-use runs are refused in daemon mode. The first-output timeout is a
 notification deadline; connection loss, supervisor loss or the deadline records
 `executor-lost` with an unknown turn outcome and never retries. Logical
 cancellation sends `turn/interrupt` and requires a matching interrupted

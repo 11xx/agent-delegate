@@ -998,9 +998,10 @@ fn command_run(args: RunArgs) -> Result<()> {
     if args.options.codex_daemon
         && (args.backend != Backend::Codex
             || split_profile(&args.profile).0 == "computer-use"
-            || args.options.memory_max.is_some())
+            || args.options.memory_max.is_some()
+            || !args.options.attachments.is_empty())
     {
-        bail!("--codex-daemon requires a fresh Codex run without computer-use or --memory-max; the shared executor has no per-run memory scope");
+        bail!("--codex-daemon requires a fresh Codex run without computer-use, --memory-max or --attach; the shared executor has no per-run memory scope and its turns carry text only");
     }
     let route = requested_route(&args)?;
     let round_timeout_secs = selected_round_timeout(&route, args.options.round_timeout, None)?;

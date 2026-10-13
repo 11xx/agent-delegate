@@ -384,11 +384,12 @@ fn supervisor_loss_is_unknown_even_while_the_proxy_survives() {
 }
 
 #[test]
-fn daemon_opt_in_refuses_other_backends_and_process_memory_budgets() {
+fn daemon_opt_in_refuses_other_backends_memory_budgets_and_attachments() {
     let fixture = Fixture::new("held");
     for extra in [
         vec!["--backend", "claude"],
         vec!["--backend", "codex", "--memory-max", "1G"],
+        vec!["--backend", "codex", "--attach", "brief.md"],
     ] {
         let output = fixture
             .command()
