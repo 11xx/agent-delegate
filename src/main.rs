@@ -4265,7 +4265,9 @@ fn rerun_sandbox(
     match explicit {
         Some(sandbox) => sandbox_for_backend(backend, profile, Some(sandbox)),
         None if backend == original_backend => recorded_sandbox(backend, original),
-        None if recorded_sandbox(original_backend, original)? == Some(CodexSandbox::AutoReview) => {
+        None if original_backend == Backend::Codex
+            && agent_delegate::codex_sandbox(&original.argv) == Some(CodexSandbox::AutoReview) =>
+        {
             bail!("approve-for-me cannot be preserved on another backend; choose --sandbox explicitly")
         }
         // Only an explicit flag chooses a Codex sandbox. Another backend's

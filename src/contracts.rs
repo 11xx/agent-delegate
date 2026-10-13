@@ -4,9 +4,9 @@ pub fn cli_guide() -> &'static str {
 Use this tool for bounded backend dispatches. The caller chooses the profile,
 backend and follow-up shape; the retained handle is the authority for one run.
 
-No run is fenced: Claude runs use bypassPermissions, Pi runs keep their
-default tools and Codex runs default to danger-full-access. Read-only is an
-instruction, not a mechanism. A Claude or Pi run on any profile other than
+Default runs use unfenced access: Claude runs use bypassPermissions, Pi runs
+keep their default tools and Codex runs default to danger-full-access.
+Read-only on Claude and Pi is an instruction. A Claude or Pi run on any profile other than
 implement, execute and computer-use carries the read-only instruction: change
 no repository or configuration file; journal entries (arc journal ...), the
 run's own scratch directory, its report and build and test output stay
