@@ -467,8 +467,12 @@ pub(crate) fn close_codex_input(paths: &RunPaths) -> Result<()> {
 /// Whether the backend's recording shows the steering turn. A recording that
 /// cannot be located within the probe bound shows nothing yet, so the command
 /// stays accepted rather than applied.
-fn consumed_user_turn(meta: &RunMeta, text: &str, sent_at: chrono::DateTime<chrono::Utc>) -> bool {
-    let SessionFileObservation::Found { path, .. } = locate_session_file_bounded(meta) else {
+fn consumed_user_turn(
+    observation: SessionFileObservation,
+    text: &str,
+    sent_at: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let SessionFileObservation::Found { path, .. } = observation else {
         return false;
     };
     let Ok(contents) = tail_text(&path, 1_048_576) else {
@@ -559,10 +563,9 @@ pub fn serve_steers(
                     .filter(|entry| entry.outcome == "accepted")
                 {
                     if let Some(text) = command.text.as_deref() {
-                        if command
-                            .sent_at
-                            .is_some_and(|sent_at| consumed_user_turn(&meta, text, sent_at))
-                        {
+                        if command.sent_at.is_some_and(|sent_at| {
+                            consumed_user_turn(locate_session_file_bounded(&meta), text, sent_at)
+                        }) {
                             let _ = update_steer(
                                 &paths,
                                 &command.command_id,
@@ -612,10 +615,13 @@ pub fn serve_steers(
             .filter(|entry| entry.outcome == "accepted")
         {
             if let Some(text) = command.text.as_deref() {
-                if command
-                    .sent_at
-                    .is_some_and(|sent_at| consumed_user_turn(&meta, text, sent_at))
-                {
+                if command.sent_at.is_some_and(|sent_at| {
+                    consumed_user_turn(
+                        crate::status::locate_session_file_for_drain(&meta),
+                        text,
+                        sent_at,
+                    )
+                }) {
                     let _ = update_steer(
                         &paths,
                         &command.command_id,
