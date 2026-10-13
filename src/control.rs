@@ -263,6 +263,56 @@ pub fn render_follow_up_outcomes(outcomes: &[ControlOutcome]) -> String {
         .collect()
 }
 
+const FOLLOW_UP_NOTICE_LIMIT: usize = 2000;
+
+fn notice_excerpt(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let marker = "… [elided]";
+    let mut end = limit - marker.len();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{marker}", &text[..end])
+}
+
+/// A bounded automatic notice; full outcomes remain available through collection.
+pub fn render_follow_up_notice(paths: &RunPaths, outcomes: &[ControlOutcome]) -> String {
+    if outcomes.is_empty() {
+        return String::new();
+    }
+    let reference = format!(
+        "Full follow-up outcomes: agent-delegate wait {} --json (retained in controls.json)\n",
+        paths.handle
+    );
+    let mut notice = String::new();
+    for (index, command) in outcomes.iter().enumerate() {
+        let line = format!(
+            "follow-up {} {}: {}{}\n",
+            notice_excerpt(&command.command_id, 128),
+            notice_excerpt(&command.outcome, 40),
+            notice_excerpt(
+                command.detail.as_deref().unwrap_or("no detail recorded"),
+                512
+            ),
+            command
+                .new_handle
+                .as_ref()
+                .map(|handle| format!("; child={}", notice_excerpt(handle, 128)))
+                .unwrap_or_default()
+        );
+        let remaining = format!("… [{} follow-up outcomes elided]\n", outcomes.len() - index);
+        if notice.len() + line.len() + reference.len() + remaining.len() > FOLLOW_UP_NOTICE_LIMIT {
+            notice.push_str(&remaining);
+            break;
+        }
+        notice.push_str(&line);
+    }
+    notice.push_str(&reference);
+    notice
+}
+
 fn write_controls(paths: &RunPaths, controls: &Controls) -> Result<()> {
     if controls
         .follow_up

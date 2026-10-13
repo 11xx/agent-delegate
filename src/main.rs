@@ -2808,6 +2808,7 @@ fn command_ack(args: AckArgs) -> Result<()> {
 
 const CODEX_HOOK_CONSUMER: &str = "codex-hook";
 const CODEX_HOOK_OUTPUT_LIMIT: usize = 8000;
+const CODEX_HOOK_BLOCK_OUTPUT_LIMIT: usize = 6000;
 
 fn command_hook_codex() -> Result<()> {
     let mut input = String::new();
@@ -2916,8 +2917,8 @@ fn codex_hook_block(
         terminal.kind,
         report_path.display()
     );
-    block.push_str(&agent_delegate::control::render_follow_up_outcomes(
-        outcomes,
+    block.push_str(&agent_delegate::control::render_follow_up_notice(
+        paths, outcomes,
     ));
     if let Ok(report) = fs::read_to_string(&report_path) {
         let excerpt: String = report.chars().take(1500).collect();
@@ -2926,10 +2927,20 @@ fn codex_hook_block(
             block.push('\n');
         }
     }
-    block.push_str(&format!(
+    let collection = format!(
         "collect the full result with: agent-delegate wait {}\n",
         paths.handle
-    ));
+    );
+    if block.len() + collection.len() > CODEX_HOOK_BLOCK_OUTPUT_LIMIT {
+        let marker = "… [context elided]\n";
+        let mut end = CODEX_HOOK_BLOCK_OUTPUT_LIMIT.saturating_sub(collection.len() + marker.len());
+        while !block.is_char_boundary(end) {
+            end -= 1;
+        }
+        block.truncate(end);
+        block.push_str(marker);
+    }
+    block.push_str(&collection);
     block
 }
 

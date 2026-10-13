@@ -1670,14 +1670,14 @@ fn queued_follow_up_rejection_is_visible_in_status() {
     }
 }
 
-#[test]
-fn queued_follow_up_rejection_is_visible_in_completion_notice() {
+fn assert_queued_rejection_notice(diagnostic: &str) {
     let (fixture, handle) = rejected_fixture();
     fs::write(
         fixture.paths(&handle).dir.join("control-follow-up-0.md"),
         "follow-up brief",
     )
     .unwrap();
+    fs::write(fixture.root.join("resume-diagnostic"), diagnostic).unwrap();
     let installed = fixture.bin.join("agent-delegate");
     fs::remove_file(&installed).unwrap();
     executable::write_executable(
@@ -1687,7 +1687,7 @@ import os, sys, time
 root = os.environ['HOME']
 open(os.path.join(root, 'resume-started'), 'w').close()
 while not os.path.exists(os.path.join(root, 'resume-release')): time.sleep(.02)
-print('fixture resume rejection', file=sys.stderr)
+with open(os.path.join(root, 'resume-diagnostic')) as f: print(f.read(), file=sys.stderr)
 sys.exit(1)
 "#,
     );
@@ -1724,6 +1724,25 @@ sys.exit(1)
     let text = fs::read_to_string(notice).unwrap();
     assert!(text.contains("follow-up reject-launch rejected"), "{text}");
     assert!(text.contains("fixture resume rejection"), "{text}");
+    assert!(text.len() <= 2400, "notice has {} bytes", text.len());
+    assert!(text.contains(&format!(
+        "Full follow-up outcomes: agent-delegate wait {handle} --json"
+    )));
+    let outcomes = agent_delegate::control::follow_up_outcomes(&fixture.paths(&handle)).unwrap();
+    assert!(outcomes[0].detail.as_ref().unwrap().contains(diagnostic));
+    if diagnostic.len() > 512 {
+        assert!(text.contains("[elided]"));
+    }
+}
+
+#[test]
+fn queued_follow_up_rejection_is_visible_in_completion_notice() {
+    assert_queued_rejection_notice("fixture resume rejection");
+}
+
+#[test]
+fn oversized_rejection_notice_fits_the_codex_queue_argument() {
+    assert_queued_rejection_notice(&format!("fixture resume rejection {}", "🦀".repeat(40_000)));
 }
 
 #[test]

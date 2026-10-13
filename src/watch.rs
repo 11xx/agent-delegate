@@ -295,7 +295,7 @@ pub fn run_completion_watcher(run_dir: &Path, attempt: u32) -> Result<()> {
     let mut message = completion_notification_message(&notify_target.session_id);
     if !follow_up.is_empty() {
         message.push('\n');
-        message.push_str(&crate::control::render_follow_up_outcomes(&follow_up));
+        message.push_str(&crate::control::render_follow_up_notice(&paths, &follow_up));
     }
     if let Err(error) = ensure_codex_target(&notify_target) {
         record_watch_failure(

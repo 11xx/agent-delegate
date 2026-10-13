@@ -360,12 +360,16 @@ record. Queue delivery supports Codex only; unsupported harnesses and
 incomplete discovery fail before arming. The wake starts with a fixed line,
 followed by retained automatic follow-up outcomes and rejection reasons.
 Notification waits for queued automatic follow-up launch attempts to finish.
+Automatic outcome notices fit within 2000 UTF-8 bytes, mark elided fields or
+outcomes, and name wait --json for full diagnostics retained in controls.json.
 Results arrive as `hookSpecificOutput.additionalContext` developer context
 from `agent-delegate hook codex`,
 which defers completion acknowledgement while launch outcomes are pending or
 unreadable and reports finalized outcomes on a later prompt,
 installed as a UserPromptSubmit hook in ~/.codex/hooks.json:
   {"hooks":[{"command":"agent-delegate hook codex","timeout":5,"type":"command"}]}
+Hook run blocks fit within 6000 UTF-8 bytes with explicit context elision and
+their full-result collection command.
 Without the hook, run the command the wake line names. A caller explicitly
 collecting a retained result can use agent-delegate wait <HANDLE>.
 

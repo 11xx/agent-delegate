@@ -390,3 +390,51 @@ fn hook_keeps_completion_pending_when_follow_up_outcomes_are_unreadable() {
         .contains(&format!("defer {handle}")));
     assert!(events::pending(&paths, "codex-hook").unwrap().is_some());
 }
+
+#[test]
+fn oversized_follow_up_outcomes_do_not_starve_later_completions() {
+    let fixture = Fixture::new();
+    let first = fixture.finished_run("T1");
+    let paths = fixture.paths(&first);
+    let diagnostic = format!("fixture resume rejection {}", "🦀".repeat(3000));
+    let mut outcomes = vec![
+        serde_json::json!({"command_id": "oversized", "requester": null,
+        "digest": "fixture", "outcome": "rejected", "detail": diagnostic}),
+    ];
+    for _ in 0..40 {
+        outcomes.push(serde_json::json!({"command_id": "界".repeat(3000), "requester": null,
+            "digest": "fixture", "outcome": "rejected", "detail": "large retained diagnostic".repeat(500),
+            "new_handle": "child".repeat(3000)}));
+    }
+    let controls = serde_json::json!({"follow_up": outcomes}).to_string();
+    fs::write(paths.dir.join("controls.json"), &controls).unwrap();
+    fs::write(&paths.report, "界".repeat(1500)).unwrap();
+    let later = fixture.finished_run("T1");
+    let context = fixture.hook_stdout("T1");
+    assert_eq!(block_handles(&context), vec![first.clone(), later]);
+    assert!(context.len() <= 8000 + 200);
+    assert!(context.contains("follow-up oversized rejected: fixture resume rejection"));
+    assert!(context.contains("[elided]"));
+    assert!(context.contains("follow-up outcomes elided"));
+    assert!(context.contains("[context elided]"));
+    assert!(context.contains(&format!(
+        "Full follow-up outcomes: agent-delegate wait {first} --json"
+    )));
+    assert!(context.contains(&format!(
+        "collect the full result with: agent-delegate wait {first}"
+    )));
+    assert_eq!(
+        fs::read_to_string(paths.dir.join("controls.json")).unwrap(),
+        controls
+    );
+    let output = fixture
+        .command()
+        .args(["wait", &first, "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["follow_up"][0]["detail"], diagnostic);
+    assert_eq!(result["follow_up"].as_array().unwrap().len(), 41);
+    assert_eq!(fixture.hook_stdout("T1"), "");
+}

@@ -99,6 +99,8 @@ The notification starts with a fixed wake line per thread:
 Automatic follow-up outcomes follow the wake line, including command IDs,
 rejection reasons and resumed child handles. The watcher waits for queued
 automatic follow-up launch attempts to finish before sending the notice.
+The outcome notice fits within 2000 UTF-8 bytes, marks elided fields or outcomes,
+and names the `wait --json` command for full retained diagnostics.
 Notification does not confirm that the resumed worker acted on a brief.
 
 The queue is the only unsolicited wake Codex offers. The run details reach the
@@ -566,9 +568,12 @@ emits one JSON object with `hookSpecificOutput.hookEventName` set to
 `UserPromptSubmit` and `hookSpecificOutput.additionalContext` containing a
 block naming the handle, terminal kind, status, the first 300 characters of
 the reason, the report path, the first 1500 characters of the report, and the
-`wait` command that collects the full result. After writing the object, it
-acknowledges those runs for `codex-hook`. Run blocks fit within 8000 UTF-8
-bytes; an `N more finished runs` line names the command that lists any
+`wait` command that collects the full result. Follow-up notices use the same
+2000-byte bound as watcher notifications. Each run block fits within 6000 UTF-8
+bytes, marks elided context and retains its full-result collection command.
+After writing the object, it acknowledges those runs for `codex-hook`.
+The included run blocks together fit within 8000 UTF-8 bytes; an
+`N more finished runs` line names the command that lists any
 remainder. Unprinted runs stay pending for the next invocation. With
 nothing pending it writes nothing to stdout. It always exits 0: malformed stdin, a
 missing `session_id`, or an unreadable store prints nothing on stdout and one
