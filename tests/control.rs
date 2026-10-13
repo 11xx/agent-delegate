@@ -1300,7 +1300,7 @@ fn codex_unconfirmed_forks_never_identify_the_requested_parent() {
     }
 }
 
-fn assert_large_queued_batch(backend: &str) {
+fn assert_queued_stdin_batch(backend: &str, bytes: usize) {
     let fixture = Fixture::new(backend);
     let worker = r#"#!/usr/bin/env python3
 import json, os, sys, time
@@ -1318,8 +1318,8 @@ print(json.dumps({'type':'result','session_id':sid,'result':'done'}), flush=True
     let handle = fixture.run(backend, false);
     let first = fixture.root.join("first-large.md");
     let second = fixture.root.join("second-large.md");
-    let first_text = format!("first queued work\n{}", "a".repeat(70_000));
-    let second_text = format!("second queued work\n{}", "b".repeat(70_000));
+    let first_text = format!("first queued work\n{}", "a".repeat(bytes));
+    let second_text = format!("second queued work\n{}", "b".repeat(bytes));
     fs::write(&first, &first_text).unwrap();
     fs::write(&second, &second_text).unwrap();
     assert_eq!(
@@ -1366,12 +1366,12 @@ print(json.dumps({'type':'result','session_id':sid,'result':'done'}), flush=True
 
 #[test]
 fn large_queued_claude_briefs_reach_one_resumed_child_in_order() {
-    assert_large_queued_batch("claude");
+    assert_queued_stdin_batch("claude", 70_000);
 }
 
 #[test]
 fn large_queued_pi_briefs_reach_one_resumed_child_in_order() {
-    assert_large_queued_batch("pi");
+    assert_queued_stdin_batch("pi", 70_000);
 }
 
 #[test]
@@ -1553,4 +1553,14 @@ fn terminal_follow_up_reports_installed_resume_rejection() {
         fixture.follow_up(&handle, &fixture.brief, "terminal-rejection", None),
         outcome
     );
+}
+
+#[test]
+fn small_claude_follow_up_briefs_use_stdin() {
+    assert_queued_stdin_batch("claude", 10);
+}
+
+#[test]
+fn small_pi_follow_up_briefs_use_stdin() {
+    assert_queued_stdin_batch("pi", 10);
 }

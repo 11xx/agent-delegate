@@ -23,8 +23,8 @@ pub enum StdinSource {
     StreamPrompt(String),
 }
 
-pub(crate) fn argument_prompt_needs_stdin(program: &str, prompt: &str) -> bool {
-    matches!(program, "claude" | "pi") && prompt.len() >= 64 * 1024
+pub(crate) fn uses_plain_prompt_stdin(program: &str) -> bool {
+    matches!(program, "claude" | "pi")
 }
 
 impl Invocation {
@@ -46,15 +46,11 @@ impl Invocation {
 
     fn from_argument_prompt(
         program: impl Into<String>,
-        mut args: Vec<String>,
+        args: Vec<String>,
         cwd: Option<PathBuf>,
         prompt: String,
     ) -> Result<Self> {
         let program = program.into();
-        if argument_prompt_needs_stdin(&program, &prompt) {
-            args.pop();
-            return Self::from_stdin_prompt(program, args, cwd, prompt);
-        }
         let invocation = Self {
             program,
             args,
@@ -541,9 +537,6 @@ pub fn build_claude_invocation_with_steering(
             ]);
         }
     }
-    // A brief is Markdown, and Markdown routinely opens with `- ` or a `---`
-    // frontmatter fence. Without the end-of-options marker the parser reads
-    // that first line as a flag and the run dies before the model sees it.
     if steerable {
         args.extend(["--input-format".to_owned(), "stream-json".to_owned()]);
         Ok(Invocation {
@@ -554,8 +547,7 @@ pub fn build_claude_invocation_with_steering(
         })
     } else {
         args.push("--".to_owned());
-        args.push(prompt.clone());
-        Invocation::from_argument_prompt("claude", args, Some(repo.to_path_buf()), prompt)
+        Invocation::from_stdin_prompt("claude", args, Some(repo.to_path_buf()), prompt)
     }
 }
 
@@ -700,8 +692,6 @@ pub fn build_pi_invocation_with_steering(
             "--no-context-files".to_owned(),
         ]);
     }
-    // Same end-of-options marker as the other argument-prompt backends: a
-    // brief opening with `- ` or `---` is otherwise read as a flag.
     if steerable {
         Ok(Invocation {
             program: "pi".into(),
@@ -711,8 +701,7 @@ pub fn build_pi_invocation_with_steering(
         })
     } else {
         args.push("--".to_owned());
-        args.push(prompt.clone());
-        Invocation::from_argument_prompt("pi", args, Some(repo.to_path_buf()), prompt)
+        Invocation::from_stdin_prompt("pi", args, Some(repo.to_path_buf()), prompt)
     }
 }
 
@@ -1102,13 +1091,13 @@ mod tests {
                 .args
                 .windows(2)
                 .any(|pair| pair == ["--disallowedTools", "Agent"]));
-            assert_eq!(invocation.stdin, StdinSource::Null);
+            assert_eq!(invocation.stdin, StdinSource::Prompt("brief".into()));
             assert_prompt(&invocation, "brief");
         }
     }
 
     #[test]
-    fn an_argument_prompt_is_preceded_by_the_end_of_options_marker() {
+    fn markdown_briefs_use_stdin_without_becoming_options() {
         let brief = "- Fix the parser";
 
         let claude = build_claude_invocation(
@@ -1131,8 +1120,9 @@ mod tests {
         .unwrap();
 
         for invocation in [claude, pi] {
-            let tail = &invocation.args[invocation.args.len() - 2..];
-            assert_eq!(tail, ["--", brief]);
+            assert_eq!(invocation.args.last().map(String::as_str), Some("--"));
+            assert!(!invocation.args.iter().any(|arg| arg == brief));
+            assert_eq!(invocation.stdin, StdinSource::Prompt(brief.into()));
             assert_prompt(&invocation, brief);
         }
     }
@@ -1346,8 +1336,7 @@ mod tests {
                 "subagent",
                 "--append-system-prompt",
                 READ_ONLY_INSTRUCTION,
-                "--",
-                "brief"
+                "--"
             ]
         );
         assert!(!invocation.args.iter().any(|arg| arg == "--no-extensions"));
@@ -1356,7 +1345,7 @@ mod tests {
             .args
             .iter()
             .any(|arg| arg == "--no-context-files"));
-        assert_eq!(invocation.stdin, StdinSource::Null);
+        assert_eq!(invocation.stdin, StdinSource::Prompt("brief".into()));
         assert_prompt(&invocation, "brief");
     }
 
@@ -1602,8 +1591,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(claude, claude_default);
-        assert_eq!(claude.args.last(), Some(&"brief".into()));
-        assert_eq!(claude.stdin, StdinSource::Null);
+        assert_eq!(claude.args.last(), Some(&"--".into()));
+        assert_eq!(claude.stdin, StdinSource::Prompt("brief".into()));
         let claude_stream = build_claude_invocation_with_steering(
             &route("claude"),
             Path::new("/repo"),
@@ -1704,7 +1693,7 @@ mod tests {
                 1
             );
             if !steerable {
-                assert_eq!(invocation.args.last().map(String::as_str), Some("brief"));
+                assert_eq!(invocation.args.last().map(String::as_str), Some("--"));
                 let end = invocation.args.iter().position(|arg| arg == "--").unwrap();
                 assert!(flag + 1 < end);
                 assert_prompt(&invocation, "brief");
@@ -1817,51 +1806,59 @@ mod tests {
         assert!(READ_ONLY_INSTRUCTION.contains("change no repository or configuration file"));
     }
     #[test]
-    fn large_claude_and_pi_prompts_use_stdin_for_fresh_resume_and_fork() {
-        let prompt = format!("---\n{}", "界".repeat(48_000));
-        for mode in [
-            ClaudeMode::Fresh,
-            ClaudeMode::Resume {
-                session_id: "fixture-session".into(),
-            },
-            ClaudeMode::Fork {
-                session_id: "fixture-session".into(),
-            },
+    fn claude_and_pi_prompts_use_stdin_for_every_size_and_operation() {
+        for prompt in [
+            "- brief\n秘密".to_owned(),
+            format!("---\n{}", "界".repeat(48_000)),
         ] {
-            let invocation = build_claude_invocation(
-                &route("claude"),
-                Path::new("/fixtures/project"),
-                CodexSandbox::WorkspaceWrite,
-                mode,
-                &prompt,
-            )
-            .unwrap();
-            invocation.validate_prompt_channel(&prompt).unwrap();
-            assert!(matches!(&invocation.stdin, StdinSource::Prompt(actual) if actual == &prompt));
-            assert!(!invocation.args.contains(&prompt));
-        }
-        for operation in [
-            PiOperation::Fresh {
-                session_id: "fixture-session".into(),
-            },
-            PiOperation::Resume {
-                session_id: "fixture-session".into(),
-            },
-            PiOperation::Fork {
-                session_id: "fixture-session".into(),
-            },
-        ] {
-            let invocation = build_pi_invocation(
-                &route("pi"),
-                Path::new("/fixtures/project"),
-                PiOperationOptions::read_only(),
-                operation,
-                &prompt,
-            )
-            .unwrap();
-            invocation.validate_prompt_channel(&prompt).unwrap();
-            assert!(matches!(&invocation.stdin, StdinSource::Prompt(actual) if actual == &prompt));
-            assert!(!invocation.args.contains(&prompt));
+            for mode in [
+                ClaudeMode::Fresh,
+                ClaudeMode::Resume {
+                    session_id: "fixture-session".into(),
+                },
+                ClaudeMode::Fork {
+                    session_id: "fixture-session".into(),
+                },
+            ] {
+                let invocation = build_claude_invocation(
+                    &route("claude"),
+                    Path::new("/fixtures/project"),
+                    CodexSandbox::WorkspaceWrite,
+                    mode,
+                    &prompt,
+                )
+                .unwrap();
+                invocation.validate_prompt_channel(&prompt).unwrap();
+                assert!(
+                    matches!(&invocation.stdin, StdinSource::Prompt(actual) if actual == &prompt)
+                );
+                assert!(!invocation.args.contains(&prompt));
+            }
+            for operation in [
+                PiOperation::Fresh {
+                    session_id: "fixture-session".into(),
+                },
+                PiOperation::Resume {
+                    session_id: "fixture-session".into(),
+                },
+                PiOperation::Fork {
+                    session_id: "fixture-session".into(),
+                },
+            ] {
+                let invocation = build_pi_invocation(
+                    &route("pi"),
+                    Path::new("/fixtures/project"),
+                    PiOperationOptions::read_only(),
+                    operation,
+                    &prompt,
+                )
+                .unwrap();
+                invocation.validate_prompt_channel(&prompt).unwrap();
+                assert!(
+                    matches!(&invocation.stdin, StdinSource::Prompt(actual) if actual == &prompt)
+                );
+                assert!(!invocation.args.contains(&prompt));
+            }
         }
     }
 }

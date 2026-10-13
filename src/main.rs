@@ -46,7 +46,7 @@ struct Cli {
 
 const MEMORY_HELP: &str = "Memory: each backend runs in a user systemd scope (default 6G per run) under agent-delegate.slice (default 16G total), with swap disabled. Scope helpers resolve agent-delegate through PATH at launch. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a user systemd memory controller, the run proceeds unbounded and records why.";
 
-const PROMPT_HELP: &str = "Claude and Pi prompts smaller than 64 KiB use one trailing argument; prompts of 64 KiB or more use plain-text stdin with no prompt argument, including ordered follow-up batches and computer-use runtime context. Steerable runs use their stream protocol. OpenCode argument prompts must be smaller than 64 KiB (65536 UTF-8 bytes); larger prompts are refused before launch.";
+const PROMPT_HELP: &str = "Claude and Pi prompts use plain-text stdin with no prompt argument at every size, including ordered follow-up batches and computer-use runtime context. Steerable runs use their stream protocol. OpenCode argument prompts must be smaller than 64 KiB (65536 UTF-8 bytes); larger prompts are refused before launch.";
 
 fn launch_help() -> String {
     format!("{MEMORY_HELP}\n\n{PROMPT_HELP}")

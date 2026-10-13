@@ -1149,7 +1149,7 @@ fn backend_command(
 
 fn update_prompt_transport(meta: &mut RunMeta, brief: &str) {
     if !meta.prompt_on_stdin && !meta.argv.is_empty() {
-        if crate::invocation::argument_prompt_needs_stdin(&meta.program, brief) {
+        if crate::invocation::uses_plain_prompt_stdin(&meta.program) {
             meta.argv.pop();
             meta.prompt_on_stdin = true;
         } else {
