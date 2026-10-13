@@ -50,8 +50,9 @@ pub enum Scope {
 const RUNNING_CYCLE_MS: i64 = 2400;
 const RUNNING_DIM: [u8; 3] = [48, 120, 140];
 const RUNNING_BRIGHT: [u8; 3] = [120, 220, 240];
-/// Running-mark frames without truecolor: neighbours in the braille rotation.
-const RUNNING_FRAMES: [&str; 2] = ["⣾", "⣽"];
+/// Running-mark frames without truecolor: full cells missing dot 5, then dot 6,
+/// so the gap steps between the two middle-right positions.
+const RUNNING_FRAMES: [&str; 2] = ["⣯", "⣟"];
 const RUNNING_FRAME_MS: i64 = 750;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +69,7 @@ pub enum Indicator {
 impl Indicator {
     /// The row mark at a wall-clock time. On a truecolor terminal a running
     /// mark keeps its shape and cycles colour; elsewhere it alternates two
-    /// neighbouring braille frames.
+    /// braille frames whose gap alternates between the middle-right dots.
     pub fn glyph_at(self, now: DateTime<Utc>, theme: Theme) -> &'static str {
         match self {
             Self::Running if theme.truecolor => "⣿",
@@ -3130,7 +3131,7 @@ mod tests {
             let frame = render_at(&rows, &state, None, 80, 8, theme, time);
             strip(&frame.lines[1]).chars().nth(1).unwrap()
         };
-        let expected = |ms: i64| if (ms / 750) % 2 == 0 { '⣾' } else { '⣽' };
+        let expected = |ms: i64| if (ms / 750) % 2 == 0 { '⣯' } else { '⣟' };
         for theme in [Theme::PALETTE, Theme::PLAIN] {
             for redraws in [
                 vec![0, 125, 250, 375, 500, 625, 749, 750, 875, 1499, 1500, 2250],

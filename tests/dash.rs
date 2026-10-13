@@ -916,7 +916,7 @@ fn themes_keep_the_palette_or_only_attributes() {
     let shape = |frame: &dash::Frame| -> Vec<String> {
         plain(frame)
             .iter()
-            .map(|line| line.replace(['⣿', '⣾', '⣽'], "•"))
+            .map(|line| line.replace(['⣿', '⣯', '⣟'], "•"))
             .collect()
     };
     assert_eq!(

@@ -1274,7 +1274,7 @@ window only as far as it must.
 
 | Mark | Label | Meaning |
 | --- | --- | --- |
-| `⣿` | `running` | not terminal; cycles colour every 2.4 seconds, or alternates `⣾` and `⣽` every 0.75 seconds without truecolor |
+| `⣿` | `running` | not terminal; cycles colour every 2.4 seconds, or alternates `⣯` and `⣟` every 0.75 seconds without truecolor |
 | `!` | `stalled` | the latest `stalled` has no later `stall-cleared` |
 | `✓` | `ready` | exited 0 and pending for `collect` |
 | `·` | `collected` | exited 0 and acknowledged by `collect` |
