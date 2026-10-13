@@ -55,6 +55,8 @@ if '--input-format' in args:
     with open(os.environ['FAKE_INPUT_LOG'], 'a') as f: f.write(json.dumps(second) + '\n')
     print(json.dumps({'type':'result','session_id':'00000000-0000-4000-8000-000000000001','result':'done'}), flush=True)
 else:
+    text = sys.stdin.read()
+    with open(os.environ['FAKE_INPUT_LOG'], 'a') as f: f.write(json.dumps({'prompt':text}) + '\n')
     print(json.dumps({'type':'system','subtype':'init','session_id':'00000000-0000-4000-8000-000000000001'}), flush=True)
     while not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
     print(json.dumps({'type':'result','session_id':'00000000-0000-4000-8000-000000000001','result':'done'}), flush=True)
@@ -473,12 +475,15 @@ fn queued_follow_up_preserves_both_briefs_in_one_resume() {
     });
     let launches = fs::read_to_string(fixture.root.join("launch.jsonl")).unwrap();
     assert_eq!(launches.lines().count(), 2);
-    assert!(launches.contains("new follow-up"));
+    assert!(!launches.contains("new follow-up"));
+    assert!(!launches.contains("old follow-up"));
+    let inputs = fs::read_to_string(fixture.root.join("input.jsonl")).unwrap();
+    assert!(inputs.contains("new follow-up"));
     assert!(
-        launches.contains("old follow-up"),
+        inputs.contains("old follow-up"),
         "first queued brief was lost"
     );
-    assert!(launches.find("old follow-up").unwrap() < launches.find("new follow-up").unwrap());
+    assert!(inputs.find("old follow-up").unwrap() < inputs.find("new follow-up").unwrap());
     assert!(events.iter().any(|event| event.kind == "follow-up"
         && event.data["command_id"] == "old"
         && event.data["outcome"] == "applied"
