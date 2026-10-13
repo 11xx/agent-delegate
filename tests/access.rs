@@ -292,6 +292,53 @@ printf '{"type":"result","result":"foreground gate finished","is_error":false}\n
 }
 
 #[test]
+fn failed_claude_fork_never_adopts_the_echoed_parent_identity() {
+    let fixture = AccessFixture::new();
+    let parent = "11111111-1111-4111-8111-111111111111";
+    executable::write_executable(&fixture.bin.join("claude"),
+        "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"result\",\"is_error\":true,\"session_id\":\"11111111-1111-4111-8111-111111111111\",\"errors\":[\"fork failed\"]}'\nexit 1\n");
+    let output = fixture
+        .command()
+        .args([
+            "fork",
+            parent,
+            "--backend",
+            "claude",
+            "--profile",
+            "explore",
+            "--repo",
+        ])
+        .arg(&fixture.task)
+        .arg("--brief")
+        .arg(&fixture.brief)
+        .output()
+        .unwrap();
+    let run = handle(&output);
+    let waited = fixture
+        .command()
+        .args(["wait", &run, "--timeout", "15", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(waited.status.code(), Some(1), "{waited:?}");
+    let status = fixture
+        .command()
+        .args(["status", &run, "--json"])
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{status:?}");
+    assert!(fixture.meta(&run)["session_id"].is_null());
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert!(status["state"]["executor_id"].is_null());
+    let paths = RunStore::new(fixture.state.join("agent-delegate"))
+        .paths(&run)
+        .unwrap();
+    assert!(!events::read(&paths)
+        .unwrap()
+        .iter()
+        .any(|event| event.kind == "executor-identified"));
+}
+
+#[test]
 fn tools_is_a_usage_error_on_every_launching_command() {
     let fixture = AccessFixture::new();
     let brief = fixture.brief.to_str().unwrap();

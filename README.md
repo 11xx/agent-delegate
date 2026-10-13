@@ -833,6 +833,10 @@ unpriced event leaves money a known subtotal. When tapes states no event
 coverage for a figure, its counters are never complete and the figure is noted
 `event-counter-coverage-unavailable`.
 
+Claude executor identity comes from the stream-json `system/init` record.
+A result record can echo a requested parent and does not establish an
+executor identity; a fork that fails before initialization remains unbound.
+
 Claude launches pin `BASH_DEFAULT_TIMEOUT_MS=1800000` (30 minutes) and
 `BASH_MAX_TIMEOUT_MS=7200000` (two hours) in the child environment and the
 invocation's `--settings` environment block. Fresh, resumed, forked and

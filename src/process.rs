@@ -3726,7 +3726,8 @@ mod tests {
     #[test]
     fn backend_session_extraction_reads_claude_stream_json() {
         let id = "00000000-0000-4000-8000-000000000001";
-        let output = format!("{{\"type\":\"result\",\"session_id\":\"{id}\"}}\n");
+        let output =
+            format!("{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{id}\"}}\n");
         assert_eq!(
             extract_backend_session_id("claude", &output),
             Some(id.to_owned())

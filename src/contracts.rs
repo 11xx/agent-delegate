@@ -528,7 +528,9 @@ claude
   appends a fixed system prompt saying the session is non-interactive and ends
   with its turn, so commands run in the foreground and a turn never ends on
   background work. Stream-json supplies the native
-  session id for retained follow-ups. Claude reports its native session to
+  session id for retained follow-ups only from system/init. A failed result
+  can echo a requested parent id and does not establish an executor.
+  Claude reports its native session to
   agent-status.
 
 pi

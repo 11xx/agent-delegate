@@ -465,10 +465,13 @@ pub fn extract_codex_session_id(output: &str) -> Option<String> {
     })
 }
 
-/// Extract the native Claude session UUID from a stream-json record.
+/// Extract the initialized Claude executor UUID from stream-json.
 pub fn extract_claude_session_id(output: &str) -> Option<String> {
     output.lines().find_map(|line| {
         let record: serde_json::Value = serde_json::from_str(line).ok()?;
+        if record["type"] != "system" || record["subtype"] != "init" {
+            return None;
+        }
         let value = record.get("session_id")?.as_str()?;
         is_session_id(value).then(|| value.to_owned())
     })
@@ -1259,19 +1262,33 @@ mod tests {
     }
 
     #[test]
-    fn claude_session_id_comes_only_from_stream_json() {
+    fn claude_session_id_comes_only_from_stream_json_init() {
         let id = "00000000-0000-4000-8000-000000000001";
         let output =
-            format!("noise session_id: {id}\n{{\"type\":\"result\",\"session_id\":\"{id}\"}}\n");
+            format!("noise session_id: {id}\n{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{id}\"}}\n");
         assert_eq!(extract_claude_session_id(&output), Some(id.to_owned()));
         assert_eq!(
             extract_claude_session_id(&format!("session_id: {id}")),
             None
         );
         assert_eq!(
+            extract_claude_session_id(&format!(
+                "{{\"type\":\"result\",\"is_error\":true,\"session_id\":\"{id}\"}}"
+            )),
+            None
+        );
+        assert_eq!(
             extract_claude_session_id("{\"type\":\"result\",\"session_id\":\"bad\"}"),
             None
         );
+    }
+
+    #[test]
+    fn claude_init_identity_is_not_replaced_by_an_echoed_parent() {
+        let parent = "00000000-0000-4000-8000-000000000001";
+        let child = "00000000-0000-4000-8000-000000000002";
+        let output = format!("{{\"type\":\"result\",\"is_error\":true,\"session_id\":\"{parent}\"}}\n{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{child}\"}}\n{{\"type\":\"result\",\"session_id\":\"{parent}\"}}\n");
+        assert_eq!(extract_claude_session_id(&output), Some(child.into()));
     }
 
     #[test]
