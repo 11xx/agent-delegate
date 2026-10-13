@@ -405,14 +405,10 @@ pub fn codex_images(args: &[String]) -> Vec<PathBuf> {
 
 /// Read the sandbox declared by an exec or app-server invocation.
 pub fn codex_sandbox(argv: &[String]) -> Option<CodexSandbox> {
-    if argv.iter().any(|arg| arg == "--approve-for-me")
-        || argv
-            .windows(2)
-            .any(|pair| pair[0] == "-c" && pair[1] == "approvals_reviewer=\"auto_review\"")
-    {
+    if argv.iter().any(|arg| arg == "--approve-for-me") {
         return Some(CodexSandbox::AutoReview);
     }
-    argv.windows(2).find_map(|pair| {
+    let sandbox = argv.windows(2).find_map(|pair| {
         let value = if pair[0] == "-s" {
             pair[1].as_str()
         } else if pair[0] == "-c" {
@@ -426,7 +422,16 @@ pub fn codex_sandbox(argv: &[String]) -> Option<CodexSandbox> {
             "danger-full-access" => Some(CodexSandbox::DangerFullAccess),
             _ => None,
         }
-    })
+    });
+    if sandbox == Some(CodexSandbox::WorkspaceWrite)
+        && argv
+            .windows(2)
+            .any(|pair| pair[0] == "-c" && pair[1] == "approvals_reviewer=\"auto_review\"")
+    {
+        Some(CodexSandbox::AutoReview)
+    } else {
+        sandbox
+    }
 }
 
 /// Construct a Codex stdio app-server with the same sandbox roots as exec.
@@ -952,6 +957,24 @@ mod tests {
             stdin: StdinSource::Null,
         };
         assert!(neither.validate_prompt_channel("brief").is_err());
+    }
+
+    #[test]
+    fn reviewer_configuration_does_not_widen_a_recorded_sandbox() {
+        let argv = vec![
+            "app-server".into(),
+            "-c".into(),
+            "approvals_reviewer=\"auto_review\"".into(),
+        ];
+        assert_eq!(codex_sandbox(&argv), None);
+        for sandbox in [CodexSandbox::ReadOnly, CodexSandbox::DangerFullAccess] {
+            let mut configured = argv.clone();
+            configured.extend([
+                "-c".into(),
+                format!("sandbox_mode=\"{}\"", sandbox.as_str()),
+            ]);
+            assert_eq!(codex_sandbox(&configured), Some(sandbox));
+        }
     }
 
     #[test]
