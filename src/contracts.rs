@@ -452,40 +452,57 @@ once the session cannot itself be resumed (cold, dead, another harness or
 another agent's). A cold resume re-sends the whole history at full input
 price; warmth is inactivity, with an hour the horizon to plan against.
 
-  agent-delegate pickup SESSION --bundle DIR --backend B [--lanes N] [--lane-bytes N]
-      [--arc [--change C | --journal F]] [--reconcile [--max-commits N]] [--dry-run]
+PICK UP A SESSION
 
-pickup freezes the session with tapes workset unless DIR already holds a
-workset.json, then writes one read-only scout brief per lane under
-DIR/pickup/briefs/ and DIR/pickup/plan.json (pickup-plan/1) naming each lane's
-output, DIR/pickup/facts/<lane>.jsonl, and the explore route profile. Scouts
-write pickup-fact/1 lines citing <key>#<ordinal> refs from their lane and end
-with a pickup-coverage/1 record. --dry-run stops there and launches nothing.
-Otherwise every lane not yet covered runs as an explore run, at most --lanes
-(default 16, so a smaller pickup runs every lane at once) at once: read-only on Claude and Pi, and workspace-write on Codex,
-whose OS sandbox confines a Codex scout to the bundle; a failed lane runs once more, fresh, and the
-first usage-limit refusal stops launching. tapes locate verifies each cited
-ref; results land in DIR/pickup/ as facts.verified.jsonl,
-facts.unresolved.jsonl, contradictions.jsonl and coverage.json (pickup-run/1).
-Exit 2 marks a partial result: a lane not covered, a quota stop or a stale
-workset. A rerun on the same bundle launches only the lanes not covered.
+Use pickup for a long session, or one with relatives, executors or delegated
+runs; use tapes brief for a short cold session; resume in place while the
+session is warm. One command selects the session the way tapes does, freezes
+it, runs read-only scouts over it and verifies what they report:
 
---reconcile collects machine facts before any lane launches, dry run
-included, into DIR/pickup/machine-facts.jsonl (pickup-machine-fact/1): Arc
-changes, owed debt, journal artifacts and Git commits in the repositories the
-session's sources ran in, over the root session's span from tapes brief. Each
-fact names its native id and the read-only command that observed it; a source
-that cannot be read or does not exist is an absence fact. Once the scout
-lanes are verified, one reconciliation lane, `reconcile`, reads only
-facts.verified.jsonl and machine-facts.jsonl and writes pickup-join/1 lines
-(confirms, contradicts, supersedes, unmatched) ending in a pickup-join-end/1
-record. The verb keeps a join only when its fact_ref names a verified fact and
-its machine_id names a machine fact that is not an absence (a unique commit
-prefix of 7 or more hex characters resolves to the full id). Valid joins go
-to reconcile.verified.jsonl and invalid ones to reconcile.unresolved.jsonl.
-The lane is skipped, with the reason recorded, after a usage-limit stop, on a
-stale workset, with nothing to join, or when its input exceeds 256 KiB. A
-failed lane makes the result partial. --reconcile stays off by default.
+  agent-delegate pickup --latest --here --harness codex --backend <scout backend> --reconcile
+
+The scout backend is whatever the caller's routing instructions name for
+scouts; agent-routing resolve explore --backend <b> shows what each backend
+resolves to. SESSION (an id, a prefix or self) replaces --latest; --exclude
+self, --project PATH and --global select as in tapes. The bundle defaults to
+${XDG_CACHE_HOME:-$HOME/.cache}/agent-delegate/pickup/<harness>-<session>, so
+picking up the same session again resumes it; --bundle DIR overrides it.
+
+Afterwards, pickup prints a next block with absolute paths. The lead:
+1. Every operator-direction, side-effect, debt and question fact, and every
+   claim of completion, approval or exposure, is reread at its reference with
+   tapes locate --text-bytes before it enters the account; the next block
+   prints that command over pickup/reread.jsonl.
+2. Other kinds are reread when contradicted or cited.
+3. Join the facts with current state: arc catchup and arc resume, plus
+   pickup/reconcile.verified.jsonl when present.
+4. Write the account or handoff.
+pickup does not resume implementation, approve, close a topic or discharge
+review debt.
+
+Exit 2 marks a partial result: a lane not covered, a quota stop, a failed
+reconciliation lane or a stale workset. pickup/coverage.json says which
+lanes and why, and pickup/facts.unresolved.jsonl holds facts whose ref did not
+resolve. A rerun on the same bundle launches only the lanes not covered; a
+stale workset needs a new bundle.
+
+  agent-delegate pickup [SESSION | --latest] [selectors] [--bundle DIR] --backend B
+      [--lanes N] [--lane-bytes N] [--arc [--change C | --journal F]]
+      [--reconcile [--max-commits N]] [--dry-run]
+
+Mechanics: tapes workset freezes the session and its relatives into lanes,
+once per bundle. Each lane gets a read-only brief and runs as an explore run,
+at most --lanes (default 16) at once: read-only on Claude and Pi, and
+workspace-write on Codex, whose OS sandbox confines a Codex scout to the
+bundle. A failed lane runs once more, fresh; the first usage-limit refusal
+stops launching. Scouts write pickup-fact/1 lines ending in a
+pickup-coverage/1 record, and tapes locate verifies every cited ref.
+--dry-run stops there and launches nothing, after writing the briefs and
+pickup/plan.json. --reconcile collects machine facts before any lane launches
+(Arc changes, owed debt, journal artifacts and Git commits, with unreadable
+sources recorded as absences), then one reconciliation lane, `reconcile`, reads only the
+verified facts and machine facts and writes pickup-join/1 joins, each checked
+mechanically against both. --reconcile stays off by default.
 
 agent-status is the authority on session liveness; tapes reads its
 transcript. Never infer liveness from a process listing: an idling

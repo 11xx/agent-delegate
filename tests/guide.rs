@@ -317,11 +317,12 @@ fn guide_and_help_name_pickup_as_the_third_follow_up_shape() {
     let guide = guide();
     for required in [
         "pick up from the recordings once the session cannot itself be resumed",
-        "agent-delegate pickup SESSION --bundle DIR --backend B [--lanes N]",
+        "agent-delegate pickup [SESSION | --latest] [selectors] [--bundle DIR] --backend B",
         "--dry-run stops there and launches nothing",
         "A rerun on the same bundle launches only the lanes not covered",
         "whose OS sandbox confines a Codex scout to the bundle",
         "--reconcile collects machine facts before any lane launches",
+        "${XDG_CACHE_HOME:-$HOME/.cache}/agent-delegate/pickup/<harness>-<session>",
         "one reconciliation lane, `reconcile`, reads only",
         "--reconcile stays off by default",
     ] {
@@ -338,5 +339,19 @@ fn guide_and_help_name_pickup_as_the_third_follow_up_shape() {
             help.contains(required),
             "pickup help is missing {required:?}"
         );
+    }
+}
+
+#[test]
+fn guide_teaches_picking_up_a_session_and_the_reread_rule() {
+    let guide = guide();
+    for required in [
+        "PICK UP A SESSION",
+        "agent-delegate pickup --latest --here --harness codex --backend",
+        "Every operator-direction, side-effect, debt and question fact, and every claim of completion, approval or exposure, is reread at its reference with tapes locate --text-bytes",
+        "Other kinds are reread when contradicted or cited",
+        "does not resume implementation, approve, close a topic or discharge review debt",
+    ] {
+        assert!(guide.contains(required), "guide is missing {required:?}");
     }
 }

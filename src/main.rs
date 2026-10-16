@@ -144,7 +144,10 @@ enum Command {
     /// Pick up a session's work from its recordings when that session cannot
     /// itself be resumed.
     ///
-    /// The third follow-up shape beside resume and fork. tapes freezes the
+    /// The third follow-up shape beside resume and fork. Name the session, or
+    /// select it with --latest and tapes' selectors; one `tapes show --tail 1`
+    /// read resolves it, and its bundle defaults to a per-session directory
+    /// under the cache, so picking it up again resumes. tapes freezes the
     /// session into BUNDLE/workset.json and lane files (`tapes workset`, run
     /// only when the bundle holds no workset.json); pickup then writes one
     /// read-only scout brief per lane, BUNDLE/pickup/briefs/<lane>.md, and
@@ -160,8 +163,10 @@ enum Command {
     /// tapes locate, and results land in BUNDLE/pickup/ (facts.verified.jsonl,
     /// facts.unresolved.jsonl, contradictions.jsonl, coverage.json as
     /// pickup-run/1). Exit 0 when every lane is covered and the workset is not
-    /// stale, 2 on a partial result. The tapes executable is
-    /// AGENT_DELEGATE_TAPES when set, else tapes on PATH.
+    /// stale, 2 on a partial result. A next block then names the verified
+    /// facts, the tapes locate command that rereads the kinds the lead must
+    /// check, and arc catchup. The tapes executable is AGENT_DELEGATE_TAPES
+    /// when set, else tapes on PATH.
     Pickup(PickupArgs),
     /// Harness hook entry points; they always exit 0.
     #[command(subcommand)]

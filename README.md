@@ -605,12 +605,64 @@ earlier `wait-any` are not returned again.
 ### `pickup`
 
 Pick up a session's work from its recordings when that session cannot itself
-be resumed:
+be resumed.
+
+#### Pick up a session
+
+Use `pickup` for a long session, or one with relatives, executors or
+delegated runs. Use `tapes brief` for a short cold session, and resume in
+place while the session is warm. One command does the rest:
 
 ```sh
-agent-delegate pickup SESSION --bundle DIR --backend B [--lanes N] [--lane-bytes N] \
-    [--arc [--change C | --journal F]] [--reconcile [--max-commits N]] [--dry-run]
+agent-delegate pickup --latest --here --harness codex --backend <scout backend> --reconcile
 ```
+
+The scout backend is whatever the caller's routing instructions name for
+scouts; `agent-routing resolve explore --backend <b>` shows what each backend
+resolves to.
+
+pickup then prints a `next:` block with absolute paths, and the lead works
+through it:
+
+1. Every `operator-direction`, `side-effect`, `debt` and `question` fact, and
+   every `claim` of completion, approval or exposure, is reread at its
+   reference with `tapes locate --text-bytes` before it enters the account.
+   The block prints that command over `pickup/reread.jsonl`, which lists
+   those kinds and every claim.
+2. Other kinds are reread when contradicted or cited.
+3. Join the facts with current state: `arc catchup` and `arc resume`, plus
+   `pickup/reconcile.verified.jsonl` when present.
+4. Write the account or handoff.
+
+pickup does not resume implementation, approve, close a topic or discharge
+review debt. Exit 2 marks a partial result. `pickup/coverage.json` says which
+lanes failed and why, `pickup/facts.unresolved.jsonl` holds facts whose ref did
+not resolve, and a rerun on the same bundle launches only what is missing.
+
+#### Selection, bundle and mechanics
+
+```sh
+agent-delegate pickup [SESSION | --latest] [--exclude S]... [--harness H] \
+    [--here | --project PATH | --global] [--bundle DIR] --backend B [--lanes N] \
+    [--lane-bytes N] [--arc [--change C | --journal F]] \
+    [--reconcile [--max-commits N]] [--dry-run]
+```
+
+`SESSION` is an id, a unique prefix or `self`. Without it, `--latest` and
+tapes' selectors choose the session. `--exclude` repeats, and
+`--exclude self` passes over the caller's own session. Unless a named
+session comes with `--bundle`, pickup first resolves the selection with one
+bounded read, `tapes show <selectors> --tail 1 --json`. It prints
+`pickup: <harness> session <id> (<how>)` on stderr and forwards tapes' notes.
+When tapes refuses an ambiguous or absent session, pickup fails with tapes'
+stderr. A `SESSION` together with `--latest` is refused. The resolved id and
+harness are what `tapes workset` freezes.
+
+`--bundle` defaults to
+`${XDG_CACHE_HOME:-$HOME/.cache}/agent-delegate/pickup/<harness>-<session>`,
+so picking up the same session again reuses its bundle and resumes the
+pickup. pickup prints the bundle path on stderr. A default that would fall
+inside a Git repository is refused; pass `--bundle` instead.
 
 `tapes workset` freezes the session and its direct relatives into
 `DIR/workset.json` (`tapes-workset/1`) and one lane file per lane under
@@ -748,7 +800,12 @@ pickup prints one summary line, after a line counting the machine facts under
 `--reconcile`, where the summary also ends with the reconciliation lane's
 outcome. It exits 0 when every lane is covered and the
 workset is not stale, 2 on a partial result (a lane not covered, a quota stop
-or a stale workset, which needs a new workset), and 1 on an error.
+or a stale workset, which needs a new workset), and 1 on an error. A `next:`
+block follows, launch or dry run. It names `facts.verified.jsonl`, the
+`tapes locate --workset DIR --refs DIR/pickup/reread.jsonl --text-bytes N --json`
+command for the facts to reread, `reconcile.verified.jsonl` when it exists,
+and `arc catchup`. `pickup/reread.jsonl` is written from the verified facts
+of those kinds whenever they exist.
 
 A lane output is JSON lines. Each fact is `pickup-fact/1`: `schema`, `lane`,
 `kind`, `ref`, `text` of at most 400 characters and `status` (`observed` for a
