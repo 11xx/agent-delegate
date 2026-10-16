@@ -452,14 +452,22 @@ once the session cannot itself be resumed (cold, dead, another harness or
 another agent's). A cold resume re-sends the whole history at full input
 price; warmth is inactivity, with an hour the horizon to plan against.
 
-  agent-delegate pickup SESSION --bundle DIR --dry-run [--lane-bytes N] [--repo PATH]
+  agent-delegate pickup SESSION --bundle DIR --backend B [--lanes N] [--lane-bytes N]
+      [--arc [--change C | --journal F]] [--dry-run]
 
 pickup freezes the session with tapes workset unless DIR already holds a
 workset.json, then writes one read-only scout brief per lane under
 DIR/pickup/briefs/ and DIR/pickup/plan.json (pickup-plan/1) naming each lane's
 output, DIR/pickup/facts/<lane>.jsonl, and the explore route profile. Scouts
 write pickup-fact/1 lines citing <key>#<ordinal> refs from their lane and end
-with a pickup-coverage/1 record. --dry-run launches nothing and is required.
+with a pickup-coverage/1 record. --dry-run stops there and launches nothing.
+Otherwise every lane not yet covered runs as a read-only explore run, at most
+--lanes (default 6) at once; a failed lane runs once more, fresh, and the
+first usage-limit refusal stops launching. tapes locate verifies each cited
+ref; results land in DIR/pickup/ as facts.verified.jsonl,
+facts.unresolved.jsonl, contradictions.jsonl and coverage.json (pickup-run/1).
+Exit 2 marks a partial result: a lane not covered, a quota stop or a stale
+workset. A rerun on the same bundle launches only the lanes not covered.
 
 agent-status is the authority on session liveness; tapes reads its
 transcript. Never infer liveness from a process listing: an idling

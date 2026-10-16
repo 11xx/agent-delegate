@@ -317,8 +317,9 @@ fn guide_and_help_name_pickup_as_the_third_follow_up_shape() {
     let guide = guide();
     for required in [
         "pick up from the recordings once the session cannot itself be resumed",
-        "agent-delegate pickup SESSION --bundle DIR --dry-run",
-        "--dry-run launches nothing and is required",
+        "agent-delegate pickup SESSION --bundle DIR --backend B [--lanes N]",
+        "--dry-run stops there and launches nothing",
+        "A rerun on the same bundle launches only the lanes not covered",
     ] {
         assert!(guide.contains(required), "guide is missing {required:?}");
     }
@@ -326,7 +327,8 @@ fn guide_and_help_name_pickup_as_the_third_follow_up_shape() {
     for required in [
         "cannot itself be resumed",
         "third follow-up shape beside resume and fork",
-        "--dry-run is required: it launches nothing",
+        "--dry-run stops there and launches nothing",
+        "Exit 0 when every lane is covered",
     ] {
         assert!(
             help.contains(required),

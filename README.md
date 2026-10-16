@@ -608,7 +608,8 @@ Pick up a session's work from its recordings when that session cannot itself
 be resumed:
 
 ```sh
-agent-delegate pickup SESSION --bundle DIR --dry-run [--lane-bytes N] [--repo PATH]
+agent-delegate pickup SESSION --bundle DIR --backend B [--lanes N] [--lane-bytes N] \
+    [--arc [--change C | --journal F]] [--dry-run]
 ```
 
 `tapes workset` freezes the session and its direct relatives into
@@ -623,13 +624,46 @@ For each lane, pickup writes a read-only scout brief,
 `DIR/pickup/briefs/<lane>.md`: the lane file is the only file it reads,
 `DIR/pickup/facts/<lane>.jsonl` the only file it writes, and it runs no git,
 network, journal or Arc command and delegates nothing. `DIR/pickup/plan.json`
-(`pickup-plan/1`) records the session, the workset's root and schema, the
-repository given by `--repo`, and for each lane its id, source key, assigned
+(`pickup-plan/1`) records the session, the workset's root and schema, and for
+each lane its id, source key, assigned
 turn range, lane file, brief, output and route profile `explore`.
 
-`--dry-run` writes the briefs and plan and launches nothing. It is required:
-without it pickup refuses before touching the bundle, because launching lanes
-is not implemented.
+`--dry-run` stops there and launches nothing; `--backend` is required
+otherwise.
+
+Without it, pickup runs every lane whose output does not validate as covered,
+so a rerun on the same bundle launches only the lanes still missing. At most
+`--lanes` (default 6, at least 1) run at once. Each lane is an `agent-delegate
+run --profile explore --sandbox read-only` on `--backend`, with the lane's
+brief, the label `pickup-<lane>` and the bundle as its working directory, so
+it gets the routing, memory scope, events and Arc ceremonies of any run;
+`--arc` and its subject pass through, and are refused when the bundle is not
+inside a Git repository. Finished lanes are collected as `wait-any` does,
+under the `pickup` consumer, and free slots refill from the lanes still
+waiting. A lane that fails or leaves invalid coverage runs once more as a
+fresh run, never a resume; a second failure leaves it failed. The first
+usage-limit refusal stops launching: running lanes are still collected,
+nothing is retried and no other backend or model is tried.
+
+Every valid fact of a covered lane is then checked with `tapes locate
+--workset DIR --refs DIR/pickup/refs.jsonl --json`. Results land in
+`DIR/pickup/`:
+
+- `facts.verified.jsonl`: facts whose `ref` resolved, each with a `locate`
+  object carrying the resolved turn's kind, lane and timestamp.
+- `facts.unresolved.jsonl`: invalid fact lines (lane, line, reason) and facts
+  whose ref did not resolve (lane, reason as locate's outcome, fact).
+- `contradictions.jsonl` (`pickup-contradiction/1`): each pair of verified
+  facts where one's `supersedes` names a ref the other cites, and each
+  `correction` fact, with the refs and lanes involved.
+- `coverage.json` (`pickup-run/1`): each lane's state (`covered`, `failed`,
+  `not-run`), attempts, run handles, failure, coverage record and counts of
+  valid, invalid, verified and unresolved facts; the workset's root, sources
+  and `stale`; whether the run is complete, and its stop reason.
+
+pickup prints one summary line. It exits 0 when every lane is covered and the
+workset is not stale, 2 on a partial result (a lane not covered, a quota stop
+or a stale workset, which needs a new workset), and 1 on an error.
 
 A lane output is JSON lines. Each fact is `pickup-fact/1`: `schema`, `lane`,
 `kind`, `ref`, `text` of at most 400 characters and `status` (`observed` for a
