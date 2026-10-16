@@ -311,3 +311,26 @@ fn guide_and_readme_list_every_measurement_reason_tapes_records() {
         }
     }
 }
+
+#[test]
+fn guide_and_help_name_pickup_as_the_third_follow_up_shape() {
+    let guide = guide();
+    for required in [
+        "pick up from the recordings once the session cannot itself be resumed",
+        "agent-delegate pickup SESSION --bundle DIR --dry-run",
+        "--dry-run launches nothing and is required",
+    ] {
+        assert!(guide.contains(required), "guide is missing {required:?}");
+    }
+    let help = stdout_of(&["pickup", "--help"]);
+    for required in [
+        "cannot itself be resumed",
+        "third follow-up shape beside resume and fork",
+        "--dry-run is required: it launches nothing",
+    ] {
+        assert!(
+            help.contains(required),
+            "pickup help is missing {required:?}"
+        );
+    }
+}

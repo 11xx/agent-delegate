@@ -327,7 +327,9 @@ There are three native follow-up shapes:
 
 - Resume a session while its cache is warm.
 - Fork a session when two directions must run from one prefix.
-- Write a fresh, self-contained brief when the session has gone cold.
+- Pick the session up from its recordings with `pickup` when it cannot itself
+  be resumed: it has gone cold, died, ran on another harness or belonged to
+  another agent.
 
 An unfinished computer-use round adds a fourth caller-visible state: a
 follow-up to a parent whose round, or an earlier follow-up of the same parent,
@@ -599,6 +601,50 @@ a kind use `exited`. JSON `status` preserves the child's status.
 When `--timeout` expires first it exits `124` and prints nothing, or
 `{"outcome":"timeout"}` with `--json`. Runs already collected by `wait` or an
 earlier `wait-any` are not returned again.
+
+### `pickup`
+
+Pick up a session's work from its recordings when that session cannot itself
+be resumed:
+
+```sh
+agent-delegate pickup SESSION --bundle DIR --dry-run [--lane-bytes N] [--repo PATH]
+```
+
+`tapes workset` freezes the session and its direct relatives into
+`DIR/workset.json` (`tapes-workset/1`) and one lane file per lane under
+`DIR/lanes/`. It runs only when `DIR/workset.json` is missing, with
+`--lane-bytes` passed through; an existing workset is reused, so a pickup never
+re-freezes its bundle. A workset of any other schema is refused. tapes is the
+executable named by `AGENT_DELEGATE_TAPES`, else `tapes` on `PATH`; a missing
+executable or a failed `tapes workset` is an error carrying tapes' stderr.
+
+For each lane, pickup writes a read-only scout brief,
+`DIR/pickup/briefs/<lane>.md`: the lane file is the only file it reads,
+`DIR/pickup/facts/<lane>.jsonl` the only file it writes, and it runs no git,
+network, journal or Arc command and delegates nothing. `DIR/pickup/plan.json`
+(`pickup-plan/1`) records the session, the workset's root and schema, the
+repository given by `--repo`, and for each lane its id, source key, assigned
+turn range, lane file, brief, output and route profile `explore`.
+
+`--dry-run` writes the briefs and plan and launches nothing. It is required:
+without it pickup refuses before touching the bundle, because launching lanes
+is not implemented.
+
+A lane output is JSON lines. Each fact is `pickup-fact/1`: `schema`, `lane`,
+`kind`, `ref`, `text` of at most 400 characters and `status` (`observed` for a
+tool result, `claimed` for an operator or assistant statement), with optional
+`subject`, `supersedes` (refs), `native_id` and `ts`. The kinds are
+`operator-direction`, `decision`, `claim`, `verification`, `debt`, `write`,
+`side-effect`, `correction`, `next-action` and `question`. A `ref` is a
+`<key>#<ordinal>` reference copied from the lane section. The last line is a
+`pickup-coverage/1` record: `schema`, `lane`, `assigned` and `read` (each
+`first` and `last` refs), `omissions`, `failures`, `truncated`, `unresolved`
+refs and `facts`, the count. Validation is syntactic: a ref has the
+`<key>#<ordinal>` shape and the lane's source key, the lane id and assigned
+range match, and `facts` equals the valid fact lines. Invalid fact lines are
+reported by line number. Facts with no coverage record, or a missing output,
+make a failed lane; a coverage record with no facts is full coverage.
 
 ### `run`
 

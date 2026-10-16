@@ -447,9 +447,19 @@ passes validation again. A stored handle refuses --allow-experimental and
 reaches the policy they opt into.
 
 A follow-up has three shapes: resume in place while the cache is warm, fork
-when two directions must run from one prefix, or write a fresh self-contained
-brief once it has gone cold. A cold resume re-sends the whole history at full
-input price; warmth is inactivity, with an hour the horizon to plan against.
+when two directions must run from one prefix, or pick up from the recordings
+once the session cannot itself be resumed (cold, dead, another harness or
+another agent's). A cold resume re-sends the whole history at full input
+price; warmth is inactivity, with an hour the horizon to plan against.
+
+  agent-delegate pickup SESSION --bundle DIR --dry-run [--lane-bytes N] [--repo PATH]
+
+pickup freezes the session with tapes workset unless DIR already holds a
+workset.json, then writes one read-only scout brief per lane under
+DIR/pickup/briefs/ and DIR/pickup/plan.json (pickup-plan/1) naming each lane's
+output, DIR/pickup/facts/<lane>.jsonl, and the explore route profile. Scouts
+write pickup-fact/1 lines citing <key>#<ordinal> refs from their lane and end
+with a pickup-coverage/1 record. --dry-run launches nothing and is required.
 
 agent-status is the authority on session liveness; tapes reads its
 transcript. Never infer liveness from a process listing: an idling
