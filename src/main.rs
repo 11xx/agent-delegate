@@ -152,8 +152,9 @@ enum Command {
     /// output BUNDLE/pickup/facts/<lane>.jsonl and the explore route profile.
     /// --dry-run stops there and launches nothing.
     ///
-    /// Otherwise every lane whose output is not covered runs as a read-only
-    /// explore run on --backend, at most --lanes at a time, collected as
+    /// Otherwise every lane whose output is not covered runs as an explore
+    /// run on --backend (read-only; on Codex workspace-write, an OS sandbox
+    /// confining the scout to the bundle), at most --lanes at a time, collected as
     /// wait-any does; a lane that fails is run once more, fresh. The first
     /// usage-limit refusal stops launching. Each cited ref is checked with
     /// tapes locate, and results land in BUNDLE/pickup/ (facts.verified.jsonl,

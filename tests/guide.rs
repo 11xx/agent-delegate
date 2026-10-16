@@ -320,6 +320,7 @@ fn guide_and_help_name_pickup_as_the_third_follow_up_shape() {
         "agent-delegate pickup SESSION --bundle DIR --backend B [--lanes N]",
         "--dry-run stops there and launches nothing",
         "A rerun on the same bundle launches only the lanes not covered",
+        "whose OS sandbox confines a Codex scout to the bundle",
     ] {
         assert!(guide.contains(required), "guide is missing {required:?}");
     }

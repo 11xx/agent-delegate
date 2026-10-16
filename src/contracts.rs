@@ -461,8 +461,9 @@ DIR/pickup/briefs/ and DIR/pickup/plan.json (pickup-plan/1) naming each lane's
 output, DIR/pickup/facts/<lane>.jsonl, and the explore route profile. Scouts
 write pickup-fact/1 lines citing <key>#<ordinal> refs from their lane and end
 with a pickup-coverage/1 record. --dry-run stops there and launches nothing.
-Otherwise every lane not yet covered runs as a read-only explore run, at most
---lanes (default 6) at once; a failed lane runs once more, fresh, and the
+Otherwise every lane not yet covered runs as an explore run, at most --lanes
+(default 6) at once: read-only on Claude and Pi, and workspace-write on Codex,
+whose OS sandbox confines a Codex scout to the bundle; a failed lane runs once more, fresh, and the
 first usage-limit refusal stops launching. tapes locate verifies each cited
 ref; results land in DIR/pickup/ as facts.verified.jsonl,
 facts.unresolved.jsonl, contradictions.jsonl and coverage.json (pickup-run/1).

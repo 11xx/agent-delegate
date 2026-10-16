@@ -142,12 +142,23 @@ pub struct InvalidLine {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CountMismatch {
+    /// The coverage record's `facts`.
+    pub claimed: usize,
+    /// The valid fact lines.
+    pub counted: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaneOutcome {
     Covered {
         facts: Vec<Fact>,
         invalid: Vec<InvalidLine>,
         coverage: Box<Coverage>,
+        /// Set when the coverage record's `facts` differs from the valid fact
+        /// lines; the lines are trusted.
+        count_mismatch: Option<CountMismatch>,
     },
     /// No usable coverage record: the lane must be run again.
     Failed {
@@ -207,7 +218,7 @@ fn check_fact(fact: &Fact, lane: &LaneSpec) -> Result<(), String> {
     Ok(())
 }
 
-fn check_coverage(coverage: &Coverage, lane: &LaneSpec, valid_facts: usize) -> Result<(), String> {
+fn check_coverage(coverage: &Coverage, lane: &LaneSpec) -> Result<(), String> {
     if coverage.lane != lane.id {
         return Err(format!(
             "coverage lane {:?} is not {:?}",
@@ -231,12 +242,6 @@ fn check_coverage(coverage: &Coverage, lane: &LaneSpec, valid_facts: usize) -> R
                 "unresolved {unresolved:?} is not a <key>#<ordinal> reference"
             ));
         }
-    }
-    if coverage.facts != valid_facts {
-        return Err(format!(
-            "coverage counts {} facts but the lane has {valid_facts} valid fact lines",
-            coverage.facts
-        ));
     }
     Ok(())
 }
@@ -304,9 +309,13 @@ pub fn validate_lane_output(path: &Path, lane: &LaneSpec) -> LaneOutcome {
     };
     let coverage = serde_json::from_str::<Coverage>(line)
         .map_err(|error| error.to_string())
-        .and_then(|coverage| check_coverage(&coverage, lane, facts.len()).map(|()| coverage));
+        .and_then(|coverage| check_coverage(&coverage, lane).map(|()| coverage));
     match coverage {
         Ok(coverage) => LaneOutcome::Covered {
+            count_mismatch: (coverage.facts != facts.len()).then_some(CountMismatch {
+                claimed: coverage.facts,
+                counted: facts.len(),
+            }),
             coverage: Box::new(coverage),
             facts,
             invalid,

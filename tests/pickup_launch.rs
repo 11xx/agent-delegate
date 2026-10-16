@@ -80,7 +80,7 @@ if behave == "correct":
     facts.append({**fact, "kind": "correction", "ref": last, "text": "the earlier decision was wrong", "supersedes": ["s0#0"]})
 coverage = {"schema": "pickup-coverage/1", "lane": lane, "assigned": {"first": first, "last": last},
             "read": {"first": first, "last": last}, "omissions": [], "failures": [], "truncated": False,
-            "unresolved": [], "facts": len(facts)}
+            "unresolved": [], "facts": len(facts) + (behave == "miscount")}
 with open(output, "w") as out:
     for line in facts:
         out.write(json.dumps(line) + "\n")
@@ -249,19 +249,25 @@ fn a_failed_lane_is_retried_once_and_a_rerun_launches_only_uncovered_lanes() {
         .unwrap()
         .contains("not a pickup-coverage/1 record"));
     assert_eq!(fixture.launched(), ["s0-0", "s0-1", "s0-1", "s0-2", "s1-0"]);
+    let first_record = fixture.lane("s0-0");
+    assert_eq!(first_record["attempts"], 1);
 
     fs::remove_file(fixture.root.join("launched-lanes")).unwrap();
     fs::remove_file(fixture.root.join("behave/s0-1")).unwrap();
     let output = fixture.pickup(&[]);
     assert_eq!(output.status.code(), Some(0), "{}", report(&output));
     assert_eq!(fixture.launched(), ["s0-1"]);
-    assert_eq!(fixture.lane("s0-0")["attempts"], 0);
+    // Skipped lanes keep the record of the runs that produced their facts.
+    assert_eq!(fixture.lane("s0-0"), first_record);
+    let retried = fixture.lane("s0-1");
     assert_eq!(fixture.lines("facts.verified.jsonl").len(), 4);
 
     fs::remove_file(fixture.root.join("launched-lanes")).unwrap();
     let output = fixture.pickup(&[]);
     assert_eq!(output.status.code(), Some(0), "{}", report(&output));
     assert!(fixture.launched().is_empty());
+    assert_eq!(fixture.lane("s0-0"), first_record);
+    assert_eq!(fixture.lane("s0-1"), retried);
 }
 
 #[test]
@@ -349,5 +355,22 @@ fn a_dry_run_after_launch_leaves_results_alone() {
     let output = fixture.pickup(&["--dry-run"]);
     assert!(output.status.success(), "{}", report(&output));
     assert!(fixture.launched().is_empty());
+    assert_eq!(fixture.lines("facts.verified.jsonl").len(), 4);
+}
+
+#[test]
+fn a_miscounted_coverage_record_covers_the_lane_and_records_the_mismatch() {
+    let fixture = Fixture::new();
+    fixture.behave("s0-2", "miscount");
+    let output = fixture.pickup(&[]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    let lane = fixture.lane("s0-2");
+    assert_eq!(lane["state"], "covered");
+    assert_eq!(lane["attempts"], 1);
+    assert_eq!(
+        lane["count_mismatch"],
+        serde_json::json!({"claimed": 2, "counted": 1})
+    );
+    assert_eq!(fixture.lane("s0-0")["count_mismatch"], Value::Null);
     assert_eq!(fixture.lines("facts.verified.jsonl").len(), 4);
 }

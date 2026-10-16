@@ -9,13 +9,12 @@
 
 use crate::arc::terminal_backend_reason;
 use crate::pickup::{tapes_program, Plan, PlanLane, SCOUT_PROFILE};
-use crate::pickup_facts::{
-    validate_lane_output, Coverage, Fact, FactKind, LaneOutcome, LaneSpec, RefRange,
-};
+use crate::pickup_facts::{validate_lane_output, Fact, FactKind, LaneOutcome, LaneSpec, RefRange};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -93,22 +92,37 @@ pub fn launch(plan: &Plan, options: &LaunchOptions) -> Result<PickupSummary> {
         );
     }
     let exe = std::env::current_exe().context("locate the agent-delegate executable")?;
+    let previous = previous_records(&plan.bundle);
     let mut runs: Vec<LaneRun> = plan
         .lanes
         .iter()
         .map(|lane| {
             let outcome = validate_lane_output(&lane.output, &lane_spec(lane));
-            let covered = is_covered(&outcome);
+            if !is_covered(&outcome) {
+                return LaneRun {
+                    state: LaneState::NotRun,
+                    attempts: 0,
+                    handles: Vec::new(),
+                    failures: Vec::new(),
+                    outcome: None,
+                };
+            }
+            // A lane skipped as covered keeps the record of the runs that
+            // produced its output.
+            let record = previous.get(&lane.id);
+            let field = |name: &str| record.map(|record| record[name].clone());
             LaneRun {
-                state: if covered {
-                    LaneState::Covered
-                } else {
-                    LaneState::NotRun
-                },
-                attempts: 0,
-                handles: Vec::new(),
-                failures: Vec::new(),
-                outcome: covered.then_some(outcome),
+                state: LaneState::Covered,
+                attempts: field("attempts")
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(0) as u32,
+                handles: field("handles")
+                    .and_then(|value| serde_json::from_value(value).ok())
+                    .unwrap_or_default(),
+                failures: field("failures")
+                    .and_then(|value| serde_json::from_value(value).ok())
+                    .unwrap_or_default(),
+                outcome: Some(outcome),
             }
         })
         .collect();
@@ -176,6 +190,22 @@ pub fn launch(plan: &Plan, options: &LaunchOptions) -> Result<PickupSummary> {
     finish(plan, options, &runs, stop)
 }
 
+/// The lane records of the bundle's last `coverage.json`, by lane id.
+fn previous_records(bundle: &Path) -> HashMap<String, Value> {
+    let Ok(bytes) = fs::read(bundle.join("pickup/coverage.json")) else {
+        return HashMap::new();
+    };
+    let Ok(report) = serde_json::from_slice::<Value>(&bytes) else {
+        return HashMap::new();
+    };
+    report["lanes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|lane| Some((lane["id"].as_str()?.to_owned(), lane.clone())))
+        .collect()
+}
+
 fn inside_git_work_tree(dir: &Path) -> bool {
     Command::new("git")
         .arg("-C")
@@ -185,32 +215,56 @@ fn inside_git_work_tree(dir: &Path) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+/// The scout's access. Codex's read-only OS sandbox would block the lane's
+/// one write, so a Codex scout gets workspace-write over its working
+/// directory, the bundle; on Claude and Pi read-only is an instruction and
+/// the brief already names the one file to write.
+fn lane_sandbox(backend: &str) -> &'static str {
+    if backend == "codex" {
+        "workspace-write"
+    } else {
+        "read-only"
+    }
+}
+
+/// The `agent-delegate` arguments that launch one lane.
+fn lane_run_args(plan: &Plan, lane: &PlanLane, options: &LaunchOptions) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
+        "run",
+        "--profile",
+        SCOUT_PROFILE,
+        "--backend",
+        &options.backend,
+        "--sandbox",
+        lane_sandbox(&options.backend),
+        "--label",
+        &format!("pickup-{}", lane.id),
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    args.extend([
+        "--brief".into(),
+        lane.brief.clone().into(),
+        "--repo".into(),
+        plan.bundle.clone().into(),
+    ]);
+    if options.arc {
+        args.push("--arc".into());
+        if let Some(change) = &options.change {
+            args.extend(["--change".into(), change.into()]);
+        }
+        if let Some(journal) = &options.journal {
+            args.extend(["--journal".into(), journal.into()]);
+        }
+    }
+    args
+}
+
 fn start_lane(exe: &Path, plan: &Plan, lane: &PlanLane, options: &LaunchOptions) -> Result<String> {
     remove_if_present(&lane.output)?;
     let mut command = Command::new(exe);
-    command
-        .args([
-            "run",
-            "--profile",
-            SCOUT_PROFILE,
-            "--backend",
-            &options.backend,
-        ])
-        .arg("--brief")
-        .arg(&lane.brief)
-        .args(["--sandbox", "read-only", "--label"])
-        .arg(format!("pickup-{}", lane.id))
-        .arg("--repo")
-        .arg(&plan.bundle);
-    if options.arc {
-        command.arg("--arc");
-        if let Some(change) = &options.change {
-            command.args(["--change", change]);
-        }
-        if let Some(journal) = &options.journal {
-            command.args(["--journal", journal]);
-        }
-    }
+    command.args(lane_run_args(plan, lane, options));
     let output = command.output().context("start agent-delegate run")?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
@@ -402,9 +456,13 @@ fn finish(
         .zip(runs)
         .zip(&counts)
         .map(|((lane, run), counts)| {
-            let coverage: Option<&Coverage> = match &run.outcome {
-                Some(LaneOutcome::Covered { coverage, .. }) => Some(coverage),
-                _ => None,
+            let (coverage, count_mismatch) = match &run.outcome {
+                Some(LaneOutcome::Covered {
+                    coverage,
+                    count_mismatch,
+                    ..
+                }) => (Some(coverage), *count_mismatch),
+                _ => (None, None),
             };
             json!({
                 "id": lane.id,
@@ -414,6 +472,7 @@ fn finish(
                 "handles": run.handles,
                 "failures": run.failures,
                 "coverage": coverage,
+                "count_mismatch": count_mismatch,
                 "counts": counts,
             })
         })
@@ -489,4 +548,80 @@ pub fn contradictions(facts: &[&Fact]) -> Vec<Value> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pickup::{PlanRange, PlanWorkset, PLAN_SCHEMA};
+
+    fn plan() -> Plan {
+        Plan {
+            schema: PLAN_SCHEMA,
+            session: "sess-1".into(),
+            bundle: "/bundle".into(),
+            workset: PlanWorkset {
+                schema: "tapes-workset/1".into(),
+                root: "sess-1".into(),
+                file: "/bundle/workset.json".into(),
+            },
+            lanes: vec![PlanLane {
+                id: "s0-0".into(),
+                source: "s0".into(),
+                assigned: PlanRange {
+                    first: "s0#0".into(),
+                    last: "s0#9".into(),
+                },
+                lane_file: "/bundle/lanes/s0-0.md".into(),
+                brief: "/bundle/pickup/briefs/s0-0.md".into(),
+                output: "/bundle/pickup/facts/s0-0.jsonl".into(),
+                route_profile: SCOUT_PROFILE,
+            }],
+        }
+    }
+
+    fn args_for(backend: &str) -> Vec<String> {
+        let plan = plan();
+        let options = LaunchOptions {
+            backend: backend.into(),
+            lanes: 1,
+            arc: false,
+            change: None,
+            journal: None,
+        };
+        lane_run_args(&plan, &plan.lanes[0], &options)
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn codex_scouts_write_inside_the_bundle_and_others_are_read_only() {
+        for (backend, sandbox) in [
+            ("codex", "workspace-write"),
+            ("claude", "read-only"),
+            ("pi", "read-only"),
+            ("opencode", "read-only"),
+        ] {
+            assert_eq!(
+                args_for(backend),
+                [
+                    "run",
+                    "--profile",
+                    "explore",
+                    "--backend",
+                    backend,
+                    "--sandbox",
+                    sandbox,
+                    "--label",
+                    "pickup-s0-0",
+                    "--brief",
+                    "/bundle/pickup/briefs/s0-0.md",
+                    "--repo",
+                    "/bundle",
+                ],
+                "{backend}"
+            );
+        }
+    }
 }

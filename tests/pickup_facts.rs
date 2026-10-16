@@ -2,7 +2,7 @@
 //! record that ends every lane output.
 
 use agent_delegate::pickup_facts::{
-    validate_lane_output, FactKind, LaneOutcome, LaneSpec, RefRange,
+    validate_lane_output, CountMismatch, FactKind, LaneOutcome, LaneSpec, RefRange,
 };
 use serde_json::json;
 use std::fs;
@@ -179,13 +179,25 @@ fn a_missing_output_file_fails_the_lane() {
 }
 
 #[test]
-fn a_facts_count_mismatch_fails_the_lane() {
+fn a_facts_count_mismatch_still_covers_the_lane_with_the_counted_lines() {
     let path = output(&[
         fact("claim", "s0#12", "valid"),
         fact("rumour", "s0#13", "invalid, not counted"),
         coverage(2),
     ]);
-    assert!(failed(&path).contains("counts 2 facts but the lane has 1 valid"));
+    let (count, invalid) = covered(&path);
+    assert_eq!(count, 1);
+    assert_eq!(invalid.len(), 1);
+    let LaneOutcome::Covered { count_mismatch, .. } = validate_lane_output(&path, &lane()) else {
+        unreachable!("covered above");
+    };
+    assert_eq!(
+        count_mismatch,
+        Some(CountMismatch {
+            claimed: 2,
+            counted: 1
+        })
+    );
 }
 
 #[test]

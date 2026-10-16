@@ -632,10 +632,14 @@ turn range, lane file, brief, output and route profile `explore`.
 otherwise.
 
 Without it, pickup runs every lane whose output does not validate as covered,
-so a rerun on the same bundle launches only the lanes still missing. At most
+so a rerun on the same bundle launches only the lanes still missing; a lane
+skipped as covered keeps its attempts, handles and failures from the previous
+`coverage.json`, so the record still names the runs behind its facts. At most
 `--lanes` (default 6, at least 1) run at once. Each lane is an `agent-delegate
-run --profile explore --sandbox read-only` on `--backend`, with the lane's
-brief, the label `pickup-<lane>` and the bundle as its working directory, so
+run --profile explore` on `--backend` with `--sandbox read-only`, or
+`workspace-write` on Codex, whose read-only OS sandbox would block the lane's
+one write: a Codex scout's OS sandbox confines its writes to the bundle. Each
+run gets the lane's brief, the label `pickup-<lane>` and the bundle as its working directory, so
 it gets the routing, memory scope, events and Arc ceremonies of any run;
 `--arc` and its subject pass through, and are refused when the bundle is not
 inside a Git repository. Finished lanes are collected as `wait-any` does,
@@ -657,7 +661,8 @@ Every valid fact of a covered lane is then checked with `tapes locate
   facts where one's `supersedes` names a ref the other cites, and each
   `correction` fact, with the refs and lanes involved.
 - `coverage.json` (`pickup-run/1`): each lane's state (`covered`, `failed`,
-  `not-run`), attempts, run handles, each failed attempt's reason, coverage record and counts of
+  `not-run`), attempts, run handles, each failed attempt's reason, coverage
+  record, `count_mismatch` (`claimed` and `counted`, or null) and counts of
   valid, invalid, verified and unresolved facts; the workset's root, sources
   and `stale`; whether the run is complete, and its stop reason.
 
@@ -676,8 +681,9 @@ tool result, `claimed` for an operator or assistant statement), with optional
 `first` and `last` refs), `omissions`, `failures`, `truncated`, `unresolved`
 refs and `facts`, the count. Validation is syntactic: a ref has the
 `<key>#<ordinal>` shape and the lane's source key, the lane id and assigned
-range match, and `facts` equals the valid fact lines. Invalid fact lines are
-reported by line number. Facts with no coverage record, or a missing output,
+range match. A `facts` count that differs from the valid fact lines leaves the
+lane covered: the lines are trusted and the run record keeps the mismatch.
+Invalid fact lines are reported by line number. Facts with no coverage record, or a missing output,
 make a failed lane; a coverage record with no facts is full coverage.
 
 ### `run`
