@@ -26,6 +26,9 @@ if args[0] == "workset":
     bundle = opt("--bundle")
     os.makedirs(os.path.join(bundle, "lanes"))
     lanes = [("s0", "s0-0", 0, 9), ("s0", "s0-1", 10, 19), ("s0", "s0-2", 20, 29), ("s1", "s1-0", 0, 4)]
+    count_path = os.path.join(root, "lane-count")
+    if os.path.exists(count_path):
+        lanes = [("s0", f"s0-{i}", i * 10, i * 10 + 9) for i in range(int(open(count_path).read()))]
     sources = {}
     for key, lane, first, last in lanes:
         sources.setdefault(key, []).append({"id": lane, "first_turn": first, "last_turn": last, "file": f"lanes/{lane}.md"})
@@ -131,6 +134,11 @@ impl Fixture {
         write_executable(&root.join("bin/pi"), FAKE_PI);
         write_executable(&root.join("bin/agent-routing"), ROUTE);
         Fixture { root }
+    }
+
+    /// Make the stub workset hold this many lanes, all in source `s0`.
+    fn lane_count(&self, count: usize) {
+        fs::write(self.root.join("lane-count"), count.to_string()).unwrap();
     }
 
     fn behave(&self, lane: &str, behaviour: &str) {
@@ -248,6 +256,20 @@ fn lanes_run_under_the_cap_and_every_fact_is_verified() {
     assert_eq!(verified[0]["locate"]["kind"], "assistant");
     assert!(fixture.lines("facts.unresolved.jsonl").is_empty());
     assert!(fixture.lines("contradictions.jsonl").is_empty());
+}
+
+#[test]
+fn by_default_up_to_sixteen_lanes_run_at_once() {
+    let fixture = Fixture::new();
+    fixture.lane_count(20);
+    for lane in 0..20 {
+        fixture.behave(&format!("s0-{lane}"), "slow");
+    }
+    let output = fixture.pickup(&[]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    assert_eq!(fixture.launched().len(), 20);
+    let peak = fixture.peak();
+    assert!(peak > 6 && peak <= 16, "{peak} lanes ran at once");
 }
 
 #[test]

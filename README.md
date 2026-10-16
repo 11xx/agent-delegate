@@ -635,7 +635,8 @@ Without it, pickup runs every lane whose output does not validate as covered,
 so a rerun on the same bundle launches only the lanes still missing; a lane
 skipped as covered keeps its attempts, handles and failures from the previous
 `coverage.json`, so the record still names the runs behind its facts. At most
-`--lanes` (default 6, at least 1) run at once. Each lane is an `agent-delegate
+`--lanes` (default 16, at least 1) run at once, so a pickup with 16 lanes or
+fewer runs them all together. Each lane is an `agent-delegate
 run --profile explore` on `--backend` with `--sandbox read-only`, or
 `workspace-write` on Codex, whose read-only OS sandbox would block the lane's
 one write: a Codex scout's OS sandbox confines its writes to the bundle. Each

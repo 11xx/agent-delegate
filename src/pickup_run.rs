@@ -33,7 +33,9 @@ pub const CONTRADICTION_SCHEMA: &str = "pickup-contradiction/1";
 pub const COLLECT_CONSUMER: &str = "pickup";
 /// A failed lane is launched once more as a fresh run, never resumed.
 pub const MAX_ATTEMPTS: u32 = 2;
-pub const DEFAULT_LANES: usize = 6;
+/// Most lanes running at once unless `--lanes` says otherwise. Scouts are
+/// cheap and read-only, so a pickup with fewer lanes runs them all at once.
+pub const DEFAULT_LANES: usize = 16;
 /// Exit status of a partial pickup: a lane not covered, a quota stop or a
 /// stale workset.
 pub const PARTIAL_EXIT: i32 = 2;

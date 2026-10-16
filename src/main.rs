@@ -751,7 +751,8 @@ struct PickupArgs {
     /// Backend every lane runs on.
     #[arg(long, required_unless_present = "dry_run")]
     backend: Option<Backend>,
-    /// Most lanes running at once.
+    /// Most lanes running at once (default 16); a pickup with fewer lanes runs
+    /// them all at once.
     #[arg(long, value_name = "N", default_value_t = agent_delegate::pickup_run::DEFAULT_LANES)]
     lanes: usize,
     /// Passed to `tapes workset --lane-bytes` when the workset is frozen.
