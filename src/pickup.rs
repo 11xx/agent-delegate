@@ -3,7 +3,7 @@
 //!
 //! tapes freezes the session into a workset of lanes; pickup writes one
 //! read-only scout brief per lane and a plan naming each lane's brief, output
-//! and route profile.
+//! and route profile. `pickup_run` launches the lanes and verifies their facts.
 
 use crate::pickup_facts::{FactKind, COVERAGE_SCHEMA, FACT_SCHEMA, FACT_TEXT_MAX_CHARS};
 use anyhow::{bail, Context, Result};
@@ -25,8 +25,6 @@ pub struct PickupRequest {
     pub session: String,
     pub bundle: PathBuf,
     pub lane_bytes: Option<String>,
-    pub repo: Option<PathBuf>,
-    pub dry_run: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,8 +55,6 @@ pub struct Plan {
     pub schema: &'static str,
     pub session: String,
     pub bundle: PathBuf,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repo: Option<PathBuf>,
     pub workset: PlanWorkset,
     pub lanes: Vec<PlanLane>,
 }
@@ -93,12 +89,7 @@ pub fn tapes_program() -> OsString {
 
 /// Write the briefs and plan for `request`, freezing a workset first when the
 /// bundle holds none.
-pub fn pickup(request: &PickupRequest) -> Result<Plan> {
-    if !request.dry_run {
-        bail!(
-            "launching lanes is not implemented yet; pass --dry-run to write the briefs and plan"
-        );
-    }
+pub fn prepare(request: &PickupRequest) -> Result<Plan> {
     let workset_path = request.bundle.join("workset.json");
     if !workset_path.exists() {
         freeze_workset(request)?;
@@ -153,7 +144,6 @@ pub fn pickup(request: &PickupRequest) -> Result<Plan> {
         schema: PLAN_SCHEMA,
         session: request.session.clone(),
         bundle: bundle.clone(),
-        repo: request.repo.clone(),
         workset: PlanWorkset {
             schema: workset.schema,
             root: workset.root,

@@ -214,13 +214,22 @@ fn a_workset_with_another_schema_is_refused() {
 }
 
 #[test]
-fn without_dry_run_pickup_refuses_before_freezing() {
+fn without_dry_run_a_backend_is_required() {
     let fixture = Fixture::new();
     let output = fixture.pickup(&[]);
     assert!(!output.status.success());
-    assert!(stderr(&output).contains("launching lanes is not implemented yet"));
+    assert!(stderr(&output).contains("--backend"), "{}", stderr(&output));
     assert!(fixture.tapes_calls().is_empty());
-    assert!(!fixture.bundle().exists());
+    fixture.assert_nothing_launched();
+}
+
+#[test]
+fn lanes_below_one_are_refused() {
+    let fixture = Fixture::new();
+    let output = fixture.pickup(&["--backend", "pi", "--lanes", "0"]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("--lanes must be at least 1"));
+    assert!(fixture.tapes_calls().is_empty());
     fixture.assert_nothing_launched();
 }
 

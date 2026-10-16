@@ -482,7 +482,7 @@ fn clean_event_id(value: &str) -> Option<String> {
     }
 }
 
-fn terminal_backend_reason(reason: &str) -> Option<&'static str> {
+pub(crate) fn terminal_backend_reason(reason: &str) -> Option<&'static str> {
     let reason = reason.strip_prefix("terminal backend error:").or_else(|| {
         reason
             .split_once("terminal backend error:")

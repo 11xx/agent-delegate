@@ -150,7 +150,16 @@ enum Command {
     /// read-only scout brief per lane, BUNDLE/pickup/briefs/<lane>.md, and
     /// BUNDLE/pickup/plan.json (pickup-plan/1) naming each lane's brief, its
     /// output BUNDLE/pickup/facts/<lane>.jsonl and the explore route profile.
-    /// --dry-run is required: it launches nothing. The tapes executable is
+    /// --dry-run stops there and launches nothing.
+    ///
+    /// Otherwise every lane whose output is not covered runs as a read-only
+    /// explore run on --backend, at most --lanes at a time, collected as
+    /// wait-any does; a lane that fails is run once more, fresh. The first
+    /// usage-limit refusal stops launching. Each cited ref is checked with
+    /// tapes locate, and results land in BUNDLE/pickup/ (facts.verified.jsonl,
+    /// facts.unresolved.jsonl, contradictions.jsonl, coverage.json as
+    /// pickup-run/1). Exit 0 when every lane is covered and the workset is not
+    /// stale, 2 on a partial result. The tapes executable is
     /// AGENT_DELEGATE_TAPES when set, else tapes on PATH.
     Pickup(PickupArgs),
     /// Harness hook entry points; they always exit 0.
@@ -738,12 +747,22 @@ struct PickupArgs {
     /// Write the briefs and plan and launch nothing.
     #[arg(long)]
     dry_run: bool,
+    /// Backend every lane runs on.
+    #[arg(long, required_unless_present = "dry_run")]
+    backend: Option<Backend>,
+    /// Most lanes running at once.
+    #[arg(long, value_name = "N", default_value_t = agent_delegate::pickup_run::DEFAULT_LANES)]
+    lanes: usize,
     /// Passed to `tapes workset --lane-bytes` when the workset is frozen.
     #[arg(long, value_name = "N")]
     lane_bytes: Option<String>,
-    /// Repository the scouts run in, recorded in the plan.
-    #[arg(long, value_name = "PATH")]
-    repo: Option<PathBuf>,
+    /// Record each lane's run in Arc; the bundle must be inside a repository.
+    #[arg(long)]
+    arc: bool,
+    #[arg(long, requires = "arc", conflicts_with = "journal")]
+    change: Option<String>,
+    #[arg(long, value_name = "FILE", requires = "arc")]
+    journal: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -986,7 +1005,7 @@ fn run_cli() -> Result<Option<i32>> {
             Ok(None)
         }
         Command::WaitAny(args) => command_wait_any(args),
-        Command::Pickup(args) => command_pickup(args).map(|()| None),
+        Command::Pickup(args) => command_pickup(args),
         Command::Hook(HookCommand::Codex) => {
             if let Err(error) = command_hook_codex() {
                 eprintln!("agent-delegate hook codex: {error:#}");
@@ -1017,25 +1036,35 @@ fn run_cli() -> Result<Option<i32>> {
     }
 }
 
-fn command_pickup(args: PickupArgs) -> Result<()> {
-    let repo = args
-        .repo
-        .as_deref()
-        .map(|repo| resolve_repo(Some(repo)))
-        .transpose()?;
-    let plan = agent_delegate::pickup::pickup(&agent_delegate::pickup::PickupRequest {
+fn command_pickup(args: PickupArgs) -> Result<Option<i32>> {
+    if args.lanes == 0 {
+        bail!("--lanes must be at least 1");
+    }
+    let plan = agent_delegate::pickup::prepare(&agent_delegate::pickup::PickupRequest {
         session: args.session,
         bundle: args.bundle,
         lane_bytes: args.lane_bytes,
-        repo,
-        dry_run: args.dry_run,
     })?;
-    println!(
-        "pickup dry run: {} lanes, plan {}",
-        plan.lanes.len(),
-        plan.bundle.join("pickup/plan.json").display()
-    );
-    Ok(())
+    let Some(backend) = args.backend.filter(|_| !args.dry_run) else {
+        println!(
+            "pickup dry run: {} lanes, plan {}",
+            plan.lanes.len(),
+            plan.bundle.join("pickup/plan.json").display()
+        );
+        return Ok(None);
+    };
+    let summary = agent_delegate::pickup_run::launch(
+        &plan,
+        &agent_delegate::pickup_run::LaunchOptions {
+            backend: backend.as_str().to_owned(),
+            lanes: args.lanes,
+            arc: args.arc,
+            change: args.change,
+            journal: args.journal,
+        },
+    )?;
+    println!("{}", summary.line);
+    Ok(Some(summary.exit_code))
 }
 
 fn command_run(args: RunArgs) -> Result<()> {

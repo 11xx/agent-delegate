@@ -1,0 +1,347 @@
+//! `agent-delegate pickup` launching lanes on a fake backend, validating their
+//! output and verifying refs through a stub `tapes locate`.
+
+#[path = "common/executable.rs"]
+mod executable;
+
+use executable::write_executable;
+use serde_json::Value;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// Freezes a four-lane workset and answers `locate` for every line of the
+/// refs file: `resolved` unless `unresolved/<ref>` names another outcome, with
+/// the workset stale while `stale` exists.
+const STUB_TAPES: &str = r##"#!/usr/bin/env python3
+import json, os, sys
+root = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+def opt(name):
+    return args[args.index(name) + 1] if name in args else None
+if args[0] == "workset":
+    bundle = opt("--bundle")
+    os.makedirs(os.path.join(bundle, "lanes"))
+    lanes = [("s0", "s0-0", 0, 9), ("s0", "s0-1", 10, 19), ("s0", "s0-2", 20, 29), ("s1", "s1-0", 0, 4)]
+    sources = {}
+    for key, lane, first, last in lanes:
+        sources.setdefault(key, []).append({"id": lane, "first_turn": first, "last_turn": last, "file": f"lanes/{lane}.md"})
+        open(os.path.join(bundle, "lanes", lane + ".md"), "w").write(f"# Lane {lane}\n")
+    workset = {"schema": "tapes-workset/1", "root": "sess-1",
+               "sources": [{"key": k, "lanes": v} for k, v in sources.items()]}
+    json.dump(workset, open(os.path.join(bundle, "workset.json"), "w"))
+elif args[0] == "locate":
+    open(os.path.join(root, "locate-calls"), "a").write(" ".join(args) + "\n")
+    references = []
+    refs = opt("--refs")
+    for number, line in enumerate(open(refs) if refs else [], 1):
+        cited = json.loads(line)
+        marker = os.path.join(root, "unresolved", cited["ref"])
+        outcome = open(marker).read().strip() if os.path.exists(marker) else "resolved"
+        entry = {"line": number, "ref": cited["ref"], "cited_lane": cited.get("lane"), "outcome": outcome}
+        if outcome == "resolved":
+            entry.update(kind="assistant", lane=cited.get("lane"), ts="2026-01-01T00:00:00Z")
+        references.append(entry)
+    stale = os.path.exists(os.path.join(root, "stale"))
+    print(json.dumps({"schema": "tapes-locate/1", "root": "sess-1", "stale": stale,
+                      "sources": [{"key": "s0", "state": "changed" if stale else "unchanged"}],
+                      "references": references}))
+else:
+    sys.exit(2)
+"##;
+
+/// A pi backend that follows the scout brief: it writes one fact and a
+/// coverage record to the brief's output, or what `behave/<lane>` asks for.
+/// `live/` holds one entry per running lane; `peak` logs how many it saw.
+const FAKE_PI: &str = r##"#!/usr/bin/env python3
+import json, os, re, sys, time
+root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+brief = sys.stdin.read()
+lane = re.search(r"^# Pickup scout: lane (\S+)$", brief, re.M).group(1)
+output = re.search(r"^- Write only this file: `(.+)`$", brief, re.M).group(1)
+first, last = re.search(r"from `(\S+)` to `(\S+)`", brief).groups()
+open(os.path.join(root, "launched-lanes"), "a").write(lane + "\n")
+live = os.path.join(root, "live", lane)
+open(live, "w").close()
+open(os.path.join(root, "peak"), "a").write(f"{len(os.listdir(os.path.join(root, 'live')))}\n")
+behave_path = os.path.join(root, "behave", lane)
+behave = open(behave_path).read().strip() if os.path.exists(behave_path) else "cover"
+time.sleep(0.2 if behave != "slow" else 1.5)
+os.remove(live)
+if behave == "usage-limit":
+    print("Error: You've hit your usage limit", file=sys.stderr)
+    sys.exit(1)
+fact = {"schema": "pickup-fact/1", "lane": lane, "kind": "decision", "ref": first, "text": f"decided in {lane}", "status": "claimed"}
+facts = [fact]
+if behave == "correct":
+    facts.append({**fact, "kind": "correction", "ref": last, "text": "the earlier decision was wrong", "supersedes": ["s0#0"]})
+coverage = {"schema": "pickup-coverage/1", "lane": lane, "assigned": {"first": first, "last": last},
+            "read": {"first": first, "last": last}, "omissions": [], "failures": [], "truncated": False,
+            "unresolved": [], "facts": len(facts)}
+with open(output, "w") as out:
+    for line in facts:
+        out.write(json.dumps(line) + "\n")
+    if behave != "invalid":
+        out.write(json.dumps(coverage) + "\n")
+"##;
+
+const ROUTE: &str = r#"#!/bin/sh
+printf '%s\n' '{"backend":"pi","effort":"low","model":"fixture-scout","profile":"explore","provider":"fixture-provider","route_version":"fixture","stability":"stable"}'
+"#;
+
+struct Fixture {
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!(
+                "pickup-launch-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+        let _ = fs::remove_dir_all(&root);
+        for dir in ["bin", "live", "behave", "unresolved", "state"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        write_executable(&root.join("tapes"), STUB_TAPES);
+        write_executable(&root.join("bin/pi"), FAKE_PI);
+        write_executable(&root.join("bin/agent-routing"), ROUTE);
+        Fixture { root }
+    }
+
+    fn behave(&self, lane: &str, behaviour: &str) {
+        fs::write(self.root.join("behave").join(lane), behaviour).unwrap();
+    }
+
+    fn bundle(&self) -> PathBuf {
+        self.root.join("bundle")
+    }
+
+    fn pickup(&self, extra: &[&str]) -> Output {
+        let mut path = self.root.join("bin").into_os_string();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let state = self.root.join("state");
+        Command::new(env!("CARGO_BIN_EXE_agent-delegate"))
+            .args(["pickup", "sess-1", "--backend", "pi", "--bundle"])
+            .arg(self.bundle())
+            .args(extra)
+            .env("AGENT_DELEGATE_TAPES", self.root.join("tapes"))
+            .env("PATH", path)
+            .env("XDG_STATE_HOME", &state)
+            .env("PI_CODING_AGENT_DIR", state.join("pi"))
+            .env("PI_CODING_AGENT_SESSION_DIR", state.join("pi/sessions"))
+            .output()
+            .unwrap()
+    }
+
+    fn launched(&self) -> Vec<String> {
+        let mut lanes: Vec<String> = fs::read_to_string(self.root.join("launched-lanes"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lanes.sort();
+        lanes
+    }
+
+    fn peak(&self) -> usize {
+        fs::read_to_string(self.root.join("peak"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| line.parse::<usize>().unwrap())
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn result(&self, name: &str) -> PathBuf {
+        self.bundle().join("pickup").join(name)
+    }
+
+    fn coverage(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.result("coverage.json")).unwrap()).unwrap()
+    }
+
+    fn lines(&self, name: &str) -> Vec<Value> {
+        fs::read_to_string(self.result(name))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn lane(&self, id: &str) -> Value {
+        self.coverage()["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|lane| lane["id"] == id)
+            .unwrap()
+            .clone()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn report(output: &Output) -> String {
+    format!(
+        "status {}\nstdout {}\nstderr {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+const ALL_LANES: [&str; 4] = ["s0-0", "s0-1", "s0-2", "s1-0"];
+
+#[test]
+fn lanes_run_under_the_cap_and_every_fact_is_verified() {
+    let fixture = Fixture::new();
+    let output = fixture.pickup(&["--lanes", "2"]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    assert_eq!(fixture.launched(), ALL_LANES);
+    assert!(fixture.peak() <= 2, "{} lanes ran at once", fixture.peak());
+
+    let coverage = fixture.coverage();
+    assert_eq!(coverage["schema"], "pickup-run/1");
+    assert_eq!(coverage["complete"], true);
+    assert_eq!(coverage["workset"]["stale"], false);
+    for id in ALL_LANES {
+        let lane = fixture.lane(id);
+        assert_eq!(lane["state"], "covered", "{lane}");
+        assert_eq!(lane["attempts"], 1);
+        assert_eq!(lane["handles"].as_array().unwrap().len(), 1);
+        assert_eq!(lane["counts"]["verified"], 1);
+        assert_eq!(lane["coverage"]["schema"], "pickup-coverage/1");
+    }
+    let verified = fixture.lines("facts.verified.jsonl");
+    assert_eq!(verified.len(), 4);
+    assert_eq!(verified[0]["locate"]["outcome"], "resolved");
+    assert_eq!(verified[0]["locate"]["kind"], "assistant");
+    assert!(fixture.lines("facts.unresolved.jsonl").is_empty());
+    assert!(fixture.lines("contradictions.jsonl").is_empty());
+}
+
+#[test]
+fn a_failed_lane_is_retried_once_and_a_rerun_launches_only_uncovered_lanes() {
+    let fixture = Fixture::new();
+    fixture.behave("s0-1", "invalid");
+    let output = fixture.pickup(&[]);
+    assert_eq!(output.status.code(), Some(2), "{}", report(&output));
+    let failed = fixture.lane("s0-1");
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["attempts"], 2);
+    assert_eq!(failed["handles"].as_array().unwrap().len(), 2);
+    assert!(failed["failure"]
+        .as_str()
+        .unwrap()
+        .contains("not a pickup-coverage/1 record"));
+    assert_eq!(fixture.launched(), ["s0-0", "s0-1", "s0-1", "s0-2", "s1-0"]);
+
+    fs::remove_file(fixture.root.join("launched-lanes")).unwrap();
+    fs::remove_file(fixture.root.join("behave/s0-1")).unwrap();
+    let output = fixture.pickup(&[]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    assert_eq!(fixture.launched(), ["s0-1"]);
+    assert_eq!(fixture.lane("s0-0")["attempts"], 0);
+    assert_eq!(fixture.lines("facts.verified.jsonl").len(), 4);
+
+    fs::remove_file(fixture.root.join("launched-lanes")).unwrap();
+    let output = fixture.pickup(&[]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    assert!(fixture.launched().is_empty());
+}
+
+#[test]
+fn a_usage_limit_stops_launching_and_lets_running_lanes_finish() {
+    let fixture = Fixture::new();
+    fixture.behave("s0-0", "usage-limit");
+    fixture.behave("s0-1", "slow");
+    let output = fixture.pickup(&["--lanes", "2"]);
+    assert_eq!(output.status.code(), Some(2), "{}", report(&output));
+    assert_eq!(fixture.launched(), ["s0-0", "s0-1"]);
+    let coverage = fixture.coverage();
+    assert!(coverage["stop_reason"]
+        .as_str()
+        .unwrap()
+        .contains("usage-limit"));
+    assert_eq!(fixture.lane("s0-0")["state"], "failed");
+    assert_eq!(fixture.lane("s0-0")["attempts"], 1);
+    assert_eq!(fixture.lane("s0-1")["state"], "covered");
+    assert_eq!(fixture.lane("s0-2")["state"], "not-run");
+    assert_eq!(fixture.lane("s1-0")["state"], "not-run");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("partial"));
+}
+
+#[test]
+fn unresolved_refs_and_invalid_lines_land_in_the_unresolved_file() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("unresolved/s0#10"), "outside-lane").unwrap();
+    let output = fixture.pickup(&[]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    let unresolved = fixture.lines("facts.unresolved.jsonl");
+    assert_eq!(unresolved.len(), 1);
+    assert_eq!(unresolved[0]["reason"], "outside-lane");
+    assert_eq!(unresolved[0]["fact"]["ref"], "s0#10");
+    assert_eq!(fixture.lines("facts.verified.jsonl").len(), 3);
+    assert_eq!(fixture.lane("s0-1")["counts"]["unresolved"], 1);
+}
+
+#[test]
+fn a_stale_workset_is_a_partial_result() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("stale"), "").unwrap();
+    let output = fixture.pickup(&[]);
+    assert_eq!(output.status.code(), Some(2), "{}", report(&output));
+    let coverage = fixture.coverage();
+    assert_eq!(coverage["workset"]["stale"], true);
+    assert_eq!(coverage["complete"], false);
+    assert!(coverage["stop_reason"].as_str().unwrap().contains("stale"));
+}
+
+#[test]
+fn supersessions_and_corrections_are_contradictions() {
+    let fixture = Fixture::new();
+    fixture.behave("s0-1", "correct");
+    let output = fixture.pickup(&[]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    let contradictions = fixture.lines("contradictions.jsonl");
+    let kinds: Vec<_> = contradictions
+        .iter()
+        .map(|found| found["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["supersedes", "correction"]);
+    assert_eq!(
+        contradictions[0]["refs"],
+        serde_json::json!(["s0#19", "s0#0"])
+    );
+    assert_eq!(
+        contradictions[0]["lanes"],
+        serde_json::json!(["s0-1", "s0-0"])
+    );
+    assert_eq!(
+        contradictions[1]["refs"],
+        serde_json::json!(["s0#19", "s0#0"])
+    );
+}
+
+#[test]
+fn a_dry_run_after_launch_leaves_results_alone() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.pickup(&[]).status.code(), Some(0));
+    fs::remove_file(fixture.root.join("launched-lanes")).unwrap();
+    let output = fixture.pickup(&["--dry-run"]);
+    assert!(output.status.success(), "{}", report(&output));
+    assert!(fixture.launched().is_empty());
+    assert_eq!(fixture.lines("facts.verified.jsonl").len(), 4);
+}
