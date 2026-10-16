@@ -740,11 +740,34 @@ struct WaitAnyArgs {
 
 #[derive(Debug, Args)]
 struct PickupArgs {
-    /// Session to pick up, as tapes resolves it.
-    session: String,
-    /// Bundle directory; its workset.json is reused when present.
+    /// Session to pick up: an id, a unique prefix or `self`, as tapes
+    /// resolves it. Omit it to select with --latest.
+    #[arg(required_unless_present = "latest", conflicts_with = "latest")]
+    session: Option<String>,
+    /// Take the most recent session in scope, as `tapes show --latest`.
+    #[arg(long)]
+    latest: bool,
+    /// Pass over this session when taking the latest; `self` is the caller's
+    /// own session. Repeatable.
+    #[arg(long, value_name = "SESSION")]
+    exclude: Vec<String>,
+    /// Restrict the selection to one harness.
+    #[arg(long, value_name = "HARNESS")]
+    harness: Option<String>,
+    /// Restrict the selection to the project holding the current directory.
+    #[arg(long)]
+    here: bool,
+    /// Restrict the selection to the project holding this path.
+    #[arg(long, value_name = "PATH")]
+    project: Option<PathBuf>,
+    /// Select from every session on the machine.
+    #[arg(long)]
+    global: bool,
+    /// Bundle directory; its workset.json is reused when present. Defaults to
+    /// ${XDG_CACHE_HOME:-$HOME/.cache}/agent-delegate/pickup/<harness>-<session>,
+    /// so a rerun on the same session resumes its pickup.
     #[arg(long, value_name = "DIR")]
-    bundle: PathBuf,
+    bundle: Option<PathBuf>,
     /// Write the briefs and plan and launch nothing.
     #[arg(long)]
     dry_run: bool,
@@ -1053,9 +1076,38 @@ fn command_pickup(args: PickupArgs) -> Result<Option<i32>> {
     if args.lanes == 0 {
         bail!("--lanes must be at least 1");
     }
+    let selection = agent_delegate::pickup_select::Selection {
+        session: args.session.clone(),
+        latest: args.latest,
+        exclude: args.exclude,
+        harness: args.harness.clone(),
+        here: args.here,
+        project: args.project,
+        global: args.global,
+    };
+    // A named session with an explicit bundle needs no resolution: tapes
+    // workset resolves it.
+    let resolved = match (&args.session, &args.bundle) {
+        (Some(_), Some(_)) => None,
+        _ => Some(agent_delegate::pickup_select::resolve(&selection)?),
+    };
+    let bundle = match (args.bundle, &resolved) {
+        (Some(bundle), _) => bundle,
+        (None, Some(resolved)) => agent_delegate::pickup_select::default_bundle(resolved)?,
+        (None, None) => unreachable!("a pickup without --bundle resolves its session"),
+    };
+    eprintln!("pickup: bundle {}", bundle.display());
     let plan = agent_delegate::pickup::prepare(&agent_delegate::pickup::PickupRequest {
-        session: args.session,
-        bundle: args.bundle,
+        session: resolved
+            .as_ref()
+            .map(|resolved| resolved.id.clone())
+            .or(args.session)
+            .expect("a session is named or resolved"),
+        harness: resolved
+            .as_ref()
+            .map(|resolved| resolved.harness.clone())
+            .or(args.harness),
+        bundle,
         lane_bytes: args.lane_bytes,
     })?;
     if args.reconcile {
@@ -1078,6 +1130,10 @@ fn command_pickup(args: PickupArgs) -> Result<Option<i32>> {
             plan.lanes.len(),
             plan.bundle.join("pickup/plan.json").display()
         );
+        print!(
+            "{}",
+            agent_delegate::pickup_select::next_block(&plan.bundle, true)?
+        );
         return Ok(None);
     };
     let summary = agent_delegate::pickup_run::launch(
@@ -1092,6 +1148,10 @@ fn command_pickup(args: PickupArgs) -> Result<Option<i32>> {
         },
     )?;
     println!("{}", summary.line);
+    print!(
+        "{}",
+        agent_delegate::pickup_select::next_block(&plan.bundle, false)?
+    );
     Ok(Some(summary.exit_code))
 }
 

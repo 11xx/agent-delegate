@@ -19,6 +19,7 @@ pub mod pickup_facts;
 pub mod pickup_machine;
 pub mod pickup_reconcile;
 pub mod pickup_run;
+pub mod pickup_select;
 mod process;
 mod route;
 mod state_file;

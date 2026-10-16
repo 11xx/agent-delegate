@@ -23,6 +23,8 @@ pub const TAPES_ENV: &str = "AGENT_DELEGATE_TAPES";
 #[derive(Debug, Clone)]
 pub struct PickupRequest {
     pub session: String,
+    /// Restricts `tapes workset` to this harness when known.
+    pub harness: Option<String>,
     pub bundle: PathBuf,
     pub lane_bytes: Option<String>,
 }
@@ -165,6 +167,9 @@ fn freeze_workset(request: &PickupRequest) -> Result<()> {
         .arg(&request.session)
         .arg("--bundle")
         .arg(&request.bundle);
+    if let Some(harness) = &request.harness {
+        command.arg("--harness").arg(harness);
+    }
     if let Some(lane_bytes) = &request.lane_bytes {
         command.arg("--lane-bytes").arg(lane_bytes);
     }
