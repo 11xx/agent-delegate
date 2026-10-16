@@ -757,6 +757,15 @@ struct PickupArgs {
     /// Passed to `tapes workset --lane-bytes` when the workset is frozen.
     #[arg(long, value_name = "N")]
     lane_bytes: Option<String>,
+    /// Collect machine facts (Arc changes, owed debt, journal artifacts, Git
+    /// commits) around the session into BUNDLE/pickup/machine-facts.jsonl
+    /// before any lane launches, dry run included. It only collects.
+    #[arg(long)]
+    reconcile: bool,
+    /// Most commits listed per repository by --reconcile; reaching it is
+    /// recorded.
+    #[arg(long, value_name = "N", default_value_t = agent_delegate::pickup_machine::DEFAULT_MAX_COMMITS, requires = "reconcile")]
+    max_commits: usize,
     /// Record each lane's run in Arc; the bundle must be inside a repository.
     #[arg(long)]
     arc: bool,
@@ -1046,6 +1055,19 @@ fn command_pickup(args: PickupArgs) -> Result<Option<i32>> {
         bundle: args.bundle,
         lane_bytes: args.lane_bytes,
     })?;
+    if args.reconcile {
+        let facts = agent_delegate::pickup_machine::collect(
+            &plan,
+            &agent_delegate::pickup_machine::CollectOptions {
+                max_commits: args.max_commits,
+            },
+        )?;
+        println!(
+            "pickup reconcile: {} machine facts, {}",
+            facts.len(),
+            plan.bundle.join("pickup/machine-facts.jsonl").display()
+        );
+    }
     let Some(backend) = args.backend.filter(|_| !args.dry_run) else {
         println!(
             "pickup dry run: {} lanes, plan {}",
