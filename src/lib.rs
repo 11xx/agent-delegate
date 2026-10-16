@@ -14,6 +14,7 @@ pub mod follow;
 mod invocation;
 pub mod memory;
 mod native_lookup;
+pub mod pickup;
 pub mod pickup_facts;
 mod process;
 mod route;

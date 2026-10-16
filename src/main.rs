@@ -141,6 +141,18 @@ enum Command {
     /// remains the child's status. It returns 124 when
     /// `--timeout` expires first.
     WaitAny(WaitAnyArgs),
+    /// Pick up a session's work from its recordings when that session cannot
+    /// itself be resumed.
+    ///
+    /// The third follow-up shape beside resume and fork. tapes freezes the
+    /// session into BUNDLE/workset.json and lane files (`tapes workset`, run
+    /// only when the bundle holds no workset.json); pickup then writes one
+    /// read-only scout brief per lane, BUNDLE/pickup/briefs/<lane>.md, and
+    /// BUNDLE/pickup/plan.json (pickup-plan/1) naming each lane's brief, its
+    /// output BUNDLE/pickup/facts/<lane>.jsonl and the explore route profile.
+    /// --dry-run is required: it launches nothing. The tapes executable is
+    /// AGENT_DELEGATE_TAPES when set, else tapes on PATH.
+    Pickup(PickupArgs),
     /// Harness hook entry points; they always exit 0.
     #[command(subcommand)]
     Hook(HookCommand),
@@ -717,6 +729,24 @@ struct WaitAnyArgs {
 }
 
 #[derive(Debug, Args)]
+struct PickupArgs {
+    /// Session to pick up, as tapes resolves it.
+    session: String,
+    /// Bundle directory; its workset.json is reused when present.
+    #[arg(long, value_name = "DIR")]
+    bundle: PathBuf,
+    /// Write the briefs and plan and launch nothing.
+    #[arg(long)]
+    dry_run: bool,
+    /// Passed to `tapes workset --lane-bytes` when the workset is frozen.
+    #[arg(long, value_name = "N")]
+    lane_bytes: Option<String>,
+    /// Repository the scouts run in, recorded in the plan.
+    #[arg(long, value_name = "PATH")]
+    repo: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
 struct SuperviseArgs {
     #[arg(long)]
     run_dir: PathBuf,
@@ -956,6 +986,7 @@ fn run_cli() -> Result<Option<i32>> {
             Ok(None)
         }
         Command::WaitAny(args) => command_wait_any(args),
+        Command::Pickup(args) => command_pickup(args).map(|()| None),
         Command::Hook(HookCommand::Codex) => {
             if let Err(error) = command_hook_codex() {
                 eprintln!("agent-delegate hook codex: {error:#}");
@@ -984,6 +1015,27 @@ fn run_cli() -> Result<Option<i32>> {
             run_completion_watcher(&args.run_dir, args.attempt).map(|_| None)
         }
     }
+}
+
+fn command_pickup(args: PickupArgs) -> Result<()> {
+    let repo = args
+        .repo
+        .as_deref()
+        .map(|repo| resolve_repo(Some(repo)))
+        .transpose()?;
+    let plan = agent_delegate::pickup::pickup(&agent_delegate::pickup::PickupRequest {
+        session: args.session,
+        bundle: args.bundle,
+        lane_bytes: args.lane_bytes,
+        repo,
+        dry_run: args.dry_run,
+    })?;
+    println!(
+        "pickup dry run: {} lanes, plan {}",
+        plan.lanes.len(),
+        plan.bundle.join("pickup/plan.json").display()
+    );
+    Ok(())
 }
 
 fn command_run(args: RunArgs) -> Result<()> {
