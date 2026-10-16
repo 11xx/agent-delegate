@@ -657,7 +657,7 @@ Every valid fact of a covered lane is then checked with `tapes locate
   facts where one's `supersedes` names a ref the other cites, and each
   `correction` fact, with the refs and lanes involved.
 - `coverage.json` (`pickup-run/1`): each lane's state (`covered`, `failed`,
-  `not-run`), attempts, run handles, failure, coverage record and counts of
+  `not-run`), attempts, run handles, each failed attempt's reason, coverage record and counts of
   valid, invalid, verified and unresolved facts; the workset's root, sources
   and `stale`; whether the run is complete, and its stop reason.
 

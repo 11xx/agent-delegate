@@ -242,7 +242,9 @@ fn a_failed_lane_is_retried_once_and_a_rerun_launches_only_uncovered_lanes() {
     assert_eq!(failed["state"], "failed");
     assert_eq!(failed["attempts"], 2);
     assert_eq!(failed["handles"].as_array().unwrap().len(), 2);
-    assert!(failed["failure"]
+    let failures = failed["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 2);
+    assert!(failures[1]
         .as_str()
         .unwrap()
         .contains("not a pickup-coverage/1 record"));
@@ -277,6 +279,10 @@ fn a_usage_limit_stops_launching_and_lets_running_lanes_finish() {
         .contains("usage-limit"));
     assert_eq!(fixture.lane("s0-0")["state"], "failed");
     assert_eq!(fixture.lane("s0-0")["attempts"], 1);
+    assert_eq!(
+        fixture.lane("s0-0")["failures"],
+        serde_json::json!(["usage-limit refusal"])
+    );
     assert_eq!(fixture.lane("s0-1")["state"], "covered");
     assert_eq!(fixture.lane("s0-2")["state"], "not-run");
     assert_eq!(fixture.lane("s1-0")["state"], "not-run");

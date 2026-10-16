@@ -55,7 +55,8 @@ struct LaneRun {
     state: LaneState,
     attempts: u32,
     handles: Vec<String>,
-    failure: Option<String>,
+    /// Why each failed attempt failed, in attempt order.
+    failures: Vec<String>,
     outcome: Option<LaneOutcome>,
 }
 
@@ -106,7 +107,7 @@ pub fn launch(plan: &Plan, options: &LaunchOptions) -> Result<PickupSummary> {
                 },
                 attempts: 0,
                 handles: Vec::new(),
-                failure: None,
+                failures: Vec::new(),
                 outcome: covered.then_some(outcome),
             }
         })
@@ -132,7 +133,7 @@ pub fn launch(plan: &Plan, options: &LaunchOptions) -> Result<PickupSummary> {
                 }
                 Err(error) => {
                     run.state = LaneState::Failed;
-                    run.failure = Some(format!("launch failed: {error:#}"));
+                    run.failures.push(format!("launch failed: {error:#}"));
                     stop = Some(format!("launching lane {} failed", lane.id));
                 }
             }
@@ -151,23 +152,24 @@ pub fn launch(plan: &Plan, options: &LaunchOptions) -> Result<PickupSummary> {
         let run = &mut runs[index];
         if reason.as_deref().and_then(terminal_backend_reason) == Some("usage-limit") {
             run.state = LaneState::Failed;
-            run.failure = Some("usage-limit refusal".to_owned());
+            run.failures.push("usage-limit refusal".to_owned());
             stop.get_or_insert_with(|| format!("usage-limit refusal on lane {}", lane.id));
             continue;
         }
         let outcome = validate_lane_output(&lane.output, &lane_spec(lane));
         if is_covered(&outcome) {
             run.state = LaneState::Covered;
-            run.failure = None;
             run.outcome = Some(outcome);
-        } else if run.attempts < MAX_ATTEMPTS && stop.is_none() {
-            queue.push_back(index);
         } else {
-            run.state = LaneState::Failed;
             if let LaneOutcome::Failed { reason, .. } = &outcome {
-                run.failure = Some(reason.clone());
+                run.failures.push(reason.clone());
             }
-            run.outcome = Some(outcome);
+            if run.attempts < MAX_ATTEMPTS && stop.is_none() {
+                queue.push_back(index);
+            } else {
+                run.state = LaneState::Failed;
+                run.outcome = Some(outcome);
+            }
         }
     }
 
@@ -410,7 +412,7 @@ fn finish(
                 "state": run.state,
                 "attempts": run.attempts,
                 "handles": run.handles,
-                "failure": run.failure,
+                "failures": run.failures,
                 "coverage": coverage,
                 "counts": counts,
             })
