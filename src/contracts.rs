@@ -453,7 +453,7 @@ another agent's). A cold resume re-sends the whole history at full input
 price; warmth is inactivity, with an hour the horizon to plan against.
 
   agent-delegate pickup SESSION --bundle DIR --backend B [--lanes N] [--lane-bytes N]
-      [--arc [--change C | --journal F]] [--dry-run]
+      [--arc [--change C | --journal F]] [--reconcile [--max-commits N]] [--dry-run]
 
 pickup freezes the session with tapes workset unless DIR already holds a
 workset.json, then writes one read-only scout brief per lane under
@@ -469,6 +469,14 @@ ref; results land in DIR/pickup/ as facts.verified.jsonl,
 facts.unresolved.jsonl, contradictions.jsonl and coverage.json (pickup-run/1).
 Exit 2 marks a partial result: a lane not covered, a quota stop or a stale
 workset. A rerun on the same bundle launches only the lanes not covered.
+
+--reconcile collects machine facts before any lane launches, dry run
+included, into DIR/pickup/machine-facts.jsonl (pickup-machine-fact/1): Arc
+changes, owed debt, journal artifacts and Git commits in the repositories the
+session's sources ran in, over the root session's span from tapes brief. Each
+fact names its native id and the read-only command that observed it; a source
+that cannot be read or does not exist is an absence fact. It only collects:
+no lane joins these facts to the scouts' facts.
 
 agent-status is the authority on session liveness; tapes reads its
 transcript. Never infer liveness from a process listing: an idling

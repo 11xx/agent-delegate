@@ -609,7 +609,7 @@ be resumed:
 
 ```sh
 agent-delegate pickup SESSION --bundle DIR --backend B [--lanes N] [--lane-bytes N] \
-    [--arc [--change C | --journal F]] [--dry-run]
+    [--arc [--change C | --journal F]] [--reconcile [--max-commits N]] [--dry-run]
 ```
 
 `tapes workset` freezes the session and its direct relatives into
@@ -666,7 +666,42 @@ Every valid fact of a covered lane is then checked with `tapes locate
   valid, invalid, verified and unresolved facts; the workset's root, sources
   and `stale`; whether the run is complete, and its stop reason.
 
-pickup prints one summary line. It exits 0 when every lane is covered and the
+`--reconcile` collects machine facts after the workset is frozen and before
+any lane launches, with or without `--dry-run`, into
+`DIR/pickup/machine-facts.jsonl`. It only collects; no lane reads them. The
+root session's span runs from `started_at` to `last_activity_at` in
+`tapes brief <root> --json`; without an end the collection time stands in and
+an absence records it. Each source's `session.directory` from `tapes brief`
+names a repository (`git rev-parse --show-toplevel`), deduplicated. Each line
+is a `pickup-machine-fact/1` object with `schema`, `kind`, `id` (the native
+identifier), `repository`, `observed_by` (`command` and its output `schema`)
+and a small `data` object:
+
+- `arc-change`: a change open now or with recorded activity in the span
+  (opened, patchsets, verdicts, verification, changelog, integration), from
+  `arc list --json` and `arc show <id> --json`; `id` is the change id, `data`
+  its state, status, slug, title, branch, integrated revision and last
+  activity.
+- `arc-debt`: an owed review, from `arc query --debt --json` and
+  `arc show --json`; `id` is the debt event id, `data` its change, kind,
+  reason and declaration time.
+- `journal-artifact`: an artifact filed or last active in the span, from
+  `arc journal filed --json`; `id` is the filename, `data` its kind, topic,
+  state and the changes that consumed it.
+- `git-commit`: a commit on the repository's `HEAD` with committer time in
+  the span, from `git log`; `id` is the sha, `data` its subject, committer
+  time and trailers. At most `--max-commits` (default 500) per repository.
+- `absence`: a source that could not be read or does not exist (a session
+  tapes cannot brief, a missing directory, no repository, no Arc ledger, no
+  journal, a failed command) or the commit cap reached, with the command and
+  its stderr, bounded. An absence is never an error.
+
+Every command is read-only (`tapes brief`, `arc doctor`, `arc list`,
+`arc show`, `arc query`, `arc journal filed`, `git rev-parse`, `git log`),
+runs in the repository, is killed after 60 seconds and has its output capped.
+
+pickup prints one summary line, after a line counting the machine facts under
+`--reconcile`. It exits 0 when every lane is covered and the
 workset is not stale, 2 on a partial result (a lane not covered, a quota stop
 or a stale workset, which needs a new workset), and 1 on an error.
 
