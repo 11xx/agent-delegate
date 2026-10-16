@@ -238,15 +238,26 @@ pub fn collect(plan: &Plan, options: &CollectOptions) -> Result<Vec<Value>> {
     let sessions = workset_sessions(&plan.workset.file)?;
     let mut span: Option<Span> = None;
     let mut directories: Vec<PathBuf> = Vec::new();
-    for (index, session) in sessions.iter().enumerate() {
+    for (index, (session, harness)) in sessions.iter().enumerate() {
         let subject = PathBuf::from(format!("session {session}"));
-        let Some(brief) = collector.json(
-            "tapes-brief",
-            &subject,
-            None,
-            &tapes,
-            &["brief", session, "--json"],
-        ) else {
+        // A sub-agent source, `<root>::<agent>`, ran in the root's process
+        // and tapes brief does not address it by id.
+        if index > 0 && session.contains("::") {
+            collector.absence(
+                "tapes-brief",
+                &subject,
+                None,
+                "none",
+                "a sub-agent recording has no directory of its own to brief; the root's stands",
+                "",
+            );
+            continue;
+        }
+        let mut args = vec!["brief", session.as_str(), "--json"];
+        if let Some(harness) = harness {
+            args.extend(["--harness", harness.as_str()]);
+        }
+        let Some(brief) = collector.json("tapes-brief", &subject, None, &tapes, &args) else {
             continue;
         };
         let session_view = &brief["session"];
@@ -351,16 +362,19 @@ fn write(plan: &Plan, facts: Vec<Value>) -> Result<Vec<Value>> {
     Ok(facts)
 }
 
-fn workset_sessions(workset: &Path) -> Result<Vec<String>> {
+/// The root session, then each other source's session and harness.
+fn workset_sessions(workset: &Path) -> Result<Vec<(String, Option<String>)>> {
     let value: Value = serde_json::from_slice(
         &fs::read(workset).with_context(|| format!("read {}", workset.display()))?,
     )
     .with_context(|| format!("parse {}", workset.display()))?;
-    let mut sessions = vec![value["root"].as_str().unwrap_or_default().to_owned()];
+    let root = value["root"].as_str().unwrap_or_default().to_owned();
+    let mut sessions = vec![(root, None)];
     for source in value["sources"].as_array().into_iter().flatten() {
         if let Some(session) = source["session_id"].as_str() {
-            if !sessions.iter().any(|known| known == session) {
-                sessions.push(session.to_owned());
+            if !sessions.iter().any(|(known, _)| known == session) {
+                let harness = source["harness"].as_str().map(str::to_owned);
+                sessions.push((session.to_owned(), harness));
             }
         }
     }

@@ -672,7 +672,10 @@ any lane launches, with or without `--dry-run`, into
 root session's span runs from `started_at` to `last_activity_at` in
 `tapes brief <root> --json`; without an end the collection time stands in and
 an absence records it. Each source's `session.directory` from `tapes brief`
-names a repository (`git rev-parse --show-toplevel`), deduplicated. Each line
+(a child briefed with `--harness` set to its recorded harness) names a
+repository (`git rev-parse --show-toplevel`), deduplicated. A sub-agent
+source, `<root>::<agent>`, ran in the root's process; tapes cannot brief it by
+id, so it is recorded as an absence and the root's directory stands. Each line
 is a `pickup-machine-fact/1` object with `schema`, `kind`, `id` (the native
 identifier), `repository`, `observed_by` (`command` and its output `schema`)
 and a small `data` object:

@@ -15,8 +15,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-/// Freezes a two-source workset and answers `brief --json` from
-/// `briefs/<session>.json`.
+/// Freezes a two-source workset, whose child session is `child-id` when that
+/// file exists, and answers `brief --json` from `briefs/<session>.json`,
+/// logging each call to `brief-calls`.
 const STUB_TAPES: &str = r##"#!/usr/bin/env python3
 import json, os, sys
 root = os.path.dirname(os.path.abspath(__file__))
@@ -25,14 +26,17 @@ if args[0] == "workset":
     bundle = args[args.index("--bundle") + 1]
     os.makedirs(os.path.join(bundle, "lanes"))
     sources = []
-    for key, session in (("s0", "sess-root"), ("s1", "sess-child")):
+    child_path = os.path.join(root, "child-id")
+    child = open(child_path).read().strip() if os.path.exists(child_path) else "sess-child"
+    for key, session in (("s0", "sess-root"), ("s1", child)):
         lane = f"{key}-0"
         open(os.path.join(bundle, "lanes", lane + ".md"), "w").write(f"# Lane {lane}\n")
-        sources.append({"key": key, "session_id": session,
+        sources.append({"key": key, "session_id": session, "harness": "claude",
                         "lanes": [{"id": lane, "first_turn": 0, "last_turn": 3, "file": f"lanes/{lane}.md"}]})
     json.dump({"schema": "tapes-workset/1", "root": "sess-root", "sources": sources},
               open(os.path.join(bundle, "workset.json"), "w"))
 elif args[0] == "brief":
+    open(os.path.join(root, "brief-calls"), "a").write(" ".join(args) + "\n")
     path = os.path.join(root, "briefs", args[1] + ".json")
     if not os.path.exists(path):
         print(f"no session {args[1]}", file=sys.stderr)
@@ -384,4 +388,33 @@ fn reconcile_collection_writes_nothing_into_the_repository() {
     );
     assert_eq!(fixture.git(&repo, &["rev-parse", "HEAD"]), head);
     assert!(!repo.join(".git/arc/changes").exists());
+}
+
+#[test]
+fn a_sub_agent_source_is_an_absence_and_other_children_brief_in_their_harness() {
+    let fixture = Fixture::new();
+    let repo = fixture.repository("repo", 1);
+    fixture.brief("sess-root", &repo, true);
+    fs::write(fixture.root.join("child-id"), "sess-root::agent-1").unwrap();
+    let output = fixture.pickup(&[]);
+    assert!(output.status.success(), "{}", report(&output));
+    let facts = fixture.facts();
+    let child = absence(&facts, "tapes-brief").expect("the sub-agent is recorded");
+    assert!(child["data"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("sub-agent"));
+    let calls = fs::read_to_string(fixture.root.join("brief-calls")).unwrap();
+    assert_eq!(calls, "brief sess-root --json\n");
+
+    let fixture = Fixture::new();
+    let repo = fixture.repository("repo", 1);
+    fixture.brief("sess-root", &repo, true);
+    fixture.brief("sess-child", &repo, true);
+    assert!(fixture.pickup(&[]).status.success());
+    let calls = fs::read_to_string(fixture.root.join("brief-calls")).unwrap();
+    assert_eq!(
+        calls,
+        "brief sess-root --json\nbrief sess-child --json --harness claude\n"
+    );
 }
