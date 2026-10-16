@@ -5,11 +5,17 @@
 //! executable and are collected with `wait-any`, so routing, memory scopes,
 //! events and Arc ceremonies are the ones every run gets. Results land in
 //! `DIR/pickup/`: `facts.verified.jsonl`, `facts.unresolved.jsonl`,
-//! `contradictions.jsonl` and `coverage.json` (`pickup-run/1`).
+//! `contradictions.jsonl` and `coverage.json` (`pickup-run/1`). With
+//! `--reconcile`, one more lane joins the verified facts to the machine facts
+//! (`pickup_reconcile`).
 
 use crate::arc::terminal_backend_reason;
 use crate::pickup::{tapes_program, Plan, PlanLane, SCOUT_PROFILE};
 use crate::pickup_facts::{validate_lane_output, Fact, FactKind, LaneOutcome, LaneSpec, RefRange};
+use crate::pickup_reconcile::{
+    relation_counts, validate_reconcile_output, JoinTargets, ReconcileOutcome, ReconcilePaths,
+    INPUT_CAP_BYTES, LANE_ID as RECONCILE_LANE,
+};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -39,6 +45,8 @@ pub struct LaunchOptions {
     pub arc: bool,
     pub change: Option<String>,
     pub journal: Option<String>,
+    /// Launch the reconciliation lane once the scout lanes are verified.
+    pub reconcile: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -131,6 +139,7 @@ pub fn launch(plan: &Plan, options: &LaunchOptions) -> Result<PickupSummary> {
         .collect();
     let mut live: Vec<(String, usize)> = Vec::new();
     let mut stop: Option<String> = None;
+    let mut quota_stop = false;
 
     loop {
         while stop.is_none() && live.len() < options.lanes {
@@ -140,7 +149,7 @@ pub fn launch(plan: &Plan, options: &LaunchOptions) -> Result<PickupSummary> {
             let lane = &plan.lanes[index];
             let run = &mut runs[index];
             run.attempts += 1;
-            match start_lane(&exe, plan, lane, options) {
+            match start_lane(&exe, plan, &lane.id, &lane.brief, &lane.output, options) {
                 Ok(handle) => {
                     run.handles.push(handle.clone());
                     live.push((handle, index));
@@ -168,6 +177,7 @@ pub fn launch(plan: &Plan, options: &LaunchOptions) -> Result<PickupSummary> {
             run.state = LaneState::Failed;
             run.failures.push("usage-limit refusal".to_owned());
             stop.get_or_insert_with(|| format!("usage-limit refusal on lane {}", lane.id));
+            quota_stop = true;
             continue;
         }
         let outcome = validate_lane_output(&lane.output, &lane_spec(lane));
@@ -187,23 +197,25 @@ pub fn launch(plan: &Plan, options: &LaunchOptions) -> Result<PickupSummary> {
         }
     }
 
-    finish(plan, options, &runs, stop)
+    finish(&exe, plan, options, &runs, stop, quota_stop)
 }
 
 /// The lane records of the bundle's last `coverage.json`, by lane id.
 fn previous_records(bundle: &Path) -> HashMap<String, Value> {
-    let Ok(bytes) = fs::read(bundle.join("pickup/coverage.json")) else {
-        return HashMap::new();
-    };
-    let Ok(report) = serde_json::from_slice::<Value>(&bytes) else {
-        return HashMap::new();
-    };
-    report["lanes"]
+    previous_report(bundle)["lanes"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|lane| Some((lane["id"].as_str()?.to_owned(), lane.clone())))
         .collect()
+}
+
+/// The bundle's last `coverage.json`, or null.
+fn previous_report(bundle: &Path) -> Value {
+    fs::read(bundle.join("pickup/coverage.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null)
 }
 
 fn inside_git_work_tree(dir: &Path) -> bool {
@@ -228,7 +240,7 @@ fn lane_sandbox(backend: &str) -> &'static str {
 }
 
 /// The `agent-delegate` arguments that launch one lane.
-fn lane_run_args(plan: &Plan, lane: &PlanLane, options: &LaunchOptions) -> Vec<OsString> {
+fn lane_run_args(plan: &Plan, id: &str, brief: &Path, options: &LaunchOptions) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "run",
         "--profile",
@@ -238,14 +250,14 @@ fn lane_run_args(plan: &Plan, lane: &PlanLane, options: &LaunchOptions) -> Vec<O
         "--sandbox",
         lane_sandbox(&options.backend),
         "--label",
-        &format!("pickup-{}", lane.id),
+        &format!("pickup-{id}"),
     ]
     .into_iter()
     .map(OsString::from)
     .collect();
     args.extend([
         "--brief".into(),
-        lane.brief.clone().into(),
+        brief.into(),
         "--repo".into(),
         plan.bundle.clone().into(),
     ]);
@@ -261,10 +273,17 @@ fn lane_run_args(plan: &Plan, lane: &PlanLane, options: &LaunchOptions) -> Vec<O
     args
 }
 
-fn start_lane(exe: &Path, plan: &Plan, lane: &PlanLane, options: &LaunchOptions) -> Result<String> {
-    remove_if_present(&lane.output)?;
+fn start_lane(
+    exe: &Path,
+    plan: &Plan,
+    id: &str,
+    brief: &Path,
+    output: &Path,
+    options: &LaunchOptions,
+) -> Result<String> {
+    remove_if_present(output)?;
     let mut command = Command::new(exe);
-    command.args(lane_run_args(plan, lane, options));
+    command.args(lane_run_args(plan, id, brief, options));
     let output = command.output().context("start agent-delegate run")?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
@@ -369,10 +388,12 @@ struct Counts {
 }
 
 fn finish(
+    exe: &Path,
     plan: &Plan,
     options: &LaunchOptions,
     runs: &[LaneRun],
     mut stop: Option<String>,
+    quota_stop: bool,
 ) -> Result<PickupSummary> {
     let dir = plan.bundle.join("pickup");
     let mut counts: Vec<Counts> = runs.iter().map(|_| Counts::default()).collect();
@@ -445,11 +466,27 @@ fn finish(
     write_lines(&dir.join("facts.unresolved.jsonl"), &unresolved)?;
     write_lines(&dir.join("contradictions.jsonl"), &contradictions)?;
 
+    let reconcile = if options.reconcile {
+        let skip = if quota_stop {
+            Some("the run stopped on a usage limit".to_owned())
+        } else if located.stale {
+            Some("the workset is stale".to_owned())
+        } else {
+            None
+        };
+        Some(reconcile(exe, plan, options, skip)?)
+    } else {
+        None
+    };
+
     let covered = runs
         .iter()
         .filter(|run| run.state == LaneState::Covered)
         .count();
-    let complete = covered == runs.len() && stop.is_none();
+    let reconcile_failed = reconcile
+        .as_ref()
+        .is_some_and(|record| record.state == ReconcileState::Failed);
+    let complete = covered == runs.len() && stop.is_none() && !reconcile_failed;
     let lanes: Vec<Value> = plan
         .lanes
         .iter()
@@ -490,6 +527,7 @@ fn finish(
             "sources": located.sources,
         },
         "lanes": lanes,
+        "reconcile": reconcile,
     });
     let coverage_path = dir.join("coverage.json");
     fs::write(
@@ -506,14 +544,173 @@ fn finish(
         contradictions.len(),
         coverage_path.display()
     );
+    if let Some(record) = &reconcile {
+        line.push_str(&format!("; reconcile {}", record.summary()));
+    }
     if !complete {
-        let reason = stop.unwrap_or_else(|| "not every lane is covered".to_owned());
+        let reason = stop.unwrap_or_else(|| {
+            if covered < runs.len() {
+                "not every lane is covered".to_owned()
+            } else {
+                "the reconciliation lane failed".to_owned()
+            }
+        });
         line.push_str(&format!(" (partial: {reason})"));
     }
     Ok(PickupSummary {
         exit_code: if complete { 0 } else { PARTIAL_EXIT },
         line,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum ReconcileState {
+    Covered,
+    Failed,
+    Skipped,
+}
+
+/// The reconciliation lane's record in `coverage.json`.
+#[derive(Debug, Serialize)]
+struct ReconcileRecord {
+    state: ReconcileState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skip_reason: Option<String>,
+    attempts: u32,
+    handles: Vec<String>,
+    failures: Vec<String>,
+    counts: std::collections::BTreeMap<String, usize>,
+    verified: usize,
+    unresolved: usize,
+    count_mismatch: Option<crate::pickup_reconcile::JoinCountMismatch>,
+}
+
+impl ReconcileRecord {
+    fn new(state: ReconcileState) -> Self {
+        ReconcileRecord {
+            state,
+            skip_reason: None,
+            attempts: 0,
+            handles: Vec::new(),
+            failures: Vec::new(),
+            counts: relation_counts(&[]),
+            verified: 0,
+            unresolved: 0,
+            count_mismatch: None,
+        }
+    }
+
+    fn summary(&self) -> String {
+        match self.state {
+            ReconcileState::Covered => format!(
+                "covered, {} verified and {} unresolved joins",
+                self.verified, self.unresolved
+            ),
+            ReconcileState::Failed => "failed".to_owned(),
+            ReconcileState::Skipped => format!(
+                "skipped: {}",
+                self.skip_reason.as_deref().unwrap_or_default()
+            ),
+        }
+    }
+
+    /// Record a covered outcome and write its verified and unresolved joins.
+    fn cover(&mut self, outcome: &ReconcileOutcome, paths: &ReconcilePaths) -> Result<()> {
+        let ReconcileOutcome::Covered {
+            verified,
+            unresolved,
+            count_mismatch,
+        } = outcome
+        else {
+            return Ok(());
+        };
+        self.state = ReconcileState::Covered;
+        self.counts = relation_counts(verified);
+        self.verified = verified.len();
+        self.unresolved = unresolved.len();
+        self.count_mismatch = *count_mismatch;
+        write_lines(&paths.joins_verified, verified)?;
+        write_lines(&paths.joins_unresolved, unresolved)
+    }
+}
+
+fn file_len(path: &Path) -> u64 {
+    fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+}
+
+/// Run the reconciliation lane unless its output already validates or
+/// `skip` names a reason not to.
+fn reconcile(
+    exe: &Path,
+    plan: &Plan,
+    options: &LaunchOptions,
+    skip: Option<String>,
+) -> Result<ReconcileRecord> {
+    let paths = ReconcilePaths::new(&plan.bundle);
+    let targets = JoinTargets::read(&paths)?;
+    let outcome = validate_reconcile_output(&paths.output, &targets);
+    if outcome.is_covered() {
+        // A lane skipped as covered keeps the record of the run behind it.
+        let previous = &previous_report(&plan.bundle)["reconcile"];
+        let mut record = ReconcileRecord::new(ReconcileState::Covered);
+        record.attempts = previous["attempts"].as_u64().unwrap_or(0) as u32;
+        record.handles = serde_json::from_value(previous["handles"].clone()).unwrap_or_default();
+        record.failures = serde_json::from_value(previous["failures"].clone()).unwrap_or_default();
+        record.cover(&outcome, &paths)?;
+        return Ok(record);
+    }
+    let input = file_len(&paths.verified) + file_len(&paths.machine);
+    let skip = skip.or_else(|| {
+        if targets.is_empty() {
+            Some("there are no verified facts and no machine facts to join".to_owned())
+        } else if input > INPUT_CAP_BYTES {
+            Some(format!(
+                "its input of {input} bytes exceeds the {} KiB cap",
+                INPUT_CAP_BYTES / 1024
+            ))
+        } else {
+            None
+        }
+    });
+    let mut record = ReconcileRecord::new(ReconcileState::Skipped);
+    if let Some(reason) = skip {
+        record.skip_reason = Some(reason);
+        return Ok(record);
+    }
+
+    record.state = ReconcileState::Failed;
+    while record.attempts < MAX_ATTEMPTS {
+        record.attempts += 1;
+        let handle = match start_lane(
+            exe,
+            plan,
+            RECONCILE_LANE,
+            &paths.brief,
+            &paths.output,
+            options,
+        ) {
+            Ok(handle) => handle,
+            Err(error) => {
+                record.failures.push(format!("launch failed: {error:#}"));
+                break;
+            }
+        };
+        record.handles.push(handle.clone());
+        let (_, reason) = wait_any(exe, &[handle.as_str()])?;
+        if reason.as_deref().and_then(terminal_backend_reason) == Some("usage-limit") {
+            record.failures.push("usage-limit refusal".to_owned());
+            break;
+        }
+        match validate_reconcile_output(&paths.output, &targets) {
+            outcome @ ReconcileOutcome::Covered { .. } => {
+                record.cover(&outcome, &paths)?;
+                break;
+            }
+            ReconcileOutcome::Failed { reason } => record.failures.push(reason),
+        }
+    }
+    Ok(record)
 }
 
 fn write_lines(path: &Path, lines: &[Value]) -> Result<()> {
@@ -588,8 +785,10 @@ mod tests {
             arc: false,
             change: None,
             journal: None,
+            reconcile: false,
         };
-        lane_run_args(&plan, &plan.lanes[0], &options)
+        let lane = &plan.lanes[0];
+        lane_run_args(&plan, &lane.id, &lane.brief, &options)
             .into_iter()
             .map(|arg| arg.into_string().unwrap())
             .collect()

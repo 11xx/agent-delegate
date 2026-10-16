@@ -1067,6 +1067,7 @@ fn command_pickup(args: PickupArgs) -> Result<Option<i32>> {
             facts.len(),
             plan.bundle.join("pickup/machine-facts.jsonl").display()
         );
+        agent_delegate::pickup_reconcile::write_brief(&plan)?;
     }
     let Some(backend) = args.backend.filter(|_| !args.dry_run) else {
         println!(
@@ -1084,6 +1085,7 @@ fn command_pickup(args: PickupArgs) -> Result<Option<i32>> {
             arc: args.arc,
             change: args.change,
             journal: args.journal,
+            reconcile: args.reconcile,
         },
     )?;
     println!("{}", summary.line);

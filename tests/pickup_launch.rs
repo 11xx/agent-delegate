@@ -56,10 +56,26 @@ else:
 /// A pi backend that follows the scout brief: it writes one fact and a
 /// coverage record to the brief's output, or what `behave/<lane>` asks for.
 /// `live/` holds one entry per running lane; `peak` logs how many it saw.
+/// Given the reconciliation brief, it joins each verified fact as unmatched,
+/// or does what `behave/reconcile` asks for.
 const FAKE_PI: &str = r##"#!/usr/bin/env python3
 import json, os, re, sys, time
 root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 brief = sys.stdin.read()
+if brief.startswith("# Pickup reconciliation"):
+    open(os.path.join(root, "launched-lanes"), "a").write("reconcile\n")
+    verified = re.search(r"^- Read only these two files: `(.+)` and `(.+)`$", brief, re.M).group(1)
+    output = re.search(r"^- Write only this file: `(.+)`$", brief, re.M).group(1)
+    behave_path = os.path.join(root, "behave", "reconcile")
+    behave = open(behave_path).read().strip() if os.path.exists(behave_path) else "join"
+    refs = sorted({json.loads(line)["ref"] for line in open(verified)})
+    joins = [{"schema": "pickup-join/1", "relation": "unmatched", "fact_ref": ref, "note": "no machine fact"} for ref in refs]
+    with open(output, "w") as out:
+        for join in joins:
+            out.write(json.dumps(join) + "\n")
+        if behave != "noend":
+            out.write(json.dumps({"schema": "pickup-join-end/1", "joins": len(joins)}) + "\n")
+    sys.exit(0)
 lane = re.search(r"^# Pickup scout: lane (\S+)$", brief, re.M).group(1)
 output = re.search(r"^- Write only this file: `(.+)`$", brief, re.M).group(1)
 first, last = re.search(r"from `(\S+)` to `(\S+)`", brief).groups()
@@ -76,6 +92,8 @@ if behave == "usage-limit":
     sys.exit(1)
 fact = {"schema": "pickup-fact/1", "lane": lane, "kind": "decision", "ref": first, "text": f"decided in {lane}", "status": "claimed"}
 facts = [fact]
+if behave == "bulk":
+    facts = [{**fact, "text": "x" * 400} for _ in range(700)]
 if behave == "correct":
     facts.append({**fact, "kind": "correction", "ref": last, "text": "the earlier decision was wrong", "supersedes": ["s0#0"]})
 coverage = {"schema": "pickup-coverage/1", "lane": lane, "assigned": {"first": first, "last": last},
@@ -373,4 +391,111 @@ fn a_miscounted_coverage_record_covers_the_lane_and_records_the_mismatch() {
     );
     assert_eq!(fixture.lane("s0-0")["count_mismatch"], Value::Null);
     assert_eq!(fixture.lines("facts.verified.jsonl").len(), 4);
+}
+
+#[test]
+fn the_reconciliation_lane_runs_after_the_scouts_and_a_rerun_keeps_its_record() {
+    let fixture = Fixture::new();
+    let output = fixture.pickup(&["--reconcile"]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    assert_eq!(
+        fixture.launched(),
+        ["reconcile", "s0-0", "s0-1", "s0-2", "s1-0"]
+    );
+    assert!(fixture.result("briefs/reconcile.md").exists());
+    assert!(fixture.result("machine-facts.jsonl").exists());
+    let record = fixture.coverage()["reconcile"].clone();
+    assert_eq!(record["state"], "covered", "{record}");
+    assert_eq!(record["attempts"], 1);
+    assert_eq!(record["handles"].as_array().unwrap().len(), 1);
+    assert_eq!(record["counts"]["unmatched"], 4);
+    assert_eq!(record["verified"], 4);
+    assert_eq!(record["unresolved"], 0);
+    assert_eq!(fixture.lines("reconcile.verified.jsonl").len(), 4);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("reconcile covered"));
+
+    fs::remove_file(fixture.root.join("launched-lanes")).unwrap();
+    let output = fixture.pickup(&["--reconcile"]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    assert!(fixture.launched().is_empty(), "{:?}", fixture.launched());
+    assert_eq!(fixture.coverage()["reconcile"], record);
+}
+
+#[test]
+fn a_reconciliation_lane_without_an_end_record_is_retried_once_then_failed() {
+    let fixture = Fixture::new();
+    fixture.behave("reconcile", "noend");
+    let output = fixture.pickup(&["--reconcile"]);
+    assert_eq!(output.status.code(), Some(2), "{}", report(&output));
+    let record = fixture.coverage()["reconcile"].clone();
+    assert_eq!(record["state"], "failed", "{record}");
+    assert_eq!(record["attempts"], 2);
+    assert_eq!(record["handles"].as_array().unwrap().len(), 2);
+    let failures = record["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 2);
+    assert!(failures[1].as_str().unwrap().contains("pickup-join-end/1"));
+    assert_eq!(
+        fixture
+            .launched()
+            .iter()
+            .filter(|lane| *lane == "reconcile")
+            .count(),
+        2
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("reconciliation lane failed"));
+}
+
+#[test]
+fn an_oversized_reconciliation_input_skips_the_lane() {
+    let fixture = Fixture::new();
+    fixture.behave("s0-0", "bulk");
+    let output = fixture.pickup(&["--reconcile"]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    let record = fixture.coverage()["reconcile"].clone();
+    assert_eq!(record["state"], "skipped", "{record}");
+    assert!(
+        record["skip_reason"]
+            .as_str()
+            .unwrap()
+            .contains("256 KiB cap"),
+        "{record}"
+    );
+    assert!(!fixture.launched().contains(&"reconcile".to_owned()));
+}
+
+#[test]
+fn a_quota_stop_skips_the_reconciliation_lane() {
+    let fixture = Fixture::new();
+    fixture.behave("s0-0", "usage-limit");
+    let output = fixture.pickup(&["--reconcile", "--lanes", "1"]);
+    assert_eq!(output.status.code(), Some(2), "{}", report(&output));
+    let record = fixture.coverage()["reconcile"].clone();
+    assert_eq!(record["state"], "skipped", "{record}");
+    assert!(record["skip_reason"]
+        .as_str()
+        .unwrap()
+        .contains("usage limit"));
+    assert_eq!(fixture.launched(), ["s0-0"]);
+}
+
+#[test]
+fn a_reconcile_dry_run_writes_the_brief_and_launches_nothing() {
+    let fixture = Fixture::new();
+    let output = fixture.pickup(&["--reconcile", "--dry-run"]);
+    assert!(output.status.success(), "{}", report(&output));
+    let brief = fs::read_to_string(fixture.result("briefs/reconcile.md")).unwrap();
+    for required in [
+        "Read only these two files:",
+        "facts.verified.jsonl",
+        "machine-facts.jsonl",
+        "Write only this file:",
+        "reconcile.jsonl",
+        "\"schema\":\"pickup-join/1\"",
+        "\"schema\":\"pickup-join-end/1\"",
+        "never join to them",
+        "reply with one line",
+    ] {
+        assert!(brief.contains(required), "brief is missing {required:?}");
+    }
+    assert!(fixture.launched().is_empty());
 }

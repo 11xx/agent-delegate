@@ -17,6 +17,7 @@ mod native_lookup;
 pub mod pickup;
 pub mod pickup_facts;
 pub mod pickup_machine;
+pub mod pickup_reconcile;
 pub mod pickup_run;
 mod process;
 mod route;
