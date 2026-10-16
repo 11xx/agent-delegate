@@ -322,7 +322,8 @@ fn guide_and_help_name_pickup_as_the_third_follow_up_shape() {
         "A rerun on the same bundle launches only the lanes not covered",
         "whose OS sandbox confines a Codex scout to the bundle",
         "--reconcile collects machine facts before any lane launches",
-        "It only collects: no lane joins these facts",
+        "one reconciliation lane, `reconcile`, reads only",
+        "--reconcile stays off by default",
     ] {
         assert!(guide.contains(required), "guide is missing {required:?}");
     }

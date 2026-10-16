@@ -759,7 +759,9 @@ struct PickupArgs {
     lane_bytes: Option<String>,
     /// Collect machine facts (Arc changes, owed debt, journal artifacts, Git
     /// commits) around the session into BUNDLE/pickup/machine-facts.jsonl
-    /// before any lane launches, dry run included. It only collects.
+    /// before any lane launches, dry run included, then, after the scouts,
+    /// run one reconciliation lane that joins the verified facts to them.
+    /// Off by default.
     #[arg(long)]
     reconcile: bool,
     /// Most commits listed per repository by --reconcile; reaching it is

@@ -668,7 +668,8 @@ Every valid fact of a covered lane is then checked with `tapes locate
 
 `--reconcile` collects machine facts after the workset is frozen and before
 any lane launches, with or without `--dry-run`, into
-`DIR/pickup/machine-facts.jsonl`. It only collects; no lane reads them. The
+`DIR/pickup/machine-facts.jsonl`, and then runs the reconciliation lane
+described below. It stays off by default. The
 root session's span runs from `started_at` to `last_activity_at` in
 `tapes brief <root> --json`; without an end the collection time stands in and
 an absence records it. Each source's `session.directory` from `tapes brief`
@@ -703,8 +704,48 @@ Every command is read-only (`tapes brief`, `arc doctor`, `arc list`,
 `arc show`, `arc query`, `arc journal filed`, `git rev-parse`, `git log`),
 runs in the repository, is killed after 60 seconds and has its output capped.
 
+Once the scout lanes are collected and verified, `--reconcile` launches one
+more lane, `reconcile`, through the same dispatch path, profile, per-backend
+sandbox and `--arc` pass-through as the scouts. Its brief,
+`DIR/pickup/briefs/reconcile.md`, is written by the dry run too. The lane
+reads only `facts.verified.jsonl` and `machine-facts.jsonl` and writes only
+`DIR/pickup/reconcile.jsonl`. Each line is a `pickup-join/1` object:
+
+- `relation`: `confirms` (the machine fact shows the claim true),
+  `contradicts` (false or stale), `supersedes` (the machine fact is a later
+  state of what the fact describes) or `unmatched` (one side has no
+  counterpart).
+- `fact_ref`, a `ref` copied from a verified fact, and `machine_id`, an `id`
+  copied from a machine fact. `confirms`, `contradicts` and `supersedes` name
+  both; `unmatched` names exactly one.
+- `note`, at most 300 characters.
+
+The last line is `{"schema":"pickup-join-end/1","joins":N}`.
+
+The verb validates every join mechanically, with no model judging another's
+output. `fact_ref` must name a verified fact, and `machine_id` must equal the
+`id` of a machine fact that is not an `absence`. For a `git-commit`, a hex
+prefix of at least 7 characters that matches exactly one commit is accepted
+and written out as the full id; an ambiguous prefix is rejected. The relation
+must be known and its fields must agree. Valid joins, with the machine
+fact's kind, go to `reconcile.verified.jsonl`. Invalid ones go to
+`reconcile.unresolved.jsonl` with their line and reason.
+
+A missing or malformed end record fails the lane, and it is retried once as a
+fresh run. A `joins` count that differs from the lines written is recorded,
+not failed. `coverage.json` gains a `reconcile` record: its state
+(`covered`, `failed` or `skipped`), skip reason, attempts, handles, failures,
+verified joins counted by relation, the unresolved count and any count
+mismatch. The lane is skipped, with the reason recorded and the exit status
+unaffected, in four cases: after a usage-limit stop, on a stale workset, when
+there are no verified facts and no machine facts other than absences, and
+when the two inputs together exceed 256 KiB. A failed reconciliation lane
+makes the result partial. A rerun whose `reconcile.jsonl` still validates
+launches nothing for it and carries its record forward.
+
 pickup prints one summary line, after a line counting the machine facts under
-`--reconcile`. It exits 0 when every lane is covered and the
+`--reconcile`, where the summary also ends with the reconciliation lane's
+outcome. It exits 0 when every lane is covered and the
 workset is not stale, 2 on a partial result (a lane not covered, a quota stop
 or a stale workset, which needs a new workset), and 1 on an error.
 

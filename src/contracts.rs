@@ -475,8 +475,17 @@ included, into DIR/pickup/machine-facts.jsonl (pickup-machine-fact/1): Arc
 changes, owed debt, journal artifacts and Git commits in the repositories the
 session's sources ran in, over the root session's span from tapes brief. Each
 fact names its native id and the read-only command that observed it; a source
-that cannot be read or does not exist is an absence fact. It only collects:
-no lane joins these facts to the scouts' facts.
+that cannot be read or does not exist is an absence fact. Once the scout
+lanes are verified, one reconciliation lane, `reconcile`, reads only
+facts.verified.jsonl and machine-facts.jsonl and writes pickup-join/1 lines
+(confirms, contradicts, supersedes, unmatched) ending in a pickup-join-end/1
+record. The verb keeps a join only when its fact_ref names a verified fact and
+its machine_id names a machine fact that is not an absence (a unique commit
+prefix of 7 or more hex characters resolves to the full id). Valid joins go
+to reconcile.verified.jsonl and invalid ones to reconcile.unresolved.jsonl.
+The lane is skipped, with the reason recorded, after a usage-limit stop, on a
+stale workset, with nothing to join, or when its input exceeds 256 KiB. A
+failed lane makes the result partial. --reconcile stays off by default.
 
 agent-status is the authority on session liveness; tapes reads its
 transcript. Never infer liveness from a process listing: an idling
