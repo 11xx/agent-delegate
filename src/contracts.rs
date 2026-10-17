@@ -471,14 +471,24 @@ picking up the same session again resumes it; --bundle DIR overrides it.
 Afterwards, pickup prints a next block with absolute paths. The lead:
 1. Every operator-direction, side-effect, debt and question fact, and every
    claim of completion, approval or exposure, is reread at its reference with
-   tapes locate --text-bytes before it enters the account; the next block
-   prints that command over pickup/reread.jsonl.
+   tapes locate --text-bytes before it enters the account. The next block
+   prints, per kind and count, a shell-quoted command over
+   pickup/reread/<kind>.jsonl: one {"ref","lane"} object per line, split into
+   <kind>-<n>.jsonl files under locate's reference limit. Claims have their
+   own file; reread the ones of completion, approval or exposure you rely on.
 2. Other kinds are reread when contradicted or cited.
 3. Join the facts with current state: arc catchup and arc resume, plus
-   pickup/reconcile.verified.jsonl when present.
+   pickup/reconcile.verified.jsonl when present; the next block says when no
+   joins are current for these inputs.
 4. Write the account or handoff.
 pickup does not resume implementation, approve, close a topic or discharge
 review debt.
+
+Progress goes to stderr, one line as each lane launches and finishes and as
+verification and reconciliation run. A lane's count_mismatch means its scout
+miscounted its own lines; it changes nothing, since pickup keeps the counted
+lines. One pickup at a time uses a bundle, and a bundle frozen for another
+session is refused.
 
 Exit 2 marks a partial result: a lane not covered, a quota stop, a failed
 reconciliation lane, a failed tapes locate, or a stale workset or a source

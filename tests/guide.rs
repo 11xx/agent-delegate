@@ -350,6 +350,8 @@ fn guide_teaches_picking_up_a_session_and_the_reread_rule() {
         "agent-delegate pickup --latest --here --harness codex --backend",
         "Every operator-direction, side-effect, debt and question fact, and every claim of completion, approval or exposure, is reread at its reference with tapes locate --text-bytes",
         "Other kinds are reread when contradicted or cited",
+        "pickup/reread/<kind>.jsonl: one {\"ref\",\"lane\"} object per line",
+        "count_mismatch means its scout miscounted its own lines; it changes nothing",
         "does not resume implementation, approve, close a topic or discharge review debt",
     ] {
         assert!(guide.contains(required), "guide is missing {required:?}");

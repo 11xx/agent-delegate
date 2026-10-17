@@ -627,8 +627,12 @@ through it:
 1. Every `operator-direction`, `side-effect`, `debt` and `question` fact, and
    every `claim` of completion, approval or exposure, is reread at its
    reference with `tapes locate --text-bytes` before it enters the account.
-   The block prints that command over `pickup/reread.jsonl`, which lists
-   those kinds and every claim.
+   The block prints that command, shell-quoted, for each kind with its
+   count, over `pickup/reread/<kind>.jsonl`: one `{"ref","lane"}` object per
+   line, split into `<kind>-<n>.jsonl` files of at most 10,000 refs so each
+   stays under locate's limit. Claims have a file of their own, so the lead
+   can reread only the claims of completion, approval or exposure it relies
+   on.
 2. Other kinds are reread when contradicted or cited.
 3. Join the facts with current state: `arc catchup` and `arc resume`, plus
    `pickup/reconcile.verified.jsonl` when present.
@@ -689,9 +693,13 @@ Without it, pickup runs every lane whose output does not validate as covered,
 so a rerun on the same bundle launches only the lanes still missing.
 `DIR/pickup/run-state.json` (`pickup-run-state/1`) records each lane's
 attempts, handles and failures when it launches and when it finishes. A rerun
-after an interruption therefore collects a lane whose last run has not ended
-instead of launching a second one, and a lane skipped as covered keeps the
-runs behind its facts. At most
+after an interruption therefore collects a lane whose last run has not ended,
+even one whose output already validates, instead of launching a second one:
+that run holds a slot, and a usage-limit refusal from it stops launching. A
+lane skipped as covered keeps the runs behind its facts. A pickup holds
+`DIR/pickup.lock` throughout and refuses a bundle another pickup is using. A
+bundle whose `workset.json` froze another session, or the same id under
+another harness, is refused before any work, naming both. At most
 `--lanes` (default 16, at least 1) run at once, so a pickup with 16 lanes or
 fewer runs them all together. Each lane is an `agent-delegate
 run --profile explore` on `--backend` with `--sandbox read-only`, or
@@ -728,7 +736,9 @@ limit, with the reason recorded. Results land in `DIR/pickup/`:
   `correction` fact, with the refs and lanes involved.
 - `coverage.json` (`pickup-run/1`): each lane's state (`covered`, `failed`,
   `not-run`), attempts, run handles, each failed attempt's reason, coverage
-  record, `count_mismatch` (`claimed` and `counted`, or null) and counts of
+  record, `count_mismatch` (`claimed` and `counted`, or null: the scout
+  miscounted its own lines, which changes nothing, since pickup keeps the
+  counted lines) and counts of
   valid, invalid, verified and unresolved facts; the workset's root, sources,
   `stale` and `problems` (sources locate reports changed or unreadable, or
   that a cited reference found changed); whether the run is complete, and its
@@ -785,7 +795,10 @@ Once the scout lanes are collected and verified, `--reconcile` launches one
 more lane, `reconcile`, through the same dispatch path, profile, per-backend
 sandbox and `--arc` pass-through as the scouts. Its brief,
 `DIR/pickup/briefs/reconcile.md`, is written by the dry run too. The lane
-reads only `facts.verified.jsonl` and `machine-facts.jsonl` and writes only
+reads only compact copies of `facts.verified.jsonl` and `machine-facts.jsonl`,
+`DIR/pickup/reconcile-input/facts.jsonl` (each fact's `ref`, `kind`, `text`,
+`subject` and `native_id`) and `DIR/pickup/reconcile-input/machine.jsonl`
+(each non-absence machine fact's `id`, `kind` and `data`), and writes only
 `DIR/pickup/reconcile.jsonl`. Each line is a `pickup-join/1` object:
 
 - `relation`: `confirms` (the machine fact shows the claim true),
@@ -813,16 +826,22 @@ fresh run. A `joins` count that differs from the lines written is recorded,
 not failed. `coverage.json` gains a `reconcile` record: its state
 (`covered`, `failed` or `skipped`), skip reason, attempts, handles, failures,
 verified joins counted by relation, the unresolved count, any count
-mismatch and `inputs`, the SHA-256 of `facts.verified.jsonl` and
-`machine-facts.jsonl` as the lane read them. The lane is skipped, with the reason recorded and the exit status
+mismatch, `inputs`, the SHA-256 of the compact inputs the run that wrote the
+joins read, and `joins_current`. The lane is skipped, with the reason recorded and the exit status
 unaffected, in four cases: after a usage-limit stop, on a stale workset, when
 there are no verified facts and no machine facts other than absences, and
 when the two inputs together exceed 256 KiB. A failed reconciliation lane
-makes the result partial. A rerun whose inputs hash the same and whose
-`reconcile.jsonl` still validates launches nothing for it and carries its
-record forward; changed inputs relaunch it, within the retry and quota rules,
-so no join outlives the evidence it was read from. The size of the inputs is
-checked before either is loaded.
+makes the result partial. `run-state.json` records the inputs each
+reconcile run read and which run wrote `reconcile.jsonl`. A rerun keeps the
+joins only when that run read the current inputs and its output still
+validates; changed inputs relaunch the lane, within the retry and quota
+rules. A reconcile run an earlier pickup left live is collected when it read
+the current inputs, and otherwise cancelled and waited out before anything
+else writes its output. When the inputs changed and the lane is skipped or
+fails, its old output and joins are removed, and any pickup, with or without
+`--reconcile`, removes joins whose inputs no longer match, so no join outlives
+the evidence it was read from. The size of the inputs is checked before
+either is loaded.
 
 pickup prints one summary line, after a line counting the machine facts under
 `--reconcile`, where the summary also ends with the reconciliation lane's
@@ -830,11 +849,13 @@ outcome. It exits 0 when every lane is covered and every source is intact, 2
 on a partial result (a lane not covered, a quota stop, a failed reconciliation
 lane, a failed `tapes locate`, or a stale workset or changed or unreadable
 source, which needs a new workset), and 1 on an error before any launch. A `next:`
-block follows, launch or dry run. It names `facts.verified.jsonl`, the
-`tapes locate --workset DIR --refs DIR/pickup/reread.jsonl --text-bytes N --json`
-command for the facts to reread, `reconcile.verified.jsonl` when it exists,
-and `arc catchup`. `pickup/reread.jsonl` is written from the verified facts
-of those kinds whenever they exist.
+block follows, launch or dry run. It names `facts.verified.jsonl`, one
+`tapes locate --workset DIR --refs FILE --text-bytes N --json` command per
+reread file with each kind's count and every path shell-quoted,
+`reconcile.verified.jsonl` when current joins exist or that none are, and
+`arc catchup`. Progress goes to stderr: one line as each lane launches and
+finishes (lane, attempt, outcome, fact count, elapsed time) and as
+verification and the reconciliation lane start and finish.
 
 A lane output is JSON lines. Each fact is `pickup-fact/1`: `schema`, `lane`,
 `kind`, `ref`, `text` of at most 400 characters and `status` (`observed` for a
