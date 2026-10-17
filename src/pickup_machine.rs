@@ -10,7 +10,7 @@ use crate::pickup::{tapes_program, Plan};
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 
 pub const MACHINE_FACT_SCHEMA: &str = "pickup-machine-fact/1";
 pub const DEFAULT_MAX_COMMITS: usize = 500;
+/// Most commits of `HEAD`'s history examined for author or committer dates in
+/// the span; reaching it while still inside the span is recorded.
+const WALK_COMMITS: usize = 20_000;
 /// Most changes read with `arc show` per repository.
 const MAX_CHANGES: usize = 2000;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -349,8 +352,14 @@ pub fn collect(plan: &Plan, options: &CollectOptions) -> Result<Vec<Value>> {
         }
     }
     for repository in &repositories {
-        collect_arc(&mut collector, repository, span);
-        collect_commits(&mut collector, repository, span, options.max_commits);
+        let named = collect_arc(&mut collector, repository, span);
+        collect_commits(
+            &mut collector,
+            repository,
+            span,
+            options.max_commits,
+            &named,
+        );
     }
     write(plan, collector.facts)
 }
@@ -364,10 +373,7 @@ fn write(plan: &Plan, facts: Vec<Value>) -> Result<Vec<Value>> {
 
 /// The root session, then each other source's session and harness.
 fn workset_sessions(workset: &Path) -> Result<Vec<(String, Option<String>)>> {
-    let value: Value = serde_json::from_slice(
-        &fs::read(workset).with_context(|| format!("read {}", workset.display()))?,
-    )
-    .with_context(|| format!("parse {}", workset.display()))?;
+    let value = crate::pickup_io::read_workset(workset)?;
     let root = value["root"].as_str().unwrap_or_default().to_owned();
     let mut sessions = vec![(root, None)];
     for source in value["sources"].as_array().into_iter().flatten() {
@@ -381,7 +387,15 @@ fn workset_sessions(workset: &Path) -> Result<Vec<(String, Option<String>)>> {
     Ok(sessions)
 }
 
-fn collect_arc(collector: &mut Collector, repository: &Path, span: Span) {
+/// A commit an Arc change names, and the rule that named it.
+struct NamedCommit {
+    sha: String,
+    rule: &'static str,
+    change: String,
+}
+
+/// Collect Arc facts, returning the commits the collected changes name.
+fn collect_arc(collector: &mut Collector, repository: &Path, span: Span) -> Vec<NamedCommit> {
     let arc = OsStr::new("arc");
     let Some(doctor) = collector.json(
         "arc",
@@ -390,13 +404,14 @@ fn collect_arc(collector: &mut Collector, repository: &Path, span: Span) {
         arc,
         &["doctor", "--json"],
     ) else {
-        return;
+        return Vec::new();
     };
     let roots = &doctor["roots"];
     let ledger = roots["ledger"].as_str().map(PathBuf::from);
+    let mut named = Vec::new();
     match &ledger {
         Some(ledger) if ledger.join("changes").is_dir() => {
-            collect_changes(collector, repository, span)
+            named = collect_changes(collector, repository, span)
         }
         _ => collector.absence(
             "arc-ledger",
@@ -424,6 +439,7 @@ fn collect_arc(collector: &mut Collector, repository: &Path, span: Span) {
             "",
         ),
     }
+    named
 }
 
 /// Every recorded timestamp of a change: open, patchsets, verdicts,
@@ -453,7 +469,10 @@ fn change_times(show: &Value) -> Vec<DateTime<Utc>> {
     times
 }
 
-fn collect_changes(collector: &mut Collector, repository: &Path, span: Span) {
+/// Collect changes and debt, returning the commits the collected changes
+/// name: each patchset head and the integrated range.
+fn collect_changes(collector: &mut Collector, repository: &Path, span: Span) -> Vec<NamedCommit> {
+    let mut named = Vec::new();
     let arc = OsStr::new("arc");
     let Some(list) = collector.json(
         "arc-ledger",
@@ -462,7 +481,7 @@ fn collect_changes(collector: &mut Collector, repository: &Path, span: Span) {
         arc,
         &["list", "--json"],
     ) else {
-        return;
+        return named;
     };
     let changes: Vec<&Value> = list.as_array().into_iter().flatten().collect();
     if changes.len() > MAX_CHANGES {
@@ -518,6 +537,27 @@ fn collect_changes(collector: &mut Collector, repository: &Path, span: Span) {
                 "active_in_span": !in_span.is_empty(),
             }),
         );
+        for patchset in show["patchsets"].as_array().into_iter().flatten() {
+            if let Some(head) = patchset["head"].as_str() {
+                named.push(NamedCommit {
+                    sha: head.to_owned(),
+                    rule: "patchset-head",
+                    change: id.to_owned(),
+                });
+            }
+        }
+        let closure = &show["closure"];
+        if let Some(integrated) = closure["integrated_commit"].as_str() {
+            let range = match closure["target_before"].as_str() {
+                Some(before) => format!("{before}..{integrated}"),
+                None => integrated.to_owned(),
+            };
+            named.push(NamedCommit {
+                sha: range,
+                rule: "integrated-range",
+                change: id.to_owned(),
+            });
+        }
         let debt = &show["debt"];
         if debt.is_object() && change["debt_missing"].is_string() {
             let debt_id = debt["event_id"].as_str().unwrap_or(id);
@@ -544,7 +584,7 @@ fn collect_changes(collector: &mut Collector, repository: &Path, span: Span) {
         arc,
         &["query", "--debt", "--json"],
     ) else {
-        return;
+        return named;
     };
     for change in owed.as_array().into_iter().flatten() {
         let Some(id) = change["change_id"].as_str() else {
@@ -581,68 +621,45 @@ fn collect_changes(collector: &mut Collector, repository: &Path, span: Span) {
             }),
         );
     }
+    named
 }
 
+/// An artifact's filing and consumption, from its own journal events.
+#[derive(Default)]
+struct ArtifactEvents {
+    filed_at: Option<String>,
+    consumed_at: Option<String>,
+    outcome: Option<String>,
+    title: Option<String>,
+}
+
+/// Collect the artifacts filed or consumed in the span, judged by the
+/// timestamps of their `note` and `consumed` events, so an artifact archived
+/// after the session still counts.
 fn collect_journal(collector: &mut Collector, repository: &Path, span: Span) {
     let arc = OsStr::new("arc");
-    let Some(filed) = collector.json(
+    let filed = collector.json(
         "arc-journal",
         repository,
         Some(repository),
         arc,
         &["journal", "filed", "--json"],
-    ) else {
-        return;
-    };
-    let schema = filed["schema"]
-        .as_str()
-        .unwrap_or("arc journal filed JSON")
-        .to_owned();
-    for session in filed["sessions"].as_array().into_iter().flatten() {
-        for item in session["items"].as_array().into_iter().flatten() {
-            let filed_at = item["filed_at"].as_str().unwrap_or_default();
-            let last_activity = item["last_activity"].as_str().unwrap_or_default();
-            if !span.contains_text(filed_at) && !span.contains_text(last_activity) {
-                continue;
-            }
-            let Some(file) = item["file"].as_str() else {
-                continue;
-            };
-            collector.fact(
-                "journal-artifact",
-                file,
-                Some(repository),
-                "arc journal filed --json",
-                &schema,
-                json!({
-                    "kind": item["kind"],
-                    "topic": item["title"],
-                    "state": item["fate"],
-                    "consumed_by": item["changes"],
-                    "filed_at": item["filed_at"],
-                    "last_activity": item["last_activity"],
-                    "filed_in_span": span.contains_text(filed_at),
-                }),
-            );
-        }
-    }
-}
-
-fn collect_commits(collector: &mut Collector, repository: &Path, span: Span, max_commits: usize) {
-    let since = format!("--since={}", rfc3339(span.start));
-    let until = format!("--until={}", rfc3339(span.end));
-    let limit = format!("--max-count={}", max_commits + 1);
-    let format = "--format=%H%x1f%cI%x1f%s%x1f%(trailers:only,unfold)%x1e";
-    let args = ["log", &limit, &since, &until, format, "HEAD"];
-    let command = format!("git {}", args.join(" "));
-    let ran = match run(OsStr::new("git"), &args, Some(repository)) {
+    );
+    let summaries: HashMap<String, Value> = filed
+        .iter()
+        .flat_map(|filed| filed["sessions"].as_array().into_iter().flatten())
+        .flat_map(|session| session["items"].as_array().into_iter().flatten())
+        .filter_map(|item| Some((item["file"].as_str()?.to_owned(), item.clone())))
+        .collect();
+    let command = "arc journal events";
+    let ran = match run(arc, &["journal", "events"], Some(repository)) {
         Ok(ran) if ran.success => ran,
         Ok(ran) => {
             collector.absence(
-                "git-log",
+                "arc-journal",
                 repository,
                 Some(repository),
-                &command,
+                command,
                 "failed",
                 &ran.stderr,
             );
@@ -650,56 +667,268 @@ fn collect_commits(collector: &mut Collector, repository: &Path, span: Span, max
         }
         Err(error) => {
             collector.absence(
-                "git-log",
+                "arc-journal",
                 repository,
                 Some(repository),
-                &command,
+                command,
                 "could not run",
                 &error,
             );
             return;
         }
     };
-    let text = String::from_utf8_lossy(&ran.stdout);
-    let records: Vec<&str> = text
-        .split('\x1e')
-        .map(|record| record.trim_matches('\n'))
-        .filter(|record| !record.is_empty())
-        .collect();
-    for record in records.iter().take(max_commits) {
-        let mut fields = record.split('\x1f');
-        let (Some(sha), Some(committed_at), Some(subject)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
+    let mut artifacts: BTreeMap<String, ArtifactEvents> = BTreeMap::new();
+    for line in String::from_utf8_lossy(&ran.stdout).lines() {
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let trailers: Vec<&str> = fields
-            .next()
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .collect();
+        let (Some(file), Some(ts)) = (event["file"].as_str(), event["ts"].as_str()) else {
+            continue;
+        };
+        let entry = artifacts.entry(file.to_owned()).or_default();
+        match event["event"].as_str() {
+            Some("note") => {
+                entry.filed_at.get_or_insert_with(|| ts.to_owned());
+                if let Some(title) = event["title"].as_str() {
+                    entry.title.get_or_insert_with(|| title.to_owned());
+                }
+            }
+            Some("consumed") => {
+                entry.consumed_at = Some(ts.to_owned());
+                entry.outcome = event["outcome"].as_str().map(str::to_owned);
+            }
+            _ => {}
+        }
+    }
+    for (file, events) in artifacts {
+        let filed_in_span = events
+            .filed_at
+            .as_deref()
+            .is_some_and(|at| span.contains_text(at));
+        let consumed_in_span = events
+            .consumed_at
+            .as_deref()
+            .is_some_and(|at| span.contains_text(at));
+        if !filed_in_span && !consumed_in_span {
+            continue;
+        }
+        let summary = summaries.get(&file).cloned().unwrap_or(Value::Null);
+        let kind = summary["kind"].as_str().map(str::to_owned).or_else(|| {
+            file.strip_suffix(".md")
+                .and_then(|stem| stem.rsplit_once('-'))
+                .map(|(_, kind)| kind.to_owned())
+        });
         collector.fact(
-            "git-commit",
-            sha,
+            "journal-artifact",
+            &file,
             Some(repository),
-            &command,
-            "git log",
+            command,
+            "journal-events/1",
             json!({
-                "subject": subject,
-                "committed_at": committed_at,
-                "trailers": trailers,
+                "kind": kind,
+                "topic": summary["title"].as_str().map(str::to_owned).or(events.title),
+                "state": summary["fate"].as_str().map(str::to_owned).or(events.outcome.clone()),
+                "consumed_by": summary["changes"],
+                "filed_at": events.filed_at,
+                "consumed_at": events.consumed_at,
+                "outcome": events.outcome,
+                "filed_in_span": filed_in_span,
+                "consumed_in_span": consumed_in_span,
             }),
         );
     }
-    if records.len() > max_commits {
+}
+
+/// One commit as `git log` printed it.
+struct Commit {
+    sha: String,
+    authored_at: String,
+    committed_at: String,
+    subject: String,
+    trailers: Vec<String>,
+}
+
+const COMMIT_FORMAT: &str = "--format=%H%x1f%aI%x1f%cI%x1f%s%x1f%(trailers:only,unfold)%x1e";
+
+fn parse_commits(text: &str) -> Vec<Commit> {
+    text.split('\x1e')
+        .map(|record| record.trim_matches('\n'))
+        .filter(|record| !record.is_empty())
+        .filter_map(|record| {
+            let mut fields = record.split('\x1f');
+            Some(Commit {
+                sha: fields.next()?.to_owned(),
+                authored_at: fields.next()?.to_owned(),
+                committed_at: fields.next()?.to_owned(),
+                subject: fields.next()?.to_owned(),
+                trailers: fields
+                    .next()
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+/// Run `git args` in `repository`, recording an absence when it fails.
+fn git_log(
+    collector: &mut Collector,
+    repository: &Path,
+    args: &[&str],
+    subject: &str,
+) -> Option<Vec<Commit>> {
+    let command = format!("git {}", args.join(" "));
+    match run(OsStr::new("git"), args, Some(repository)) {
+        Ok(ran) if ran.success => Some(parse_commits(&String::from_utf8_lossy(&ran.stdout))),
+        Ok(ran) => {
+            collector.absence(
+                "git-log",
+                &PathBuf::from(subject),
+                Some(repository),
+                &command,
+                "failed",
+                &ran.stderr,
+            );
+            None
+        }
+        Err(error) => {
+            collector.absence(
+                "git-log",
+                &PathBuf::from(subject),
+                Some(repository),
+                &command,
+                "could not run",
+                &error,
+            );
+            None
+        }
+    }
+}
+
+/// Collect the commits on `HEAD` authored or committed in the span, so a
+/// commit rewritten after the session still counts, and the commits the
+/// collected changes name, each with the rules that selected it, up to
+/// `max_commits` per repository.
+fn collect_commits(
+    collector: &mut Collector,
+    repository: &Path,
+    span: Span,
+    max_commits: usize,
+    named: &[NamedCommit],
+) {
+    let mut selected: Vec<(Commit, Vec<&'static str>, Vec<String>)> = Vec::new();
+    let add = |selected: &mut Vec<(Commit, Vec<&'static str>, Vec<String>)>,
+               commit: Commit,
+               rule: &'static str,
+               change: Option<&str>| {
+        let position = selected
+            .iter()
+            .position(|(known, _, _)| known.sha == commit.sha);
+        let index = position.unwrap_or_else(|| {
+            selected.push((commit, Vec::new(), Vec::new()));
+            selected.len() - 1
+        });
+        let (_, rules, changes) = &mut selected[index];
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+        if let Some(change) = change {
+            if !changes.iter().any(|known| known == change) {
+                changes.push(change.to_owned());
+            }
+        }
+    };
+
+    let walk = format!("--max-count={WALK_COMMITS}");
+    let walk_args = ["log", &walk, COMMIT_FORMAT, "HEAD"];
+    let walk_command = format!("git {}", walk_args.join(" "));
+    if let Some(commits) = git_log(
+        collector,
+        repository,
+        &walk_args,
+        &repository.display().to_string(),
+    ) {
+        let walked = commits.len();
+        let oldest_in_span = commits
+            .last()
+            .and_then(|commit| parse_time(&commit.committed_at))
+            .is_some_and(|at| at >= span.start);
+        for commit in commits {
+            let authored = span.contains_text(&commit.authored_at);
+            let committed = span.contains_text(&commit.committed_at);
+            if committed {
+                add(&mut selected, commit, "committer-date", None);
+            } else if authored {
+                add(&mut selected, commit, "author-date", None);
+            }
+        }
+        if walked >= WALK_COMMITS && oldest_in_span {
+            collector.absence(
+                "git-log",
+                repository,
+                Some(repository),
+                &walk_command,
+                &format!("the history walk stopped at {WALK_COMMITS} commits; older commits in the span are not listed"),
+                "",
+            );
+        }
+    }
+    for name in named {
+        let limit = format!("--max-count={}", max_commits + 1);
+        let args: Vec<&str> = if name.rule == "integrated-range" {
+            vec!["log", &limit, COMMIT_FORMAT, &name.sha]
+        } else {
+            vec!["log", "--no-walk", COMMIT_FORMAT, &name.sha]
+        };
+        let subject = format!("{} {} of {}", name.rule, name.sha, name.change);
+        match git_log(collector, repository, &args, &subject) {
+            Some(commits) if !commits.is_empty() => {
+                for commit in commits {
+                    add(&mut selected, commit, name.rule, Some(&name.change));
+                }
+            }
+            Some(_) => collector.absence(
+                "git-log",
+                &PathBuf::from(&subject),
+                Some(repository),
+                &format!("git {}", args.join(" ")),
+                "the named commit is unreachable",
+                "",
+            ),
+            None => {}
+        }
+    }
+
+    let total = selected.len();
+    for (commit, rules, changes) in selected.into_iter().take(max_commits) {
+        collector.fact(
+            "git-commit",
+            &commit.sha,
+            Some(repository),
+            &walk_command,
+            "git log",
+            json!({
+                "subject": commit.subject,
+                "authored_at": commit.authored_at,
+                "committed_at": commit.committed_at,
+                "trailers": commit.trailers,
+                "selected_by": rules,
+                "named_by": changes,
+            }),
+        );
+    }
+    if total > max_commits {
         collector.absence(
             "git-log",
             repository,
             Some(repository),
-            &command,
+            &walk_command,
             &format!(
-                "commit cap of {max_commits} reached; later commits in the span are not listed"
+                "commit cap of {max_commits} reached; {} more selected commits are not listed",
+                total - max_commits
             ),
             "",
         );
