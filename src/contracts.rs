@@ -481,10 +481,13 @@ pickup does not resume implementation, approve, close a topic or discharge
 review debt.
 
 Exit 2 marks a partial result: a lane not covered, a quota stop, a failed
-reconciliation lane or a stale workset. pickup/coverage.json says which
-lanes and why, and pickup/facts.unresolved.jsonl holds facts whose ref did not
-resolve. A rerun on the same bundle launches only the lanes not covered; a
-stale workset needs a new bundle.
+reconciliation lane, a failed tapes locate, or a stale workset or a source
+locate reports changed or unreadable. pickup/coverage.json says which lanes
+and sources and why, and pickup/facts.unresolved.jsonl holds facts with a ref,
+supersedes refs included, that did not resolve. A rerun on the same bundle,
+interrupted or not, collects scouts still running, launches only the lanes not
+covered and keeps the runs behind each output; a stale workset needs a new
+bundle.
 
   agent-delegate pickup [SESSION | --latest] [selectors] [--bundle DIR] --backend B
       [--lanes N] [--lane-bytes N] [--arc [--change C | --journal F]]
@@ -494,15 +497,17 @@ Mechanics: tapes workset freezes the session and its relatives into lanes,
 once per bundle. Each lane gets a read-only brief and runs as an explore run,
 at most --lanes (default 16) at once: read-only on Claude and Pi, and
 workspace-write on Codex, whose OS sandbox confines a Codex scout to the
-bundle. A failed lane runs once more, fresh; the first usage-limit refusal
-stops launching. Scouts write pickup-fact/1 lines ending in a
-pickup-coverage/1 record, and tapes locate verifies every cited ref.
+bundle; opencode is refused. A failed lane, or one with more than half its
+facts unresolved, runs once more, fresh; the first usage-limit refusal stops
+launching. Scouts write pickup-fact/1 lines ending in a pickup-coverage/1
+record, and tapes locate verifies every cited ref in batches.
 --dry-run stops there and launches nothing, after writing the briefs and
 pickup/plan.json. --reconcile collects machine facts before any lane launches
 (Arc changes, owed debt, journal artifacts and Git commits, with unreadable
 sources recorded as absences), then one reconciliation lane, `reconcile`, reads only the
 verified facts and machine facts and writes pickup-join/1 joins, each checked
-mechanically against both. --reconcile stays off by default.
+mechanically against both; joins are reused only while both inputs hash the
+same. --reconcile stays off by default.
 
 agent-status is the authority on session liveness; tapes reads its
 transcript. Never infer liveness from a process listing: an idling

@@ -319,7 +319,7 @@ fn guide_and_help_name_pickup_as_the_third_follow_up_shape() {
         "pick up from the recordings once the session cannot itself be resumed",
         "agent-delegate pickup [SESSION | --latest] [selectors] [--bundle DIR] --backend B",
         "--dry-run stops there and launches nothing",
-        "A rerun on the same bundle launches only the lanes not covered",
+        "collects scouts still running, launches only the lanes not covered and keeps the runs behind each output",
         "whose OS sandbox confines a Codex scout to the bundle",
         "--reconcile collects machine facts before any lane launches",
         "${XDG_CACHE_HOME:-$HOME/.cache}/agent-delegate/pickup/<harness>-<session>",

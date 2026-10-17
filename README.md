@@ -681,12 +681,17 @@ each lane its id, source key, assigned
 turn range, lane file, brief, output and route profile `explore`.
 
 `--dry-run` stops there and launches nothing; `--backend` is required
-otherwise.
+otherwise. `--backend opencode` is refused before any work: no routing profile
+serves it, and `run` refuses `--sandbox` for it, so a scout could not be held
+to its read-only brief.
 
 Without it, pickup runs every lane whose output does not validate as covered,
-so a rerun on the same bundle launches only the lanes still missing; a lane
-skipped as covered keeps its attempts, handles and failures from the previous
-`coverage.json`, so the record still names the runs behind its facts. At most
+so a rerun on the same bundle launches only the lanes still missing.
+`DIR/pickup/run-state.json` (`pickup-run-state/1`) records each lane's
+attempts, handles and failures when it launches and when it finishes. A rerun
+after an interruption therefore collects a lane whose last run has not ended
+instead of launching a second one, and a lane skipped as covered keeps the
+runs behind its facts. At most
 `--lanes` (default 16, at least 1) run at once, so a pickup with 16 lanes or
 fewer runs them all together. Each lane is an `agent-delegate
 run --profile explore` on `--backend` with `--sandbox read-only`, or
@@ -696,28 +701,38 @@ run gets the lane's brief, the label `pickup-<lane>` and the bundle as its worki
 it gets the routing, memory scope, events and Arc ceremonies of any run;
 `--arc` and its subject pass through, and are refused when the bundle is not
 inside a Git repository. Finished lanes are collected as `wait-any` does,
-under the `pickup` consumer, and free slots refill from the lanes still
-waiting. A lane that fails or leaves invalid coverage runs once more as a
+under a consumer of this pickup's own (`pickup-<pid>-<time>`), so an
+interrupted pickup's leftover collector cannot take its events, and free
+slots refill from the lanes still waiting. A lane that fails or leaves invalid coverage runs once more as a
 fresh run, never a resume; a second failure leaves it failed. The first
 usage-limit refusal stops launching: running lanes are still collected,
 nothing is retried and no other backend or model is tried.
 
 Every valid fact of a covered lane is then checked with `tapes locate
---workset DIR --refs DIR/pickup/refs.jsonl --json`. Results land in
-`DIR/pickup/`:
+--workset DIR --refs FILE --json`: its own `ref`, against its lane, and each
+`supersedes` ref, against any lane. All of them are written to
+`DIR/pickup/refs.jsonl` and sent in batches of 10,000, well under locate's
+limit of 100,000 references, then merged back by line. A covered lane with
+more than half its facts unresolved runs once more, fresh, within the attempt
+limit, with the reason recorded. Results land in `DIR/pickup/`:
 
-- `facts.verified.jsonl`: facts whose `ref` resolved, each with a `locate`
-  object carrying the resolved turn's kind, lane and timestamp.
+- `facts.verified.jsonl`: facts whose every ref resolved, each with a
+  `locate` object carrying the resolved turn's kind, lane and timestamp.
+  `native_id` and `subject` are the scout's transcription, unchecked; joins
+  to machine facts are what the reconciliation lane verifies.
 - `facts.unresolved.jsonl`: invalid fact lines (lane, line, reason) and facts
-  whose ref did not resolve (lane, reason as locate's outcome, fact).
+  with a ref that did not resolve (lane, fact, and a reason naming locate's
+  outcome, or `supersedes <ref>: <outcome>`).
 - `contradictions.jsonl` (`pickup-contradiction/1`): each pair of verified
   facts where one's `supersedes` names a ref the other cites, and each
   `correction` fact, with the refs and lanes involved.
 - `coverage.json` (`pickup-run/1`): each lane's state (`covered`, `failed`,
   `not-run`), attempts, run handles, each failed attempt's reason, coverage
   record, `count_mismatch` (`claimed` and `counted`, or null) and counts of
-  valid, invalid, verified and unresolved facts; the workset's root, sources
-  and `stale`; whether the run is complete, and its stop reason.
+  valid, invalid, verified and unresolved facts; the workset's root, sources,
+  `stale` and `problems` (sources locate reports changed or unreadable, or
+  that a cited reference found changed); whether the run is complete, and its
+  stop reason.
 
 `--reconcile` collects machine facts after the workset is frozen and before
 any lane launches, with or without `--dry-run`, into
@@ -742,19 +757,28 @@ and a small `data` object:
 - `arc-debt`: an owed review, from `arc query --debt --json` and
   `arc show --json`; `id` is the debt event id, `data` its change, kind,
   reason and declaration time.
-- `journal-artifact`: an artifact filed or last active in the span, from
-  `arc journal filed --json`; `id` is the filename, `data` its kind, topic,
-  state and the changes that consumed it.
-- `git-commit`: a commit on the repository's `HEAD` with committer time in
-  the span, from `git log`; `id` is the sha, `data` its subject, committer
-  time and trailers. At most `--max-commits` (default 500) per repository.
+- `journal-artifact`: an artifact whose own `note` (filing) or `consumed`
+  event in `arc journal events` falls in the span, so one filed before the
+  session, consumed in it and archived after it counts; `id` is the filename,
+  `data` its kind, topic, state, consuming changes (from
+  `arc journal filed --json` where it lists the artifact), `filed_at`,
+  `consumed_at`, `outcome`, `filed_in_span` and `consumed_in_span`.
+- `git-commit`: a commit on `HEAD` authored or committed in the span (the
+  walk examines at most 20,000 commits and records reaching that bound), and
+  each commit a collected change names: its patchset heads and its
+  integrated range. `id` is the sha; `data` holds the subject, author and
+  committer times, trailers, `selected_by` (`committer-date`, `author-date`,
+  `patchset-head`, `integrated-range`) and `named_by`, the naming changes. A
+  named commit git cannot read is an absence. At most `--max-commits`
+  (default 500) per repository across every rule.
 - `absence`: a source that could not be read or does not exist (a session
   tapes cannot brief, a missing directory, no repository, no Arc ledger, no
   journal, a failed command) or the commit cap reached, with the command and
   its stderr, bounded. An absence is never an error.
 
 Every command is read-only (`tapes brief`, `arc doctor`, `arc list`,
-`arc show`, `arc query`, `arc journal filed`, `git rev-parse`, `git log`),
+`arc show`, `arc query`, `arc journal filed`, `arc journal events`,
+`git rev-parse`, `git log`),
 runs in the repository, is killed after 60 seconds and has its output capped.
 
 Once the scout lanes are collected and verified, `--reconcile` launches one
@@ -788,19 +812,24 @@ A missing or malformed end record fails the lane, and it is retried once as a
 fresh run. A `joins` count that differs from the lines written is recorded,
 not failed. `coverage.json` gains a `reconcile` record: its state
 (`covered`, `failed` or `skipped`), skip reason, attempts, handles, failures,
-verified joins counted by relation, the unresolved count and any count
-mismatch. The lane is skipped, with the reason recorded and the exit status
+verified joins counted by relation, the unresolved count, any count
+mismatch and `inputs`, the SHA-256 of `facts.verified.jsonl` and
+`machine-facts.jsonl` as the lane read them. The lane is skipped, with the reason recorded and the exit status
 unaffected, in four cases: after a usage-limit stop, on a stale workset, when
 there are no verified facts and no machine facts other than absences, and
 when the two inputs together exceed 256 KiB. A failed reconciliation lane
-makes the result partial. A rerun whose `reconcile.jsonl` still validates
-launches nothing for it and carries its record forward.
+makes the result partial. A rerun whose inputs hash the same and whose
+`reconcile.jsonl` still validates launches nothing for it and carries its
+record forward; changed inputs relaunch it, within the retry and quota rules,
+so no join outlives the evidence it was read from. The size of the inputs is
+checked before either is loaded.
 
 pickup prints one summary line, after a line counting the machine facts under
 `--reconcile`, where the summary also ends with the reconciliation lane's
-outcome. It exits 0 when every lane is covered and the
-workset is not stale, 2 on a partial result (a lane not covered, a quota stop
-or a stale workset, which needs a new workset), and 1 on an error. A `next:`
+outcome. It exits 0 when every lane is covered and every source is intact, 2
+on a partial result (a lane not covered, a quota stop, a failed reconciliation
+lane, a failed `tapes locate`, or a stale workset or changed or unreadable
+source, which needs a new workset), and 1 on an error before any launch. A `next:`
 block follows, launch or dry run. It names `facts.verified.jsonl`, the
 `tapes locate --workset DIR --refs DIR/pickup/reread.jsonl --text-bytes N --json`
 command for the facts to reread, `reconcile.verified.jsonl` when it exists,
@@ -818,10 +847,14 @@ tool result, `claimed` for an operator or assistant statement), with optional
 `first` and `last` refs), `omissions`, `failures`, `truncated`, `unresolved`
 refs and `facts`, the count. Validation is syntactic: a ref has the
 `<key>#<ordinal>` shape and the lane's source key, the lane id and assigned
-range match. A `facts` count that differs from the valid fact lines leaves the
+range match, and `read` is a range inside the assigned one. A `facts` count that differs from the valid fact lines leaves the
 lane covered: the lines are trusted and the run record keeps the mismatch.
 Invalid fact lines are reported by line number. Facts with no coverage record, or a missing output,
-make a failed lane; a coverage record with no facts is full coverage.
+make a failed lane; a coverage record with no facts is full coverage. Lane
+outputs, like every file pickup reads back from a bundle, are opened without
+waiting on a FIFO or following a symbolic link, must be regular files, and
+are read up to a cap: 16 MiB for a lane output, 256 KiB for the reconcile
+output and inputs. A refused output fails its lane with the reason.
 
 ### `run`
 

@@ -162,8 +162,11 @@ enum Command {
     /// usage-limit refusal stops launching. Each cited ref is checked with
     /// tapes locate, and results land in BUNDLE/pickup/ (facts.verified.jsonl,
     /// facts.unresolved.jsonl, contradictions.jsonl, coverage.json as
-    /// pickup-run/1). Exit 0 when every lane is covered and the workset is not
-    /// stale, 2 on a partial result. A next block then names the verified
+    /// pickup-run/1). Exit 0 when every lane is covered and every source is
+    /// intact, 2 on a partial result. A rerun collects scouts an interrupted
+    /// pickup left running (BUNDLE/pickup/run-state.json) instead of
+    /// launching them again. --backend opencode is refused: run refuses
+    /// --sandbox for it. A next block then names the verified
     /// facts, the tapes locate command that rereads the kinds the lead must
     /// check, and arc catchup. The tapes executable is AGENT_DELEGATE_TAPES
     /// when set, else tapes on PATH.
