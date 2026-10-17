@@ -15,7 +15,10 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 /// Freezes a four-lane workset and answers `locate` for every line of the
 /// refs file: `resolved` unless `unresolved/<ref>` names another outcome, with
-/// the workset stale while `stale` exists.
+/// the workset stale while `stale` exists. `locate` refuses more references
+/// than `locate-limit` holds, fails while `locate-fail` exists, and reports
+/// source `s0` unreadable, with every reference `source-changed`, while
+/// `unreadable` exists.
 const STUB_TAPES: &str = r##"#!/usr/bin/env python3
 import json, os, sys
 root = os.path.dirname(os.path.abspath(__file__))
@@ -38,19 +41,31 @@ if args[0] == "workset":
     json.dump(workset, open(os.path.join(bundle, "workset.json"), "w"))
 elif args[0] == "locate":
     open(os.path.join(root, "locate-calls"), "a").write(" ".join(args) + "\n")
+    if os.path.exists(os.path.join(root, "locate-fail")):
+        print("error: locate could not read the workset", file=sys.stderr)
+        sys.exit(1)
     references = []
     refs = opt("--refs")
-    for number, line in enumerate(open(refs) if refs else [], 1):
+    lines = open(refs).readlines() if refs else []
+    limit_path = os.path.join(root, "locate-limit")
+    if os.path.exists(limit_path) and len(lines) > int(open(limit_path).read()):
+        print(f"error: {refs} holds more than {open(limit_path).read()} references", file=sys.stderr)
+        sys.exit(1)
+    unreadable = os.path.exists(os.path.join(root, "unreadable"))
+    for number, line in enumerate(lines, 1):
         cited = json.loads(line)
         marker = os.path.join(root, "unresolved", cited["ref"])
         outcome = open(marker).read().strip() if os.path.exists(marker) else "resolved"
+        if unreadable:
+            outcome = "source-changed"
         entry = {"line": number, "ref": cited["ref"], "cited_lane": cited.get("lane"), "outcome": outcome}
         if outcome == "resolved":
             entry.update(kind="assistant", lane=cited.get("lane"), ts="2026-01-01T00:00:00Z")
         references.append(entry)
     stale = os.path.exists(os.path.join(root, "stale"))
+    state = "unreadable" if unreadable else "changed" if stale else "unchanged"
     print(json.dumps({"schema": "tapes-locate/1", "root": "sess-1", "stale": stale,
-                      "sources": [{"key": "s0", "state": "changed" if stale else "unchanged"}],
+                      "sources": [{"key": "s0", "state": state}],
                       "references": references}))
 else:
     sys.exit(2)
@@ -88,13 +103,17 @@ open(live, "w").close()
 open(os.path.join(root, "peak"), "a").write(f"{len(os.listdir(os.path.join(root, 'live')))}\n")
 behave_path = os.path.join(root, "behave", lane)
 behave = open(behave_path).read().strip() if os.path.exists(behave_path) else "cover"
-time.sleep(0.2 if behave != "slow" else 1.5)
+time.sleep(float(behave[6:]) if behave.startswith("sleep:") else 0.2 if behave != "slow" else 1.5)
 os.remove(live)
 if behave == "usage-limit":
     print("Error: You've hit your usage limit", file=sys.stderr)
     sys.exit(1)
 fact = {"schema": "pickup-fact/1", "lane": lane, "kind": "decision", "ref": first, "text": f"decided in {lane}", "status": "claimed"}
 facts = [fact]
+if behave.startswith("many:"):
+    facts = [fact] * int(behave[5:])
+if behave == "bad-supersedes":
+    facts.append({**fact, "kind": "correction", "ref": last, "text": "corrects an invented turn", "supersedes": ["s9#999"]})
 if behave == "bulk":
     facts = [{**fact, "text": "x" * 400} for _ in range(700)]
 if behave == "correct":
@@ -520,4 +539,169 @@ fn a_reconcile_dry_run_writes_the_brief_and_launches_nothing() {
         assert!(brief.contains(required), "brief is missing {required:?}");
     }
     assert!(fixture.launched().is_empty());
+}
+
+#[test]
+fn an_interrupted_pickup_collects_its_live_scout_and_keeps_provenance() {
+    let fixture = Fixture::new();
+    fixture.lane_count(3);
+    fixture.behave("s0-1", "sleep:4");
+    let mut path = fixture.root.join("bin").into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let state = fixture.root.join("state");
+    let mut first = Command::new(env!("CARGO_BIN_EXE_agent-delegate"))
+        .args([
+            "pickup",
+            "sess-1",
+            "--backend",
+            "pi",
+            "--lanes",
+            "1",
+            "--bundle",
+        ])
+        .arg(fixture.bundle())
+        .env("AGENT_DELEGATE_TAPES", fixture.root.join("tapes"))
+        .env("PATH", &path)
+        .env("XDG_STATE_HOME", &state)
+        .env("PI_CODING_AGENT_DIR", state.join("pi"))
+        .env("PI_CODING_AGENT_SESSION_DIR", state.join("pi/sessions"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !fixture.launched().contains(&"s0-1".to_owned()) {
+        assert!(std::time::Instant::now() < deadline, "s0-1 never launched");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    first.kill().unwrap();
+    first.wait().unwrap();
+
+    let output = fixture.pickup(&["--lanes", "1"]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    assert_eq!(
+        fixture.launched(),
+        ["s0-0", "s0-1", "s0-2"],
+        "the live scout was relaunched"
+    );
+    assert!(fixture.peak() <= 1, "{} scouts ran at once", fixture.peak());
+    for id in ["s0-0", "s0-1", "s0-2"] {
+        let lane = fixture.lane(id);
+        assert_eq!(lane["state"], "covered", "{lane}");
+        assert_eq!(lane["attempts"], 1, "{lane}");
+        assert_eq!(lane["handles"].as_array().unwrap().len(), 1, "{lane}");
+    }
+}
+
+#[test]
+fn an_unresolved_supersedes_ref_keeps_the_fact_out_of_verified_output() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("unresolved/s9#999"), "unknown").unwrap();
+    fixture.behave("s0-1", "bad-supersedes");
+    let output = fixture.pickup(&[]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    let verified = fixture.lines("facts.verified.jsonl");
+    assert!(
+        verified.iter().all(|fact| fact["kind"] != "correction"),
+        "{verified:?}"
+    );
+    let unresolved = fixture.lines("facts.unresolved.jsonl");
+    assert_eq!(unresolved.len(), 1, "{unresolved:?}");
+    let reason = unresolved[0]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("s9#999") && reason.contains("unknown"),
+        "{reason}"
+    );
+    assert!(fixture.lines("contradictions.jsonl").is_empty());
+}
+
+#[test]
+fn unreadable_sources_make_the_result_partial() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("unreadable"), "").unwrap();
+    let output = fixture.pickup(&[]);
+    assert_eq!(output.status.code(), Some(2), "{}", report(&output));
+    let coverage = fixture.coverage();
+    assert_eq!(coverage["complete"], false);
+    let reason = coverage["stop_reason"].as_str().unwrap();
+    assert!(
+        reason.contains("s0") && reason.contains("unreadable"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn locate_requests_are_batched_under_its_reference_limit() {
+    let fixture = Fixture::new();
+    fixture.lane_count(1);
+    fixture.behave("s0-0", "many:10001");
+    fs::write(fixture.root.join("locate-limit"), "10000").unwrap();
+    let output = fixture.pickup(&[]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    assert_eq!(fixture.lines("facts.verified.jsonl").len(), 10001);
+    assert_eq!(fixture.lane("s0-0")["counts"]["verified"], 10001);
+}
+
+#[test]
+fn a_locate_failure_after_launch_still_writes_coverage() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("locate-fail"), "").unwrap();
+    let output = fixture.pickup(&[]);
+    assert_eq!(output.status.code(), Some(2), "{}", report(&output));
+    let coverage = fixture.coverage();
+    assert_eq!(coverage["complete"], false);
+    let reason = coverage["stop_reason"].as_str().unwrap();
+    assert!(
+        reason.contains("locate could not read the workset"),
+        "{reason}"
+    );
+    assert_eq!(fixture.lane("s0-0")["state"], "covered");
+}
+
+#[test]
+fn opencode_is_refused_before_any_work() {
+    let fixture = Fixture::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_agent-delegate"))
+        .args(["pickup", "sess-1", "--backend", "opencode", "--bundle"])
+        .arg(fixture.bundle())
+        .env("AGENT_DELEGATE_TAPES", fixture.root.join("tapes"))
+        .env("XDG_STATE_HOME", fixture.root.join("state"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", report(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("opencode"), "{stderr}");
+    assert!(stderr.contains("sandbox"), "{stderr}");
+    assert!(!fixture.bundle().exists(), "work began before the refusal");
+    assert!(!fixture.root.join("locate-calls").exists());
+}
+
+#[test]
+fn a_lane_whose_refs_mostly_do_not_resolve_is_relaunched_once() {
+    let fixture = Fixture::new();
+    fixture.lane_count(2);
+    fs::write(fixture.root.join("unresolved/s0#10"), "unknown").unwrap();
+    let output = fixture.pickup(&[]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    assert_eq!(fixture.launched(), ["s0-0", "s0-1", "s0-1"]);
+    let lane = fixture.lane("s0-1");
+    assert_eq!(lane["attempts"], 2, "{lane}");
+    let failures = lane["failures"].as_array().unwrap();
+    assert!(
+        failures[0]
+            .as_str()
+            .unwrap()
+            .contains("1 of 1 facts did not resolve"),
+        "{lane}"
+    );
+
+    fs::remove_file(fixture.root.join("launched-lanes")).unwrap();
+    let output = fixture.pickup(&[]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    assert!(
+        fixture.launched().is_empty(),
+        "the retry is spent: {:?}",
+        fixture.launched()
+    );
 }

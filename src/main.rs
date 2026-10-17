@@ -1078,6 +1078,9 @@ fn run_cli() -> Result<Option<i32>> {
 }
 
 fn command_pickup(args: PickupArgs) -> Result<Option<i32>> {
+    if let Some(backend) = args.backend {
+        agent_delegate::pickup_run::check_backend(backend.as_str())?;
+    }
     if args.lanes == 0 {
         bail!("--lanes must be at least 1");
     }
