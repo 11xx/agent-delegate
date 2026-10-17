@@ -6,8 +6,11 @@ use agent_delegate::pickup_reconcile::{
 };
 use serde_json::{json, Value};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -37,6 +40,13 @@ fn end(joins: usize) -> Value {
 
 /// Write the inputs and `lines` as the lane output, then validate.
 fn validate(lines: &[Value]) -> ReconcileOutcome {
+    let body: String = lines.iter().map(|value| format!("{value}\n")).collect();
+    validate_output(move |path| fs::write(path, body).unwrap())
+}
+
+/// Write the inputs, let `make_output` create the lane output, then validate
+/// on a thread that must finish within five seconds.
+fn validate_output(make_output: impl FnOnce(&Path) + Send + 'static) -> ReconcileOutcome {
     let bundle = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join(format!(
@@ -65,11 +75,26 @@ fn validate(lines: &[Value]) -> ReconcileOutcome {
     };
     write(&paths.verified, &facts);
     write(&paths.machine, &machines);
-    write(&paths.output, lines);
-    let targets = JoinTargets::read(&paths).unwrap();
-    let outcome = validate_reconcile_output(&paths.output, &targets);
+    make_output(&paths.output);
+    let (sender, receiver) = mpsc::channel();
+    let output = paths.output.clone();
+    thread::spawn(move || {
+        let targets = JoinTargets::read(&paths).unwrap();
+        let _ = sender.send(validate_reconcile_output(&output, &targets));
+    });
+    let outcome = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("validation finished within five seconds");
     let _ = fs::remove_dir_all(&bundle);
     outcome
+}
+
+fn mkfifo(path: &Path) {
+    assert!(std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .unwrap()
+        .success());
 }
 
 fn covered(lines: &[Value]) -> (Vec<Value>, Vec<Value>) {
@@ -217,5 +242,70 @@ fn an_end_count_mismatch_is_recorded_not_failed() {
             assert_eq!((mismatch.claimed, mismatch.counted), (4, 1));
         }
         other => panic!("expected a covered lane, got {other:?}"),
+    }
+}
+
+fn failed(outcome: ReconcileOutcome) -> String {
+    match outcome {
+        ReconcileOutcome::Failed { reason } => reason,
+        other => panic!("expected a failed lane, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_fifo_output_fails_the_lane_without_blocking() {
+    let reason = failed(validate_output(mkfifo));
+    assert!(reason.contains("not a regular file"), "{reason}");
+}
+
+#[test]
+fn an_oversized_output_fails_the_lane() {
+    let line = format!("{}\n", join("unmatched", Some("s0#3"), None));
+    let reason = failed(validate_output(move |path| {
+        fs::write(path, line.repeat(300 * 1024 / line.len() + 1)).unwrap()
+    }));
+    assert!(reason.contains("exceeds"), "{reason}");
+}
+
+#[test]
+fn reconcile_inputs_that_are_fifos_or_oversized_are_refused_before_loading() {
+    for make in ["fifo", "oversized"] {
+        let bundle = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!(
+                "pickup-reconcile-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+        let paths = ReconcilePaths::new(&bundle);
+        fs::create_dir_all(paths.output.parent().unwrap()).unwrap();
+        fs::write(&paths.verified, "").unwrap();
+        if make == "fifo" {
+            mkfifo(&paths.machine);
+        } else {
+            let line = format!("{}\n", machine("arc-change", &"x".repeat(1000)));
+            fs::write(&paths.machine, line.repeat(300)).unwrap();
+        }
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(
+                JoinTargets::read(&paths)
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:#}")),
+            );
+        });
+        let result = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reading the inputs finished within five seconds");
+        let error = result.expect_err("the input is refused");
+        assert!(
+            error.contains(if make == "fifo" {
+                "not a regular file"
+            } else {
+                "exceeds"
+            }),
+            "{make}: {error}"
+        );
+        let _ = fs::remove_dir_all(&bundle);
     }
 }

@@ -5,14 +5,16 @@
 //! as the last line. Validation checks shape only; whether a reference
 //! resolves to a turn is the job of `tapes locate`.
 
+use crate::pickup_io::read_text_bounded;
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 
 pub const FACT_SCHEMA: &str = "pickup-fact/1";
 pub const COVERAGE_SCHEMA: &str = "pickup-coverage/1";
 pub const FACT_TEXT_MAX_CHARS: usize = 400;
+/// Largest lane output read. A lane is at most 4 MiB of projected turns, and
+/// its facts restate a share of it in at most 400 characters each.
+pub const LANE_OUTPUT_CAP_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -236,6 +238,21 @@ fn check_coverage(coverage: &Coverage, lane: &LaneSpec) -> Result<(), String> {
     }
     check_ref("read.first", &coverage.read.first, &lane.source)?;
     check_ref("read.last", &coverage.read.last, &lane.source)?;
+    let ordinal = |reference: &str| parse_ref(reference).map(|(_, ordinal)| ordinal);
+    let (Some(first), Some(last)) = (ordinal(&coverage.read.first), ordinal(&coverage.read.last))
+    else {
+        unreachable!("read refs were checked above");
+    };
+    let assigned = (
+        ordinal(&lane.assigned.first).unwrap_or(0),
+        ordinal(&lane.assigned.last).unwrap_or(u64::MAX),
+    );
+    if first > last || first < assigned.0 || last > assigned.1 {
+        return Err(format!(
+            "read {}..{} is not a range inside the assigned {}..{}",
+            coverage.read.first, coverage.read.last, lane.assigned.first, lane.assigned.last
+        ));
+    }
     for unresolved in &coverage.unresolved {
         if parse_ref(unresolved).is_none() {
             return Err(format!(
@@ -253,18 +270,11 @@ fn line_schema(line: &str) -> Option<String> {
 
 /// Validate one lane output file against its lane.
 pub fn validate_lane_output(path: &Path, lane: &LaneSpec) -> LaneOutcome {
-    let content = match fs::read_to_string(path) {
+    let content = match read_text_bounded(path, LANE_OUTPUT_CAP_BYTES) {
         Ok(content) => content,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
+        Err(refusal) => {
             return LaneOutcome::Failed {
-                reason: format!("lane output {} is missing", path.display()),
-                facts: Vec::new(),
-                invalid: Vec::new(),
-            }
-        }
-        Err(error) => {
-            return LaneOutcome::Failed {
-                reason: format!("lane output {} is unreadable: {error}", path.display()),
+                reason: format!("lane output {} {refusal}", path.display()),
                 facts: Vec::new(),
                 invalid: Vec::new(),
             }

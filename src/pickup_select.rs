@@ -163,10 +163,11 @@ pub fn next_block(bundle: &Path, dry_run: bool) -> Result<String> {
     let verified = dir.join("facts.verified.jsonl");
     let reread = dir.join("reread.jsonl");
     let joins = dir.join("reconcile.verified.jsonl");
-    if let Ok(text) = fs::read_to_string(&verified) {
-        let refs: String = text
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    // Streamed: the verified facts are not held in memory at once.
+    if let Ok(file) = crate::pickup_io::open_regular(&verified, u64::MAX) {
+        let refs: String = std::io::BufRead::lines(std::io::BufReader::new(file))
+            .map_while(Result::ok)
+            .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
             .filter(|fact| {
                 fact["kind"]
                     .as_str()

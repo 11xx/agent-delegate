@@ -9,13 +9,13 @@
 //! judges another model's output.
 
 use crate::pickup::Plan;
+use crate::pickup_io::{read_text_bounded, regular_len, ReadRefusal};
 use crate::pickup_machine::MACHINE_FACT_SCHEMA;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 pub const LANE_ID: &str = "reconcile";
@@ -24,6 +24,9 @@ pub const JOIN_END_SCHEMA: &str = "pickup-join-end/1";
 pub const NOTE_MAX_CHARS: usize = 300;
 /// Largest combined size of the lane's two inputs; larger inputs skip it.
 pub const INPUT_CAP_BYTES: u64 = 256 * 1024;
+/// Largest reconcile output read: the joins restate at most what the capped
+/// input holds.
+pub const OUTPUT_CAP_BYTES: u64 = INPUT_CAP_BYTES;
 /// Shortest commit-id prefix a join may cite.
 pub const MIN_COMMIT_PREFIX: usize = 7;
 pub const RELATIONS: [(&str, &str); 4] = [
@@ -120,11 +123,13 @@ pub struct JoinTargets {
     commits: Vec<String>,
 }
 
+/// The JSON lines of an input already measured against the input cap. A
+/// missing input is empty.
 fn json_lines(path: &Path) -> Result<Vec<Value>> {
-    let text = match fs::read_to_string(path) {
+    let text = match read_text_bounded(path, INPUT_CAP_BYTES) {
         Ok(text) => text,
-        Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+        Err(ReadRefusal::Missing) => String::new(),
+        Err(refusal) => bail!("{} {refusal}", path.display()),
     };
     Ok(text
         .lines()
@@ -132,8 +137,29 @@ fn json_lines(path: &Path) -> Result<Vec<Value>> {
         .collect())
 }
 
+/// The combined size of the lane's two inputs, measured without reading them.
+/// A missing input counts as empty; anything but a regular file is refused.
+pub fn input_len(paths: &ReconcilePaths) -> Result<u64> {
+    let mut total = 0;
+    for path in [&paths.verified, &paths.machine] {
+        total += match regular_len(path) {
+            Ok(len) => len,
+            Err(ReadRefusal::Missing) => 0,
+            Err(refusal) => bail!("{} {refusal}", path.display()),
+        };
+    }
+    Ok(total)
+}
+
 impl JoinTargets {
     pub fn read(paths: &ReconcilePaths) -> Result<Self> {
+        let input = input_len(paths)?;
+        if input > INPUT_CAP_BYTES {
+            bail!(
+                "the reconcile input of {input} bytes exceeds the {} KiB cap",
+                INPUT_CAP_BYTES / 1024
+            );
+        }
         let fact_refs = json_lines(&paths.verified)?
             .iter()
             .filter_map(|fact| fact["ref"].as_str().map(str::to_owned))
@@ -253,16 +279,11 @@ impl JoinTargets {
 
 /// Validate the lane's output against the facts it could name.
 pub fn validate_reconcile_output(path: &Path, targets: &JoinTargets) -> ReconcileOutcome {
-    let content = match fs::read_to_string(path) {
+    let content = match read_text_bounded(path, OUTPUT_CAP_BYTES) {
         Ok(content) => content,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
+        Err(refusal) => {
             return ReconcileOutcome::Failed {
-                reason: format!("reconcile output {} is missing", path.display()),
-            }
-        }
-        Err(error) => {
-            return ReconcileOutcome::Failed {
-                reason: format!("reconcile output {} is unreadable: {error}", path.display()),
+                reason: format!("reconcile output {} {refusal}", path.display()),
             }
         }
     };

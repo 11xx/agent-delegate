@@ -218,3 +218,67 @@ fn a_fact_for_another_lane_is_an_invalid_line() {
     assert_eq!(count, 0);
     assert!(invalid[0].1.contains("lane \"s0-0\""), "{invalid:?}");
 }
+
+/// Validate `path` on a thread that must finish within five seconds.
+fn validate_bounded(path: PathBuf) -> LaneOutcome {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(validate_lane_output(&path, &lane()));
+    });
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("validation finished within five seconds")
+}
+
+#[test]
+fn a_fifo_lane_output_fails_without_blocking() {
+    let path = output(&[]);
+    fs::remove_file(&path).unwrap();
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
+    match validate_bounded(path.clone()) {
+        LaneOutcome::Failed { reason, .. } => {
+            assert!(reason.contains("not a regular file"), "{reason}")
+        }
+        other => panic!("expected a failed lane, got {other:?}"),
+    }
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn an_oversized_lane_output_fails() {
+    let line = format!("{}\n", fact("claim", "s0#12", &"x".repeat(400)));
+    let count = 17 * 1024 * 1024 / line.len() + 1;
+    let mut body = line.repeat(count);
+    body.push_str(&format!("{}\n", coverage(count)));
+    let path = output(&[]);
+    fs::write(&path, body).unwrap();
+    match validate_bounded(path.clone()) {
+        LaneOutcome::Failed { reason, .. } => assert!(reason.contains("exceeds"), "{reason}"),
+        other => panic!(
+            "expected a failed lane, got {}",
+            match other {
+                LaneOutcome::Covered { facts, .. } => format!("covered with {} facts", facts.len()),
+                failed => format!("{failed:?}"),
+            }
+        ),
+    }
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn a_read_range_outside_the_assigned_range_fails_the_lane() {
+    for (first, last) in [("s0#9", "s0#19"), ("s0#10", "s0#20"), ("s0#15", "s0#12")] {
+        let mut record = coverage(0);
+        record["read"] = json!({"first": first, "last": last});
+        let reason = failed(&output(&[record]));
+        assert!(reason.contains("read"), "{first}..{last}: {reason}");
+    }
+    let mut partial = coverage(0);
+    partial["read"] = json!({"first": "s0#10", "last": "s0#14"});
+    partial["truncated"] = json!(true);
+    assert_eq!(covered(&output(&[partial])), (0, vec![]));
+}

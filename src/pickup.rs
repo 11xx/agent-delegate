@@ -101,10 +101,8 @@ pub fn prepare(request: &PickupRequest) -> Result<Plan> {
         .canonicalize()
         .with_context(|| format!("resolve bundle {}", request.bundle.display()))?;
     let workset_path = bundle.join("workset.json");
-    let workset: Workset = serde_json::from_slice(
-        &fs::read(&workset_path).with_context(|| format!("read {}", workset_path.display()))?,
-    )
-    .with_context(|| format!("parse {}", workset_path.display()))?;
+    let workset: Workset = serde_json::from_value(crate::pickup_io::read_workset(&workset_path)?)
+        .with_context(|| format!("parse {}", workset_path.display()))?;
     if workset.schema != WORKSET_SCHEMA {
         bail!(
             "{} has schema {:?}; pickup reads {WORKSET_SCHEMA}",

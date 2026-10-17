@@ -13,8 +13,8 @@ use crate::arc::terminal_backend_reason;
 use crate::pickup::{tapes_program, Plan, PlanLane, SCOUT_PROFILE};
 use crate::pickup_facts::{validate_lane_output, Fact, FactKind, LaneOutcome, LaneSpec, RefRange};
 use crate::pickup_reconcile::{
-    relation_counts, validate_reconcile_output, JoinTargets, ReconcileOutcome, ReconcilePaths,
-    INPUT_CAP_BYTES, LANE_ID as RECONCILE_LANE,
+    input_len, relation_counts, validate_reconcile_output, JoinTargets, ReconcileOutcome,
+    ReconcilePaths, INPUT_CAP_BYTES, LANE_ID as RECONCILE_LANE,
 };
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -637,10 +637,6 @@ impl ReconcileRecord {
     }
 }
 
-fn file_len(path: &Path) -> u64 {
-    fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
-}
-
 /// Run the reconciliation lane unless its output already validates or
 /// `skip` names a reason not to.
 fn reconcile(
@@ -650,6 +646,16 @@ fn reconcile(
     skip: Option<String>,
 ) -> Result<ReconcileRecord> {
     let paths = ReconcilePaths::new(&plan.bundle);
+    // The size is checked before either input is loaded.
+    let input = input_len(&paths)?;
+    if input > INPUT_CAP_BYTES {
+        let mut record = ReconcileRecord::new(ReconcileState::Skipped);
+        record.skip_reason = Some(format!(
+            "its input of {input} bytes exceeds the {} KiB cap",
+            INPUT_CAP_BYTES / 1024
+        ));
+        return Ok(record);
+    }
     let targets = JoinTargets::read(&paths)?;
     let outcome = validate_reconcile_output(&paths.output, &targets);
     if outcome.is_covered() {
@@ -662,18 +668,10 @@ fn reconcile(
         record.cover(&outcome, &paths)?;
         return Ok(record);
     }
-    let input = file_len(&paths.verified) + file_len(&paths.machine);
     let skip = skip.or_else(|| {
-        if targets.is_empty() {
-            Some("there are no verified facts and no machine facts to join".to_owned())
-        } else if input > INPUT_CAP_BYTES {
-            Some(format!(
-                "its input of {input} bytes exceeds the {} KiB cap",
-                INPUT_CAP_BYTES / 1024
-            ))
-        } else {
-            None
-        }
+        targets
+            .is_empty()
+            .then(|| "there are no verified facts and no machine facts to join".to_owned())
     });
     let mut record = ReconcileRecord::new(ReconcileState::Skipped);
     if let Some(reason) = skip {
