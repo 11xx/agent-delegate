@@ -1096,10 +1096,16 @@ fn command_pickup(args: PickupArgs) -> Result<Option<i32>> {
         project: args.project,
         global: args.global,
     };
-    // A named session with an explicit bundle needs no resolution: tapes
-    // workset resolves it.
-    let resolved = match (&args.session, &args.bundle) {
-        (Some(_), Some(_)) => None,
+    // A named session with an explicit bundle needs no resolution when the
+    // bundle holds no workset yet, for tapes workset resolves it, or when it
+    // names the frozen session exactly.
+    let frozen = args
+        .bundle
+        .as_deref()
+        .and_then(agent_delegate::pickup_select::frozen_session);
+    let resolved = match (&args.session, &frozen) {
+        (Some(session), Some((root, _))) if session == root => None,
+        (Some(_), None) if args.bundle.is_some() => None,
         _ => Some(agent_delegate::pickup_select::resolve(&selection)?),
     };
     let bundle = match (args.bundle, &resolved) {
@@ -1108,6 +1114,10 @@ fn command_pickup(args: PickupArgs) -> Result<Option<i32>> {
         (None, None) => unreachable!("a pickup without --bundle resolves its session"),
     };
     eprintln!("pickup: bundle {}", bundle.display());
+    if let Some(resolved) = &resolved {
+        agent_delegate::pickup_select::check_frozen_session(&bundle, resolved)?;
+    }
+    let _lock = agent_delegate::pickup_select::lock_bundle(&bundle)?;
     let plan = agent_delegate::pickup::prepare(&agent_delegate::pickup::PickupRequest {
         session: resolved
             .as_ref()
@@ -1141,6 +1151,7 @@ fn command_pickup(args: PickupArgs) -> Result<Option<i32>> {
             plan.lanes.len(),
             plan.bundle.join("pickup/plan.json").display()
         );
+        agent_delegate::pickup_run::withdraw_unpinned_joins(&plan.bundle)?;
         print!(
             "{}",
             agent_delegate::pickup_select::next_block(&plan.bundle, true)?
@@ -1159,6 +1170,7 @@ fn command_pickup(args: PickupArgs) -> Result<Option<i32>> {
         },
     )?;
     println!("{}", summary.line);
+    agent_delegate::pickup_run::withdraw_unpinned_joins(&plan.bundle)?;
     print!(
         "{}",
         agent_delegate::pickup_select::next_block(&plan.bundle, false)?

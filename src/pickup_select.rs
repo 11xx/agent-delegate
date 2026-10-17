@@ -3,6 +3,7 @@
 //! bundle, and the next-step block printed after a pickup.
 
 use crate::pickup::tapes_program;
+use crate::pickup_run::LOCATE_BATCH_REFS;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::fs;
@@ -155,28 +156,74 @@ pub fn default_bundle(resolved: &Resolved) -> Result<PathBuf> {
     Ok(bundle)
 }
 
-/// The lead's next step, as plain lines with absolute paths. Writes
-/// `pickup/reread.jsonl`, the refs of the verified facts to reread, when
-/// `facts.verified.jsonl` exists.
+/// `value` as one shell word: unchanged when it holds only characters no
+/// shell treats specially, else single-quoted.
+pub fn shell_quote(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-+:@%=,".contains(&b));
+    if plain {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', r"'\''"))
+    }
+}
+
+/// Write `pickup/reread/<kind>.jsonl` for each kind the lead rereads, one
+/// `{"ref","lane"}` object per line, split into `<kind>-<n>.jsonl` files of
+/// at most `LOCATE_BATCH_REFS` refs so each stays under tapes locate's
+/// limit. Returns each kind's ref count and files.
+fn write_reread(dir: &Path, verified: &Path) -> Result<Vec<(&'static str, usize, Vec<PathBuf>)>> {
+    let reread = dir.join("reread");
+    if reread.exists() {
+        fs::remove_dir_all(&reread).with_context(|| format!("remove {}", reread.display()))?;
+    }
+    let _ = fs::remove_file(dir.join("reread.jsonl"));
+    // Streamed: the verified facts are not held in memory at once.
+    let Ok(file) = crate::pickup_io::open_regular(verified, u64::MAX) else {
+        return Ok(Vec::new());
+    };
+    let mut by_kind: Vec<(&'static str, Vec<String>)> = REREAD_KINDS
+        .iter()
+        .map(|kind| (*kind, Vec::new()))
+        .collect();
+    for line in std::io::BufRead::lines(std::io::BufReader::new(file)).map_while(Result::ok) {
+        let Ok(fact) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some((_, refs)) = by_kind.iter_mut().find(|(kind, _)| fact["kind"] == *kind) {
+            refs.push(json!({"ref": fact["ref"], "lane": fact["lane"]}).to_string());
+        }
+    }
+    fs::create_dir_all(&reread).with_context(|| format!("create {}", reread.display()))?;
+    let mut written = Vec::new();
+    for (kind, refs) in by_kind.into_iter().filter(|(_, refs)| !refs.is_empty()) {
+        let chunks: Vec<&[String]> = refs.chunks(LOCATE_BATCH_REFS).collect();
+        let mut files = Vec::new();
+        for (number, chunk) in chunks.iter().enumerate() {
+            let name = if chunks.len() == 1 {
+                format!("{kind}.jsonl")
+            } else {
+                format!("{kind}-{}.jsonl", number + 1)
+            };
+            let path = reread.join(name);
+            let body: String = chunk.iter().map(|line| format!("{line}\n")).collect();
+            fs::write(&path, body).with_context(|| format!("write {}", path.display()))?;
+            files.push(path);
+        }
+        written.push((kind, refs.len(), files));
+    }
+    Ok(written)
+}
+
+/// The lead's next step, as plain lines with absolute paths and commands
+/// that run as printed. Writes the reread refs under `pickup/reread/`.
 pub fn next_block(bundle: &Path, dry_run: bool) -> Result<String> {
     let dir = bundle.join("pickup");
     let verified = dir.join("facts.verified.jsonl");
-    let reread = dir.join("reread.jsonl");
     let joins = dir.join("reconcile.verified.jsonl");
-    // Streamed: the verified facts are not held in memory at once.
-    if let Ok(file) = crate::pickup_io::open_regular(&verified, u64::MAX) {
-        let refs: String = std::io::BufRead::lines(std::io::BufReader::new(file))
-            .map_while(Result::ok)
-            .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
-            .filter(|fact| {
-                fact["kind"]
-                    .as_str()
-                    .is_some_and(|kind| REREAD_KINDS.contains(&kind))
-            })
-            .map(|fact| format!("{}\n", json!({"ref": fact["ref"], "lane": fact["lane"]})))
-            .collect();
-        fs::write(&reread, refs).with_context(|| format!("write {}", reread.display()))?;
-    }
+    let reread = write_reread(&dir, &verified)?;
     let mut lines = vec!["next:".to_owned()];
     if dry_run {
         lines.push("  launch: run this command again without --dry-run, with --backend, to launch the scout lanes".to_owned());
@@ -185,22 +232,116 @@ pub fn next_block(bundle: &Path, dry_run: bool) -> Result<String> {
     lines.push(
         "  reread every operator-direction, side-effect, debt and question fact, and every claim of completion, approval or exposure, at its reference before it enters the account:".to_owned(),
     );
-    lines.push(format!(
-        "    tapes locate --workset {} --refs {} --text-bytes {REREAD_TEXT_BYTES} --json",
-        bundle.display(),
-        reread.display()
-    ));
-    lines.push(format!(
-        "    ({} lists those kinds and every claim; keep the claims of completion, approval or exposure)",
-        reread.display()
-    ));
+    if reread.is_empty() {
+        lines.push(format!(
+            "    (no such facts yet; refs are written by kind to {} after a launch)",
+            dir.join("reread").display()
+        ));
+    }
+    for (kind, count, files) in &reread {
+        let note = if *kind == "claim" {
+            "; keep the claims of completion, approval or exposure you rely on"
+        } else {
+            ""
+        };
+        let spread = if files.len() > 1 {
+            format!(" in {} files", files.len())
+        } else {
+            String::new()
+        };
+        lines.push(format!("  reread {kind} ({count} refs{spread}{note}):"));
+        for file in files {
+            lines.push(format!(
+                "    tapes locate --workset {} --refs {} --text-bytes {REREAD_TEXT_BYTES} --json",
+                shell_quote(&bundle.display().to_string()),
+                shell_quote(&file.display().to_string())
+            ));
+        }
+    }
     lines.push("  reread other kinds when contradicted or cited".to_owned());
     if joins.exists() {
         lines.push(format!("  reconcile joins: {}", joins.display()));
+    } else if let Some(record) = reconcile_record(&dir) {
+        let reason = record["skip_reason"]
+            .as_str()
+            .map(|reason| format!(": {reason}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  reconcile joins: none current (reconcile {}{reason})",
+            record["state"].as_str().unwrap_or("did not run")
+        ));
     }
     lines.push(
         "  current state: arc catchup, and arc resume CHANGE for a change you continue".to_owned(),
     );
     lines.push("  then write the account or handoff".to_owned());
     Ok(lines.join("\n") + "\n")
+}
+
+/// The reconcile record of the bundle's `coverage.json`, when one ran.
+fn reconcile_record(dir: &Path) -> Option<Value> {
+    let bytes =
+        crate::pickup_io::read_bounded(&dir.join("coverage.json"), 16 * 1024 * 1024).ok()?;
+    let report: Value = serde_json::from_slice(&bytes).ok()?;
+    let record = report["reconcile"].clone();
+    record.is_object().then_some(record)
+}
+
+/// The session a bundle's `workset.json` froze, with its harness, when the
+/// bundle holds one.
+pub fn frozen_session(bundle: &Path) -> Option<(String, Option<String>)> {
+    let workset = crate::pickup_io::read_workset(&bundle.join("workset.json")).ok()?;
+    let root = workset["root"].as_str()?.to_owned();
+    let harness = workset["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|source| source["session_id"] == root.as_str() || source["key"] == "s0")
+        .and_then(|source| source["harness"].as_str())
+        .map(str::to_owned);
+    Some((root, harness))
+}
+
+/// Refuse a bundle that froze another session than `resolved`.
+pub fn check_frozen_session(bundle: &Path, resolved: &Resolved) -> Result<()> {
+    let Some((root, harness)) = frozen_session(bundle) else {
+        return Ok(());
+    };
+    let same_harness = harness
+        .as_deref()
+        .is_none_or(|harness| harness == resolved.harness);
+    if root != resolved.id || !same_harness {
+        bail!(
+            "bundle {} holds {} session {root}, but the selection resolved {} session {}; pick that bundle's session or pass another --bundle",
+            bundle.display(),
+            harness.as_deref().unwrap_or("an unrecorded harness's"),
+            resolved.harness,
+            resolved.id
+        );
+    }
+    Ok(())
+}
+
+/// Hold `bundle/pickup.lock` for the rest of this pickup, refusing a bundle
+/// another pickup is using: two pickups would both write its run state,
+/// lane outputs and results.
+pub fn lock_bundle(bundle: &Path) -> Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    fs::create_dir_all(bundle).with_context(|| format!("create {}", bundle.display()))?;
+    let path = bundle.join("pickup.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    // SAFETY: flock takes a descriptor this function keeps open in `file`.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            bail!("another pickup is using {}", bundle.display());
+        }
+        return Err(error).with_context(|| format!("lock {}", path.display()));
+    }
+    Ok(file)
 }

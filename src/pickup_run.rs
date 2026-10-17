@@ -14,8 +14,8 @@ use crate::pickup::{tapes_program, Plan, PlanLane, SCOUT_PROFILE};
 use crate::pickup_facts::{validate_lane_output, Fact, FactKind, LaneOutcome, LaneSpec, RefRange};
 use crate::pickup_io::{read_bounded, sha256_bounded, ReadRefusal};
 use crate::pickup_reconcile::{
-    input_len, relation_counts, validate_reconcile_output, JoinTargets, ReconcileOutcome,
-    ReconcilePaths, INPUT_CAP_BYTES, LANE_ID as RECONCILE_LANE,
+    input_len, relation_counts, validate_reconcile_output, write_compact_inputs, JoinTargets,
+    ReconcileOutcome, ReconcilePaths, INPUT_CAP_BYTES, LANE_ID as RECONCILE_LANE,
 };
 use crate::store::RunStore;
 use anyhow::{bail, Context, Result};
@@ -75,6 +75,13 @@ pub struct LaunchOptions {
     pub reconcile: bool,
 }
 
+/// Print one progress line on stderr, with the time since the pickup began.
+fn progress(message: impl std::fmt::Display) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+    eprintln!("pickup: {message} ({:.1}s)", elapsed.as_secs_f64());
+}
+
 /// Refuse a backend no pickup lane can run on.
 pub fn check_backend(backend: &str) -> Result<()> {
     if backend == "opencode" {
@@ -105,7 +112,7 @@ struct RunHistory {
     failures: Vec<String>,
 }
 
-/// The SHA-256 of the reconciliation lane's inputs as it read them.
+/// The SHA-256 of the reconciliation lane's compact inputs, as it read them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct InputDigests {
     verified_sha256: String,
@@ -120,8 +127,8 @@ impl InputDigests {
             Err(refusal) => Err(anyhow::anyhow!("{} {refusal}", path.display())),
         };
         Ok(InputDigests {
-            verified_sha256: digest(&paths.verified)?,
-            machine_sha256: digest(&paths.machine)?,
+            verified_sha256: digest(&paths.input_facts)?,
+            machine_sha256: digest(&paths.input_machine)?,
         })
     }
 }
@@ -130,8 +137,19 @@ impl InputDigests {
 struct ReconcileHistory {
     #[serde(flatten)]
     runs: RunHistory,
+    /// The inputs each launched run read, by handle.
     #[serde(default)]
-    inputs: Option<InputDigests>,
+    launch_inputs: BTreeMap<String, InputDigests>,
+    /// The run whose output `reconcile.jsonl` holds.
+    #[serde(default)]
+    output_run: Option<String>,
+}
+
+impl ReconcileHistory {
+    /// The inputs the current output was read from.
+    fn output_inputs(&self) -> Option<&InputDigests> {
+        self.launch_inputs.get(self.output_run.as_ref()?)
+    }
 }
 
 /// `DIR/pickup/run-state.json`: written whenever a lane launches or
@@ -284,10 +302,18 @@ impl Lanes<'_> {
                     self.options,
                 ) {
                     Ok(handle) => {
+                        progress(format_args!(
+                            "lane {} attempt {} launched",
+                            lane.id, run.history.attempts
+                        ));
                         run.history.handles.push(handle.clone());
                         self.live.push((handle, index));
                     }
                     Err(error) => {
+                        progress(format_args!(
+                            "lane {} attempt {} failed to launch: {error:#}",
+                            lane.id, run.history.attempts
+                        ));
                         run.state = LaneState::Failed;
                         run.history
                             .failures
@@ -322,7 +348,12 @@ impl Lanes<'_> {
     fn collect(&mut self, index: usize, reason: Option<&str>) {
         let lane = &self.plan.lanes[index];
         let run = &mut self.runs[index];
+        let attempt = run.history.attempts;
         if reason.and_then(terminal_backend_reason) == Some("usage-limit") {
+            progress(format_args!(
+                "lane {} attempt {attempt} refused: usage limit",
+                lane.id
+            ));
             run.state = LaneState::Failed;
             run.history.failures.push("usage-limit refusal".to_owned());
             self.stop
@@ -331,12 +362,21 @@ impl Lanes<'_> {
             return;
         }
         let outcome = validate_lane_output(&lane.output, &lane_spec(lane));
-        if is_covered(&outcome) {
+        if let LaneOutcome::Covered { facts, .. } = &outcome {
+            progress(format_args!(
+                "lane {} attempt {attempt} covered, {} facts",
+                lane.id,
+                facts.len()
+            ));
             run.state = LaneState::Covered;
             run.outcome = Some(outcome);
             return;
         }
         if let LaneOutcome::Failed { reason, .. } = &outcome {
+            progress(format_args!(
+                "lane {} attempt {attempt} failed: {reason}",
+                lane.id
+            ));
             run.history.failures.push(reason.clone());
         }
         if run.fresh < MAX_ATTEMPTS && self.stop.is_none() {
@@ -383,11 +423,13 @@ pub fn launch(plan: &Plan, options: &LaunchOptions) -> Result<PickupSummary> {
             .unwrap_or_default();
         let outcome = validate_lane_output(&lane.output, &lane_spec(lane));
         let covered = is_covered(&outcome);
-        // A run an interrupted pickup left behind is collected, not relaunched.
+        // A run an interrupted pickup left behind is collected, not
+        // relaunched, even when its output already validates: it holds a
+        // slot, and how it ends still counts.
         let live = history
             .handles
             .last()
-            .filter(|handle| !covered && is_live(handle))
+            .filter(|handle| is_live(handle))
             .cloned();
         lanes.runs.push(LaneRun {
             state: if covered {
@@ -400,7 +442,13 @@ pub fn launch(plan: &Plan, options: &LaunchOptions) -> Result<PickupSummary> {
             outcome: covered.then_some(outcome),
         });
         match live {
-            Some(handle) => lanes.live.push((handle, index)),
+            Some(handle) => {
+                progress(format_args!(
+                    "lane {} collecting run {handle} an earlier pickup left running",
+                    lane.id
+                ));
+                lanes.live.push((handle, index))
+            }
             None if !covered => lanes.queue.push_back(index),
             None => {}
         }
@@ -763,6 +811,11 @@ fn verify(plan: &Plan, runs: &[LaneRun]) -> Result<Verification> {
         }
         lines.push(fact_lines);
     }
+    progress(format_args!(
+        "verifying {} refs from {} facts",
+        requests.len(),
+        cited.len()
+    ));
     let located = locate(&plan.bundle, &requests)?;
 
     let mut verified = Vec::new();
@@ -804,6 +857,11 @@ fn verify(plan: &Plan, runs: &[LaneRun]) -> Result<Verification> {
             }
         }
     }
+    progress(format_args!(
+        "verified {} facts, {} unresolved",
+        verified.len(),
+        counts.iter().map(|count| count.unresolved).sum::<usize>()
+    ));
     Ok(Verification {
         located,
         counts,
@@ -999,8 +1057,11 @@ struct ReconcileRecord {
     attempts: u32,
     handles: Vec<String>,
     failures: Vec<String>,
-    /// The inputs the joins were read from.
+    /// The inputs the current joins were read from.
     inputs: Option<InputDigests>,
+    /// Whether `reconcile.verified.jsonl` holds joins read from the
+    /// current inputs; when false no join file is kept.
+    joins_current: bool,
     counts: BTreeMap<String, usize>,
     verified: usize,
     unresolved: usize,
@@ -1015,7 +1076,8 @@ impl ReconcileRecord {
             attempts: history.runs.attempts,
             handles: history.runs.handles.clone(),
             failures: history.runs.failures.clone(),
-            inputs: history.inputs.clone(),
+            inputs: history.output_inputs().cloned(),
+            joins_current: false,
             counts: relation_counts(&[]),
             verified: 0,
             unresolved: 0,
@@ -1048,6 +1110,7 @@ impl ReconcileRecord {
             return Ok(());
         };
         self.state = ReconcileState::Covered;
+        self.joins_current = true;
         self.counts = relation_counts(verified);
         self.verified = verified.len();
         self.unresolved = unresolved.len();
@@ -1060,12 +1123,69 @@ impl ReconcileRecord {
         self.attempts = history.runs.attempts;
         self.handles = history.runs.handles.clone();
         self.failures = history.runs.failures.clone();
-        self.inputs = history.inputs.clone();
+        self.inputs = history.output_inputs().cloned();
     }
 }
 
-/// Run the reconciliation lane unless its output already validates against
-/// the same inputs or `skip` names a reason not to.
+/// Remove the lane's output and joins: nothing read from older inputs stays
+/// advertised.
+fn withdraw_joins(paths: &ReconcilePaths) -> Result<()> {
+    for path in [
+        &paths.output,
+        &paths.joins_verified,
+        &paths.joins_unresolved,
+    ] {
+        remove_if_present(path)?;
+    }
+    Ok(())
+}
+
+/// Withdraw a kept `reconcile.verified.jsonl` unless the run that wrote it
+/// read the current inputs. A pickup that does not reconcile, or a dry run
+/// that collects new machine facts, then advertises no stale joins.
+pub fn withdraw_unpinned_joins(bundle: &Path) -> Result<()> {
+    let paths = ReconcilePaths::new(bundle);
+    if !paths.joins_verified.exists() {
+        return Ok(());
+    }
+    let state = StateFile::load(bundle);
+    let pinned = state
+        .state
+        .reconcile
+        .as_ref()
+        .and_then(|history| history.output_inputs().cloned());
+    let current = match input_len(&paths) {
+        Ok(input) if input <= INPUT_CAP_BYTES => {
+            write_compact_inputs(&paths)?;
+            Some(InputDigests::of(&paths)?)
+        }
+        _ => None,
+    };
+    if pinned.is_none() || pinned != current {
+        withdraw_joins(&paths)?;
+    }
+    Ok(())
+}
+
+/// Cancel a run and wait for its exit.
+fn cancel_and_wait(exe: &Path, handle: &str) -> Result<()> {
+    let output = Command::new(exe)
+        .args(["cancel", handle])
+        .output()
+        .context("run agent-delegate cancel")?;
+    if !output.status.success() && is_live(handle) {
+        bail!(
+            "cancelling {handle} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    wait_any(exe, &[handle])?;
+    Ok(())
+}
+
+/// Run the reconciliation lane unless joins read from these same inputs are
+/// kept, or `skip` names a reason not to. Joins from older inputs are
+/// withdrawn whenever they are not refreshed.
 fn reconcile(
     exe: &Path,
     plan: &Plan,
@@ -1075,101 +1195,157 @@ fn reconcile(
 ) -> Result<ReconcileRecord> {
     let paths = ReconcilePaths::new(&plan.bundle);
     let mut history = state.state.reconcile.clone().unwrap_or_default();
-    let mut record = ReconcileRecord::new(ReconcileState::Skipped, &history);
     // The size is checked before either input is loaded.
     let input = input_len(&paths)?;
-    if input > INPUT_CAP_BYTES {
-        record.skip_reason = Some(format!(
+    let oversized = (input > INPUT_CAP_BYTES).then(|| {
+        format!(
             "its input of {input} bytes exceeds the {} KiB cap",
             INPUT_CAP_BYTES / 1024
-        ));
-        return Ok(record);
-    }
-    let targets = JoinTargets::read(&paths)?;
-    let digests = InputDigests::of(&paths)?;
-    let pinned = history.inputs.as_ref() == Some(&digests);
-    if pinned {
-        let outcome = validate_reconcile_output(&paths.output, &targets);
-        if outcome.is_covered() {
-            // Joins read from these same inputs keep the runs behind them.
-            record.cover(&outcome, &paths)?;
-            return Ok(record);
-        }
-    }
-    let skip = skip.or_else(|| {
-        targets
-            .is_empty()
-            .then(|| "there are no verified facts and no machine facts to join".to_owned())
+        )
     });
-    if let Some(reason) = skip {
-        record.skip_reason = Some(reason);
-        return Ok(record);
-    }
+    let current = match oversized {
+        Some(_) => None,
+        None => {
+            write_compact_inputs(&paths)?;
+            Some(InputDigests::of(&paths)?)
+        }
+    };
 
-    record.state = ReconcileState::Failed;
-    // A lane an interrupted pickup left running over these inputs is
-    // collected, not relaunched.
-    let mut live = history
+    // A run an earlier pickup left running is collected when it read these
+    // inputs; otherwise it is cancelled before anything else writes its
+    // output.
+    if let Some(handle) = history
         .runs
         .handles
         .last()
-        .filter(|handle| pinned && is_live(handle))
-        .cloned();
-    let mut fresh = 0;
-    loop {
-        let handle = match live.take() {
-            Some(handle) => handle,
-            None => {
-                if fresh >= MAX_ATTEMPTS {
-                    break;
-                }
-                fresh += 1;
-                history.runs.attempts += 1;
-                history.inputs = Some(digests.clone());
-                let started = start_lane(
-                    exe,
-                    plan,
-                    RECONCILE_LANE,
-                    &paths.brief,
-                    &paths.output,
-                    options,
-                );
-                match started {
-                    Ok(handle) => {
-                        history.runs.handles.push(handle.clone());
-                        state.set_reconcile(&history)?;
-                        handle
-                    }
-                    Err(error) => {
-                        history
-                            .runs
-                            .failures
-                            .push(format!("launch failed: {error:#}"));
-                        state.set_reconcile(&history)?;
-                        break;
-                    }
+        .filter(|handle| is_live(handle))
+        .cloned()
+    {
+        if current.is_some() && history.launch_inputs.get(&handle) == current.as_ref() {
+            progress(format_args!(
+                "reconcile collecting run {handle} an earlier pickup left running"
+            ));
+            let (_, reason) = wait_any(exe, &[handle.as_str()])?;
+            if reason.as_deref().and_then(terminal_backend_reason) == Some("usage-limit") {
+                history.runs.failures.push("usage-limit refusal".to_owned());
+            } else if let Some(targets) = current.as_ref().map(|_| JoinTargets::read(&paths)) {
+                match validate_reconcile_output(&paths.output, &targets?) {
+                    ReconcileOutcome::Covered { .. } => history.output_run = Some(handle),
+                    ReconcileOutcome::Failed { reason } => history.runs.failures.push(reason),
                 }
             }
+        } else {
+            progress(format_args!(
+                "reconcile cancelling run {handle}: it read other inputs"
+            ));
+            cancel_and_wait(exe, &handle)?;
+            history
+                .runs
+                .failures
+                .push(format!("{handle} cancelled: it read other inputs"));
+            history.output_run = None;
+            withdraw_joins(&paths)?;
+        }
+        state.set_reconcile(&history)?;
+    }
+
+    let targets = match &current {
+        Some(_) => Some(JoinTargets::read(&paths)?),
+        None => None,
+    };
+    let mut record = ReconcileRecord::new(ReconcileState::Skipped, &history);
+    if let (Some(current), Some(targets)) = (&current, &targets) {
+        if history.output_inputs() == Some(current) {
+            let outcome = validate_reconcile_output(&paths.output, targets);
+            if outcome.is_covered() {
+                record.cover(&outcome, &paths)?;
+                progress(format_args!(
+                    "reconcile kept, {} joins read from these inputs",
+                    record.verified
+                ));
+                return Ok(record);
+            }
+        }
+    }
+    // Nothing kept from here on was read from these inputs.
+    withdraw_joins(&paths)?;
+    if history.output_run.take().is_some() {
+        state.set_reconcile(&history)?;
+    }
+    record.sync(&history);
+    let skip = oversized.or(skip).or_else(|| {
+        targets
+            .as_ref()
+            .is_some_and(JoinTargets::is_empty)
+            .then(|| "there are no verified facts and no machine facts to join".to_owned())
+    });
+    if let Some(reason) = skip {
+        progress(format_args!("reconcile skipped: {reason}"));
+        record.skip_reason = Some(reason);
+        return Ok(record);
+    }
+    let (Some(current), Some(targets)) = (current, targets) else {
+        unreachable!("only an oversized input has no digests, and it is skipped");
+    };
+
+    record.state = ReconcileState::Failed;
+    let mut fresh = 0;
+    while fresh < MAX_ATTEMPTS {
+        fresh += 1;
+        history.runs.attempts += 1;
+        let started = start_lane(
+            exe,
+            plan,
+            RECONCILE_LANE,
+            &paths.brief,
+            &paths.output,
+            options,
+        );
+        let handle = match started {
+            Ok(handle) => handle,
+            Err(error) => {
+                progress(format_args!("reconcile failed to launch: {error:#}"));
+                history
+                    .runs
+                    .failures
+                    .push(format!("launch failed: {error:#}"));
+                state.set_reconcile(&history)?;
+                break;
+            }
         };
+        progress(format_args!(
+            "reconcile attempt {} launched",
+            history.runs.attempts
+        ));
+        history.runs.handles.push(handle.clone());
+        history
+            .launch_inputs
+            .insert(handle.clone(), current.clone());
+        state.set_reconcile(&history)?;
         let (_, reason) = wait_any(exe, &[handle.as_str()])?;
         if reason.as_deref().and_then(terminal_backend_reason) == Some("usage-limit") {
+            progress("reconcile refused: usage limit");
             history.runs.failures.push("usage-limit refusal".to_owned());
             state.set_reconcile(&history)?;
             break;
         }
         match validate_reconcile_output(&paths.output, &targets) {
             outcome @ ReconcileOutcome::Covered { .. } => {
+                history.output_run = Some(handle);
+                state.set_reconcile(&history)?;
                 record.sync(&history);
                 record.cover(&outcome, &paths)?;
-                state.set_reconcile(&history)?;
+                progress(format_args!("reconcile covered, {} joins", record.verified));
                 return Ok(record);
             }
             ReconcileOutcome::Failed { reason } => {
+                progress(format_args!("reconcile failed: {reason}"));
                 history.runs.failures.push(reason);
                 state.set_reconcile(&history)?;
             }
         }
     }
+    withdraw_joins(&paths)?;
     record.sync(&history);
     Ok(record)
 }

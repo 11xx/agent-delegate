@@ -75,9 +75,10 @@ else:
 /// coverage record to the brief's output, or what `behave/<lane>` asks for.
 /// `live/` holds one entry per running lane; `peak` logs how many it saw.
 /// Given the reconciliation brief, it joins each verified fact as unmatched,
-/// or does what `behave/reconcile` asks for.
+/// noting the SHA-256 of the facts file it read, after sleeping when
+/// `behave/reconcile` is `sleep:N`, or leaves out the end record for `noend`.
 const FAKE_PI: &str = r##"#!/usr/bin/env python3
-import json, os, re, sys, time
+import hashlib, json, os, re, sys, time
 root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 brief = sys.stdin.read()
 if brief.startswith("# Pickup reconciliation"):
@@ -86,8 +87,12 @@ if brief.startswith("# Pickup reconciliation"):
     output = re.search(r"^- Write only this file: `(.+)`$", brief, re.M).group(1)
     behave_path = os.path.join(root, "behave", "reconcile")
     behave = open(behave_path).read().strip() if os.path.exists(behave_path) else "join"
-    refs = sorted({json.loads(line)["ref"] for line in open(verified)})
-    joins = [{"schema": "pickup-join/1", "relation": "unmatched", "fact_ref": ref, "note": "no machine fact"} for ref in refs]
+    content = open(verified, "rb").read()
+    read = hashlib.sha256(content).hexdigest()
+    refs = sorted({json.loads(line)["ref"] for line in content.decode().splitlines()})
+    if behave.startswith("sleep:"):
+        time.sleep(float(behave[6:]))
+    joins = [{"schema": "pickup-join/1", "relation": "unmatched", "fact_ref": ref, "note": f"read {read}"} for ref in refs]
     with open(output, "w") as out:
         for join in joins:
             out.write(json.dumps(join) + "\n")
@@ -103,6 +108,16 @@ open(live, "w").close()
 open(os.path.join(root, "peak"), "a").write(f"{len(os.listdir(os.path.join(root, 'live')))}\n")
 behave_path = os.path.join(root, "behave", lane)
 behave = open(behave_path).read().strip() if os.path.exists(behave_path) else "cover"
+fact = {"schema": "pickup-fact/1", "lane": lane, "kind": "decision", "ref": first, "text": f"decided in {lane}", "status": "claimed"}
+coverage = {"schema": "pickup-coverage/1", "lane": lane, "assigned": {"first": first, "last": last},
+            "read": {"first": first, "last": last}, "omissions": [], "failures": [], "truncated": False,
+            "unresolved": [], "facts": 1}
+if behave.startswith("cover-sleep-quota:"):
+    open(output, "w").write(json.dumps(fact) + "\n" + json.dumps(coverage) + "\n")
+    time.sleep(float(behave.split(":")[1]))
+    os.remove(live)
+    print("Error: You've hit your usage limit", file=sys.stderr)
+    sys.exit(1)
 time.sleep(float(behave[6:]) if behave.startswith("sleep:") else 0.2 if behave != "slow" else 1.5)
 os.remove(live)
 if behave == "usage-limit":
@@ -112,6 +127,8 @@ fact = {"schema": "pickup-fact/1", "lane": lane, "kind": "decision", "ref": firs
 facts = [fact]
 if behave.startswith("many:"):
     facts = [fact] * int(behave[5:])
+if behave.startswith("claims:"):
+    facts = [{**fact, "kind": "claim", "text": "the change is complete"}] * int(behave[7:])
 if behave == "bad-supersedes":
     facts.append({**fact, "kind": "correction", "ref": last, "text": "corrects an invented turn", "supersedes": ["s9#999"]})
 if behave == "bulk":
@@ -527,13 +544,12 @@ fn a_reconcile_dry_run_writes_the_brief_and_launches_nothing() {
     let brief = fs::read_to_string(fixture.result("briefs/reconcile.md")).unwrap();
     for required in [
         "Read only these two files:",
-        "facts.verified.jsonl",
-        "machine-facts.jsonl",
+        "reconcile-input/facts.jsonl",
+        "reconcile-input/machine.jsonl",
         "Write only this file:",
         "reconcile.jsonl",
         "\"schema\":\"pickup-join/1\"",
         "\"schema\":\"pickup-join-end/1\"",
-        "never join to them",
         "reply with one line",
     ] {
         assert!(brief.contains(required), "brief is missing {required:?}");
@@ -704,4 +720,294 @@ fn a_lane_whose_refs_mostly_do_not_resolve_is_relaunched_once() {
         "the retry is spent: {:?}",
         fixture.launched()
     );
+}
+
+fn spawn_pickup(fixture: &Fixture, extra: &[&str]) -> std::process::Child {
+    let mut path = fixture.root.join("bin").into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let state = fixture.root.join("state");
+    Command::new(env!("CARGO_BIN_EXE_agent-delegate"))
+        .args(["pickup", "sess-1", "--backend", "pi", "--bundle"])
+        .arg(fixture.bundle())
+        .args(extra)
+        .env("AGENT_DELEGATE_TAPES", fixture.root.join("tapes"))
+        .env("PATH", &path)
+        .env("XDG_STATE_HOME", &state)
+        .env("PI_CODING_AGENT_DIR", state.join("pi"))
+        .env("PI_CODING_AGENT_SESSION_DIR", state.join("pi/sessions"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} never happened"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The facts file the reconciliation brief names, and its SHA-256.
+fn reconcile_input_digest(fixture: &Fixture) -> String {
+    use sha2::{Digest, Sha256};
+    let brief = fs::read_to_string(fixture.result("briefs/reconcile.md")).unwrap();
+    let start = brief.find("- Read only these two files: `").unwrap() + 30;
+    let path = &brief[start..start + brief[start..].find('`').unwrap()];
+    format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
+}
+
+/// Rewrite lane `id`'s output so its one fact says something else, keeping it
+/// valid, which changes the verified facts the next pickup reads.
+fn reword_lane(fixture: &Fixture, id: &str, text: &str) {
+    let path = fixture.result(&format!("facts/{id}.jsonl"));
+    let body = fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<Value> = body
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    lines[0]["text"] = text.into();
+    let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    fs::write(&path, body).unwrap();
+}
+
+#[test]
+fn a_live_reconcile_writer_over_stale_inputs_is_cancelled_before_a_new_one() {
+    let fixture = Fixture::new();
+    fixture.lane_count(1);
+    fixture.behave("reconcile", "sleep:5");
+    let mut first = spawn_pickup(&fixture, &["--reconcile"]);
+    wait_for("the reconcile launch", || {
+        fixture.launched().contains(&"reconcile".to_owned())
+    });
+    first.kill().unwrap();
+    first.wait().unwrap();
+
+    reword_lane(&fixture, "s0-0", "decided differently");
+    fs::remove_file(fixture.root.join("behave/reconcile")).unwrap();
+    let output = fixture.pickup(&["--reconcile"]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    // Give an uncancelled stale writer time to finish and overwrite.
+    std::thread::sleep(std::time::Duration::from_secs(6));
+    let output = fixture.pickup(&["--reconcile"]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    let joins = fixture.lines("reconcile.verified.jsonl");
+    let current = format!("read {}", reconcile_input_digest(&fixture));
+    assert!(
+        joins.iter().all(|join| join["note"] == current.as_str()),
+        "a join read from stale inputs was kept: {joins:?}"
+    );
+}
+
+#[test]
+fn a_covered_lane_still_running_is_collected_and_its_refusal_stops_launching() {
+    let fixture = Fixture::new();
+    fixture.lane_count(3);
+    fixture.behave("s0-0", "cover-sleep-quota:4");
+    let mut first = spawn_pickup(&fixture, &["--lanes", "1"]);
+    wait_for("s0-0's valid output", || {
+        fs::read_to_string(fixture.result("facts/s0-0.jsonl"))
+            .is_ok_and(|body| body.contains("pickup-coverage/1"))
+    });
+    first.kill().unwrap();
+    first.wait().unwrap();
+
+    let output = fixture.pickup(&["--lanes", "1"]);
+    assert_eq!(output.status.code(), Some(2), "{}", report(&output));
+    assert_eq!(
+        fixture.launched(),
+        ["s0-0"],
+        "a lane launched beside the live scout"
+    );
+    let reason = fixture.coverage()["stop_reason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(reason.contains("usage-limit"), "{reason}");
+}
+
+#[test]
+fn joins_from_older_inputs_are_withdrawn_when_a_refresh_is_skipped_or_fails() {
+    for refresh in ["oversized", "failed"] {
+        let fixture = Fixture::new();
+        fixture.lane_count(2);
+        let output = fixture.pickup(&["--reconcile"]);
+        assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+        assert!(fixture.result("reconcile.verified.jsonl").exists());
+
+        if refresh == "oversized" {
+            fixture.behave("s0-1", "bulk");
+            fs::remove_file(fixture.result("facts/s0-1.jsonl")).unwrap();
+        } else {
+            reword_lane(&fixture, "s0-0", "decided differently");
+            fixture.behave("reconcile", "noend");
+        }
+        let output = fixture.pickup(&["--reconcile"]);
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            !fixture.result("reconcile.verified.jsonl").exists(),
+            "{refresh}: stale joins are still advertised"
+        );
+        assert!(
+            !stdout.contains("reconcile.verified.jsonl"),
+            "{refresh}: {stdout}"
+        );
+        assert!(
+            stdout.contains("reconcile joins: none current"),
+            "{refresh}: {stdout}"
+        );
+        assert_eq!(fixture.coverage()["reconcile"]["verified"], 0, "{refresh}");
+    }
+}
+
+#[test]
+fn lane_progress_is_printed_as_lanes_launch_and_finish() {
+    let fixture = Fixture::new();
+    fixture.lane_count(1);
+    let output = fixture.pickup(&["--reconcile"]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for required in [
+        "pickup: lane s0-0 attempt 1 launched",
+        "pickup: lane s0-0 attempt 1 covered, 1 facts",
+        "pickup: verifying",
+        "pickup: verified 1 facts, 0 unresolved",
+        "pickup: reconcile attempt 1 launched",
+        "pickup: reconcile covered, 1 joins",
+    ] {
+        assert!(
+            stderr.contains(required),
+            "stderr is missing {required:?}:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn reread_refs_are_split_by_kind_under_the_locate_limit_and_the_printed_commands_run() {
+    let fixture = Fixture::new();
+    fixture.lane_count(2);
+    fixture.behave("s0-1", "claims:10001");
+    let bundle = fixture.root.join("it's a bundle");
+    let output = Command::new(env!("CARGO_BIN_EXE_agent-delegate"))
+        .args(["pickup", "sess-1", "--backend", "pi", "--bundle"])
+        .arg(&bundle)
+        .env("AGENT_DELEGATE_TAPES", fixture.root.join("tapes"))
+        .env("PATH", {
+            let mut path = fixture.root.join("bin").into_os_string();
+            path.push(":");
+            path.push(std::env::var_os("PATH").unwrap_or_default());
+            path
+        })
+        .env("XDG_STATE_HOME", fixture.root.join("state"))
+        .env("PI_CODING_AGENT_DIR", fixture.root.join("state/pi"))
+        .env(
+            "PI_CODING_AGENT_SESSION_DIR",
+            fixture.root.join("state/pi/sessions"),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    let reread = bundle.join("pickup/reread");
+    let mut files: Vec<String> = fs::read_dir(&reread)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        ["claim-1.jsonl", "claim-2.jsonl"],
+        "decisions are not reread"
+    );
+    for file in &files {
+        let lines = fs::read_to_string(reread.join(file))
+            .unwrap()
+            .lines()
+            .count();
+        assert!(lines <= 10_000, "{file} holds {lines} refs");
+        let first: Value = serde_json::from_str(
+            fs::read_to_string(reread.join(file))
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first["lane"], "s0-1");
+        assert_eq!(first["ref"], "s0#10");
+    }
+
+    // The printed commands run as printed against a tapes on PATH.
+    write_executable(&fixture.root.join("bin/tapes"), STUB_TAPES);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let commands: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("tapes locate"))
+        .collect();
+    assert_eq!(commands.len(), 2, "{stdout}");
+    assert!(stdout.contains("claim (10001 refs"), "{stdout}");
+    for command in commands {
+        let status = Command::new("bash")
+            .args(["-c", command])
+            .env("PATH", {
+                let mut path = fixture.root.join("bin").into_os_string();
+                path.push(":");
+                path.push(std::env::var_os("PATH").unwrap_or_default());
+                path
+            })
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{command}");
+    }
+    // The stub on PATH logs beside itself.
+    let calls = fs::read_to_string(fixture.root.join("bin/locate-calls")).unwrap();
+    assert_eq!(calls.lines().count(), 2, "{calls}");
+    assert!(
+        calls.contains("it's a bundle/pickup/reread/claim-1.jsonl"),
+        "{calls}"
+    );
+}
+
+#[test]
+fn a_second_pickup_on_a_bundle_in_use_is_refused() {
+    let fixture = Fixture::new();
+    fixture.lane_count(1);
+    fixture.behave("s0-0", "sleep:4");
+    let mut first = spawn_pickup(&fixture, &[]);
+    wait_for("the first launch", || {
+        fixture.launched().contains(&"s0-0".to_owned())
+    });
+    let output = fixture.pickup(&[]);
+    first.wait().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", report(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("another pickup is using"),
+        "{}",
+        report(&output)
+    );
+    assert_eq!(fixture.launched(), ["s0-0"]);
+}
+
+#[test]
+fn joins_read_from_older_inputs_are_not_advertised_by_a_pickup_that_does_not_reconcile() {
+    let fixture = Fixture::new();
+    fixture.lane_count(1);
+    let output = fixture.pickup(&["--reconcile"]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    assert!(fixture.result("reconcile.verified.jsonl").exists());
+
+    reword_lane(&fixture, "s0-0", "decided differently");
+    let output = fixture.pickup(&[]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    assert!(
+        !fixture.result("reconcile.verified.jsonl").exists(),
+        "joins read from the older facts are still kept"
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("reconcile.verified.jsonl"));
 }

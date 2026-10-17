@@ -47,6 +47,9 @@ pub const RELATIONS: [(&str, &str); 4] = [
 pub struct ReconcilePaths {
     pub verified: PathBuf,
     pub machine: PathBuf,
+    /// The compact copies of the two inputs the lane reads.
+    pub input_facts: PathBuf,
+    pub input_machine: PathBuf,
     pub brief: PathBuf,
     pub output: PathBuf,
     pub joins_verified: PathBuf,
@@ -59,6 +62,8 @@ impl ReconcilePaths {
         ReconcilePaths {
             verified: dir.join("facts.verified.jsonl"),
             machine: dir.join("machine-facts.jsonl"),
+            input_facts: dir.join("reconcile-input").join("facts.jsonl"),
+            input_machine: dir.join("reconcile-input").join("machine.jsonl"),
             brief: dir.join("briefs").join(format!("{LANE_ID}.md")),
             output: dir.join("reconcile.jsonl"),
             joins_verified: dir.join("reconcile.verified.jsonl"),
@@ -178,7 +183,8 @@ impl JoinTargets {
                 absences.insert(id.to_owned());
                 continue;
             }
-            if kind == "git-commit" {
+            // One commit read from two repositories is still one commit.
+            if kind == "git-commit" && !commits.iter().any(|known| known == id) {
                 commits.push(id.to_owned());
             }
             machine.insert(id.to_owned(), kind.to_owned());
@@ -342,6 +348,46 @@ pub fn relation_counts(verified: &[Value]) -> BTreeMap<String, usize> {
     counts
 }
 
+/// Write the compact inputs the lane reads: for each verified fact its
+/// `ref`, `kind`, `text` and any `subject` and `native_id`, and for each
+/// machine fact that is not an absence its `id`, `kind` and `data`. A join
+/// needs nothing else, and every other field is tokens the lane reasons
+/// over.
+pub fn write_compact_inputs(paths: &ReconcilePaths) -> Result<()> {
+    let compact_fact = |fact: &Value| {
+        let mut line = json!({"ref": fact["ref"], "kind": fact["kind"], "text": fact["text"]});
+        for field in ["subject", "native_id"] {
+            if fact[field].is_string() {
+                line[field] = fact[field].clone();
+            }
+        }
+        line
+    };
+    let compact_machine = |fact: &Value| {
+        (fact["kind"] != "absence")
+            .then(|| json!({"id": fact["id"], "kind": fact["kind"], "data": fact["data"]}))
+    };
+    let facts: String = json_lines(&paths.verified)?
+        .iter()
+        .map(|fact| format!("{}\n", compact_fact(fact)))
+        .collect();
+    let machine: String = json_lines(&paths.machine)?
+        .iter()
+        .filter(|fact| fact["schema"] == MACHINE_FACT_SCHEMA)
+        .filter_map(compact_machine)
+        .map(|fact| format!("{fact}\n"))
+        .collect();
+    let dir = paths
+        .input_facts
+        .parent()
+        .expect("the compact inputs live in a directory");
+    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    fs::write(&paths.input_facts, facts)
+        .with_context(|| format!("write {}", paths.input_facts.display()))?;
+    fs::write(&paths.input_machine, machine)
+        .with_context(|| format!("write {}", paths.input_machine.display()))
+}
+
 /// Write the lane's brief to `DIR/pickup/briefs/reconcile.md`.
 pub fn write_brief(plan: &Plan) -> Result<PathBuf> {
     let paths = ReconcilePaths::new(&plan.bundle);
@@ -352,8 +398,8 @@ pub fn write_brief(plan: &Plan) -> Result<PathBuf> {
 
 /// The self-contained brief the reconciliation lane follows.
 pub fn reconcile_brief(paths: &ReconcilePaths) -> String {
-    let verified = paths.verified.display();
-    let machine = paths.machine.display();
+    let verified = paths.input_facts.display();
+    let machine = paths.input_machine.display();
     let output = paths.output.display();
     let relations: String = RELATIONS
         .iter()
@@ -375,11 +421,10 @@ Arc commands. Do not start other agents or delegate this work.
 
 ## The inputs
 
-Each line of `facts.verified.jsonl` is a fact from the session. Its `ref`,
-like `s0#12`, names it. Each line of `machine-facts.jsonl` is a machine fact.
-Its `id` names it: a change id, a debt event id, a journal filename or a
-commit id. Machine facts of kind `absence` only say something could not be
-read: never join to them.
+Each line of the first file is a verified fact from the session: its `ref`,
+like `s0#12`, names it, with its `kind` and `text`. Each line of the second
+file is a machine fact: its `id` names it (a change id, a debt event id, a
+journal filename or a commit id), with its `kind` and `data`.
 
 ## What to write
 
@@ -393,8 +438,8 @@ Relations:
 - `confirms`, `contradicts` and `supersedes` need both `fact_ref` and
   `machine_id`.
 - `unmatched` has exactly one of them: leave the other out.
-- `fact_ref`: copy a `ref` from `facts.verified.jsonl` exactly.
-- `machine_id`: copy an `id` from `machine-facts.jsonl` exactly. Never invent,
+- `fact_ref`: copy a `ref` from the first file exactly.
+- `machine_id`: copy an `id` from the second file exactly. Never invent,
   shorten or build an id.
 - `note`: why, in plain words, at most {NOTE_MAX_CHARS} characters.
 

@@ -256,11 +256,7 @@ fn the_next_block_names_the_files_and_the_reread_command() {
         "next:".to_owned(),
         pickup.join("facts.verified.jsonl").display().to_string(),
         "operator-direction, side-effect, debt and question".to_owned(),
-        format!(
-            "tapes locate --workset {} --refs {} --text-bytes",
-            bundle.display(),
-            pickup.join("reread.jsonl").display()
-        ),
+        pickup.join("reread").display().to_string(),
         "arc catchup".to_owned(),
     ] {
         assert!(
@@ -269,4 +265,64 @@ fn the_next_block_names_the_files_and_the_reread_command() {
         );
     }
     assert!(!stdout.contains("reconcile.verified.jsonl"), "{stdout}");
+}
+
+#[test]
+fn a_bundle_frozen_for_another_session_is_refused_before_any_work() {
+    let fixture = Fixture::new();
+    let bundle = fixture.root.join("reused");
+    fs::create_dir_all(&bundle).unwrap();
+    fs::write(
+        bundle.join("workset.json"),
+        r#"{"schema":"tapes-workset/1","root":"01ab-other","sources":[{"key":"s0","harness":"codex","session_id":"01ab-other","lanes":[]}]}"#,
+    )
+    .unwrap();
+    for args in [
+        vec!["--latest", "--harness", "codex", "--global", "--dry-run"],
+        vec!["01ab", "--dry-run"],
+    ] {
+        let mut full = args.clone();
+        full.extend(["--bundle", bundle.to_str().unwrap()]);
+        let output = fixture.pickup(&full);
+        assert!(!output.status.success(), "{args:?}: {}", report(&output));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("01ab-other") && stderr.contains("01ab-resolved"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!bundle.join("pickup").exists(), "{args:?}: work began");
+    }
+
+    // The same session, named exactly, reuses the bundle.
+    fs::write(
+        bundle.join("workset.json"),
+        r#"{"schema":"tapes-workset/1","root":"01ab-resolved","sources":[{"key":"s0","harness":"codex","session_id":"01ab-resolved","lanes":[]}]}"#,
+    )
+    .unwrap();
+    let output = fixture.pickup(&[
+        "--latest",
+        "--dry-run",
+        "--bundle",
+        bundle.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", report(&output));
+
+    // A different harness under the same id is a different session.
+    fs::write(
+        bundle.join("workset.json"),
+        r#"{"schema":"tapes-workset/1","root":"01ab-resolved","sources":[{"key":"s0","harness":"claude","session_id":"01ab-resolved","lanes":[]}]}"#,
+    )
+    .unwrap();
+    let output = fixture.pickup(&[
+        "--latest",
+        "--dry-run",
+        "--bundle",
+        bundle.to_str().unwrap(),
+    ]);
+    assert!(!output.status.success(), "{}", report(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("claude"),
+        "{}",
+        report(&output)
+    );
 }

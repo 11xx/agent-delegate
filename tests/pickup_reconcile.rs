@@ -309,3 +309,48 @@ fn reconcile_inputs_that_are_fifos_or_oversized_are_refused_before_loading() {
         let _ = fs::remove_dir_all(&bundle);
     }
 }
+
+#[test]
+fn a_commit_listed_twice_still_resolves_by_its_unique_prefix() {
+    let bundle = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!(
+            "pickup-reconcile-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+    let paths = ReconcilePaths::new(&bundle);
+    fs::create_dir_all(paths.output.parent().unwrap()).unwrap();
+    let fact = json!({"schema": "pickup-fact/1", "lane": "s0-0", "kind": "write", "ref": "s0#7", "text": "t", "status": "observed"});
+    fs::write(&paths.verified, format!("{fact}\n")).unwrap();
+    let mut other_repository = machine("git-commit", COMMIT);
+    other_repository["repository"] = "/other-worktree".into();
+    fs::write(
+        &paths.machine,
+        format!("{}\n{other_repository}\n", machine("git-commit", COMMIT)),
+    )
+    .unwrap();
+    fs::write(
+        &paths.output,
+        format!(
+            "{}\n{}\n",
+            join("confirms", Some("s0#7"), Some(&COMMIT[..7])),
+            end(1)
+        ),
+    )
+    .unwrap();
+    let targets = JoinTargets::read(&paths).unwrap();
+    let outcome = validate_reconcile_output(&paths.output, &targets);
+    let _ = fs::remove_dir_all(&bundle);
+    match outcome {
+        ReconcileOutcome::Covered {
+            verified,
+            unresolved,
+            ..
+        } => {
+            assert!(unresolved.is_empty(), "{unresolved:?}");
+            assert_eq!(verified[0]["machine_id"], COMMIT);
+        }
+        other => panic!("expected a covered lane, got {other:?}"),
+    }
+}
