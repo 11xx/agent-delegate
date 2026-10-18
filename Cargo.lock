@@ -22,7 +22,7 @@ dependencies = [
 [[package]]
 name = "agent-tapes-core"
 version = "2026.9.29"
-source = "git+https://github.com/11xx/tapes?rev=1282e03ed297ea0733c0bc06671577f42806dd07#1282e03ed297ea0733c0bc06671577f42806dd07"
+source = "git+https://github.com/11xx/tapes?rev=a1edea6579fe974816f48d605976a7f38ce6512d#a1edea6579fe974816f48d605976a7f38ce6512d"
 dependencies = [
  "agent-tapes-discovery",
  "anyhow",
@@ -38,7 +38,7 @@ dependencies = [
 [[package]]
 name = "agent-tapes-discovery"
 version = "2026.9.29"
-source = "git+https://github.com/11xx/tapes?rev=1282e03ed297ea0733c0bc06671577f42806dd07#1282e03ed297ea0733c0bc06671577f42806dd07"
+source = "git+https://github.com/11xx/tapes?rev=a1edea6579fe974816f48d605976a7f38ce6512d#a1edea6579fe974816f48d605976a7f38ce6512d"
 dependencies = [
  "libc",
  "serde_json",
