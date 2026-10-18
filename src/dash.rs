@@ -2559,7 +2559,7 @@ struct DetailCache {
 impl DetailCache {
     fn new(store: RunStore) -> Self {
         Self::with_reader(move || {
-            let stores = Stores::from_env();
+            let mut stores = Stores::from_env();
             let mut readers = BTreeMap::<String, DetailReader>::new();
             move |request: DetailRequest| {
                 for (handle, reader) in &mut readers {
@@ -2567,6 +2567,7 @@ impl DetailCache {
                         reader.layout = None;
                     }
                 }
+                stores.reopen();
                 let reader = readers
                     .entry(request.row.handle.clone())
                     .or_insert_with(DetailReader::new);

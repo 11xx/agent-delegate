@@ -152,7 +152,7 @@ fn run_inner(
     );
     let paths = store.paths(handle)?;
     let meta = paths.read_meta()?;
-    let stores = Stores::from_env();
+    let mut stores = Stores::from_env();
     let limits = Limits {
         tail,
         message_chars: if message_tail {
@@ -181,6 +181,7 @@ fn run_inner(
         // Subscribe first, then observe terminal before reading. A newly published
         // exit requires another read so its final source span is drained.
         let ended = terminal(&paths)?;
+        stores.reopen();
         let mut read = if follow && !fallback {
             stores.read_updates(&paths, limits, &mut cursor)
         } else {

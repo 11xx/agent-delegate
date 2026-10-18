@@ -432,7 +432,7 @@ pub fn follow(
         consumer,
         json_output,
         out,
-        &Stores::from_env(),
+        &mut Stores::from_env(),
     )
 }
 
@@ -442,7 +442,7 @@ fn follow_with_stores(
     consumer: &str,
     json_output: bool,
     out: &mut impl Write,
-    stores: &Stores,
+    stores: &mut Stores,
 ) -> Result<i32> {
     let paths = store.paths(handle)?;
     let _claim = claim(&paths, consumer)?;
@@ -485,6 +485,7 @@ fn follow_with_stores(
         if paths.exit.exists() {
             events::read(&paths)?;
         }
+        stores.reopen();
         let mut entries = messages.read(stores, &paths, out, json_output)?;
         entries.sort_by_key(|entry| entry.ts);
         let mut batch = Vec::new();
@@ -802,7 +803,7 @@ mod final_drain_tests {
                 "pid":std::process::id(),"start_timestamp":time,"first_output_deadline":time
             }).to_string()).unwrap();
             events::append(&paths, "dispatched", json!({})).unwrap();
-            let stores = Stores::with_backend(Box::new(FinishingRecording {
+            let mut stores = Stores::with_backend(Box::new(FinishingRecording {
                 backend: backend::claude::ClaudeBackend::new(root.join("recordings")),
                 paths: paths.clone(),
                 recording,
@@ -816,7 +817,7 @@ mod final_drain_tests {
                     "fixture-consumer",
                     json_output,
                     &mut output,
-                    &stores
+                    &mut stores
                 )
                 .unwrap(),
                 0

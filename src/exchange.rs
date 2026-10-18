@@ -138,6 +138,15 @@ impl PeerScan {
 pub struct Stores {
     backends: Vec<Box<dyn Backend>>,
     native_stores: Vec<agent_tapes_discovery::NativeStore>,
+    opened: Opened,
+}
+
+/// What a `Stores` was opened from, so it can be opened again.
+enum Opened {
+    Env,
+    Rooted(String, PathBuf),
+    #[cfg(test)]
+    Given,
 }
 
 impl Stores {
@@ -146,6 +155,7 @@ impl Stores {
         Self {
             backends: vec![backend],
             native_stores: Vec::new(),
+            opened: Opened::Given,
         }
     }
     /// Every harness store tapes discovers from the environment.
@@ -155,6 +165,7 @@ impl Stores {
             native_stores: agent_tapes_discovery::Discovery::from_env()
                 .stores()
                 .to_vec(),
+            opened: Opened::Env,
         }
     }
 
@@ -162,6 +173,7 @@ impl Stores {
     /// `sessions` directory of Codex or Pi.
     pub fn rooted(harness: &str, root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
+        let opened = Opened::Rooted(harness.to_owned(), root.clone());
         let native_store = match harness {
             "claude" => agent_tapes_discovery::NativeStore::claude(&root),
             "codex" => agent_tapes_discovery::NativeStore::codex(&root),
@@ -177,7 +189,24 @@ impl Stores {
         Ok(Self {
             backends: vec![backend],
             native_stores: vec![native_store],
+            opened,
         })
+    }
+
+    /// Open the same stores again. A reader keeps the store listing it first
+    /// walked, so a caller that polls reopens before each read to see
+    /// recordings written since.
+    pub fn reopen(&mut self) {
+        let reopened = match &self.opened {
+            Opened::Env => Self::from_env(),
+            Opened::Rooted(harness, root) => match Self::rooted(harness, root.clone()) {
+                Ok(stores) => stores,
+                Err(_) => return,
+            },
+            #[cfg(test)]
+            Opened::Given => return,
+        };
+        *self = reopened;
     }
 
     /// The selected recording's file, resolved by the same store as reads.
@@ -2608,6 +2637,7 @@ mod tests {
         }).to_string() + "\n").unwrap();
         let stores = Stores {
             native_stores: Vec::new(),
+            opened: Opened::Given,
             backends: vec![
                 Box::new(UnreadableUsageStore(Box::new(
                     backend::claude::ClaudeBackend::new(root.join("recordings")),
@@ -2765,6 +2795,7 @@ mod tests {
         std::fs::write(&recording, record("history", "prior history")).unwrap();
         let stores = Stores {
             native_stores: Vec::new(),
+            opened: Opened::Given,
             backends: vec![Box::new(RecordStore(Box::new(
                 backend::claude::ClaudeBackend::new(root.join("recordings")),
             )))],
@@ -2848,6 +2879,7 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let stores = Stores {
             native_stores: Vec::new(),
+            opened: Opened::Given,
             backends: vec![
                 Box::new(EmptyRecordStore(Box::new(
                     backend::claude::ClaudeBackend::new(&recordings),
