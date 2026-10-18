@@ -230,7 +230,9 @@ fn guide_and_help_describe_run_usage_and_the_fleet_totals() {
         "the figures are the session's, never one run's own",
         "money is absent, never zero",
         "list --usage [--label LABEL] [--change CHANGE | --journal FILE] [--by label|change]",
-        "agent-delegate-usage/1",
+        "agent-delegate-usage/2",
+        "run_span, its own figure",
+        "conserve split.session",
         "never summed across harnesses",
     ] {
         assert!(guide.contains(required), "guide is missing {required:?}");

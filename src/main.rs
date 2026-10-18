@@ -444,6 +444,12 @@ struct StatusArgs {
     /// run's signals, its structured backend session file, its
     /// folded event state and, once it has finished, the usage its backend
     /// session recorded as one agent-delegate-status/3 JSON object.
+    /// usage.measurement is the session's figure; a run sharing its session
+    /// with other runs also carries run_span, its own requests from its start
+    /// to its terminal record, and split, every run's span and the remainder
+    /// no span holds, which together conserve split.session within one
+    /// accounting basis. A run whose span is unestablished keeps only the
+    /// session figure, with run_span_reason.
     /// Unreadable peers qualify membership and lifecycle while preserving the
     /// named session's measurement; known unrelated peers do not qualify it.
     /// A written zero without usage evidence is unmeasured; beside positive
@@ -452,6 +458,14 @@ struct StatusArgs {
     /// component is a known subtotal.
     #[arg(long, requires = "handle")]
     json: bool,
+    /// Price usage figures with this tapes-price-table/1 file: each figure
+    /// gains a list_price_estimate beside any harness money, never in its
+    /// place. Without the flag the table is the file TAPES_PRICES names, then
+    /// tapes' default ($XDG_CONFIG_HOME/tapes/prices.toml). A named or
+    /// TAPES_PRICES table that is missing or invalid refuses; an invalid
+    /// default is reported on stderr and leaves estimates absent.
+    #[arg(long, value_name = "FILE")]
+    prices: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -576,8 +590,10 @@ struct ListArgs {
     /// Keep only runs whose Arc subject is this journal artifact.
     #[arg(long, value_name = "FILE")]
     journal: Option<String>,
-    /// Read each selected backend session once, including its whole history
-    /// outside --since. Partition by harness and accounting basis; report
+    /// Read each selected backend session once and count it once: an
+    /// unshared session whole, including its history outside --since, and a
+    /// session other runs share by its selected runs' own spans, reporting
+    /// the remainder they leave. Partition by harness and accounting basis; report
     /// per-counter coverage and bounds for sessions with unproven disjoint lineage.
     /// Source gaps, including unrecognized usage, withhold completeness; a
     /// counter is complete only when tapes records no reason against it.
@@ -599,6 +615,14 @@ struct ListArgs {
     /// Also total the selected runs grouped by label or Arc change.
     #[arg(long, value_enum, value_name = "DIMENSION", requires = "usage")]
     by: Option<UsageGroupArg>,
+    /// Price usage figures with this tapes-price-table/1 file: each figure
+    /// gains a list_price_estimate beside any harness money, never in its
+    /// place. Without the flag the table is the file TAPES_PRICES names, then
+    /// tapes' default ($XDG_CONFIG_HOME/tapes/prices.toml). A named or
+    /// TAPES_PRICES table that is missing or invalid refuses; an invalid
+    /// default is reported on stderr and leaves estimates absent.
+    #[arg(long, value_name = "FILE", requires = "usage")]
+    prices: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -2192,6 +2216,7 @@ fn warn_unverified_memory_once(paths: &RunPaths) {
 }
 
 fn command_status(args: StatusArgs) -> Result<()> {
+    agent_delegate::usage::load_prices(args.prices.as_deref())?;
     let store = RunStore::from_env()?;
     if args.json {
         let handle = args.handle.context("status --json requires a handle")?;
@@ -3422,6 +3447,9 @@ fn event_run_matches(path: &RunPaths, caller_session: Option<&str>) -> Result<bo
 
 fn command_list(args: ListArgs) -> Result<()> {
     let window = parse_window(&args.since)?;
+    if args.usage {
+        agent_delegate::usage::load_prices(args.prices.as_deref())?;
+    }
     let store = RunStore::from_env().map_err(|error| {
         if args.usage {
             anyhow::anyhow!("run-store-unreadable")

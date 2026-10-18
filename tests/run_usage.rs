@@ -413,14 +413,19 @@ fn a_resumed_session_is_one_shared_scope_and_counts_once() {
     );
 
     let fleet = fixture.json(&["list", "--usage", "--label", "series", "--json"]);
-    assert_eq!(fleet["schema"], "agent-delegate-usage/1");
+    assert_eq!(fleet["schema"], "agent-delegate-usage/2");
     let claude = harness(&fleet["totals"], "claude");
     assert_eq!(claude["sessions"], 1, "{fleet}");
     assert_eq!(claude["runs"], 2);
-    assert_eq!(claude["tokens"]["input"], 11, "{fleet}");
-    assert_eq!(claude["tokens"]["output"], 22);
+    // The fixture's requests were recorded before either run started, so
+    // both runs' own spans are empty and the remainder holds the session.
+    assert_eq!(claude["spans"], 2, "{fleet}");
     assert_eq!(fleet["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(fleet["sessions"][0]["runs"], json!(["parent", "child"]));
+    let split = &fleet["sessions"][0]["split"];
+    assert_eq!(split["remainder"]["requests"], 2, "{fleet}");
+    assert_eq!(split["remainder"]["measurement"]["tokens"]["input"], 11);
+    assert_eq!(split["session"]["measurement"]["tokens"]["input"], 11);
 }
 
 #[test]

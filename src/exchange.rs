@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use agent_tapes_core::backend::{self, Backend};
 use agent_tapes_core::event::{EventKind, ToolEvent};
 use agent_tapes_core::model::{AccountingBasis, Role, Transcript, Turn, TurnKind};
+use agent_tapes_core::span::SpanBounds;
 use agent_tapes_core::{ResolveError, Selection};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Local, Utc};
@@ -371,10 +372,11 @@ impl Stores {
     }
 
     /// One run's backend session read whole into tapes' usage view. The view
-    /// is the session's measurement, whichever runs executed in it. The run's
-    /// recorded session ID is canonical, so lookup is exact and never scans a
-    /// store for a prefix.
-    pub fn run_usage(&self, meta: &crate::RunMeta) -> Result<agent_tapes_core::usage::UsageView> {
+    /// is the session's measurement, whichever runs executed in it; `spans`,
+    /// when any are given, divide the same read into tapes' span figures. The
+    /// run's recorded session ID is canonical, so lookup is exact and never
+    /// scans a store for a prefix.
+    pub fn run_usage(&self, meta: &crate::RunMeta, spans: &[SpanBounds]) -> Result<SessionRead> {
         let backends = self.harness_backends(&meta.backend);
         anyhow::ensure!(
             !backends.is_empty(),
@@ -386,7 +388,7 @@ impl Stores {
         for backend in backends {
             match backend.locate(id) {
                 Ok(Some(session)) if session.id == id => {
-                    match whole_usage(backend.as_ref(), &session) {
+                    match whole_usage(backend.as_ref(), &session, spans) {
                         Ok(view) => return Ok(view),
                         Err(error) => {
                             failure.get_or_insert(error);
@@ -409,7 +411,7 @@ impl Stores {
                 ) {
                     let backend = backend::claude::ClaudeBackend::new(root);
                     match backend.locate(canonical) {
-                        Ok(Some(session)) => match whole_usage(&backend, &session) {
+                        Ok(Some(session)) => match whole_usage(&backend, &session, spans) {
                             Ok(view) => return Ok(view),
                             Err(error) => {
                                 failure.get_or_insert(error);
@@ -547,19 +549,37 @@ impl std::fmt::Display for ExecutorMismatch {
 }
 impl std::error::Error for ExecutorMismatch {}
 
+/// A session's usage and, when spans were asked for, the same read divided
+/// into them. A span read that fails leaves the session's figure standing.
+pub struct SessionRead {
+    pub view: agent_tapes_core::usage::UsageView,
+    pub spans: Option<Result<agent_tapes_core::usage::SpanUsage>>,
+}
+
 /// One session's recording read whole: turns fold as they stream and the
-/// counters fold from every record up to the length the read observed.
+/// counters fold from every record up to the length the read observed. Span
+/// figures replay that same read, so they and the session describe one
+/// recording.
 fn whole_usage(
     backend: &dyn Backend,
     session: &agent_tapes_core::model::Session,
-) -> Result<agent_tapes_core::usage::UsageView> {
+    spans: &[SpanBounds],
+) -> Result<SessionRead> {
     let mut turns = agent_tapes_core::usage::TurnTally::default();
     let read = backend.stream_transcript(session, None, &mut |turn| {
         turns.add(&turn);
         Ok(())
     })?;
     let whole = backend.stream_session(session, &read)?;
-    Ok(agent_tapes_core::usage::streamed(&whole, turns, &read))
+    let divided = (!spans.is_empty()).then(|| {
+        backend
+            .stream_spans(session, &read, spans)
+            .map(|figures| agent_tapes_core::usage::spans(&figures, &turns, &read))
+    });
+    Ok(SessionRead {
+        view: agent_tapes_core::usage::streamed(&whole, turns, &read),
+        spans: divided,
+    })
 }
 
 /// Where a run's session was found: a store of the run's harness group, by
@@ -2654,7 +2674,10 @@ mod tests {
             "backend":"claude","mode":"run","program":"fixture","argv":[],"cwd":"/fixtures/project","brief_path":paths.brief,"brief_source":"fixture","label":"fixture",
             "session_id":"fixture","start_timestamp":now,"first_output_deadline":now
         }).to_string()).unwrap();
-        let view = stores.run_usage(&paths.read_meta().unwrap()).unwrap();
+        let view = stores
+            .run_usage(&paths.read_meta().unwrap(), &[])
+            .unwrap()
+            .view;
         assert_eq!(view.tokens.unwrap().input, Some(11));
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -108,7 +108,20 @@ session's tapes measurement with its accounting basis and coverage, token
 categories, served models and frontier; observation final, partial (a live,
 cancelled or lost run in the session) or unavailable; and its scope, the runs
 sharing that session. A resumed run shares its parent's scope, and the figures
-are the session's, never one run's own.
+are the session's, never one run's own: usage.measurement stays the session's.
+A run of a shared session also carries run_span, its own figure (the session's
+requests from its start to its terminal record, with from, to and requests),
+and split, the session read once into every run's span and the remainder no
+span holds; split.spans and split.remainder conserve split.session, the whole
+session in the spans' accounting basis (a Claude span sums requests, since a
+cost-state total covers no span). A run whose span is unestablished keeps only
+the session figure with run_span_reason (run-end-unestablished,
+run-boundaries-inverted, run-spans-overlap, session-spans-unreadable); a peer
+without one is named in split.unsplit and its consumption stays in the
+remainder. status --prices FILE, then TAPES_PRICES, then tapes' default
+price table add list_price_estimate (tapes' list-price-estimate) beside the
+session, each span, the remainder and each served model, never in place of
+harness money.
 Peer read failures preserve the named session's measurement and qualify its
 membership/lifecycle separately: scope.unmeasured names handles and fixed
 reasons, membership_incomplete marks unknown peers, and scope.notes reports
@@ -150,12 +163,18 @@ cost-state total counts its models.
 Served-model attribution is incomplete and never added to session figures.
 Recording paths and raw reader errors are replaced by fixed reason categories.
 list --usage [--label LABEL] [--change CHANGE | --journal FILE] [--by label|change]
-totals the selected runs' consumption as agent-delegate-usage/1: each backend
-session counted once, partitioned by harness and accounting basis; raw input
+totals the selected runs' consumption as agent-delegate-usage/2: each backend
+session counted once, an unshared one whole and a shared one by its selected
+runs' own spans (sessions[].split, with the unselected remainder reported;
+split_reason when a selected run's span is unestablished and the session counts
+whole); totals carry figures and spans beside sessions, and, when a price
+table is found (--prices as status takes it), a list_price_estimate total
+beside harness money. Totals are partitioned by
+harness and accounting basis; raw input
 is never summed across harnesses, and token_totals (overall and per group, one
 per basis) add them through tapes' disjoint categories uncached_input,
 cache_read, cache_write, output, reasoning and total, naming each harness's
-convention and each category's own completeness. Selected
+convention and each category's own completeness. Unshared selected
 sessions count whole, including history outside --since. Distinct sessions
 have unproven disjoint lineage: withhold exact union amounts and summed
 subtotals, preserve individual observations, and report lower/upper bounds.

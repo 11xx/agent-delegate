@@ -2,23 +2,32 @@
 //!
 //! A run's consumption is measured in its backend session, read whole through
 //! tapes. Several runs can execute in one session, since a resume continues
-//! its parent's, so a measurement belongs to that session — its scope — and is
-//! never presented as one run's own. Fleet totals union sessions, so a session
-//! counts once however many selected runs executed in it. Figures are partitioned
-//! by harness and accounting basis. Distinct sessions have no established
-//! disjoint lineage, so their union has bounds rather than an exact sum.
-//! A dollar figure a harness wrote is a harness-calculated estimate
-//! of unknown pricing basis; where none was written, money is absent.
+//! its parent's, so the session's measurement belongs to that session — its
+//! scope — and is never presented as one run's own. A shared session is also
+//! divided, in the same read, into each run's own span, from its start to its
+//! terminal record; the spans and their remainder conserve the session within
+//! the spans' accounting basis. Fleet totals count a session once: an unshared
+//! session whole, a shared one by its selected runs' spans. Figures are
+//! partitioned by harness and accounting basis. Distinct sessions have no
+//! established disjoint lineage, so their union has bounds rather than an exact
+//! sum. A dollar figure a harness wrote is a harness-calculated estimate of
+//! unknown pricing basis; where none was written, money is absent. A
+//! list-price estimate from the caller's price table sits beside it.
 
 use std::collections::{BTreeMap, BTreeSet};
+
+use std::path::Path;
+use std::sync::OnceLock;
 
 use agent_tapes_core::measurement::{MeasurementCompleteness, MeasurementReason};
 use agent_tapes_core::model::{
     Accounting, AccountingBasis, AccountingCoverage, Cost, CostCoverage, DisjointTokens,
     ModelObservationStatus, TokenConvention, Tokens, SUMMED_CATEGORIES,
 };
+use agent_tapes_core::pricing::{ListPriceEstimate, PriceLookup, PriceTable, PricedModel};
+use agent_tapes_core::span::{SpanBounds, SpanPlacement};
 use agent_tapes_core::usage::{
-    ConsumptionEvents, MeasurementCoverage, ObservationBasis, UsageView,
+    ConsumptionEvents, MeasurementCoverage, ObservationBasis, SpanUsage, UsageView,
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -27,7 +36,56 @@ use serde::Serialize;
 use crate::exchange::Stores;
 use crate::store::{ExitRecord, RunMeta, RunMode, RunPaths, RunStore};
 
-pub const FLEET_USAGE_SCHEMA: &str = "agent-delegate-usage/1";
+pub const FLEET_USAGE_SCHEMA: &str = "agent-delegate-usage/2";
+
+/// A run's span is unestablished without a terminal record to end it.
+const RUN_END_UNESTABLISHED: &str = "run-end-unestablished";
+/// A terminal record earlier than the run's start bounds no span.
+const RUN_BOUNDS_INVERTED: &str = "run-boundaries-inverted";
+/// Runs whose spans intersect would count the shared requests twice.
+const RUN_SPANS_OVERLAP: &str = "run-spans-overlap";
+/// The session's reader could not divide the recording into spans.
+const SPANS_UNREADABLE: &str = "session-spans-unreadable";
+
+static PRICES: OnceLock<Option<PriceTable>> = OnceLock::new();
+
+/// Load the price table that list-price estimates use: `named` (`--prices`),
+/// then the file `TAPES_PRICES` names, then tapes' default location. A named
+/// or environment table that is missing or invalid refuses; an invalid
+/// default table is reported on stderr and leaves estimates absent.
+pub fn load_prices(named: Option<&Path>) -> Result<()> {
+    let table = lookup_prices(named)?;
+    let _ = PRICES.set(table);
+    Ok(())
+}
+
+fn lookup_prices(named: Option<&Path>) -> Result<Option<PriceTable>> {
+    Ok(match agent_tapes_core::pricing::lookup(named)? {
+        PriceLookup::Loaded(loaded) => Some(loaded.table),
+        PriceLookup::Absent => None,
+        PriceLookup::DefaultInvalid { path, error } => {
+            eprintln!(
+                "warning: the default price table {} is not used, so no list-price estimate is given: {error}",
+                path.display()
+            );
+            None
+        }
+    })
+}
+
+/// The loaded price table, looked up from the environment on first use when
+/// no command loaded one. A table that cannot be used there leaves estimates
+/// absent rather than withholding the usage it would price.
+fn prices() -> Option<&'static PriceTable> {
+    PRICES
+        .get_or_init(|| {
+            lookup_prices(None).unwrap_or_else(|error| {
+                eprintln!("warning: no list-price estimate is given: {error:#}");
+                None
+            })
+        })
+        .as_ref()
+}
 
 /// tapes names every cost it reads a harness-calculated estimate; this is
 /// the kind assumed only if its serialized cost ever omits one.
@@ -83,8 +141,69 @@ pub struct RunUsage {
     pub harness: String,
     pub session_id: Option<String>,
     pub scope: Scope,
+    /// The backend session's measurement, whichever runs executed in it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measurement: Option<Measurement>,
+    /// This run's own span of a shared session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_span: Option<RunSpan>,
+    /// Why a shared session's run has no `run_span`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_span_reason: Option<&'static str>,
+    /// The shared session divided among its runs' spans.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split: Option<SessionSplit>,
+}
+
+/// One run's own share of a session: the session's requests recorded from
+/// the run's start to its terminal record, `[from, to)`.
+#[derive(Clone, Debug, Serialize)]
+pub struct RunSpan {
+    pub handle: String,
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    pub requests: usize,
+    pub measurement: Measurement,
+}
+
+/// A figure of a split session with the requests it holds.
+#[derive(Clone, Debug, Serialize)]
+pub struct SpanFigure {
+    pub requests: usize,
+    pub measurement: Measurement,
+}
+
+/// A session divided among runs' spans in one read. `spans` and `remainder`,
+/// the requests no span holds, conserve `session`: the whole session in the
+/// spans' accounting basis, which can differ from the session measurement's.
+/// `unsplit` names the session's runs whose spans are unestablished, whose
+/// consumption the remainder holds.
+#[derive(Clone, Debug, Serialize)]
+pub struct SessionSplit {
+    pub schema: &'static str,
+    pub spans: Vec<RunSpan>,
+    pub remainder: SpanFigure,
+    pub session: SpanFigure,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub overlapped: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unsplit: Vec<Unsplit>,
+    /// `span-reader-note` when the reader explained how it divides the
+    /// recording, such as which recorded totals no span can hold.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// A run of a split session without an established span, and why.
+#[derive(Clone, Debug, Serialize)]
+pub struct Unsplit {
+    pub handle: String,
+    pub reason: &'static str,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 impl RunUsage {
@@ -108,6 +227,9 @@ impl RunUsage {
                 notes: Vec::new(),
             },
             measurement: None,
+            run_span: None,
+            run_span_reason: None,
+            split: None,
         }
     }
 }
@@ -160,6 +282,10 @@ pub struct Measurement {
     pub money: Vec<Money>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_coverage: Option<CostCoverage>,
+    /// The figure priced by the caller's price table, beside any harness
+    /// figure and never in its place.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_price_estimate: Option<ListPriceEstimate>,
     /// Which branch holds the events a retained-branches figure counted;
     /// served models and the lifecycle read the active branch alone.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -187,6 +313,8 @@ pub struct ServedModel {
     pub money: Option<Money>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_coverage: Option<CostCoverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_price_estimate: Option<ListPriceEstimate>,
 }
 
 /// A monetary value with the kind tapes names and its basis. Only
@@ -247,6 +375,30 @@ impl RetainedRun {
             .as_ref()
             .is_some_and(|exit| matches!(exit.kind.as_deref(), None | Some("exited")))
     }
+
+    /// The run's own span, from its start to its terminal record.
+    fn span(&self) -> std::result::Result<Bounds, &'static str> {
+        let end = self
+            .exit
+            .as_ref()
+            .ok_or(RUN_END_UNESTABLISHED)?
+            .end_timestamp;
+        if end < self.meta.start_timestamp {
+            return Err(RUN_BOUNDS_INVERTED);
+        }
+        Ok((self.meta.start_timestamp, end))
+    }
+}
+
+/// A run's span: its start and its terminal record's end.
+type Bounds = (DateTime<Utc>, DateTime<Utc>);
+
+/// Which runs' spans divide a shared session. A run's own usage divides it
+/// among every run of its scope and needs only its own span established; a
+/// fleet divides it among its selected runs and needs every one of theirs.
+enum Division<'a> {
+    Run,
+    Selected(&'a [&'a RetainedRun]),
 }
 
 /// Read every retained record, preserving unreadable records by handle and fixed
@@ -329,7 +481,7 @@ pub fn run_usage_with(stores: &Stores, paths: &RunPaths) -> Option<RunUsage> {
         meta,
     };
     let peers = scope_runs(&retained.runs, &this);
-    let mut usage = measure(stores, &this, &peers);
+    let mut usage = measure(stores, &this, &peers, Division::Run);
     if store_unreadable {
         usage.scope.membership_incomplete = true;
         usage.scope.notes.push("peer-store-unreadable".to_owned());
@@ -372,7 +524,12 @@ fn scope_runs<'a>(retained: &'a [RetainedRun], run: &'a RetainedRun) -> Vec<&'a 
     peers
 }
 
-fn measure(stores: &Stores, run: &RetainedRun, peers: &[&RetainedRun]) -> RunUsage {
+fn measure(
+    stores: &Stores,
+    run: &RetainedRun,
+    peers: &[&RetainedRun],
+    division: Division<'_>,
+) -> RunUsage {
     let scope = Scope {
         kind: "backend-session",
         runs: peers.iter().map(|peer| peer.handle.clone()).collect(),
@@ -389,28 +546,185 @@ fn measure(stores: &Stores, run: &RetainedRun, peers: &[&RetainedRun]) -> RunUsa
         session_id: run.meta.session_id.clone(),
         scope: scope.clone(),
         measurement: None,
+        run_span: None,
+        run_span_reason: None,
+        split: None,
     };
     if run.meta.session_id.is_none() {
         return unavailable("no backend session was recorded for this run".to_owned());
     }
-    match stores.run_usage(&run.meta) {
-        Ok(view) => RunUsage {
-            observation: if peers.iter().all(|peer| peer.exited()) {
-                Observation::Final
-            } else {
-                Observation::Partial
-            },
-            reason: None,
-            harness: run.meta.backend.clone(),
-            session_id: run.meta.session_id.clone(),
-            scope,
-            measurement: Some(measurement(&run.meta.backend, view)),
+    let (candidates, required): (&[&RetainedRun], &[&RetainedRun]) = match division {
+        Division::Run => (peers, std::slice::from_ref(&run)),
+        Division::Selected(selected) => (selected, selected),
+    };
+    let mut bounded = Vec::new();
+    let mut unsplit = Vec::new();
+    let mut refusal = None;
+    if scope.shared {
+        for candidate in candidates {
+            match candidate.span() {
+                Ok(span) => bounded.push((*candidate, span)),
+                Err(reason) => unsplit.push(Unsplit {
+                    handle: candidate.handle.clone(),
+                    reason,
+                }),
+            }
+        }
+        refusal = unsplit
+            .iter()
+            .find(|entry| required.iter().any(|run| run.handle == entry.handle))
+            .map(|entry| entry.reason);
+        let mut ordered: Vec<_> = bounded.iter().map(|(_, span)| *span).collect();
+        ordered.sort();
+        if refusal.is_none() && ordered.windows(2).any(|pair| pair[1].0 < pair[0].1) {
+            refusal = Some(RUN_SPANS_OVERLAP);
+        }
+        if refusal.is_some() {
+            bounded.clear();
+        }
+    }
+    let bounds: Vec<_> = bounded
+        .iter()
+        .map(|(_, (from, to))| SpanBounds::Time {
+            from: Some(*from),
+            to: Some(*to),
+        })
+        .collect();
+    let read = match stores.run_usage(&run.meta, &bounds) {
+        Ok(read) => read,
+        Err(_) => return unavailable("backend-session-unreadable".to_owned()),
+    };
+    let harness = run.meta.backend.as_str();
+    let mut view = read.view;
+    let table = prices();
+    if let Some(table) = table {
+        agent_tapes_core::pricing::price_view(&mut view, table);
+    }
+    let split = match read.spans {
+        Some(Ok(mut spans)) => {
+            if let Some(table) = table {
+                agent_tapes_core::pricing::price_spans(&mut spans, table);
+            }
+            Some(split_session(
+                harness,
+                spans,
+                &view.notes,
+                &bounded,
+                unsplit,
+            ))
+        }
+        Some(Err(_)) => {
+            refusal = Some(SPANS_UNREADABLE);
+            None
+        }
+        None => None,
+    };
+    let run_span = match division {
+        Division::Run => split.as_ref().and_then(|split| {
+            split
+                .spans
+                .iter()
+                .find(|span| span.handle == run.handle)
+                .cloned()
+        }),
+        Division::Selected(_) => None,
+    };
+    RunUsage {
+        observation: if peers.iter().all(|peer| peer.exited()) {
+            Observation::Final
+        } else {
+            Observation::Partial
         },
-        Err(_) => unavailable("backend-session-unreadable".to_owned()),
+        reason: None,
+        harness: harness.to_owned(),
+        session_id: run.meta.session_id.clone(),
+        scope,
+        measurement: Some(measurement(harness, view)),
+        run_span,
+        run_span_reason: refusal,
+        split,
     }
 }
 
-fn measurement(harness: &str, mut view: UsageView) -> Measurement {
+/// A span read's figures as the runs whose spans they are. The notes tapes
+/// adds to every figure of a span read, and that the session's own read does
+/// not carry, describe how the reader divides the recording; what a figure
+/// could not count is in its completeness, so they are reported once on the
+/// split instead of qualifying each figure.
+fn split_session(
+    harness: &str,
+    mut spans: SpanUsage,
+    session_notes: &[String],
+    bounded: &[(&RetainedRun, Bounds)],
+    unsplit: Vec<Unsplit>,
+) -> SessionSplit {
+    let method: Vec<String> = spans
+        .whole
+        .notes
+        .iter()
+        .filter(|note| !session_notes.contains(note))
+        .filter(|note| {
+            spans
+                .spans
+                .iter()
+                .chain([&spans.remainder])
+                .all(|view| view.notes.contains(note))
+        })
+        .cloned()
+        .collect();
+    for view in spans
+        .spans
+        .iter_mut()
+        .chain([&mut spans.remainder, &mut spans.whole])
+    {
+        view.notes.retain(|note| !method.contains(note));
+    }
+    let requests = |view: &UsageView| view.span.as_ref().map_or(0, |span| span.requests);
+    let session_requests = spans
+        .remainder
+        .span
+        .as_ref()
+        .map_or(0, |span: &SpanPlacement| span.session_requests);
+    SessionSplit {
+        schema: spans.schema,
+        remainder: SpanFigure {
+            requests: requests(&spans.remainder),
+            measurement: figure_measurement(harness, spans.remainder, "span-remainder"),
+        },
+        session: SpanFigure {
+            requests: session_requests,
+            measurement: figure_measurement(harness, spans.whole, "backend-session"),
+        },
+        spans: spans
+            .spans
+            .into_iter()
+            .zip(bounded)
+            .map(|(view, (run, (from, to)))| RunSpan {
+                handle: run.handle.clone(),
+                from: *from,
+                to: *to,
+                requests: requests(&view),
+                measurement: figure_measurement(harness, view, "run-span"),
+            })
+            .collect(),
+        overlapped: spans.overlapped,
+        unsplit,
+        notes: if method.is_empty() {
+            Vec::new()
+        } else {
+            vec!["span-reader-note".to_owned()]
+        },
+    }
+}
+
+fn measurement(harness: &str, view: UsageView) -> Measurement {
+    figure_measurement(harness, view, "backend-session")
+}
+
+/// One figure as usage reports it. `figure` names what the figure is the
+/// consumption of: the backend session, a run's span, or the remainder no
+/// span holds; a served model's share is never complete money.
+fn figure_measurement(harness: &str, mut view: UsageView, figure: &'static str) -> Measurement {
     // A recording that retains branches reports its figure across all of them
     // as typed `consumption`; the view's own counters and notes describe only
     // the active branch, so the figure replaces them.
@@ -420,6 +734,7 @@ fn measurement(harness: &str, mut view: UsageView) -> Measurement {
         view.tokens = consumption.tokens.clone();
         view.cost = consumption.cost.clone();
         view.cost_coverage = consumption.cost_coverage.clone();
+        view.list_price_estimate = consumption.list_price_estimate.clone();
         view.notes.clear();
     }
     let coverage = view
@@ -531,7 +846,7 @@ fn measurement(harness: &str, mut view: UsageView) -> Measurement {
                 amount: cost.usd,
                 complete: complete
                     && money_basis_complete
-                    && scope == "backend-session"
+                    && scope != "served-model"
                     && priced_completely(cost_coverage),
                 pricing_basis: "unknown",
                 source: format!("{harness} recording"),
@@ -572,6 +887,7 @@ fn measurement(harness: &str, mut view: UsageView) -> Measurement {
                         "served-model",
                     ),
                     cost_coverage: model.cost_coverage.clone(),
+                    list_price_estimate: model.list_price_estimate.clone(),
                 }
             })
             .collect(),
@@ -593,6 +909,7 @@ fn measurement(harness: &str, mut view: UsageView) -> Measurement {
                 money_status: MoneyStatus::Unmeasured,
                 money: None,
                 cost_coverage: None,
+                list_price_estimate: None,
             })
             .collect(),
     };
@@ -606,7 +923,7 @@ fn measurement(harness: &str, mut view: UsageView) -> Measurement {
         &view.cost,
         view.cost_coverage.as_ref(),
         money_status,
-        "backend-session",
+        figure,
     )
     .into_iter()
     .collect();
@@ -631,6 +948,7 @@ fn measurement(harness: &str, mut view: UsageView) -> Measurement {
         money_status,
         money: session_money,
         cost_coverage: view.cost_coverage,
+        list_price_estimate: view.list_price_estimate,
         consumption_events: consumption.map(|consumption| consumption.events),
         counters,
         disjoint,
@@ -711,11 +1029,78 @@ pub fn render_run_usage(usage: &RunUsage) -> String {
             }
         ));
     }
+    parts.extend(render_estimate(measurement.list_price_estimate.as_ref()));
     parts.extend(measurement.notes.iter().cloned());
     if measurement.money.is_empty() {
         parts.push(format!("money {}", measurement.money_status.as_str()));
     }
+    if let Some(span) = &usage.run_span {
+        parts.push(format!(
+            "this run's own span {}..{}: {} requests",
+            span.from.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            span.to.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            span.requests
+        ));
+        parts.extend(render_figure(&span.measurement));
+    } else if let Some(split) = &usage.split {
+        for span in &split.spans {
+            parts.push(format!(
+                "run {} own span: {} requests",
+                span.handle, span.requests
+            ));
+            parts.extend(render_figure(&span.measurement));
+        }
+    }
+    if let Some(split) = &usage.split {
+        parts.push(format!(
+            "{}: {} of {} session requests",
+            if usage.run_span.is_some() {
+                "outside every run's span"
+            } else {
+                "outside the selected runs' spans"
+            },
+            split.remainder.requests,
+            split.session.requests
+        ));
+        for entry in &split.unsplit {
+            parts.push(format!(
+                "run {} span unestablished ({})",
+                entry.handle, entry.reason
+            ));
+        }
+    }
+    if let Some(reason) = usage.run_span_reason {
+        parts.push(format!(
+            "own span unestablished ({reason}); session figure only"
+        ));
+    }
     format!("usage: {}", parts.join(" · "))
+}
+
+/// A span figure's basis, counters and list-price estimate.
+fn render_figure(measurement: &Measurement) -> Vec<String> {
+    let mut parts = vec![accounting_label(measurement.accounting.as_ref())];
+    parts.extend(render_counters(&measurement.counters));
+    parts.extend(render_estimate(measurement.list_price_estimate.as_ref()));
+    parts
+}
+
+fn render_estimate(estimate: Option<&ListPriceEstimate>) -> Option<String> {
+    let estimate = estimate?;
+    let amount = match (estimate.amount, estimate.at_least, estimate.at_most) {
+        (Some(amount), _, _) => format!("{amount}"),
+        (_, Some(low), Some(high)) => format!("between {low} and {high}"),
+        _ => "unestablished".to_owned(),
+    };
+    Some(format!(
+        "list-price estimate {} {amount} ({})",
+        estimate.currency,
+        if estimate.is_complete() {
+            "complete"
+        } else {
+            "known subtotal; incomplete"
+        }
+    ))
 }
 
 fn kind_label(kind: &str) -> &str {
@@ -909,6 +1294,11 @@ pub struct HarnessTotal {
     pub harness: String,
     pub basis: Option<AccountingBasis>,
     pub sessions: usize,
+    /// The figures summed: each unshared session whole, and each selected
+    /// run's own span of a split session.
+    pub figures: usize,
+    /// The run spans among `figures`.
+    pub spans: usize,
     pub runs: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens: Option<Tokens>,
@@ -929,6 +1319,9 @@ pub struct HarnessTotal {
     /// One total per money kind; kinds are never added together.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub money: Vec<MoneyTotal>,
+    /// The figures' list-price estimates added, beside the harness money.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_price_estimate: Option<EstimateTotal>,
     /// tapes' cost coverage over the sessions that report one: complete only
     /// when each is, with their zero-written counts summed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1023,6 +1416,26 @@ pub struct MoneyTotal {
     pub sessions: usize,
     pub complete: bool,
     pub missing: usize,
+}
+
+/// The list-price estimates of a partition's figures added: an amount, a
+/// known subtotal or overlap bounds, as money totals follow. A figure priced
+/// with bounds, for cache writes of unrecorded TTL, leaves only bounds.
+#[derive(Clone, Debug, Serialize)]
+pub struct EstimateTotal {
+    pub kind: &'static str,
+    pub currency: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known_subtotal: Option<f64>,
+    pub at_least: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at_most: Option<f64>,
+    pub figures: usize,
+    pub missing: usize,
+    pub complete: bool,
+    pub models: Vec<PricedModel>,
 }
 
 /// One category's measured subtotal or overlap bounds. Missing values and
@@ -1369,8 +1782,16 @@ pub struct RunUsageBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub scope: Scope,
+    /// The backend session's measurement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measurement: Option<Measurement>,
+    /// A shared session divided among its selected runs' spans; the
+    /// remainder holds what the unselected runs and no run consumed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split: Option<SessionSplit>,
+    /// Why a shared session counts whole instead of by its runs' spans.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_reason: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1403,6 +1824,14 @@ fn fleet_usage_with(
         (left.meta.start_timestamp, &left.handle).cmp(&(right.meta.start_timestamp, &right.handle))
     });
     let selected = selected.as_slice();
+    let mut members: BTreeMap<(String, String), Vec<&RetainedRun>> = BTreeMap::new();
+    for run in selected {
+        if run.read_error.is_none() {
+            if let Some(key) = run.scope_key() {
+                members.entry(key).or_default().push(run);
+            }
+        }
+    }
     let mut sessions: BTreeMap<(String, String), SessionUsage> = BTreeMap::new();
     let mut unmeasured = Vec::new();
     for run in selected {
@@ -1427,7 +1856,7 @@ fn fleet_usage_with(
             continue;
         }
         let peers = scope_runs(retained, run);
-        let usage = measure(stores, run, &peers);
+        let usage = measure(stores, run, &peers, Division::Selected(&members[&key]));
         if let Some(reason) = usage.reason.clone().filter(|_| usage.measurement.is_none()) {
             unmeasured.push(Unmeasured {
                 handle: run.handle.clone(),
@@ -1446,6 +1875,8 @@ fn fleet_usage_with(
                     reason: usage.reason,
                     scope: usage.scope,
                     measurement: usage.measurement,
+                    split: usage.split,
+                    split_reason: usage.run_span_reason,
                 },
             },
         );
@@ -1544,7 +1975,10 @@ impl Sum {
 struct HarnessSum {
     basis: Option<AccountingBasis>,
     sessions: usize,
+    figures: usize,
+    spans: usize,
     runs: usize,
+    estimate: EstimateSum,
     input: Sum,
     output: Sum,
     reasoning: Sum,
@@ -1642,6 +2076,64 @@ impl MoneySum {
     }
 }
 
+/// List-price estimates summed over a partition's figures.
+#[derive(Default)]
+struct EstimateSum {
+    currency: Option<String>,
+    low: f64,
+    high: f64,
+    max: f64,
+    figures: usize,
+    complete: usize,
+    models: BTreeSet<PricedModel>,
+}
+
+impl EstimateSum {
+    fn add(&mut self, estimate: Option<&ListPriceEstimate>) {
+        let Some(estimate) = estimate else {
+            return;
+        };
+        let (Some(low), Some(high)) = (
+            estimate.amount.or(estimate.at_least),
+            estimate.amount.or(estimate.at_most),
+        ) else {
+            return;
+        };
+        self.currency
+            .get_or_insert_with(|| estimate.currency.clone());
+        self.low += low;
+        self.high += high;
+        self.max = self.max.max(low);
+        self.figures += 1;
+        self.complete += usize::from(estimate.is_complete());
+        self.models.extend(estimate.models.iter().cloned());
+    }
+
+    fn total(&self, figures: usize, scope_complete: bool, overlap: bool) -> Option<EstimateTotal> {
+        let currency = self.currency.clone()?;
+        let finite = self.low.is_finite() && self.high.is_finite();
+        let every = self.figures == figures && self.complete == figures;
+        let exact = (self.high - self.low).abs() <= f64::EPSILON * self.high.abs().max(1.0);
+        let complete = scope_complete && !overlap && finite && every && exact;
+        Some(EstimateTotal {
+            kind: agent_tapes_core::pricing::ESTIMATE_KIND,
+            currency,
+            amount: complete.then_some(self.low),
+            known_subtotal: (!overlap && finite && exact).then_some(self.low),
+            at_least: if overlap || !finite {
+                self.max
+            } else {
+                self.low
+            },
+            at_most: (scope_complete && finite && every).then_some(self.high),
+            figures: self.figures,
+            missing: figures - self.figures,
+            complete,
+            models: self.models.iter().cloned().collect(),
+        })
+    }
+}
+
 fn basis_label(basis: Option<AccountingBasis>) -> &'static str {
     match basis {
         Some(AccountingBasis::RecordedTotal) => "recorded-total",
@@ -1659,10 +2151,20 @@ fn harness_totals(
 ) -> Vec<HarnessTotal> {
     let mut sums: BTreeMap<(String, &'static str), HarnessSum> = BTreeMap::new();
     let mut seen = BTreeSet::new();
+    let mut incomplete = BTreeSet::new();
+    let mut unproven = BTreeSet::new();
     for run in runs {
         let key = run.scope_key();
         let session = key.as_ref().and_then(|key| sessions.get(key));
-        let measurement = session.and_then(|session| session.usage.measurement.as_ref());
+        // A split session counts each selected run's own span; any other
+        // counts its whole measurement once.
+        let span = session
+            .and_then(|session| session.usage.split.as_ref())
+            .and_then(|split| split.spans.iter().find(|span| span.handle == run.handle));
+        let measurement = match span {
+            Some(span) => Some(&span.measurement),
+            None => session.and_then(|session| session.usage.measurement.as_ref()),
+        };
         let basis = measurement
             .and_then(|m| m.accounting.as_ref())
             .map(|a| a.basis);
@@ -1674,37 +2176,49 @@ fn harness_totals(
         let (Some(key), Some(session), Some(measurement)) = (key, session, measurement) else {
             continue;
         };
-        if !seen.insert(key) {
+        let first = seen.insert(key.clone());
+        if !first && span.is_none() {
             continue;
         }
-        sum.sessions += 1;
-        if session.usage.scope.forked {
-            sum.coverage.forked += 1;
+        sum.figures += 1;
+        if span.is_some() {
+            sum.spans += 1;
         }
-        if session.usage.observation == Observation::Partial {
-            sum.coverage.partial += 1;
+        if first {
+            sum.sessions += 1;
+            if session.usage.scope.forked {
+                sum.coverage.forked += 1;
+            }
+            if session.usage.observation == Observation::Partial {
+                sum.coverage.partial += 1;
+            }
+            match measurement
+                .accounting
+                .as_ref()
+                .map(|accounting| accounting.coverage)
+            {
+                None => sum.coverage.no_accounting += 1,
+                Some(AccountingCoverage::Session) => sum.coverage.session += 1,
+                Some(AccountingCoverage::ReadWindow) => sum.coverage.read_window += 1,
+                Some(AccountingCoverage::SinceReset) => sum.coverage.since_reset += 1,
+            }
         }
-        if !measurement.source_complete {
+        if !measurement.source_complete && incomplete.insert(key.clone()) {
             sum.coverage.source_incomplete += 1;
         }
         if measurement
             .notes
             .iter()
             .any(|note| note == "event-counter-coverage-unavailable")
+            && unproven.insert(key.clone())
         {
             sum.coverage.event_counter_coverage_unavailable += 1;
         }
         sum.notes.extend(measurement.notes.iter().cloned());
-        match measurement
-            .accounting
-            .as_ref()
-            .map(|accounting| accounting.coverage)
-        {
-            None => sum.coverage.no_accounting += 1,
-            Some(AccountingCoverage::Session) => sum.coverage.session += 1,
-            Some(AccountingCoverage::ReadWindow) => sum.coverage.read_window += 1,
-            Some(AccountingCoverage::SinceReset) => sum.coverage.since_reset += 1,
+        if let Some(reason) = session.usage.split_reason {
+            sum.notes.insert(reason.to_owned());
         }
+        sum.estimate.add(measurement.list_price_estimate.as_ref());
         sum.input.add(&measurement.counters.input);
         sum.output.add(&measurement.counters.output);
         sum.reasoning.add(&measurement.counters.reasoning);
@@ -1757,6 +2271,7 @@ fn harness_totals(
                         && unmeasured.iter().any(|entry| entry.handle == run.handle)
                 })
                 .count();
+            let figures = sum.figures;
             let overlap = sum.sessions > 1;
             if overlap {
                 sum.coverage.unknown_lineage = sum.sessions;
@@ -1771,17 +2286,13 @@ fn harness_totals(
                 && coverage.source_incomplete == 0
                 && coverage.unmeasured_runs == 0;
             let counters = Counters {
-                input: sum.input.counter(sum.sessions, scope_complete, overlap),
-                output: sum.output.counter(sum.sessions, scope_complete, overlap),
-                reasoning: sum.reasoning.counter(sum.sessions, scope_complete, overlap),
-                cache_read: sum
-                    .cache_read
-                    .counter(sum.sessions, scope_complete, overlap),
-                cache_write: sum
-                    .cache_write
-                    .counter(sum.sessions, scope_complete, overlap),
+                input: sum.input.counter(figures, scope_complete, overlap),
+                output: sum.output.counter(figures, scope_complete, overlap),
+                reasoning: sum.reasoning.counter(figures, scope_complete, overlap),
+                cache_read: sum.cache_read.counter(figures, scope_complete, overlap),
+                cache_write: sum.cache_write.counter(figures, scope_complete, overlap),
             };
-            let disjoint = sum.disjoint.counters(sum.sessions, scope_complete, overlap);
+            let disjoint = sum.disjoint.counters(figures, scope_complete, overlap);
             let tokens = Tokens {
                 input: counters.input.known_subtotal,
                 output: counters.output.known_subtotal,
@@ -1800,7 +2311,7 @@ fn harness_totals(
             .any(|value| value.is_some());
             let money: Vec<_> = std::mem::take(&mut sum.money)
                 .into_iter()
-                .map(|(key, money)| money.total(key, sum.sessions, scope_complete, overlap))
+                .map(|(key, money)| money.total(key, figures, scope_complete, overlap))
                 .collect();
             let money_complete = !money.is_empty() && money.iter().all(|money| money.complete);
             let complete = counters.input.complete
@@ -1823,12 +2334,15 @@ fn harness_totals(
                 disjoint_missing: sum.disjoint_missing,
                 tokens: any_tokens.then_some(tokens),
                 money,
-                money_missing_sessions: sum.sessions - sum.money_sessions,
+                list_price_estimate: sum.estimate.total(figures, scope_complete, overlap),
+                money_missing_sessions: figures - sum.money_sessions,
                 money_unpriced_sessions: sum.money_unpriced_sessions,
                 cost_coverage: sum.cost_coverage,
                 harness,
                 basis: sum.basis,
                 sessions: sum.sessions,
+                figures,
+                spans: sum.spans,
                 runs: sum.runs,
                 coverage,
                 complete,
@@ -1917,11 +2431,11 @@ fn across_harnesses(
 pub fn render_fleet_usage(fleet: &FleetUsage) -> String {
     let runs: usize = fleet.totals.iter().map(|total| total.runs).sum();
     let mut text = format!(
-        "usage: {runs} runs over {} backend sessions, each session counted once{}\n",
+        "usage: {runs} runs over {} backend sessions, each session counted once; a shared session counts its selected runs' own spans{}\n",
         fleet.sessions.len(),
         match &fleet.selection.window {
             Some(window) => format!(
-                "; whole selected sessions, including consumption outside the window; runs live or ended since {}",
+                "; unshared sessions count whole, including consumption outside the window; runs live or ended since {}",
                 window
                     .since
                     .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
@@ -1948,6 +2462,9 @@ pub fn render_fleet_usage(fleet: &FleetUsage) -> String {
             session_id: Some(session.session_id.clone()),
             scope: session.usage.scope.clone(),
             measurement: session.usage.measurement.clone(),
+            run_span: None,
+            run_span_reason: session.usage.split_reason,
+            split: session.usage.split.clone(),
         }));
         text.push('\n');
     }
@@ -2031,6 +2548,13 @@ fn render_total(total: &HarnessTotal, indent: &str) -> String {
         total.runs,
         if total.runs == 1 { "" } else { "s" }
     )];
+    if total.spans > 0 {
+        parts.push(format!(
+            "{} run span{} of shared sessions",
+            total.spans,
+            if total.spans == 1 { "" } else { "s" }
+        ));
+    }
     parts.push(basis_label(total.basis).to_owned());
     parts.extend(render_counters(&total.counters));
     for money in &total.money {
@@ -2056,13 +2580,40 @@ fn render_total(total: &HarnessTotal, indent: &str) -> String {
             money.currency
         ));
     }
+    if let Some(estimate) = &total.list_price_estimate {
+        let amount = match (estimate.amount, estimate.known_subtotal) {
+            (Some(value), _) => format!("{value} (complete)"),
+            (_, Some(value)) => format!(
+                "{value} (known subtotal; incomplete; {} missing)",
+                estimate.missing
+            ),
+            _ => format!(
+                "at least {} · {} ({} missing)",
+                estimate.at_least,
+                estimate.at_most.map_or_else(
+                    || "upper bound unestablished".to_owned(),
+                    |max| format!("at most {max}")
+                ),
+                estimate.missing
+            ),
+        };
+        parts.push(format!(
+            "list-price estimate {} {amount}",
+            estimate.currency
+        ));
+    }
+    let figures = if total.spans > 0 {
+        "figures"
+    } else {
+        "sessions"
+    };
     let unmeasured = total.money_missing_sessions - total.money_unpriced_sessions;
     if unmeasured > 0 {
-        parts.push(format!("money unmeasured in {} sessions", unmeasured));
+        parts.push(format!("money unmeasured in {unmeasured} {figures}"));
     }
     if total.money_unpriced_sessions > 0 {
         parts.push(format!(
-            "money unpriced in {} sessions",
+            "money unpriced in {} {figures}",
             total.money_unpriced_sessions
         ));
     }

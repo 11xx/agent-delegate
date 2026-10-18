@@ -1099,7 +1099,7 @@ was recorded or its recording cannot be read.
 in dispatch order), whether it is `shared`, and `forked: true` when the
 session branched from another and its recording may repeat that consumption.
 A resumed run continues its parent's session, so both report one shared
-scope, and its figures are the session's, never either run's own.
+scope, and `usage.measurement` is the session's figure, never either run's own.
 Unreadable peers leave the session measurement visible. `scope.unmeasured`
 names their handles and fixed reasons; unknown peer membership sets
 `scope.membership_incomplete`, and an unlistable peer store adds
@@ -1161,6 +1161,43 @@ requests counted once, `summed-requests` over `retained-branches`. Its
 the others; served models stay the active branch's, noted
 `served-models-active-branch`. An unreadable record, a stopped request or a
 partial read is `source-consumption-incomplete`.
+
+A run whose session other runs share also carries its own figure. The
+session's read is divided, in the same pass, into each run's span: the
+session's requests from the run's `start_timestamp` to its terminal record's
+`end_timestamp`, as tapes places them by time.
+
+- `usage.run_span` is this run's span: `handle`, `from`, `to`, `requests` and
+  its own `measurement`.
+- `usage.split` is the whole division: `schema` (tapes' `tapes-usage-spans/2`),
+  every run's span under `spans`, the `remainder` no span holds and `session`,
+  the whole session in the spans' accounting basis, each with its `requests`
+  and `measurement`. The spans and the remainder conserve `session` per
+  counter. That basis can differ from `usage.measurement`'s: a Claude span
+  sums the requests, because a `cost-state` total covers one process up to
+  where it was written and no span can hold it.
+- `split.unsplit` names the session's other runs whose span is unestablished,
+  with a fixed reason; their consumption stays in the remainder.
+- `split.notes` is `span-reader-note` when the reader explained how it divides
+  the recording. That explanation qualifies no figure; what a figure could not
+  count is in its own completeness.
+
+A run whose own span is unestablished keeps only the session figure, and
+`usage.run_span_reason` says why: `run-end-unestablished` (no terminal record),
+`run-boundaries-inverted` (a terminal record before the start),
+`run-spans-overlap` (two runs' spans intersect, so they would share requests)
+or `session-spans-unreadable` (the reader cannot divide the recording). Human
+`status` names the whole-session figure, then this run's own span, then the
+requests outside every run's span.
+
+A price table puts tapes' `list_price_estimate` beside the session figure,
+each span, the remainder and each served model. It sits next to any harness
+`money` and never replaces it. `status --prices FILE` names the table;
+otherwise it is the file `TAPES_PRICES` names, then tapes' default
+`$XDG_CONFIG_HOME/tapes/prices.toml`. A named or `TAPES_PRICES` table that is
+missing or invalid refuses `status` and `list --usage`. An invalid default is
+reported on stderr and leaves estimates absent, as does any unusable table for
+`wait` and `follow`, which never withhold a result for it.
 
 Counter completeness is tapes' own answer. `measurement.incomplete` maps each
 counter that is not completely measured (`input`, `output`, `reasoning`,
@@ -1417,9 +1454,14 @@ agent-delegate list --usage --by label --since 7d
 ```
 
 Each backend session is read once and counted once, however many selected
-runs executed in it, so a resumed run and its parent count one session. A
-selected run's whole session counts, including consumption outside the
-window. Human output labels this as whole selected sessions. Totals are
+runs executed in it, so a resumed run and its parent count one session. An
+unshared session counts whole, including consumption outside the window. A
+session other runs share counts by its selected runs' own spans, divided as
+`status` divides it: `sessions[].split` holds the selected runs' spans and the
+`remainder` they leave, which holds the unselected runs' consumption and any
+outside every run. The selected spans and the remainder add up to the
+session. When a selected run's span is unestablished, the session counts
+whole and `sessions[].split_reason` names why. Totals are
 partitioned by harness and accounting basis: `recorded-total` and
 `summed-requests` figures are never added together. Dollar estimates remain
 within the same harness, basis, kind and currency. `--by label` or `--by
@@ -1457,7 +1499,7 @@ the sum of fully measured observations, which holds however the sessions
 overlap; gaps, missing categories, live frontiers or events tapes did not
 count leave the upper bound unestablished.
 
-`--json` prints one `agent-delegate-usage/1` object:
+`--json` prints one `agent-delegate-usage/2` object:
 
 - `selection`: `label`, `change`, `journal`, `caller_session`, and `window`
   (`since`, `until`), which is null under `--all`, and `possibly_incomplete`;
@@ -1466,15 +1508,23 @@ count leave the upper bound unestablished.
 - `token_totals`, one per accounting `basis`, adding tokens across harnesses
   through the disjoint categories (see above);
 - `sessions`: each session's `harness`, `session_id`, the selected `runs` that
-  executed in it, and the `observation`, `scope` and `measurement` that
-  `status --json` carries;
+  executed in it, the `observation`, `scope` and `measurement` that
+  `status --json` carries, and `split` or `split_reason` (see above);
 - `unmeasured`: each selected run without a measurement, with `handle`,
   nullable `harness` and a fixed `reason` category. Unreadable retained records
   are included even when their membership in the selection cannot be established.
 
-A total carries `sessions`, `runs`, `basis`, `counters`, `counted`, `coverage`,
-`complete`, `money`, `money_missing_sessions`, `money_unpriced_sessions`,
-`cost_coverage`, `notes` and `models`. `money` holds one total per kind and
+A total carries `sessions`, `figures`, `spans`, `runs`, `basis`, `counters`,
+`counted`, `coverage`, `complete`, `money`, `list_price_estimate`,
+`money_missing_sessions`, `money_unpriced_sessions`, `cost_coverage`, `notes`
+and `models`. `figures` counts what was summed: an unshared session once and
+each selected run's span of a shared one, which `spans` counts. Counters,
+money and money counts are per figure, and a split session's spans share no
+request, so one session's spans add exactly.
+`list_price_estimate` adds the figures' estimates under the amount, known
+subtotal and bounds rule money follows, with `figures`, `missing` and the
+price-table `models` it used; `--prices FILE` selects the table as for
+`status`. `money` holds one total per kind and
 currency; kinds are never added together. `money_missing_sessions` counts
 sessions without a usable amount; `money_unpriced_sessions` is the subset with
 a zero beside positive usage. `cost_coverage` combines the sessions' tapes
