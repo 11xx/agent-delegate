@@ -2124,6 +2124,7 @@ mod tests {
             view.tokens = None;
             view.cost = Some(Cost { usd: 0.0 });
             view.by_model = Some(vec![agent_tapes_core::usage::ModelUsage {
+                list_price_estimate: None,
                 model: "fixture-model".to_owned(),
                 variant: None,
                 tokens: positive_model.then_some(Tokens {
@@ -2185,6 +2186,7 @@ mod tests {
                 cache_write: Some(0),
             });
             view.by_model = Some(vec![agent_tapes_core::usage::ModelUsage {
+                list_price_estimate: None,
                 model: "fixture-model".to_owned(),
                 variant: None,
                 tokens: view.tokens.clone(),
@@ -2213,6 +2215,7 @@ mod tests {
         });
         view.turns.assistant = 1;
         view.by_model = Some(vec![agent_tapes_core::usage::ModelUsage {
+            list_price_estimate: None,
             model: "fixture-model".to_owned(),
             variant: None,
             tokens: view.tokens.clone(),
@@ -2241,6 +2244,7 @@ mod tests {
             cache_write: Some(0),
         });
         view.by_model = Some(vec![agent_tapes_core::usage::ModelUsage {
+            list_price_estimate: None,
             model: "unknown".to_owned(),
             variant: None,
             tokens: None,
@@ -2269,6 +2273,7 @@ mod tests {
             cache_write: Some(0),
         });
         view.by_model = Some(vec![agent_tapes_core::usage::ModelUsage {
+            list_price_estimate: None,
             model: "healthy".to_owned(),
             variant: None,
             tokens: None,
@@ -2291,6 +2296,7 @@ mod tests {
         view.cost = Some(Cost { usd: 0.0 });
         view.by_model = Some(vec![
             agent_tapes_core::usage::ModelUsage {
+                list_price_estimate: None,
                 model: "unknown".to_owned(),
                 variant: None,
                 tokens: None,
@@ -2302,6 +2308,7 @@ mod tests {
                 measurement_completeness: MeasurementCompleteness::default(),
             },
             agent_tapes_core::usage::ModelUsage {
+                list_price_estimate: None,
                 model: "healthy".to_owned(),
                 variant: None,
                 tokens: view.tokens.clone(),
