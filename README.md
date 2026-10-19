@@ -1317,8 +1317,9 @@ ID is generated. The command ID is recorded before signalling; repeating it
 returns the recorded outcome, or `accepted` while it is in flight, without
 another signal. Ordinary runs require the recorded PID and start time and a process
 group still led by that PID. Computer-use runs also verify their owner token.
-A child already gone or zombie at the final ownership check is not signalled;
-its own exit remains `exited`. A child that exits in the same instant as a
+A child already gone or zombie at the final ownership check, including one
+that exits while its identity is being read, is not signalled; its own exit
+remains `exited`. A child that exits in the same instant as a
 successful signal can still be recorded as `cancelled`: the operating system
 does not reveal which action caused that exit.
 A successful ordinary cancel signal makes the eventual terminal kind
@@ -1344,7 +1345,9 @@ parent is refused, and cancellation, deadlines and reconciliation of the parent
 leave the process alone. The supervisor verifies the playground
 PID, process group, process-start identity and owner token before stopping it.
 An ownership mismatch leaves the process untouched and records uncertain
-cleanup in the run state.
+cleanup in the run state. A playground that exits while it is being verified,
+such as one another closer has just stopped, is gone and its cleanup is
+complete.
 
 ### `wait`
 

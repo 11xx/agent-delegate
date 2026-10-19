@@ -2592,6 +2592,34 @@ pub(crate) fn validate_owned_identity(
     ownership_token: &str,
     environment_name: &str,
 ) -> StopAttempt {
+    validate_owned_identity_reading(
+        pid,
+        expected_group,
+        expected_start,
+        ownership_token,
+        environment_name,
+        &process_owner_token,
+    )
+}
+
+/// The identity is read from `/proc` in several steps, so the process can exit
+/// between them. A read that fails because the process has exited or become a
+/// zombie proves it gone; any other failed read leaves ownership unproven.
+fn validate_owned_identity_reading(
+    pid: u32,
+    expected_group: i32,
+    expected_start: Option<u64>,
+    ownership_token: &str,
+    environment_name: &str,
+    read_owner_token: &dyn Fn(u32, &str) -> Result<Option<String>>,
+) -> StopAttempt {
+    let unproven = |detail: String| {
+        if process_exited(pid) {
+            StopAttempt::AlreadyGone
+        } else {
+            StopAttempt::Uncertain(detail)
+        }
+    };
     if pid == 0 || pid == std::process::id() || expected_group <= 0 {
         return StopAttempt::Uncertain(format!(
             "refused invalid recorded child identity pid={pid} pgid={expected_group}"
@@ -2630,7 +2658,7 @@ pub(crate) fn validate_owned_identity(
                 ));
             }
             None => {
-                return StopAttempt::Uncertain(format!(
+                return unproven(format!(
                     "could not read process start identity for pid {pid}"
                 ));
             }
@@ -2640,7 +2668,7 @@ pub(crate) fn validate_owned_identity(
     if ownership_token.is_empty() {
         return StopAttempt::Uncertain("run has no ownership token".to_owned());
     }
-    match process_owner_token(pid, environment_name) {
+    match read_owner_token(pid, environment_name) {
         Ok(Some(token)) if token == ownership_token => {}
         Ok(Some(_)) => {
             return StopAttempt::Uncertain(format!(
@@ -2648,16 +2676,32 @@ pub(crate) fn validate_owned_identity(
             ));
         }
         Ok(None) => {
-            return StopAttempt::Uncertain(format!(
+            return unproven(format!(
                 "process pid {pid} does not carry the recorded ownership token"
             ));
         }
         Err(error) => {
-            return StopAttempt::Uncertain(format!("cannot verify process ownership: {error:#}"));
+            return unproven(format!("cannot verify process ownership: {error:#}"));
         }
     }
 
     StopAttempt::Terminated
+}
+
+/// Whether `pid` has exited: it no longer exists, or is a zombie awaiting reaping.
+fn process_exited(pid: u32) -> bool {
+    if process_is_zombie(pid) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let probe = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        probe == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 fn process_is_zombie(pid: u32) -> bool {
@@ -3750,6 +3794,9 @@ pub fn record_supervisor_failure(run_dir: &Path, error: &anyhow::Error) -> Resul
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod playground_cancel_load_tests;
 
 #[cfg(test)]
 mod tests {

@@ -830,8 +830,9 @@ cancel and waiter lifetime
   its recorded outcome, or accepted while in flight, without signaling again.
   Ordinary child groups require matching PID and start-time identities;
   computer-use workers also require their owner token. The signal follows a
-  final liveness check; an already dead or zombie child is not
-  signalled and keeps its own exit. If exit and signal happen in the same
+  final liveness check; an already dead or zombie child, including one that
+  exits while its identity is being read, is not signalled and keeps its own
+  exit. If exit and signal happen in the same
   instant, cancelled is possible because the host cannot reveal causality.
   A successful signal
   records cancelled after the child exits, regardless of its exit status;
@@ -1023,7 +1024,7 @@ the process to the follow-up, and the parent's handed-off record never closes
 it. Close,
 deadline, cancellation and supervisor crash stop it only after matching its
 recorded PID, process group, start identity and owner token; stale or foreign
-processes are never killed. Uncertain cleanup remains visible, and the worker
+processes are never killed, and one that exits during that check is gone. Uncertain cleanup remains visible, and the worker
 never clears CU abort state or deletes retained run files. Retained playground
 lifetime deadlines are bounded by the round timeout and are extended only by
 a warm follow-up that re-verifies the same owned process.
