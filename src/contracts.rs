@@ -458,13 +458,20 @@ The run records the named tuple with the selection_kind validation reports:
 operator-escalation for a stable tier that ranks above the profile's own
 route and that the profile or its escalation sources seat, which needs no
 --allow-experimental, and operator-directed otherwise, beside the direction
-and baseline routing compared it with. A resume or fork revalidates that
-tuple instead of resolving a different model.
+and baseline routing compared it with. A tier routing does not seat needs one
+of two exclusive opt-ins: --allow-experimental runs it as an experiment, and
+--operator-named says the operator named this exact tuple, recorded as
+operator_named: true. Neither waives a ban or pool support, and a stability
+refusal names only the opt-ins the refused command accepts. A resume or fork
+revalidates that tuple, repeating its recorded opt-in, instead of resolving a
+different model.
 Raw-session follow-ups can name the complete tuple, while stored handles keep
 their recorded selection unless a complete tuple explicitly reselects it and
 passes validation again. A stored handle refuses --allow-experimental and
 --allow-cross-pool without such a tuple, since the recorded route never
-reaches the policy they opt into.
+reaches the policy they opt into. resume, fork and rerun of a directed handle
+accept --operator-named for its recorded tuple; a resolved route, or a rerun
+that reroutes with --backend or --profile, refuses it.
 
 A follow-up has three shapes: resume in place while the cache is warm, fork
 when two directions must run from one prefix, or pick up from the recordings

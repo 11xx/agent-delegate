@@ -25,11 +25,11 @@ use agent_delegate::{
     with_computer_use_context, ArcMeta, ArcOptions, Backend, ClaudeMode, CodexMode, CodexSandbox,
     CodexSession, CompletionWatchEvidence, ComputerUseContext, ComputerUseFollowUp,
     ComputerUseLifecycle, ComputerUseQueueEntry, DirectedRequest, ExitRecord,
-    FirstArtifactObservation, Invocation, NotificationTarget, OpenCodeMode, PiContext, PiMode,
-    PiOperation, PiOperationOptions, PlaygroundResource, PlaygroundRetention, PlaygroundState,
-    Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource, WatchArmResult,
-    WorkerLifecycleState, WorkerRoundState, WorkerTerminationReason, COMPUTER_USE_QUEUE_VERSION,
-    OPENCODE_PROGRAM,
+    FirstArtifactObservation, Invocation, NotificationTarget, OpenCodeMode, OptIn, PiContext,
+    PiMode, PiOperation, PiOperationOptions, PlaygroundResource, PlaygroundRetention,
+    PlaygroundState, Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource,
+    WatchArmResult, WorkerLifecycleState, WorkerRoundState, WorkerTerminationReason,
+    COMPUTER_USE_QUEUE_VERSION, OPENCODE_PROGRAM,
 };
 
 #[derive(Debug, Parser)]
@@ -315,6 +315,11 @@ struct LaunchOptions {
     variant: Option<String>,
     #[arg(long)]
     allow_experimental: bool,
+    /// The operator named this exact directed tuple: routing accepts a tier
+    /// it does not seat, and the run records it as operator-named rather
+    /// than experimental. Bans and pool support still refuse.
+    #[arg(long, conflicts_with = "allow_experimental")]
+    operator_named: bool,
     /// Spend this pool's allowance on a model another subscription pays for.
     /// The policy lives in agent-routing; this only passes the opt-in through.
     #[arg(long)]
@@ -395,6 +400,12 @@ struct FollowOptions {
     variant: Option<String>,
     #[arg(long)]
     allow_experimental: bool,
+    /// The operator named this exact directed tuple, given here or recorded
+    /// on a directed handle: routing accepts a tier it does not seat, and the
+    /// run records it as operator-named rather than experimental. Bans and
+    /// pool support still refuse.
+    #[arg(long, conflicts_with = "allow_experimental")]
+    operator_named: bool,
     /// Spend this pool's allowance on a model another subscription pays for.
     /// The policy lives in agent-routing; this only passes the opt-in through.
     #[arg(long)]
@@ -558,6 +569,12 @@ struct RerunArgs {
     /// workspace-write omits it.
     #[arg(long)]
     sandbox: Option<SandboxArg>,
+    /// The operator named this directed run's recorded tuple: its
+    /// revalidation accepts a tier routing does not seat, and the new run
+    /// records it as operator-named. A reroute resolves a profile and has
+    /// no tuple to name.
+    #[arg(long, conflicts_with_all = ["backend", "profile"])]
+    operator_named: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1344,8 +1361,11 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
         && args.profile.is_none()
         && args.backend.is_none()
     {
-        follow_up_route(&original_meta.route)?
+        follow_up_route(&original_meta.route, args.operator_named)?
     } else {
+        if args.operator_named {
+            bail!("refused: --operator-named names a directed run's recorded tuple, and this rerun resolves a profile");
+        }
         resolve_requested_route(
             profile,
             backend,
@@ -1537,14 +1557,16 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
             backend,
             &args.options.directed,
             args.options.variant.as_deref(),
-            args.options.allow_experimental,
-            args.options.allow_cross_pool,
+            SelectionOptIns::from(&args.options),
             args.options.author.as_deref(),
         )?
     } else if let Some(author) = args.options.author.as_deref() {
+        if args.options.operator_named {
+            bail!("refused: --operator-named names a directed tuple, and --author belongs to a resolved review route");
+        }
         parent.route.resolve_review_author(author)?
     } else {
-        follow_up_route(&parent.route)?
+        follow_up_route(&parent.route, args.options.operator_named)?
     };
     let operation = match mode {
         RunMode::Resume => OperationPlan::Resume { session_id },
@@ -1674,8 +1696,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         backend,
         &args.options.directed,
         args.options.variant.as_deref(),
-        args.options.allow_experimental,
-        args.options.allow_cross_pool,
+        SelectionOptIns::from(&args.options),
         args.options.author.as_deref(),
     )?;
     let round_timeout_secs = selected_round_timeout(&route, args.options.round_timeout, None)?;
@@ -2122,6 +2143,9 @@ fn print_started(
                 .unwrap_or(&meta.route.profile),
             meta.route.reason.as_deref().unwrap_or("")
         );
+        if meta.route.operator_named {
+            println!("operator_named: true");
+        }
     }
     if let Some(child_pid) = child_pid {
         println!(
@@ -4232,10 +4256,37 @@ fn requested_route(args: &RunArgs) -> Result<Route> {
         args.backend,
         &args.directed,
         args.options.variant.as_deref(),
-        args.options.allow_experimental,
-        args.options.allow_cross_pool,
+        SelectionOptIns::from(&args.options),
         args.options.author.as_deref(),
     )
+}
+
+/// The routing opt-ins a launch command passes through to policy.
+#[derive(Debug, Clone, Copy)]
+struct SelectionOptIns {
+    allow_experimental: bool,
+    operator_named: bool,
+    allow_cross_pool: bool,
+}
+
+impl From<&LaunchOptions> for SelectionOptIns {
+    fn from(options: &LaunchOptions) -> Self {
+        Self {
+            allow_experimental: options.allow_experimental,
+            operator_named: options.operator_named,
+            allow_cross_pool: options.allow_cross_pool,
+        }
+    }
+}
+
+impl From<&FollowOptions> for SelectionOptIns {
+    fn from(options: &FollowOptions) -> Self {
+        Self {
+            allow_experimental: options.allow_experimental,
+            operator_named: options.operator_named,
+            allow_cross_pool: options.allow_cross_pool,
+        }
+    }
 }
 
 /// Resolve or validate one explicit selection while retaining its execution
@@ -4245,11 +4296,18 @@ fn requested_follow_route(
     backend: Backend,
     directed: &DirectedArgs,
     variant: Option<&str>,
-    allow_experimental: bool,
-    allow_cross_pool: bool,
+    opt_ins: SelectionOptIns,
     author: Option<&str>,
 ) -> Result<Route> {
+    let SelectionOptIns {
+        allow_experimental,
+        operator_named,
+        allow_cross_pool,
+    } = opt_ins;
     let Some(mut request) = directed_request(profile, backend, directed, variant)? else {
+        if operator_named {
+            bail!("refused: --operator-named names a directed tuple; pass it with --model, --effort, --provider and --reason");
+        }
         return resolve_requested_route(
             profile,
             backend,
@@ -4263,6 +4321,7 @@ fn requested_follow_route(
         bail!("refused: --author requires a resolved review profile, not a directed tuple");
     }
     request.allow_experimental = allow_experimental;
+    request.operator_named = operator_named;
     request.allow_cross_pool = allow_cross_pool;
     validate_directed_route(&request, backend)
 }
@@ -4334,7 +4393,7 @@ fn directed_values<'a>(
 }
 
 fn validate_directed_route(request: &DirectedRequest, backend: Backend) -> Result<Route> {
-    let route = validate_selection(request)?;
+    let route = validate_selection(request, &OptIn::ALL)?;
     if route.backend != backend.as_str() {
         bail!(
             "agent-routing validated backend {:?} for requested {}",
@@ -4351,13 +4410,22 @@ fn validate_directed_route(request: &DirectedRequest, backend: Backend) -> Resul
 /// tuple and is validated again, so a fence that moved since the original
 /// launch refuses the follow-up instead of inheriting an old approval, and a
 /// tuple the current policy spells differently refuses instead of switching
-/// models under the same handle.
-fn follow_up_route(recorded: &Route) -> Result<Route> {
+/// models under the same handle. `operator_named` says the operator named the
+/// recorded tuple, which is the one opt-in a recorded selection can take
+/// without naming its tuple again.
+fn follow_up_route(recorded: &Route, operator_named: bool) -> Result<Route> {
     if !recorded.selection_kind.is_directed() {
+        if operator_named {
+            bail!("refused: --operator-named names a directed tuple, and this run's route was resolved from its profile");
+        }
         return Ok(recorded.clone());
     }
-    let request = recorded.directed_request()?;
-    let revalidated = validate_selection(&request)?;
+    let mut request = recorded.directed_request()?;
+    if operator_named {
+        request.operator_named = true;
+        request.allow_experimental = false;
+    }
+    let revalidated = validate_selection(&request, &[OptIn::OperatorNamed])?;
     if revalidated.directed_request()? != request {
         bail!(
             "refused: routing policy now validates this run's directed selection as {} instead of {}; a follow-up keeps its recorded tuple rather than switching models",

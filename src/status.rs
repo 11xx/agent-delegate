@@ -1177,6 +1177,7 @@ mod tests {
                     route_version: "version".to_owned(),
                     stability: "stable".to_owned(),
                     cross_pool: None,
+                    operator_named: false,
                     base_profile: None,
                     canonical_model: None,
                     backend_model: None,

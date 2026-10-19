@@ -57,7 +57,7 @@ pub use process::{
 };
 pub use route::{
     resolve_route, resolve_route_from, route_command_args, validate_command_args,
-    validate_selection, DirectedRequest, Route, RouteRequest, SelectionKind,
+    validate_selection, DirectedRequest, OptIn, Route, RouteRequest, SelectionKind,
 };
 pub use status::{
     detect_first_artifact, inspect_status, inspect_status_with_observations, is_process_alive,

@@ -1008,7 +1008,11 @@ agent-delegate run --profile implement --backend codex \
 Resolution is skipped, validation is not: `agent-routing` still refuses a
 prohibited tier, an unknown model or effort, an unsupported provider/backend
 pair, a model role the profile excludes, unknown pool membership, and a
-selection it classifies as experimental without `--allow-experimental`. `--variant` and a
+selection it classifies as experimental without an opt-in. Two opt-ins admit
+a tier routing does not seat, and they are exclusive: `--allow-experimental`
+runs it as an experiment, and `--operator-named` says the operator named this
+exact tuple. Neither waives a ban or pool support. A stability refusal names
+only the opt-ins the refused command accepts. `--variant` and a
 variant-qualified `--profile` are refused alongside a named model, because
 both name the model a second way. The run record carries the
 `selection_kind` validation reported (`operator-escalation` for a stable
@@ -1016,9 +1020,14 @@ upgrade the profile or its escalation sources seat, which launches without
 `--allow-experimental`; `operator-directed` otherwise) with its `direction`
 and `baseline`, the base profile, canonical and backend model, effort,
 provider, backend, reason, and the routing version it was validated against, so a route no profile produces reads as a deliberate
-choice rather than drift. Resume and fork keep that tuple and validate it
+choice rather than drift. An operator-named selection also records
+`operator_named: true`, and the launch record prints `operator_named: true`;
+`stability` stays routing's classification of the tier. Resume and fork keep that tuple and validate it
 again before each launch, so a fence that moved refuses the follow-up instead
-of inheriting an old approval or resolving a different model.
+of inheriting an old approval or resolving a different model. The
+revalidation repeats the recorded opt-in: `--operator-named` for an
+operator-named route, `--allow-experimental` for another one routing does not
+seat.
 
 It prints the handle, validated route, log and retained-brief paths, child PID,
 program, and exact argument vector. An Arc-enabled run also prints its dispatch
@@ -1040,7 +1049,11 @@ It prints the same launch record as `run`, with `mode` retained as `resume` in
 and isolation; a directed selection keeps its recorded tuple and is validated
 again before the new launch. `--allow-experimental` and `--allow-cross-pool`
 reach routing policy only beside a complete tuple that reselects the route, and
-a stored-handle follow-up refuses either one without it. A raw session ID additionally requires
+a stored-handle follow-up refuses either one without it. `--operator-named`
+also applies to the recorded tuple of a directed handle: the operator named
+it, so its revalidation accepts a tier routing has since unseated, and the new
+run records it as operator-named. A handle whose route was resolved refuses
+`--operator-named` without a reselecting tuple. A raw session ID additionally requires
 `--backend`, `--profile`, and the repository and isolation options required by
 that backend.
 
@@ -1399,7 +1412,10 @@ records the stall, resolves the selected
 route afresh, and starts a new run from the retained brief. `--backend` and
 `--profile` select the next route; no fallback is chosen automatically. A run
 whose route a caller named keeps that tuple and validates it again
-unless `--backend` or `--profile` asks for an explicit reroute. Without
+unless `--backend` or `--profile` asks for an explicit reroute.
+`--operator-named` passes that revalidation the operator-named opt-in and is
+refused beside `--backend` or `--profile`, or for a run whose route was
+resolved, since a reroute resolves a profile and names no tuple. Without
 `--sandbox`, a retry on the same backend keeps the recorded access, and a
 reroute derives access for the new backend but never wider than the original
 recorded: a read-only Pi, Claude or Codex run rerouted to Claude or Pi carries

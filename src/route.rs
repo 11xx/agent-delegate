@@ -105,6 +105,15 @@ pub struct Route {
     /// when no route answered the backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<String>,
+    /// Directed only: validation accepted the tuple as one the operator
+    /// named, which opts a non-seated tier in without calling it an
+    /// experiment. Absent from the record when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub operator_named: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The JSON shape emitted by `agent-routing resolve --json`, and the route
@@ -138,6 +147,8 @@ pub(crate) struct RouteJson {
     direction: Option<String>,
     #[serde(default)]
     baseline: Option<String>,
+    #[serde(default)]
+    operator_named: bool,
 }
 
 impl From<RouteJson> for Route {
@@ -161,6 +172,7 @@ impl From<RouteJson> for Route {
             reason: route.reason,
             direction: route.direction,
             baseline: route.baseline,
+            operator_named: route.operator_named,
         }
     }
 }
@@ -222,6 +234,7 @@ impl From<SelectionJson> for Route {
             reason: Some(selection.reason),
             direction: selection.direction,
             baseline: selection.baseline,
+            operator_named: false,
         }
     }
 }
@@ -290,6 +303,10 @@ pub struct DirectedRequest {
     pub reason: String,
     pub allow_experimental: bool,
     pub allow_cross_pool: bool,
+    /// The operator named this exact tuple. Routing then accepts a tier it
+    /// would otherwise call experimental, still enforcing bans and pool
+    /// support.
+    pub operator_named: bool,
 }
 
 impl DirectedRequest {
@@ -310,6 +327,7 @@ impl DirectedRequest {
             reason: reason.into(),
             allow_experimental: false,
             allow_cross_pool: false,
+            operator_named: false,
         }
     }
 }
@@ -344,9 +362,10 @@ impl Route {
     /// explicit tuple to reproduce, and a stored record missing part of one
     /// cannot be revalidated.
     ///
-    /// The two opt-ins are derived from the recorded selection rather than
-    /// stored again: a selection recorded as anything but stable was accepted
-    /// as experimental, and a recorded pool crossing was accepted
+    /// The opt-ins are derived from the recorded selection rather than
+    /// stored again: a selection recorded as operator-named was accepted as
+    /// named, one recorded as anything else but stable was accepted as
+    /// experimental, and a recorded pool crossing was accepted
     /// deliberately. Revalidating with
     /// them rechecks the fences against current policy without turning an old
     /// approval into a new one.
@@ -370,8 +389,9 @@ impl Route {
             effort: self.effort.clone(),
             provider: self.provider.clone(),
             reason: required("reason", &self.reason)?,
-            allow_experimental: self.stability != "stable",
+            allow_experimental: self.stability != "stable" && !self.operator_named,
             allow_cross_pool: self.cross_pool.is_some(),
+            operator_named: self.operator_named,
         })
     }
 
@@ -404,6 +424,9 @@ pub fn validate_command_args(request: &DirectedRequest) -> Vec<String> {
     ];
     if request.allow_experimental {
         args.push("--allow-experimental".to_owned());
+    }
+    if request.operator_named {
+        args.push("--operator-named".to_owned());
     }
     if request.allow_cross_pool {
         args.push("--allow-cross-pool".to_owned());
@@ -567,11 +590,71 @@ pub fn describe_refusal(refusal: &Refusal) -> String {
 /// A caller branches on the kind — a prohibited tier is not an unknown model,
 /// and the two call for different actions — so a prose-only rendering would
 /// leave it nothing to branch on.
-pub fn describe_selection_refusal(refusal: &Refusal) -> String {
-    format!(
-        "refused by routing policy ({}): {}",
-        refusal.kind, refusal.message
-    )
+///
+/// `offered` names the stability opt-ins the caller's command accepts. A
+/// stability refusal's own advice is replaced by advice naming only those,
+/// since routing cannot know which of its flags this command passes through.
+pub fn describe_selection_refusal(refusal: &Refusal, offered: &[OptIn]) -> String {
+    let message = if refusal.kind == "stability" {
+        offer_opt_ins(&refusal.message, offered)
+    } else {
+        refusal.message.clone()
+    };
+    format!("refused by routing policy ({}): {message}", refusal.kind)
+}
+
+/// A stability opt-in a directed selection can pass through to routing.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum OptIn {
+    /// `--allow-experimental`: run a tier routing does not seat, as an
+    /// experiment.
+    Experimental,
+    /// `--operator-named`: run a tier routing does not seat because the
+    /// operator named this exact tuple.
+    OperatorNamed,
+}
+
+impl OptIn {
+    /// Both opt-ins, for a command that names a fresh tuple.
+    pub const ALL: [OptIn; 2] = [OptIn::Experimental, OptIn::OperatorNamed];
+
+    pub const fn flag(self) -> &'static str {
+        match self {
+            Self::Experimental => "--allow-experimental",
+            Self::OperatorNamed => "--operator-named",
+        }
+    }
+
+    const fn advice(self) -> &'static str {
+        match self {
+            Self::Experimental => "--allow-experimental to opt in",
+            Self::OperatorNamed => "--operator-named when the operator named this exact tuple",
+        }
+    }
+}
+
+/// Cut a stability message's own `pass <flag>` advice and append advice for
+/// the opt-ins in `offered`.
+fn offer_opt_ins(message: &str, offered: &[OptIn]) -> String {
+    let first_flag = OptIn::ALL
+        .iter()
+        .filter_map(|opt_in| message.find(opt_in.flag()))
+        .min();
+    let kept = match first_flag.and_then(|at| message[..at].rfind("pass ")) {
+        Some(at) => {
+            message[..at].trim_end_matches(|c: char| c == ';' || c == ',' || c.is_whitespace())
+        }
+        None => message,
+    };
+    if offered.is_empty() {
+        return kept.to_owned();
+    }
+    let advice = offered
+        .iter()
+        .map(|opt_in| opt_in.advice())
+        .collect::<Vec<_>>()
+        .join(", or ");
+    format!("{kept}; pass {advice}")
 }
 
 /// Parse JSON obtained directly from the resolver process.
@@ -586,6 +669,7 @@ pub(crate) fn parse_route(raw_json: &str) -> Result<Route> {
     route.canonical_model = None;
     route.backend_model = None;
     route.reason = None;
+    route.operator_named = false;
     Ok(route)
 }
 
@@ -647,8 +731,9 @@ pub fn resolve_route_from(program: impl AsRef<OsStr>, request: &RouteRequest) ->
 /// The routing CLI owns every fence this selection crosses — prohibited
 /// tiers, unknown models and efforts, backend support, model role, pool
 /// membership, stability — and reports each refusal as a kind and a message.
-/// Delegate adds no policy of its own here.
-pub fn validate_selection(request: &DirectedRequest) -> Result<Route> {
+/// Delegate adds no policy of its own here. `offered` is the stability
+/// opt-ins the caller can pass, which a refusal names instead of routing's.
+pub fn validate_selection(request: &DirectedRequest, offered: &[OptIn]) -> Result<Route> {
     let output = Command::new("agent-routing")
         .args(validate_command_args(request))
         .stdin(Stdio::null())
@@ -658,7 +743,7 @@ pub fn validate_selection(request: &DirectedRequest) -> Result<Route> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if let Some(refusal) = parse_refusal(&stderr) {
-            bail!("{}", describe_selection_refusal(&refusal));
+            bail!("{}", describe_selection_refusal(&refusal, offered));
         }
         let detail = stderr.trim();
         if detail.is_empty() {
@@ -675,7 +760,9 @@ pub fn validate_selection(request: &DirectedRequest) -> Result<Route> {
 
     let stdout =
         String::from_utf8(output.stdout).context("agent-routing returned non-UTF-8 JSON")?;
-    parse_selection(&stdout)
+    let mut route = parse_selection(&stdout)?;
+    route.operator_named = request.operator_named;
+    Ok(route)
 }
 
 #[cfg(test)]
@@ -999,7 +1086,7 @@ mod tests {
             r#"{"schema":"agent-routing-refusal/1","kind":"prohibited","message":"prohibited: fixture-model-b at max"}"#,
             "\n"
         );
-        let rendered = describe_selection_refusal(&parse_refusal(stderr).unwrap());
+        let rendered = describe_selection_refusal(&parse_refusal(stderr).unwrap(), &OptIn::ALL);
         assert!(rendered.contains("(prohibited)"), "{rendered}");
         assert!(
             rendered.contains("prohibited: fixture-model-b at max"),
