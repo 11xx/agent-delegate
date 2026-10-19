@@ -1,5 +1,8 @@
 #[path = "common/executable.rs"]
 mod executable;
+#[allow(dead_code)]
+#[path = "common/run_wait.rs"]
+mod run_wait;
 use agent_delegate::dash::{
     self, Action, DashState, Detail, ExchangeView, Indicator, Key, Mode, Pane, Progress, Row,
     Scope, Scroll, SteerSupport, Theme,
@@ -145,6 +148,25 @@ impl Fixture {
 
     fn paths(&self, handle: &str) -> agent_delegate::RunPaths {
         self.store().paths(handle).unwrap()
+    }
+
+    /// Wait until the run's supervisor has recorded its backend's start, after
+    /// which a gated backend leaves the run's state unchanged.
+    fn await_started(&self, handle: &str, deadline: Instant) {
+        let paths = self.paths(handle);
+        let started = |text: String| {
+            text.lines().any(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .is_ok_and(|event| event["kind"] == "started")
+            })
+        };
+        while !fs::read_to_string(&paths.events).is_ok_and(started) {
+            assert!(
+                Instant::now() < deadline,
+                "run {handle} did not start within {EVENT_WAIT:?}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn await_exit(&self, handle: &str, deadline: Instant) {
@@ -1642,15 +1664,20 @@ impl Pty {
     }
 
     fn wait_text(&mut self, text: &str) {
+        self.wait_any_text(&[text]);
+    }
+
+    /// Wait until the output holds one of `texts`, returning its index.
+    fn wait_any_text(&mut self, texts: &[&str]) -> usize {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             self.read();
-            if self.output.contains(text) {
-                return;
+            if let Some(found) = texts.iter().position(|text| self.output.contains(text)) {
+                return found;
             }
             assert!(
                 Instant::now() < deadline,
-                "no {text:?} in {:?}",
+                "no {texts:?} in {:?}",
                 self.output
             );
             assert!(
@@ -1808,20 +1835,28 @@ fn regression_contended_control_refresh_retries_without_another_event() {
     let handle = fixture.launch_with("locked", Some(&gate), &["--steerable"]);
     let paths = fixture.paths(&handle);
     release.1 = Some(paths.clone());
+    fixture.await_started(&handle, Instant::now() + EVENT_WAIT);
+    // Held before the dash starts, the lock leaves no row read in flight that
+    // could see the control change below without contending for it.
+    let lock = owner_lock(&paths, ".lifecycle.lock");
     let mut pty = Pty::start(&fixture);
     pty.wait_text("s steer");
-    let lock = owner_lock(&paths, ".lifecycle.lock");
     pty.output.clear();
     fs::write(paths.dir.join("controls.json"), r#"{"input_closed":true}"#).unwrap();
-    let deadline = Instant::now() + Duration::from_millis(700);
-    while Instant::now() < deadline {
+    // Each row read gives up on the lock after half a second. Holding it well
+    // past the reads the write started leaves only a retry to see the release.
+    let outlast = Instant::now() + Duration::from_millis(1500);
+    let deadline = Instant::now() + EVENT_WAIT;
+    while Instant::now() < outlast || pty.output.matches("\x1b[H").count() < 2 {
+        assert!(Instant::now() < deadline, "redraws stopped");
         pty.read();
         thread::sleep(Duration::from_millis(5));
     }
-    assert!(pty.output.matches("\x1b[H").count() >= 2, "redraws stopped");
     assert!(pty.output.contains("s steer"), "last known rows were lost");
     drop(lock);
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // The run rewrites its metadata a few seconds later; a dash that waited
+    // for that event instead of retrying would miss this bound.
+    let deadline = Instant::now() + Duration::from_secs(2).mul_f64(run_wait::load_scale());
     loop {
         pty.read();
         let frame = pty.output.rsplit("\x1b[H").next().unwrap();
@@ -1871,15 +1906,32 @@ fn regression_owner_lock_admission_is_pending_then_refuses_and_recovers() {
     let mut pty = Pty::start(&fixture);
     pty.wait_text("s steer");
     let lock = owner_lock(&paths, ".lifecycle.lock");
-    pty.send(b"s");
+    // One write delivers both keys in one read, so `f` arrives while the
+    // steer check is pending however late the dash gets to run.
+    pty.send(b"sf");
     pty.wait_text(&format!("checking steer {handle}"));
-    pty.send(b"f");
     pty.wait_text(&format!("action pending for {handle}"));
     pty.wait_text("steer unavailable: run state is busy; try again");
     assert!(!calls.exists(), "editor opened during owner contention");
     drop(lock);
-    pty.send(b"s");
-    pty.wait_text("steer: nothing written, nothing sent");
+    let deadline = Instant::now() + EVENT_WAIT;
+    loop {
+        // Any key clears the last notice; the key hints show none is left to
+        // be mistaken for this attempt's outcome.
+        pty.send(b"j");
+        pty.wait_text("s steer");
+        pty.send(b"s");
+        let outcome = pty.wait_any_text(&[
+            "steer: nothing written, nothing sent",
+            "steer unavailable: run state is busy; try again",
+        ]);
+        if outcome == 0 {
+            break;
+        }
+        // A check that outlives its half-second bound is refused; the
+        // documented recovery is to try again.
+        assert!(Instant::now() < deadline, "admission never recovered");
+    }
     assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 1);
     pty.send(b"q");
     assert!(pty.exited_within(Duration::from_secs(1)));
