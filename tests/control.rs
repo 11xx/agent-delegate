@@ -1597,8 +1597,13 @@ fn legacy_control_writers_cannot_erase_a_live_batch_keeper_identity() {
                 assert_eq!(command["outcome"], "dispatching");
                 command.as_object_mut().unwrap().remove("keeper");
             }
-            fs::write(paths.dir.join("controls.json"), controls.to_string())?;
-            fs::write(&owners_path, &initial_owners)?;
+            // Every control writer replaces these files by rename, so a
+            // reader outside the lock never sees one half written.
+            replace_file(
+                &paths.dir.join("controls.json"),
+                controls.to_string().as_bytes(),
+            )?;
+            replace_file(&owners_path, &initial_owners)?;
             Ok(())
         })
         .unwrap();
@@ -1612,6 +1617,12 @@ fn legacy_control_writers_cannot_erase_a_live_batch_keeper_identity() {
     assert!(outcomes
         .iter()
         .all(|command| command.new_handle == outcomes[0].new_handle));
+}
+
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temporary = path.with_extension("legacy-writer.tmp");
+    fs::write(&temporary, bytes)?;
+    fs::rename(&temporary, path)
 }
 
 fn rejected_fixture() -> (Fixture, String) {
