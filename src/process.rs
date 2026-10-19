@@ -111,6 +111,22 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
         .args(&meta.argv)
         .current_dir(&meta.cwd)
         .process_group(0);
+    // The helper shares the scope's memory limit and records its OOM kills, so
+    // the kernel must pick any backend process over it. Unprivileged
+    // processes can raise their own score but never lower it.
+    unsafe {
+        command.pre_exec(|| {
+            let fd = libc::open(
+                c"/proc/self/oom_score_adj".as_ptr(),
+                libc::O_WRONLY | libc::O_CLOEXEC,
+            );
+            if fd >= 0 {
+                libc::write(fd, b"1000".as_ptr().cast(), 4);
+                libc::close(fd);
+            }
+            Ok(())
+        });
+    }
     if meta.lifecycle.is_some() {
         let helper_pid = std::process::id() as libc::pid_t;
         unsafe {

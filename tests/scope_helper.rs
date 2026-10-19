@@ -1,7 +1,9 @@
-//! The memory scope's helper is the binary that launched the run. The helper
-//! rewrites `meta.json`, so a different `agent-delegate` on PATH, such as an
-//! older installed one, must never run as the helper and drop fields it does
-//! not know from the record.
+//! The memory scope's helper is the binary that launched the run, and it
+//! outlives the backend it supervises. The helper rewrites `meta.json`, so a
+//! different `agent-delegate` on PATH, such as an older installed one, must
+//! never run as the helper and drop fields it does not know from the record.
+//! The helper also records the scope's OOM kills, so the kernel must reach
+//! every backend process before it.
 //!
 //! The fixture's PATH names a decoy `agent-delegate` standing in for an older
 //! build: it logs each invocation, strips `route.operator_named` from the run
@@ -58,6 +60,19 @@ binary = os.environ['SCOPE_BINARY_UNDER_TEST']
 os.execv(binary, [binary] + sys.argv[1:])
 "#;
 
+/// `complete` exits at once. `memfd` fills an unmapped memfd until the kernel
+/// kills it: the memory is charged to the scope but appears in no process's
+/// resident set, so the backend stays smaller than the helper beside it.
+const PI: &str = r#"#!/usr/bin/env python3
+import os
+if os.environ.get('SCOPE_FIXTURE_MODE') == 'memfd':
+    fill = os.memfd_create('scope-fixture')
+    chunk = b'x' * (1 << 20)
+    while True:
+        os.write(fill, chunk)
+print('complete', flush=True)
+"#;
+
 struct Fixture {
     bin: PathBuf,
     state: PathBuf,
@@ -85,7 +100,7 @@ impl Fixture {
             &bin.join("agent-status"),
             "#!/bin/sh\nprintf '{\"threads\":[]}\\n'\n",
         );
-        executable::write_executable(&bin.join("pi"), "#!/bin/sh\necho complete\n");
+        executable::write_executable(&bin.join("pi"), PI);
         executable::write_executable(&bin.join("agent-delegate"), DECOY);
         let brief = root.join("brief.md");
         fs::write(&brief, "scope helper fixture\n").unwrap();
@@ -121,6 +136,34 @@ impl Fixture {
             )
             .env_remove("AGENT_DELEGATE_WORKER_OWNER");
         command
+    }
+
+    /// Launch a scoped directed run of the fixture backend in `mode`.
+    fn launch(&self, mode: &str, memory_max: &str) -> String {
+        let output = self
+            .command()
+            .env("SCOPE_FIXTURE_MODE", mode)
+            .args(["run", "--profile", "implement", "--backend", "pi"])
+            .args(["--model", "named-model-1", "--effort", "low"])
+            .args(["--provider", "fixture-provider", "--operator-named"])
+            .args(["--reason", "the operator named this tuple"])
+            .args(["--memory-max", memory_max, "--repo"])
+            .arg(&self.repo)
+            .arg("--brief")
+            .arg(&self.brief)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "launch failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("handle: "))
+            .expect("launch printed a handle")
+            .to_owned()
     }
 
     fn meta(&self, handle: &str) -> serde_json::Value {
@@ -184,30 +227,7 @@ fn scoped_run_record_keeps_launching_binary_fields_when_path_names_another_agent
         return;
     }
     let fixture = Fixture::new();
-    let output = fixture
-        .command()
-        .args(["run", "--profile", "implement", "--backend", "pi"])
-        .args(["--model", "named-model-1", "--effort", "low"])
-        .args(["--provider", "fixture-provider", "--operator-named"])
-        .args(["--reason", "the operator named this tuple"])
-        .args(["--memory-max", "256M", "--repo"])
-        .arg(&fixture.repo)
-        .arg("--brief")
-        .arg(&fixture.brief)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "launch failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let handle = stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("handle: "))
-        .expect("launch printed a handle")
-        .to_owned();
-
+    let handle = fixture.launch("complete", "256M");
     let exit = fixture.wait_exit(&handle);
     assert_eq!(exit["status"], 0, "{exit}");
     let meta = fixture.meta(&handle);
@@ -224,5 +244,34 @@ fn scoped_run_record_keeps_launching_binary_fields_when_path_names_another_agent
         fs::read_to_string(&fixture.decoy_calls).unwrap_or_default(),
         "",
         "the agent-delegate on PATH ran as the scope helper"
+    );
+}
+
+/// Claim: when a backend smaller than the helper exhausts its scope, the
+/// kernel kills the backend, and the run ends with the memory-limit reason
+/// and its OOM count.
+/// Rejects: a helper the kernel ranks beside the backend, which dies first as
+/// the larger process and leaves a 137 exit with no memory evidence.
+#[test]
+fn scope_oom_kills_the_backend_before_the_helper_that_records_it() {
+    if !scope_available() {
+        eprintln!("skipping scope test: systemd-run --user with MemoryMax is unavailable");
+        return;
+    }
+    let fixture = Fixture::new();
+    let handle = fixture.launch("memfd", "64M");
+    let exit = fixture.wait_exit(&handle);
+    assert_eq!(exit["status"], 137, "{exit}");
+    let reason = exit["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("memory-limit") && reason.contains("oom_kill="),
+        "the scope's OOM kill left no memory evidence: {exit}"
+    );
+    let meta = fixture.meta(&handle);
+    assert_eq!(meta["memory"]["applied"], true, "{meta}");
+    let run_dir = fixture.state.join("agent-delegate/runs").join(&handle);
+    assert!(
+        run_dir.join("scope-status").is_file(),
+        "the scope helper died before recording the backend's status"
     );
 }
