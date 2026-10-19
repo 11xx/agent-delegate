@@ -155,13 +155,6 @@ impl Fixture {
             &bin.join("opencode2"),
             backend_script("opencode", "printf 'sessionID: ses_fixture\\n'"),
         );
-        // The memory scope's helper runs `agent-delegate` from PATH and
-        // rewrites the run record, so it must be the binary under test.
-        std::os::unix::fs::symlink(
-            env!("CARGO_BIN_EXE_agent-delegate"),
-            bin.join("agent-delegate"),
-        )
-        .unwrap();
         let brief = root.join("brief.md");
         fs::write(&brief, BRIEF).unwrap();
         Self {

@@ -49,12 +49,6 @@ impl Fixture {
             &bin.join("arc"),
             format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$ARC_FIXTURE_LOG\"\nprintf '%s %s\\n' \"$2\" \"$(pwd -P)\" >> \"$ARC_FIXTURE_CWDS\"\n{arc_body}\n"),
         );
-        // The follow-up keeper launches `resume` through PATH.
-        std::os::unix::fs::symlink(
-            env!("CARGO_BIN_EXE_agent-delegate"),
-            bin.join("agent-delegate"),
-        )
-        .unwrap();
         let arc_log = root.join("arc.log");
         let arc_cwds = root.join("arc.cwds");
         Self {
