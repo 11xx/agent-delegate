@@ -1,3 +1,6 @@
+#[macro_use]
+mod cli_stdout;
+
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
@@ -31,6 +34,7 @@ use agent_delegate::{
     WatchArmResult, WorkerLifecycleState, WorkerRoundState, WorkerTerminationReason,
     COMPUTER_USE_QUEUE_VERSION, OPENCODE_PROGRAM,
 };
+use cli_stdout::CliStdout;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -990,16 +994,16 @@ fn main() {
 
 fn run_cli() -> Result<Option<i32>> {
     let Some(command) = Cli::parse().command else {
-        print!("{}", agent_delegate::cli_guide());
+        out!("{}", agent_delegate::cli_guide());
         return Ok(None);
     };
     match command {
         Command::ComputerUse => {
-            print!("{}", computer_use_contract());
+            out!("{}", computer_use_contract());
             Ok(None)
         }
         Command::Backends => {
-            print!("{}", backend_contracts());
+            out!("{}", backend_contracts());
             Ok(None)
         }
         Command::Run(args) => {
@@ -1071,7 +1075,7 @@ fn run_cli() -> Result<Option<i32>> {
                     message_chars: args.message_chars as usize,
                     message_tail: args.message_tail,
                 },
-                &mut io::stdout().lock(),
+                &mut CliStdout::lock(),
             )
             .map(Some)
         }
@@ -1082,7 +1086,7 @@ fn run_cli() -> Result<Option<i32>> {
                 &args.handle,
                 &args.consumer,
                 args.json,
-                &mut io::stdout().lock(),
+                &mut CliStdout::lock(),
             )
             .map(Some)
         }
@@ -1093,7 +1097,7 @@ fn run_cli() -> Result<Option<i32>> {
                 &args.caller_session,
                 &args.consumer,
                 args.follow,
-                &mut io::stdout().lock(),
+                &mut CliStdout::lock(),
             )?;
             Ok(None)
         }
@@ -1195,7 +1199,7 @@ fn command_pickup(args: PickupArgs) -> Result<Option<i32>> {
                 max_commits: args.max_commits,
             },
         )?;
-        println!(
+        outln!(
             "pickup reconcile: {} machine facts, {}",
             facts.len(),
             plan.bundle.join("pickup/machine-facts.jsonl").display()
@@ -1203,13 +1207,13 @@ fn command_pickup(args: PickupArgs) -> Result<Option<i32>> {
         agent_delegate::pickup_reconcile::write_brief(&plan)?;
     }
     let Some(backend) = args.backend.filter(|_| !args.dry_run) else {
-        println!(
+        outln!(
             "pickup dry run: {} lanes, plan {}",
             plan.lanes.len(),
             plan.bundle.join("pickup/plan.json").display()
         );
         agent_delegate::pickup_run::withdraw_unpinned_joins(&plan.bundle)?;
-        print!(
+        out!(
             "{}",
             agent_delegate::pickup_select::next_block(&plan.bundle, true)?
         );
@@ -1226,9 +1230,9 @@ fn command_pickup(args: PickupArgs) -> Result<Option<i32>> {
             reconcile: args.reconcile,
         },
     )?;
-    println!("{}", summary.line);
+    outln!("{}", summary.line);
     agent_delegate::pickup_run::withdraw_unpinned_joins(&plan.bundle)?;
-    print!(
+    out!(
         "{}",
         agent_delegate::pickup_select::next_block(&plan.bundle, false)?
     );
@@ -1466,8 +1470,8 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     record_arc_end(&original_paths, &stalled_exit);
     let new_paths = start_plan(&store, plan, brief, original_meta.brief_source.clone())?;
     RunPaths::link_rerouted_runs(&original_paths, &new_paths)?;
-    println!("rerouted_from: {}", original_paths.handle);
-    println!("rerouted_to: {}", new_paths.handle);
+    outln!("rerouted_from: {}", original_paths.handle);
+    outln!("rerouted_to: {}", new_paths.handle);
     Ok(())
 }
 
@@ -2133,8 +2137,8 @@ fn print_started(
     invocation: &Invocation,
     child_pid: Option<u32>,
 ) -> Result<()> {
-    println!("handle: {}", paths.handle);
-    println!(
+    outln!("handle: {}", paths.handle);
+    outln!(
         "route: model={} effort={} provider={} stability={} route_version={} backend={}",
         meta.route.model,
         meta.route.effort,
@@ -2143,12 +2147,12 @@ fn print_started(
         meta.route.route_version,
         meta.backend
     );
-    println!("log: {}", paths.log.display());
-    println!("brief: {}", paths.brief.display());
+    outln!("log: {}", paths.log.display());
+    outln!("brief: {}", paths.brief.display());
     // A directed run's route line names the backend model; the roster identity
     // and the claimed instruction are the rest of what the caller selected.
     if meta.route.selection_kind.is_directed() {
-        println!(
+        outln!(
             "selection: {} canonical_model={} base_profile={} reason={:?}",
             meta.route.selection_kind.as_str(),
             meta.route
@@ -2162,11 +2166,11 @@ fn print_started(
             meta.route.reason.as_deref().unwrap_or("")
         );
         if meta.route.operator_named {
-            println!("operator_named: true");
+            outln!("operator_named: true");
         }
     }
     if let Some(child_pid) = child_pid {
-        println!(
+        outln!(
             "{} pid: {child_pid}",
             if meta.codex_daemon.is_some() {
                 "proxy"
@@ -2176,7 +2180,7 @@ fn print_started(
         );
     } else {
         let follow_up = paths.read_follow_up()?;
-        println!(
+        outln!(
             "queued: parent={} order={}",
             follow_up
                 .as_ref()
@@ -2188,35 +2192,35 @@ fn print_started(
                 .unwrap_or(0)
         );
     }
-    println!("program: {}", invocation.program);
-    println!(
+    outln!("program: {}", invocation.program);
+    outln!(
         "argv: {}",
         serde_json::to_string(&invocation.args).context("format exact argv")?
     );
     if let Some(arc) = &meta.arc {
-        println!("arc: enabled");
+        outln!("arc: enabled");
         if let Some(event_id) = &arc.dispatch_event_id {
-            println!("arc dispatch event: {event_id}");
+            outln!("arc dispatch event: {event_id}");
         }
     }
     // A dispatch that names no way to follow it invites a hand-rolled poll
     // loop, which is what callers write when the affordance is not in front
     // of them: a fixed sleep, no stall deadline, and no idea what a healthy
     // first artifact looks like. `wait` already carries all three.
-    println!();
-    println!("follow:  agent-delegate log {} --follow", paths.handle);
-    println!("wait:    agent-delegate wait {}", paths.handle);
-    println!("check:   agent-delegate status {}", paths.handle);
-    println!("cancel:  agent-delegate cancel {}", paths.handle);
+    outln!();
+    outln!("follow:  agent-delegate log {} --follow", paths.handle);
+    outln!("wait:    agent-delegate wait {}", paths.handle);
+    outln!("check:   agent-delegate status {}", paths.handle);
+    outln!("cancel:  agent-delegate cancel {}", paths.handle);
     if codex_workspace_write(meta) {
-        println!(
+        outln!(
             "note:    Codex keeps git metadata read-only; the executor cannot stage or commit, so commit its changes yourself."
         );
     }
     if let Some(lifecycle) = &meta.lifecycle {
-        println!("round:   {}s from dispatch", lifecycle.round_timeout_secs);
+        outln!("round:   {}s from dispatch", lifecycle.round_timeout_secs);
         if let Some(playground) = &lifecycle.playground {
-            println!(
+            outln!(
                 "playground: {} id={} retention={}{}",
                 playground.state.as_str(),
                 playground.id,
@@ -2228,7 +2232,7 @@ fn print_started(
                     .unwrap_or_default()
             );
             if playground.state == PlaygroundState::Retained {
-                println!("close:    agent-delegate close {}", paths.handle);
+                outln!("close:    agent-delegate close {}", paths.handle);
             }
         }
     }
@@ -2279,7 +2283,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
             "state": state,
             "usage": usage,
         });
-        println!("{}", serde_json::to_string(&object)?);
+        outln!("{}", serde_json::to_string(&object)?);
         return Ok(());
     }
     let paths = if let Some(handle) = args.handle {
@@ -2292,7 +2296,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
             .collect()
     };
     if paths.is_empty() {
-        println!("no open runs");
+        outln!("no open runs");
         return Ok(());
     }
     for paths in paths {
@@ -2304,11 +2308,11 @@ fn command_status(args: StatusArgs) -> Result<()> {
             record_arc_end(&paths, &exit);
         }
         match inspection {
-            Ok(signals) => print!("{}", render_status(&signals)),
-            Err(error) => println!("handle: {}\nstatus: unavailable ({error:#})", paths.handle),
+            Ok(signals) => out!("{}", render_status(&signals)),
+            Err(error) => outln!("handle: {}\nstatus: unavailable ({error:#})", paths.handle),
         }
         if let Some(usage) = agent_delegate::usage::run_usage(&paths) {
-            println!("{}", agent_delegate::usage::render_run_usage(&usage));
+            outln!("{}", agent_delegate::usage::render_run_usage(&usage));
         }
         if let Ok(state) = agent_delegate::events::read(&paths)
             .and_then(|events| agent_delegate::events::RunState::fold(&paths.handle, &events))
@@ -2318,9 +2322,10 @@ fn command_status(args: StatusArgs) -> Result<()> {
                     .as_array()
                     .is_some_and(|warnings| !warnings.is_empty())
                 {
-                    println!(
+                    outln!(
                         "warnings: {}\npending background work: {}",
-                        exit["warnings"], exit["pending_background_work"]
+                        exit["warnings"],
+                        exit["pending_background_work"]
                     );
                 }
             }
@@ -2341,7 +2346,7 @@ fn command_dash(args: DashArgs) -> Result<()> {
     };
     let scope = session.map_or(dash::Scope::All, dash::Scope::Caller);
     if args.once {
-        print!("{}", dash::snapshot(&dash::rows(&store, &scope)));
+        out!("{}", dash::snapshot(&dash::rows(&store, &scope)));
         return Ok(());
     }
     dash::run_interactive(&store, &scope)
@@ -2365,14 +2370,16 @@ fn command_cancel(args: CancelArgs) -> Result<()> {
         record_arc_end(&paths, &exit);
     }
     if args.json {
-        println!("{}", serde_json::to_string(&outcome)?);
+        outln!("{}", serde_json::to_string(&outcome)?);
     } else {
-        println!(
+        outln!(
             "handle: {}\ncommand id: {}\noutcome: {}",
-            outcome.handle, outcome.command_id, outcome.outcome
+            outcome.handle,
+            outcome.command_id,
+            outcome.outcome
         );
         if let Some(reason) = outcome.reason {
-            println!("reason: {reason}");
+            outln!("reason: {reason}");
         }
     }
     Ok(())
@@ -2391,26 +2398,28 @@ fn print_control_outcome(
     json: bool,
 ) -> Result<()> {
     if json {
-        println!("{}", serde_json::to_string(outcome)?);
+        outln!("{}", serde_json::to_string(outcome)?);
     } else {
-        println!(
+        outln!(
             "handle: {}\ncommand id: {}\noutcome: {}",
-            outcome.handle, outcome.command_id, outcome.outcome
+            outcome.handle,
+            outcome.command_id,
+            outcome.outcome
         );
         if let Some(detail) = &outcome.detail {
-            println!("detail: {detail}");
+            outln!("detail: {detail}");
         }
         if let Some(handle) = &outcome.new_handle {
-            println!("new handle: {handle}");
+            outln!("new handle: {handle}");
         }
         if !outcome.command_ids.is_empty() {
-            println!(
+            outln!(
                 "command ids: {}",
                 serde_json::to_string(&outcome.command_ids)?
             );
         }
         if let Some(id) = &outcome.superseded_by {
-            println!("superseded by: {id}");
+            outln!("superseded by: {id}");
         }
     }
     Ok(())
@@ -2469,10 +2478,10 @@ fn command_close(args: CloseArgs) -> Result<()> {
         .and_then(|lifecycle| lifecycle.playground);
     match resource {
         Some(resource) => {
-            println!("playground: {}", resource.state.as_str());
-            println!("playground id: {}", resource.id);
+            outln!("playground: {}", resource.state.as_str());
+            outln!("playground id: {}", resource.id);
         }
-        None => println!("no playground resource for {}", paths.handle),
+        None => outln!("no playground resource for {}", paths.handle),
     }
     Ok(())
 }
@@ -2498,20 +2507,20 @@ fn command_watch(args: WatchArgs) -> Result<()> {
             "watch_record": paths.completion_watch,
             "collect": format!("agent-delegate wait {}", paths.handle),
         });
-        println!("{}", serde_json::to_string(&object)?);
+        outln!("{}", serde_json::to_string(&object)?);
         return Ok(());
     }
     match result {
         WatchArmResult::Armed(watch) => {
-            println!("watch armed: {}", paths.handle);
-            println!("watch state: {}", render_completion_watch(&watch));
-            println!("watch record: {}", paths.completion_watch.display());
-            println!("collect: agent-delegate wait {}", paths.handle);
+            outln!("watch armed: {}", paths.handle);
+            outln!("watch state: {}", render_completion_watch(&watch));
+            outln!("watch record: {}", paths.completion_watch.display());
+            outln!("collect: agent-delegate wait {}", paths.handle);
         }
         WatchArmResult::Existing(watch) => {
-            println!("watch already recorded: {}", paths.handle);
-            println!("watch state: {}", render_completion_watch(&watch));
-            println!("collect: agent-delegate wait {}", paths.handle);
+            outln!("watch already recorded: {}", paths.handle);
+            outln!("watch state: {}", render_completion_watch(&watch));
+            outln!("collect: agent-delegate wait {}", paths.handle);
         }
     }
     Ok(())
@@ -2924,10 +2933,10 @@ fn stream_log_delta(paths: &RunPaths, offset: &mut usize) -> Result<()> {
         .with_context(|| format!("read followed log {}", paths.log.display()))?;
     let delta = log_delta(&log, offset);
     if !delta.is_empty() {
-        io::stdout()
+        CliStdout::lock()
             .write_all(delta)
             .context("write followed log")?;
-        io::stdout().flush().context("flush followed log")?;
+        CliStdout::lock().flush().context("flush followed log")?;
     }
     Ok(())
 }
@@ -2969,7 +2978,7 @@ fn collect_wait_result(
 ) -> Result<()> {
     agent_delegate::control::wait_for_follow_up_outcomes(paths, || Ok(true))?;
     if json {
-        println!("{}", serde_json::to_string(&wait_json(paths, exit)?)?);
+        outln!("{}", serde_json::to_string(&wait_json(paths, exit)?)?);
     } else {
         print_final_output(paths, exit, log_followed)?;
     }
@@ -3028,7 +3037,7 @@ fn print_wait_outcome(
         if let Some(evidence) = evidence {
             object["evidence"] = evidence.into();
         }
-        println!("{}", serde_json::to_string(&object)?);
+        outln!("{}", serde_json::to_string(&object)?);
     }
     Ok(())
 }
@@ -3062,10 +3071,10 @@ fn command_ack(args: AckArgs) -> Result<()> {
         }
     }
     if args.json {
-        println!("{}", serde_json::to_string(&acknowledged)?);
+        outln!("{}", serde_json::to_string(&acknowledged)?);
     } else {
         for handle in acknowledged {
-            println!("acknowledged: {handle}");
+            outln!("acknowledged: {handle}");
         }
     }
     Ok(())
@@ -3243,10 +3252,10 @@ fn command_wait_any(args: WaitAnyArgs) -> Result<Option<i32>> {
                     .unwrap_or_default();
             agent_delegate::events::acknowledge(&paths, &args.consumer)?;
             if args.json {
-                println!("{}", serde_json::to_string(&wait_json(&paths, &exit)?)?);
+                outln!("{}", serde_json::to_string(&wait_json(&paths, &exit)?)?);
             } else {
-                println!("{}", terminal.handle);
-                print!(
+                outln!("{}", terminal.handle);
+                out!(
                     "{}",
                     agent_delegate::control::render_follow_up_outcomes(&follow_up)
                 );
@@ -3255,7 +3264,7 @@ fn command_wait_any(args: WaitAnyArgs) -> Result<Option<i32>> {
         }
         if monitor.wait_until(deadline)?.is_none() {
             if args.json {
-                println!("{}", serde_json::json!({"outcome": "timeout"}));
+                outln!("{}", serde_json::json!({"outcome": "timeout"}));
             }
             return Ok(Some(WAIT_TIMEOUT_EXIT));
         }
@@ -3263,7 +3272,7 @@ fn command_wait_any(args: WaitAnyArgs) -> Result<Option<i32>> {
 }
 
 fn print_final_output(paths: &RunPaths, exit: &ExitRecord, log_followed: bool) -> Result<()> {
-    print!(
+    out!(
         "{}",
         agent_delegate::control::render_follow_up_outcomes(
             &agent_delegate::control::follow_up_outcomes(paths)?
@@ -3280,22 +3289,22 @@ fn print_final_output(paths: &RunPaths, exit: &ExitRecord, log_followed: bool) -
     {
         let report = fs::read(&paths.report)
             .with_context(|| format!("read report {}", paths.report.display()))?;
-        io::stdout()
+        CliStdout::lock()
             .write_all(&report)
             .context("write backend report")?;
     } else {
-        println!(
+        outln!(
             "run {}: {} status {}",
             paths.handle,
             terminal_kind(paths),
             exit.status
         );
-        println!("report unavailable: {}", paths.report.display());
-        println!("full log: {}", paths.log.display());
+        outln!("report unavailable: {}", paths.report.display());
+        outln!("full log: {}", paths.log.display());
         if !log_followed {
             let excerpt = agent_delegate::log_excerpt(&paths.log).unwrap_or_default();
             if !excerpt.is_empty() {
-                println!("log excerpt (at most 4096 bytes):\n{excerpt}");
+                outln!("log excerpt (at most 4096 bytes):\n{excerpt}");
             }
         }
     }
@@ -3321,8 +3330,8 @@ fn command_events(args: EventsArgs) -> Result<()> {
         for paths in select_runs(&store, &args.runs, args.caller_session.as_deref())? {
             let _ = agent_delegate::reconcile_lost_executor(&paths);
             if let Some(terminal) = agent_delegate::events::pending(&paths, consumer)? {
-                println!("{}", serde_json::to_string(&terminal)?);
-                io::stdout().flush()?;
+                outln!("{}", serde_json::to_string(&terminal)?);
+                CliStdout::lock().flush()?;
                 if args.ack {
                     agent_delegate::events::acknowledge(&paths, consumer)?;
                 }
@@ -3397,8 +3406,8 @@ fn command_events(args: EventsArgs) -> Result<()> {
                 if event.seq <= cursor.get(&event.handle).copied().unwrap_or(0) {
                     continue;
                 }
-                println!("{}", serde_json::to_string(&event)?);
-                io::stdout().flush()?;
+                outln!("{}", serde_json::to_string(&event)?);
+                CliStdout::lock().flush()?;
                 cursor.insert(event.handle.clone(), event.seq);
                 if let Some(path) = &args.cursor {
                     agent_delegate::events::write_cursor(path, &cursor)?;
@@ -3574,7 +3583,7 @@ fn command_list(args: ListArgs) -> Result<()> {
 
     if args.json {
         let runs: Vec<_> = shown.iter().map(list_json).collect();
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&runs).context("format run listing as JSON")?
         );
@@ -3582,10 +3591,10 @@ fn command_list(args: ListArgs) -> Result<()> {
     }
 
     for run in &shown {
-        println!("{}", list_line(run));
+        outln!("{}", list_line(run));
     }
     if hidden > 0 {
-        println!("{hidden} finished runs ended more than {} ago; use --all to list them, or --since <duration> to widen the window", args.since);
+        outln!("{hidden} finished runs ended more than {} ago; use --all to list them, or --since <duration> to widen the window", args.since);
     }
     Ok(())
 }
@@ -3619,9 +3628,9 @@ fn print_usage(
 ) -> Result<()> {
     let fleet = usage_view(store, runs, args, since, unreadable)?;
     if args.json {
-        println!("{}", serde_json::to_string(&fleet)?);
+        outln!("{}", serde_json::to_string(&fleet)?);
     } else {
-        print!("{}", agent_delegate::usage::render_fleet_usage(&fleet));
+        out!("{}", agent_delegate::usage::render_fleet_usage(&fleet));
     }
     Ok(())
 }
@@ -3753,9 +3762,9 @@ fn print_summary(runs: &[ListedRun], consumer: &str, json: bool) -> Result<()> {
             "stalled": stalled,
             "total": runs.len(),
         });
-        println!("{}", serde_json::to_string(&object)?);
+        outln!("{}", serde_json::to_string(&object)?);
     } else {
-        println!("{running} running · {ready} ready · {stalled} stalled");
+        outln!("{running} running · {ready} ready · {stalled} stalled");
     }
     Ok(())
 }
@@ -3998,7 +4007,7 @@ fn command_log(args: LogArgs) -> Result<()> {
             .tail
             .map(|lines| tail_bytes(&log, lines))
             .unwrap_or(log);
-        io::stdout().write_all(&output).context("write log")?;
+        CliStdout::lock().write_all(&output).context("write log")?;
         return Ok(());
     }
 
@@ -4009,16 +4018,16 @@ fn follow_log(paths: &RunPaths, tail: Option<usize>) -> Result<()> {
     let initial =
         fs::read(&paths.log).with_context(|| format!("read log {}", paths.log.display()))?;
     if let Some(lines) = tail {
-        io::stdout()
+        CliStdout::lock()
             .write_all(&tail_bytes(&initial, lines))
             .context("write initial log tail")?;
     } else {
-        io::stdout()
+        CliStdout::lock()
             .write_all(&initial)
             .context("write initial log")?;
     }
     let mut offset = initial.len();
-    io::stdout().flush().context("flush followed log")?;
+    CliStdout::lock().flush().context("flush followed log")?;
 
     loop {
         let current = fs::read(&paths.log)
@@ -4027,10 +4036,10 @@ fn follow_log(paths: &RunPaths, tail: Option<usize>) -> Result<()> {
             offset = 0;
         }
         if current.len() > offset {
-            io::stdout()
+            CliStdout::lock()
                 .write_all(&current[offset..])
                 .context("write followed log")?;
-            io::stdout().flush().context("flush followed log")?;
+            CliStdout::lock().flush().context("flush followed log")?;
             offset = current.len();
         }
         if paths.read_exit()?.is_some() {

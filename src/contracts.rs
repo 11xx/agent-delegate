@@ -109,6 +109,9 @@ without a kind use exited. Retained records, event data, JSON status and
 summaries preserve the child's status and signal. JSON status is the retained
 child status, not the caller exit. A child can itself exit 124, 125 or 126;
 read terminal/outcome and status to distinguish the results.
+A command whose stdout reader closes ends by SIGPIPE with nothing on stderr,
+as cat does; a shell reports status 141. hook codex instead exits 0, reports
+the failed write on stderr and leaves the results pending.
 
 acknowledged {consumer, through_seq} records that a consumer took a run's
 terminal result; a run is pending for a consumer until then. wait records

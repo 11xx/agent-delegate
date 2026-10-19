@@ -351,6 +351,12 @@ caching as best effort and do not commit to a cache duration.
 
 ## Commands
 
+A command whose stdout reader closes, as when its output is piped into
+`head`, ends by SIGPIPE with nothing on stderr, as `cat` does; a shell reports
+status 141. A closed socket or child pipe stays an ordinary error. `hook codex`
+keeps its own contract instead: it exits 0, reports the failed write on
+stderr and leaves the results pending.
+
 ### `steer`
 
 ```sh
