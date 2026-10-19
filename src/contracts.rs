@@ -956,7 +956,8 @@ and any playground it retains unchanged; `close` ends a retained playground.
 PID, process-group, process-start and owner-token identities; a stale or
 unrelated process is never targeted. Once the recorded leader is gone, crash
 reconciliation signals its process group only while a member still carries the
-owner token.
+owner token. A supervisor or member that has exited but is not yet reaped
+counts as gone, so a group of only such members needs no signal.
 
 The retained lifecycle has explicit created, running-round, stopping,
 completed, failed and aborted states. A queued follow-up waits as

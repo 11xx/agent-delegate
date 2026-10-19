@@ -3518,8 +3518,25 @@ fn computer_use_pending_reservation_after_exit_is_reconciled() {
     );
 }
 
+const ISOLATED_STALE_RESERVATION: &str =
+    "isolated_stale_reservation_with_an_unreaped_supervisor_refuses_to_end_another_owner";
+
+/// Claim: the first status after a computer-use supervisor dies reconciles the
+/// run and refuses to end a reservation another owner holds, even while the
+/// dead supervisor is a zombie its reaper has not collected.
+/// Rejects: a zombie supervisor taken for a live one, which leaves the run
+/// unreconciled and reports no stale session.
 #[test]
 fn computer_use_stale_reservation_refuses_to_end_another_owner() {
+    run_isolated(ISOLATED_STALE_RESERVATION);
+}
+
+/// The isolated half of the stale-reservation test; see
+/// [`hold_orphans_as_zombies`].
+#[test]
+#[ignore]
+fn isolated_stale_reservation_with_an_unreaped_supervisor_refuses_to_end_another_owner() {
+    hold_orphans_as_zombies();
     let mut fixture = ComputerUseFixture::new();
     let handle = fixture.launch("loop", 30, 5);
     let paths = fixture.paths(&handle);
@@ -3536,6 +3553,8 @@ fn computer_use_stale_reservation_refuses_to_end_another_owner() {
         .status()
         .unwrap()
         .success());
+    // The supervisor writes no record once it is a zombie.
+    await_zombies(|| vec![supervisor_pid]);
 
     let reservations = fixture.state.join("reservations");
     let mut state = fs::read_to_string(&reservations).unwrap();
@@ -3555,7 +3574,8 @@ fn computer_use_stale_reservation_refuses_to_end_another_owner() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("stale-session"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("stale-session"), "{stdout}");
     let lifecycle = paths.read_meta().unwrap().lifecycle.unwrap();
     assert_eq!(
         lifecycle.cu_reservation_cleanup,
@@ -3672,41 +3692,55 @@ fn computer_use_stale_process_identity_refuses_to_kill() {
         .success());
 }
 
+const ISOLATED_SUPERVISOR_CRASH: &str =
+    "isolated_supervisor_crash_with_unreaped_processes_has_complete_cleanup";
+
+/// Claim: the first status after a computer-use supervisor dies reports the
+/// supervisor crash with complete cleanup once its backend has exited, even
+/// while the supervisor and the backend's process group are zombies their
+/// reaper has not collected.
+/// Rejects: a zombie supervisor taken for a live one, and zombie group
+/// members taken for live processes of an unknown owner, whose cleanup is
+/// recorded as uncertain for good.
 #[test]
 fn computer_use_supervisor_crash_is_reconciled_without_process_listing() {
+    run_isolated(ISOLATED_SUPERVISOR_CRASH);
+}
+
+/// The isolated half of the supervisor-crash test; see
+/// [`hold_orphans_as_zombies`].
+#[test]
+#[ignore]
+fn isolated_supervisor_crash_with_unreaped_processes_has_complete_cleanup() {
+    hold_orphans_as_zombies();
     let mut fixture = ComputerUseFixture::new();
     let handle = fixture.launch("loop", 30, 5);
     let paths = fixture.paths(&handle);
-    let supervisor_pid = paths
-        .read_meta()
-        .unwrap()
-        .lifecycle
-        .unwrap()
-        .supervisor_pid
-        .unwrap();
+    let lifecycle = paths.read_meta().unwrap().lifecycle.unwrap();
+    let supervisor_pid = lifecycle.supervisor_pid.unwrap();
+    let group = lifecycle.process_group_id.unwrap();
     assert!(Command::new("kill")
         .args(["-KILL", &supervisor_pid.to_string()])
         .status()
         .unwrap()
         .success());
+    // The backend dies with its parent; its shell's last `sleep` outlives it
+    // briefly.
+    await_zombies(|| {
+        let mut pids = process_group(group);
+        pids.push(supervisor_pid);
+        pids
+    });
 
-    let mut status_output = None;
-    for _ in 0..100 {
-        let output = fixture
-            .command("ignored")
-            .env("FAKE_CU_KEEP_DEAD", "1")
-            .args(["status", &handle])
-            .output()
-            .unwrap();
-        if output.status.success()
-            && String::from_utf8_lossy(&output.stdout).contains("supervisor-crash")
-        {
-            status_output = Some(output);
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    assert!(status_output.is_some());
+    let output = fixture
+        .command("ignored")
+        .env("FAKE_CU_KEEP_DEAD", "1")
+        .args(["status", &handle])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("supervisor-crash"), "{stdout}");
     let lifecycle = paths.read_meta().unwrap().lifecycle.unwrap();
     assert_eq!(
         lifecycle.termination_reason,
@@ -3715,6 +3749,78 @@ fn computer_use_supervisor_crash_is_reconciled_without_process_listing() {
     assert_eq!(lifecycle.cleanup, WorkerCleanupState::Complete);
     let calls = fs::read_to_string(fixture.state.join("cu.log")).unwrap();
     assert!(calls.contains("session end --session fake-cu-1 --json"));
+}
+
+/// Run `name`, an ignored test, alone in a child test process.
+fn run_isolated(name: &str) {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            name,
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "isolated {name} failed:\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Make this process the reaper of its orphaned descendants and never wait
+/// for them, so a dead supervisor and its backend's processes stay zombies.
+/// A loaded host's user manager leaves them so for as long as it takes to be
+/// scheduled. The flag is process-wide, so only an isolated test sets it.
+fn hold_orphans_as_zombies() {
+    assert_eq!(
+        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+}
+
+/// Each process's state and process group, from `/proc/<pid>/stat`.
+fn process_stat(pid: u32) -> Option<(String, i32)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let state = fields.next()?.to_owned();
+    let group = fields.nth(1)?.parse().ok()?;
+    Some((state, group))
+}
+
+fn process_group(group: i32) -> Vec<u32> {
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|pid| process_stat(*pid).is_some_and(|(_, member)| member == group))
+        .collect()
+}
+
+/// Wait until every process `pids` names exists only as a zombie.
+fn await_zombies(pids: impl Fn() -> Vec<u32>) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let states: Vec<_> = pids()
+            .into_iter()
+            .map(|pid| (pid, process_stat(pid).map(|(state, _)| state)))
+            .collect();
+        if states
+            .iter()
+            .all(|(_, state)| state.as_deref() == Some("Z"))
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "processes did not exit: {states:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

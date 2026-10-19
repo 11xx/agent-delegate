@@ -2776,6 +2776,11 @@ fn validate_ordinary_child(meta: &RunMeta) -> StopAttempt {
     }
 }
 
+/// A zombie keeps its start time until its parent reaps it, but has exited.
+fn recorded_process_alive(pid: u32, start: u64) -> bool {
+    process_start_time_ticks(pid) == Some(start) && !process_is_zombie(pid)
+}
+
 fn recorded_process_gone(pid: Option<u32>, start: Option<u64>) -> bool {
     let (Some(pid), Some(start)) = (pid, start) else {
         return false;
@@ -3086,9 +3091,18 @@ fn kill_recorded_process_group(meta: &RunMeta) -> Result<StopAttempt> {
                 Err(error).context("check orphaned computer-use process group")
             };
         }
+        // A zombie stays in its group until reaped, but has exited and no
+        // longer has the environment that carries an owner token.
+        let members: Vec<u32> = process_group_members(group)?
+            .into_iter()
+            .filter(|member| !process_is_zombie(*member))
+            .collect();
+        if members.is_empty() {
+            return Ok(StopAttempt::AlreadyGone);
+        }
         // With the leader gone its PGID can be reused by an unrelated group,
         // so a surviving member must still carry this run's owner token.
-        let owned = process_group_members(group)?.into_iter().any(|member| {
+        let owned = members.into_iter().any(|member| {
             process_owner_token(member, OWNER_TOKEN_ENV)
                 .ok()
                 .flatten()
@@ -3324,7 +3338,7 @@ pub fn reconcile_orphaned_computer_use_run(paths: &RunPaths) -> Result<Option<Ex
         let supervisor_alive = lifecycle
             .supervisor_pid
             .zip(lifecycle.supervisor_start_time_ticks)
-            .is_some_and(|(pid, start)| process_start_time_ticks(pid) == Some(start));
+            .is_some_and(|(pid, start)| recorded_process_alive(pid, start));
         if !supervisor_alive {
             let reservation_error = release_recorded_reservation(paths)
                 .err()
@@ -3352,8 +3366,7 @@ pub fn reconcile_orphaned_computer_use_run(paths: &RunPaths) -> Result<Option<Ex
     let Some(supervisor_start) = lifecycle.supervisor_start_time_ticks else {
         return Ok(None);
     };
-    let supervisor_alive = process_start_time_ticks(supervisor_pid) == Some(supervisor_start);
-    if supervisor_alive {
+    if recorded_process_alive(supervisor_pid, supervisor_start) {
         return Ok(None);
     }
 

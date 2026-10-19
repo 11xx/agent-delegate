@@ -264,7 +264,9 @@ expiry or status reconciliation. Cancellation validates the recorded PID,
 process group, process start identity, and owner token before signaling, so
 stale handles and another worker's process are refused without a kill. When
 crash reconciliation finds the recorded leader gone, it signals the recorded
-process group only while a member still carries the run's owner token. CU
+process group only while a member still carries the run's owner token. A
+supervisor or group member that has exited but is not yet reaped counts as
+gone, so a group of only such members is cleaned up without a signal. CU
 boundary failures remain visible as typed uncertainty. A requested playground
 records its own identity, URL, readiness, lifetime, retention and cleanup
 separately from the backend session and CU reservation. Close, deadline,
