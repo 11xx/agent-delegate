@@ -91,7 +91,9 @@ with open(os.environ['FAKE_LAUNCH_LOG'], 'a') as f: f.write(json.dumps(sys.argv[
 if 'queue' in sys.argv:
     if '--help' in sys.argv: print('--thread --message')
     else:
-        with open(os.path.join(os.environ['HOME'], 'notice'), 'w') as f: f.write(sys.argv[sys.argv.index('--message') + 1])
+        notice = os.path.join(os.environ['HOME'], 'notice')
+        with open(notice + '.tmp', 'w') as f: f.write(sys.argv[sys.argv.index('--message') + 1])
+        os.replace(notice + '.tmp', notice)
     sys.exit(0)
 if 'app-server' not in sys.argv:
     while not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
@@ -486,10 +488,9 @@ fn queued_follow_up_preserves_both_briefs_in_one_resume() {
                 && event.data["outcome"] == "applied"
         })
         .unwrap();
-    assert!(applied.data["new_handle"].as_str().is_some());
-    fixture.wait_for(|| {
-        fs::read_to_string(fixture.root.join("launch.jsonl"))
-            .is_ok_and(|text| text.lines().count() == 2)
+    let resumed = fixture.paths(applied.data["new_handle"].as_str().unwrap());
+    run_wait::until(&resumed, "resumed exit", || {
+        resumed.read_exit().unwrap().is_some()
     });
     let launches = fs::read_to_string(fixture.root.join("launch.jsonl")).unwrap();
     assert_eq!(launches.lines().count(), 2);
