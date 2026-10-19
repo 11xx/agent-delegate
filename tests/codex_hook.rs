@@ -1,5 +1,7 @@
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/run_wait.rs"]
+mod run_wait;
 use agent_delegate::events::{self, COLLECT_CONSUMER};
 use agent_delegate::{RunPaths, RunStore};
 use std::ffi::OsString;
@@ -8,8 +10,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -113,15 +113,12 @@ impl Fixture {
             .unwrap()
             .to_owned();
         let paths = self.paths(&handle);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while events::pending(&paths, COLLECT_CONSUMER)
-            .ok()
-            .flatten()
-            .is_none()
-        {
-            assert!(Instant::now() < deadline, "run {handle} did not finish");
-            thread::sleep(Duration::from_millis(10));
-        }
+        run_wait::until(&paths, "finished run", || {
+            events::pending(&paths, COLLECT_CONSUMER)
+                .ok()
+                .flatten()
+                .is_some()
+        });
         handle
     }
 

@@ -1,5 +1,7 @@
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/run_wait.rs"]
+mod run_wait;
 use agent_delegate::events;
 use agent_delegate::RunStore;
 use serde_json::Value;
@@ -253,7 +255,7 @@ for line in sys.stdin:
             .to_owned();
         if backend == "pi" && steerable {
             let paths = self.paths(&handle);
-            self.wait_for(|| {
+            run_wait::until(&paths, "pi activity", || {
                 events::read(&paths)
                     .unwrap()
                     .iter()
@@ -315,14 +317,14 @@ for line in sys.stdin:
             .data
     }
 
-    fn wait_for(&self, condition: impl FnMut() -> bool) {
-        self.wait_for_timeout(Duration::from_secs(10), condition);
-    }
-
-    fn wait_for_timeout(&self, timeout: Duration, mut condition: impl FnMut() -> bool) {
-        let deadline = Instant::now() + timeout;
+    /// Wait for `condition` up to ten seconds, scaled by the host's load.
+    fn wait_for(&self, mut condition: impl FnMut() -> bool) {
+        let started = Instant::now();
         while !condition() {
-            assert!(Instant::now() < deadline, "timed out");
+            assert!(
+                started.elapsed() < Duration::from_secs(10).mul_f64(run_wait::load_scale()),
+                "timed out"
+            );
             thread::sleep(Duration::from_millis(20));
         }
     }
@@ -408,13 +410,11 @@ fn fake_streamed_backends_deliver_once_and_record_outcome() {
             "same",
         ]);
         assert!(again["outcome"] == "accepted" || again["outcome"] == "applied");
-        let input = fs::read_to_string(fixture.root.join("input.jsonl")).unwrap();
-        assert_eq!(input.matches(&marker).count(), 1);
         let paths = RunStore::new(fixture.state.join("agent-delegate"))
             .paths(&handle)
             .unwrap();
         if backend == "pi" {
-            fixture.wait_for(|| {
+            run_wait::until(&paths, "applied steer", || {
                 events::read(&paths)
                     .unwrap()
                     .iter()
@@ -423,7 +423,9 @@ fn fake_streamed_backends_deliver_once_and_record_outcome() {
             assert!(paths.read_exit().unwrap().is_none());
             fs::write(&fixture.gate, "ready").unwrap();
         }
-        fixture.wait_for(|| paths.read_exit().unwrap().is_some());
+        run_wait::until(&paths, "exit", || paths.read_exit().unwrap().is_some());
+        let input = fs::read_to_string(fixture.root.join("input.jsonl")).unwrap();
+        assert_eq!(input.matches(&marker).count(), 1);
         let events = events::read(&paths).unwrap();
         assert!(events
             .iter()
@@ -1144,7 +1146,7 @@ fn terminal_publication_follows_complete_activity_drain() {
     let paths = RunStore::new(fixture.state.join("agent-delegate"))
         .paths(&handle)
         .unwrap();
-    fixture.wait_for(|| {
+    run_wait::until(&paths, "live turn", || {
         fs::read_to_string(paths.dir.join("controls.json")).is_ok_and(|s| s.contains("turn-1"))
     });
     fixture.control(&[
@@ -1155,9 +1157,7 @@ fn terminal_publication_follows_complete_activity_drain() {
         "--command-id",
         "drain",
     ]);
-    fixture.wait_for_timeout(Duration::from_secs(60), || {
-        paths.read_exit().unwrap().is_some()
-    });
+    run_wait::until(&paths, "exit", || paths.read_exit().unwrap().is_some());
     let all = events::read(&paths).unwrap();
     let terminal = all.iter().find(|e| events::is_terminal(&e.kind)).unwrap();
     let end = all
@@ -1181,7 +1181,7 @@ fn codex_active_parent_fork_excludes_inherited_records_without_clock_assumptions
         let parent = fixture.run("codex", true);
         let store = RunStore::new(fixture.state.join("agent-delegate"));
         let parent_paths = store.paths(&parent).unwrap();
-        fixture.wait_for(|| {
+        run_wait::until(&parent_paths, "parent turn", || {
             fs::read_to_string(parent_paths.dir.join("controls.json"))
                 .is_ok_and(|s| s.contains("turn-1"))
         });
@@ -1203,7 +1203,7 @@ fn codex_active_parent_fork_excludes_inherited_records_without_clock_assumptions
             .find_map(|line| line.strip_prefix("handle: "))
             .unwrap();
         let paths = store.paths(handle).unwrap();
-        fixture.wait_for(|| {
+        run_wait::until(&paths, "fork turn", || {
             fs::read_to_string(paths.dir.join("controls.json")).is_ok_and(|s| s.contains("turn-4"))
         });
         fixture.control(&[
@@ -1214,7 +1214,7 @@ fn codex_active_parent_fork_excludes_inherited_records_without_clock_assumptions
             "--command-id",
             "child",
         ]);
-        fixture.wait_for(|| paths.read_exit().unwrap().is_some());
+        run_wait::until(&paths, "fork exit", || paths.read_exit().unwrap().is_some());
         assert!(parent_paths.read_exit().unwrap().is_none());
         fs::write(&fixture.gate, "done").unwrap();
         fixture.control(&[
@@ -1225,7 +1225,9 @@ fn codex_active_parent_fork_excludes_inherited_records_without_clock_assumptions
             "--command-id",
             "parent",
         ]);
-        fixture.wait_for(|| parent_paths.read_exit().unwrap().is_some());
+        run_wait::until(&parent_paths, "parent exit", || {
+            parent_paths.read_exit().unwrap().is_some()
+        });
         let all = events::read(&paths).unwrap();
         assert!(
             !all.iter()
