@@ -184,8 +184,8 @@ pub struct RunState {
 }
 
 impl RunState {
-    pub fn fold(handle: &str, events: &[RunEvent]) -> Result<Self> {
-        let mut state = Self {
+    fn empty(handle: &str) -> Self {
+        Self {
             schema: STATE_SCHEMA.into(),
             handle: handle.into(),
             last_seq: 0,
@@ -201,88 +201,98 @@ impl RunState {
             exit: None,
             rerouted_from: None,
             rerouted_to: None,
-        };
+        }
+    }
+
+    pub fn fold(handle: &str, events: &[RunEvent]) -> Result<Self> {
+        let mut state = Self::empty(handle);
         for event in events {
-            if !matches!(
-                event.schema.as_str(),
-                EVENT_SCHEMA | "agent-delegate-run-event/1"
-            ) || event.handle != handle
-                || event.seq != state.last_seq + 1
-                || event.id != format!("{handle}#{}", event.seq)
-                || !event.data.is_object()
-            {
-                bail!("invalid event sequence for {handle}");
-            }
-            match event.kind.as_str() {
-                "dispatched" => {
-                    state.caller = event.caller.clone();
-                    state.dispatch = Some(event.data.clone());
-                    state.rerouted_from = event
-                        .data
-                        .get("rerouted_from")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                }
-                "started" => {
-                    state.child_pid = event
-                        .data
-                        .get("child_pid")
-                        .and_then(Value::as_u64)
-                        .and_then(|pid| pid.try_into().ok());
-                    state.process_group = event
-                        .data
-                        .get("process_group")
-                        .and_then(Value::as_i64)
-                        .and_then(|group| group.try_into().ok());
-                    state.supervisor_pid = event
-                        .data
-                        .get("supervisor_pid")
-                        .and_then(Value::as_u64)
-                        .and_then(|pid| pid.try_into().ok());
-                }
-                "executor-identified" => {
-                    state.executor_id = event
-                        .data
-                        .get("session_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                }
-                "first-output" => {
-                    state.first_output = event
-                        .data
-                        .get("artifact_kind")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                }
-                "stalled" => state.stall = Some(event.data.clone()),
-                "stall-cleared"
-                    if state.stall.as_ref().and_then(|stall| stall.get("signal"))
-                        == event.data.get("signal") =>
-                {
-                    state.stall = None
-                }
-                "rerouted" => {
-                    state.rerouted_to = event
-                        .data
-                        .get("to")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                }
-                "exit-annotated" => state.exit = Some(event.data.clone()),
-                kind if is_terminal(kind) => state.exit = Some(event.data.clone()),
-                _ => {}
-            }
-            if is_terminal(&event.kind) {
-                if state.terminal.is_some() {
-                    bail!("duplicate terminal event for {handle}");
-                }
-                state.terminal = Some(event.kind.clone());
-            } else if state.terminal.is_some() && is_lifecycle(&event.kind) {
-                bail!("lifecycle event after terminal for {handle}");
-            }
-            state.last_seq = event.seq;
+            state.apply(event)?;
         }
         Ok(state)
+    }
+
+    fn apply(&mut self, event: &RunEvent) -> Result<()> {
+        let state = self;
+        if !matches!(
+            event.schema.as_str(),
+            EVENT_SCHEMA | "agent-delegate-run-event/1"
+        ) || event.handle != state.handle
+            || event.seq != state.last_seq + 1
+            || event.id != format!("{}#{}", state.handle, event.seq)
+            || !event.data.is_object()
+        {
+            bail!("invalid event sequence for {}", state.handle);
+        }
+        match event.kind.as_str() {
+            "dispatched" => {
+                state.caller = event.caller.clone();
+                state.dispatch = Some(event.data.clone());
+                state.rerouted_from = event
+                    .data
+                    .get("rerouted_from")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+            "started" => {
+                state.child_pid = event
+                    .data
+                    .get("child_pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|pid| pid.try_into().ok());
+                state.process_group = event
+                    .data
+                    .get("process_group")
+                    .and_then(Value::as_i64)
+                    .and_then(|group| group.try_into().ok());
+                state.supervisor_pid = event
+                    .data
+                    .get("supervisor_pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|pid| pid.try_into().ok());
+            }
+            "executor-identified" => {
+                state.executor_id = event
+                    .data
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }
+            "first-output" => {
+                state.first_output = event
+                    .data
+                    .get("artifact_kind")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }
+            "stalled" => state.stall = Some(event.data.clone()),
+            "stall-cleared"
+                if state.stall.as_ref().and_then(|stall| stall.get("signal"))
+                    == event.data.get("signal") =>
+            {
+                state.stall = None
+            }
+            "rerouted" => {
+                state.rerouted_to = event
+                    .data
+                    .get("to")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }
+            "exit-annotated" => state.exit = Some(event.data.clone()),
+            kind if is_terminal(kind) => state.exit = Some(event.data.clone()),
+            _ => {}
+        }
+        if is_terminal(&event.kind) {
+            if state.terminal.is_some() {
+                bail!("duplicate terminal event for {}", state.handle);
+            }
+            state.terminal = Some(event.kind.clone());
+        } else if state.terminal.is_some() && is_lifecycle(&event.kind) {
+            bail!("lifecycle event after terminal for {}", state.handle);
+        }
+        state.last_seq = event.seq;
+        Ok(())
     }
 }
 
