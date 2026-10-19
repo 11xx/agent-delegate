@@ -65,16 +65,7 @@ pub struct RunCursor {
 /// handle and valid while the peer's `meta.json` keeps its stamp. Only an
 /// answer settled by the peer's own files is kept. A sharing peer keeps the
 /// metadata its answer was read from.
-type PeerVerdicts = BTreeMap<String, (MetaStamp, Option<crate::RunMeta>)>;
-
-/// Length, modification time and inode of a run's `meta.json`, which is
-/// replaced whole whenever it changes.
-type MetaStamp = (u64, std::time::SystemTime, u64);
-
-fn meta_stamp(metadata: &std::fs::Metadata) -> Option<MetaStamp> {
-    use std::os::unix::fs::MetadataExt;
-    Some((metadata.len(), metadata.modified().ok()?, metadata.ino()))
-}
+type PeerVerdicts = BTreeMap<String, (crate::store::MetaStamp, Option<crate::RunMeta>)>;
 
 impl RunCursor {
     /// Retain a bounded window of normalized turns across file appends.
@@ -355,15 +346,16 @@ impl Stores {
         peer: &crate::RunPaths,
         other: &crate::RunMeta,
     ) -> Result<Sharing> {
-        let Some(id) = other.session_id.as_deref() else {
+        let ours = located.session.id.as_str();
+        let Some(id) = other
+            .session_id
+            .as_deref()
+            .filter(|id| ours.starts_with(id))
+        else {
             return Ok(Sharing::Recorded(false));
         };
-        let ours = located.session.id.as_str();
         if id == ours {
             return Ok(Sharing::Recorded(true));
-        }
-        if !ours.starts_with(id) {
-            return Ok(Sharing::Recorded(false));
         }
         if let Some(captured) = peer_boundary(peer, other)
             .ok()
@@ -394,7 +386,10 @@ impl Stores {
     /// session, and the first failure to tell whether some run did. Answers
     /// in `known` stand while the peer's `meta.json` is unchanged, so a scan
     /// reads only the metadata of runs that are new or were rewritten, and of
-    /// runs whose answer rests on the stores.
+    /// runs whose answer rests on the stores. A run whose current session key
+    /// names another backend, or a session id that cannot name this session,
+    /// is ruled out without reading its metadata; any other run's metadata is
+    /// read and its key recorded.
     fn session_peers(
         &self,
         paths: &crate::RunPaths,
@@ -408,7 +403,7 @@ impl Stores {
                 continue;
             }
             let stamp = match std::fs::metadata(&candidate.meta) {
-                Ok(metadata) => meta_stamp(&metadata),
+                Ok(metadata) => Some(crate::store::MetaStamp::of(&metadata)),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => None,
             };
@@ -422,8 +417,26 @@ impl Stores {
                 }
                 continue;
             }
+            if let Some(stamp) = stamp {
+                if let Some(key) = candidate.session_key(&stamp) {
+                    let ours = located.session.id.as_str();
+                    if key.backend != meta.backend
+                        || !key.session_id.is_some_and(|id| ours.starts_with(&id))
+                    {
+                        if let Some(known) = known.as_deref_mut() {
+                            known.insert(candidate.handle.clone(), (stamp, None));
+                        }
+                        continue;
+                    }
+                }
+            }
             let other = match candidate.read_meta() {
-                Ok(other) => other,
+                Ok(other) => {
+                    if let Some(stamp) = stamp {
+                        candidate.record_session_key(stamp, &other);
+                    }
+                    other
+                }
                 Err(error) => {
                     scan.unknown.get_or_insert(
                         error.context(format!("run {} metadata is unreadable", candidate.handle)),

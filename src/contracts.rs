@@ -293,7 +293,11 @@ checked for a shared session once per reader, again only when its meta.json
 changes. Sharing is settled from the run's recorded session id and captured
 boundary; only an abbreviated id that its boundary leaves open is resolved
 through the session stores, again on every update, since a recording added
-later can make it ambiguous. Claude recording lookup falls back to the file status
+later can make it ambiguous. The store's session-keys/<handle> symlink names
+the backend and session id of the meta.json version it was taken from; a run
+whose current key cannot name the session is ruled out without reading its
+meta.json, and a reader records the key of any run whose key is missing or
+out of date. Claude recording lookup falls back to the file status
 locates when the observer's configured store cannot locate the run's session.
 Messages are sanitized, carry a time and role header,
 and retain at most 12 text lines or 2000 characters plus an elision marker.

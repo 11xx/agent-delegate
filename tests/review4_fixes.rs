@@ -4,6 +4,9 @@
 //! - An incremental exchange reader keeps no answer about a peer run that
 //!   rests on resolving an abbreviated session id against the stores, so it
 //!   refuses the same ambiguity a fresh read refuses.
+//! - A reader's first read takes no metadata of runs that cannot share its
+//!   session, at any store size, and still finds a sharing run whose session
+//!   key is missing or out of date.
 //! - An event writer resumes its fold only from a log that is byte for byte
 //!   the one its checkpoint was taken from.
 use agent_delegate::events::{self, RunEvent, RunState};
@@ -62,6 +65,15 @@ fn record_offset(path: &Path, index: usize) -> u64 {
         .sum()
 }
 
+/// How a run's `meta.json` came to be written.
+#[derive(Clone, Copy)]
+enum Written {
+    /// By the run store, which keeps the run's session key with it.
+    Store,
+    /// Whole, by a writer that keeps no session key.
+    Raw,
+}
+
 struct Run<'a> {
     backend: &'a str,
     label: &'a str,
@@ -72,6 +84,9 @@ struct Run<'a> {
     boundary: Option<(&'a str, u64)>,
     started: chrono::DateTime<Utc>,
     ended: Option<chrono::DateTime<Utc>>,
+    /// Bytes of argv padding, so a metadata read has a measurable size.
+    padding: usize,
+    written: Written,
 }
 
 struct Fixture {
@@ -107,7 +122,7 @@ impl Fixture {
             "route":{"backend":run.backend,"effort":"low","model":"fixture-model","profile":"implement",
                 "provider":"fixture","route_version":"fixture","stability":"stable"},
             "backend":run.backend,"mode":run.mode,"program":run.backend,
-            "argv":[],
+            "argv":["x".repeat(run.padding)],
             "cwd":"/fixtures/project","repo":"/fixtures/project","brief_path":paths.brief,
             "brief_source":"fixture","label":run.label,"session_id":run.session,
             "start_timestamp":run.started,"first_output_deadline":run.started + Span::minutes(1),
@@ -121,6 +136,9 @@ impl Fixture {
             .create_run(Some(run.label), run.backend)
             .unwrap();
         fs::write(&paths.meta, self.meta(&paths, &run).to_string()).unwrap();
+        if matches!(run.written, Written::Store) {
+            paths.modify_meta(|_| {}).unwrap();
+        }
         if let Some((captured, offset)) = run.boundary {
             fs::write(
                 paths.dir.join("exchange-boundary.json"),
@@ -187,6 +205,17 @@ impl Drop for Fixture {
     }
 }
 
+/// Bytes the process has read through read-family system calls.
+fn read_bytes(pid: u32) -> u64 {
+    fs::read_to_string(format!("/proc/{pid}/io"))
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("rchar: "))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
 /// Wait until `output` contains one of `needles`, and return which.
 fn wait_for_any<'a>(output: &Path, needles: &[&'a str], child: &mut Child) -> &'a str {
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -241,6 +270,8 @@ fn a_follower_refuses_a_peer_whose_abbreviated_id_became_ambiguous() {
         boundary: None,
         started: started - Span::hours(2),
         ended: Some(started - Span::hours(1)),
+        padding: 0,
+        written: Written::Store,
     });
     let followed = fixture.add_run(Run {
         backend: "claude",
@@ -250,6 +281,8 @@ fn a_follower_refuses_a_peer_whose_abbreviated_id_became_ambiguous() {
         boundary: Some((SESSION, record_offset(&recording, 20))),
         started,
         ended: None,
+        padding: 0,
+        written: Written::Store,
     });
 
     let fresh = fixture.exchange(&followed.handle);
@@ -290,6 +323,191 @@ fn a_follower_refuses_a_peer_whose_abbreviated_id_became_ambiguous() {
         String::from_utf8_lossy(&fresh.stdout),
         String::from_utf8_lossy(&fresh.stderr)
     );
+}
+
+const SCAN_SESSION: &str = "00000000-0000-4000-8000-00000000e200";
+/// Metadata size of each unrelated run, near the largest the real stores hold.
+const META_PADDING: usize = 4 * 1024;
+const SMALL_STORE: usize = 200;
+const LARGE_STORE: usize = 1200;
+/// Runs among each store's unrelated ones whose metadata a writer without
+/// session keys wrote.
+const RAW_SHARE: usize = 8;
+/// Bytes a larger store may add to a cold reader's first read once every
+/// run's session key is current: none of the added runs' metadata.
+const COLD_GROWTH_BOUND: u64 = 64 * 1024;
+
+/// Add unrelated runs until the store holds `total` of them: Claude runs of
+/// their own sessions and Codex runs, one in `RAW_SHARE` written without a
+/// session key.
+fn grow(fixture: &Fixture, others: &mut usize, total: usize, started: chrono::DateTime<Utc>) {
+    while *others < total {
+        let index = *others;
+        let session = format!("00000000-0000-4000-8000-0000{index:08x}");
+        fixture.add_run(Run {
+            backend: if index.is_multiple_of(2) {
+                "claude"
+            } else {
+                "codex"
+            },
+            label: &format!("other-{index}"),
+            mode: "run",
+            session: &session,
+            boundary: None,
+            started,
+            ended: Some(started + Span::minutes(5)),
+            padding: META_PADDING,
+            written: if index.is_multiple_of(RAW_SHARE) {
+                Written::Raw
+            } else {
+                Written::Store
+            },
+        });
+        *others += 1;
+    }
+}
+
+/// Bytes a new follower reads before its first message.
+fn first_read(fixture: &Fixture, handle: &str, round: &str) -> u64 {
+    let output = fixture.root.join(format!("follow-{round}.jsonl"));
+    let mut child = fixture.follow(handle, round, &output);
+    wait_for_any(&output, &["\"kind\":\"message\""], &mut child);
+    thread::sleep(Duration::from_millis(300));
+    let read = read_bytes(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+    let rows = fs::read_to_string(&output).unwrap();
+    assert!(!rows.contains("exchange-unavailable"), "{rows}");
+    read
+}
+
+/// A cold reader must not read the metadata of runs that cannot share its
+/// session. Reading every run's `meta.json` makes each new follower, exchange
+/// view or dashboard pane cost the whole store's metadata before its first
+/// message: megabytes on a store of a few thousand runs.
+#[test]
+fn a_cold_readers_first_read_takes_no_metadata_of_unrelated_runs() {
+    let fixture = Fixture::new("cold");
+    let started = Utc::now() - Span::minutes(30);
+    let recording = fixture.recording(SCAN_SESSION);
+    write_recording(&recording, SCAN_SESSION, 200, started);
+    let followed = fixture.add_run(Run {
+        backend: "claude",
+        label: "followed",
+        mode: "resume",
+        session: SCAN_SESSION,
+        boundary: Some((SCAN_SESSION, record_offset(&recording, 150))),
+        started,
+        ended: None,
+        padding: 0,
+        written: Written::Store,
+    });
+    let mut others = 0;
+    let earlier = started - Span::days(1);
+    grow(&fixture, &mut others, SMALL_STORE, earlier);
+    // The first reader of a store learns the session keys a writer left out.
+    let small_repair = first_read(&fixture, &followed.handle, "small-repair");
+    let small = first_read(&fixture, &followed.handle, "small");
+    grow(&fixture, &mut others, LARGE_STORE, earlier);
+    let large_repair = first_read(&fixture, &followed.handle, "large-repair");
+    let large = first_read(&fixture, &followed.handle, "large");
+    eprintln!(
+        "{SMALL_STORE} runs: first read {small_repair} then {small} bytes; \
+         {LARGE_STORE} runs: first read {large_repair} then {large} bytes"
+    );
+    let added = (LARGE_STORE - SMALL_STORE) as u64;
+    let growth = large.saturating_sub(small);
+    assert!(
+        growth < COLD_GROWTH_BOUND,
+        "{added} more unrelated runs added {growth} bytes to a cold first read"
+    );
+    let raw = added / RAW_SHARE as u64;
+    let growth = large_repair.saturating_sub(small_repair);
+    assert!(
+        growth < raw * (META_PADDING as u64 + 1024) + COLD_GROWTH_BOUND,
+        "{added} more unrelated runs, {raw} of them without a session key, added {growth} \
+         bytes to the first read that repairs their keys"
+    );
+}
+
+/// The `assistant <index>` labels of a finished run's exchange, read fresh.
+fn assistant_texts(fixture: &Fixture, handle: &str) -> Vec<String> {
+    let output = fixture.exchange(handle);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["kind"] == "message" && row["role"] == "assistant")
+        .map(|row| {
+            let text = row["text"].as_str().unwrap();
+            text.split(':').next().unwrap().to_owned()
+        })
+        .collect()
+}
+
+/// A run that resumed the followed session later bounds the followed run's
+/// span, whether its session key is missing or names another session. A
+/// reader that trusted a key without checking it against the metadata it was
+/// taken from would attribute the later run's turns to the followed run.
+#[test]
+fn a_sharing_run_with_a_missing_or_stale_session_key_still_bounds_the_span() {
+    for stale in [false, true] {
+        let fixture = Fixture::new("stale-key");
+        let started = Utc::now() - Span::hours(3);
+        let recording = fixture.recording(SCAN_SESSION);
+        write_recording(&recording, SCAN_SESSION, 20, started);
+        let followed = fixture.add_run(Run {
+            backend: "claude",
+            label: "followed",
+            mode: "run",
+            session: SCAN_SESSION,
+            boundary: Some((SCAN_SESSION, 0)),
+            started,
+            ended: Some(started + Span::hours(1)),
+            padding: 0,
+            written: Written::Store,
+        });
+        let later = Run {
+            backend: "claude",
+            label: "later",
+            mode: "resume",
+            // A stale key names another session of the same length, which
+            // the run's metadata was later rewritten from.
+            session: if stale {
+                "00000000-0000-4000-8000-00000000e2ff"
+            } else {
+                SCAN_SESSION
+            },
+            boundary: Some((SCAN_SESSION, record_offset(&recording, 10))),
+            started: started + Span::hours(2),
+            ended: Some(started + Span::hours(2) + Span::minutes(5)),
+            padding: 0,
+            written: if stale { Written::Store } else { Written::Raw },
+        };
+        let paths = fixture.add_run(later);
+        if stale {
+            // Every reader now learns the stale key before the rewrite.
+            assistant_texts(&fixture, &followed.handle);
+            let meta = fs::read_to_string(&paths.meta).unwrap();
+            let rewritten = meta.replace("00000000e2ff", "00000000e200");
+            assert_eq!(meta.len(), rewritten.len());
+            fs::write(&paths.meta, rewritten).unwrap();
+        }
+        let texts = assistant_texts(&fixture, &followed.handle);
+        assert!(
+            texts.iter().any(|text| text == "assistant 9"),
+            "stale={stale}: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "assistant 11"),
+            "stale={stale}: the later run's turns were attributed to the followed run: {texts:?}"
+        );
+    }
 }
 
 fn stalled(since: &str) -> Value {

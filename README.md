@@ -1947,7 +1947,15 @@ boundary settle the question; only an abbreviated id that the boundary leaves
 open is resolved through the session stores, so no other run's recording is
 read to rule it out. That resolution is repeated on every update, because a
 recording added later can make the abbreviation ambiguous, and an update then
-fails as a fresh read would.
+fails as a fresh read would. The symlink `session-keys/<handle>` beside the
+store's `runs/` names the backend and session id of one version of that run's
+`meta.json`, by the file's length, modification and change times and inode.
+Metadata writers keep it current, and a reader records it for any run whose
+key is missing or names an older version; no read writes a run directory.
+A reader rules out a run whose current key names another backend, or a
+session id that cannot name the followed session, without reading its
+metadata, so once every run's key is current the bytes a first read takes do
+not grow with the store; each run still costs one `stat` and one `readlink`.
 Legacy live sessions retain
 streaming through their exclusive or estimated attribution. A missing session
 or a recording waiting for its confirmed turn is pending and prints no failure
@@ -2009,6 +2017,11 @@ Runs are stored under:
 ```text
 ${XDG_STATE_HOME:-$HOME/.local/state}/agent-delegate/runs/<handle>/
 ```
+
+Beside `runs/`, `session-keys/<handle>` is a symlink whose target names the
+backend and session id of one version of that run's `meta.json`. It is a
+cache: a missing or out-of-date key is rebuilt from the run's `meta.json`, and
+a key without its run is ignored.
 
 Each run directory contains:
 

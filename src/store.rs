@@ -22,6 +22,7 @@ pub const PI_FIRST_OUTPUT_TIMEOUT: u64 = 90;
 pub const OPENCODE_FIRST_OUTPUT_TIMEOUT: u64 = 90;
 
 static HANDLE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static SESSION_KEY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct DeferredBindings {
@@ -93,6 +94,44 @@ pub struct RunPaths {
     pub events: PathBuf,
     pub state: PathBuf,
     pub completion_watch: PathBuf,
+}
+
+/// Length, modification and change times, and inode of a run's `meta.json`.
+/// The file is replaced whole whenever it changes, so a stamp names one
+/// version of it.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+pub(crate) struct MetaStamp {
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+    inode: u64,
+}
+
+impl MetaStamp {
+    pub(crate) fn of(metadata: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            inode: metadata.ino(),
+        }
+    }
+}
+
+const SESSION_KEY_SCHEMA: &str = "agent-delegate-session-key/1";
+
+/// The backend and session id that one version of a run's `meta.json`
+/// records. It is the target of the symlink `session-keys/<handle>` beside
+/// the store's runs, so a scan of the store learns it without reading the
+/// metadata or touching the run's directory, and it holds only while
+/// `meta.json` keeps the stamp it names.
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub(crate) struct SessionKey {
+    schema: String,
+    stamp: MetaStamp,
+    pub(crate) backend: String,
+    pub(crate) session_id: Option<String>,
 }
 
 /// The operation that produced a run.
@@ -1452,7 +1491,72 @@ impl RunPaths {
     }
 
     pub fn write_meta(&self, meta: &RunMeta) -> Result<()> {
-        self.with_meta_lock(|| write_json_atomic(&self.meta, meta))
+        self.with_meta_lock(|| self.install_meta(meta))
+    }
+
+    /// Replace `meta.json` with `meta` and record its session key.
+    fn install_meta(&self, meta: &RunMeta) -> Result<()> {
+        let inode = install_json(&self.meta, meta)?;
+        if let Ok(metadata) = fs::symlink_metadata(&self.meta) {
+            let stamp = MetaStamp::of(&metadata);
+            if stamp.inode == inode {
+                self.record_session_key(stamp, meta);
+            }
+        }
+        Ok(())
+    }
+
+    /// The session key of the `meta.json` version `stamp` names, or none when
+    /// the recorded key is missing or names another version.
+    pub(crate) fn session_key(&self, stamp: &MetaStamp) -> Option<SessionKey> {
+        let target = fs::read_link(self.session_key_path()?).ok()?;
+        let key: SessionKey = serde_json::from_str(target.to_str()?).ok()?;
+        (key.schema == SESSION_KEY_SCHEMA && key.stamp == *stamp).then_some(key)
+    }
+
+    /// Record that the `meta.json` version `stamp` names holds `meta`. A key
+    /// that cannot be written costs only a later read of the metadata.
+    pub(crate) fn record_session_key(&self, stamp: MetaStamp, meta: &RunMeta) {
+        let (Some(path), Ok(target)) = (
+            self.session_key_path(),
+            serde_json::to_string(&SessionKey {
+                schema: SESSION_KEY_SCHEMA.into(),
+                stamp,
+                backend: meta.backend.clone(),
+                session_id: meta.session_id.clone(),
+            }),
+        ) else {
+            return;
+        };
+        let temporary = path.with_file_name(format!(
+            ".{}.tmp-{}-{}",
+            self.handle,
+            std::process::id(),
+            SESSION_KEY_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut linked = std::os::unix::fs::symlink(&target, &temporary);
+        if linked
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            if let Some(keys) = path.parent() {
+                let _ = create_dir_all(keys);
+            }
+            linked = std::os::unix::fs::symlink(&target, &temporary);
+        }
+        if linked.is_ok() && fs::rename(&temporary, &path).is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+    }
+
+    fn session_key_path(&self) -> Option<PathBuf> {
+        Some(
+            self.dir
+                .parent()?
+                .parent()?
+                .join("session-keys")
+                .join(&self.handle),
+        )
     }
 
     /// Apply one metadata update while preserving concurrent lifecycle fields.
@@ -1464,7 +1568,7 @@ impl RunPaths {
             let mut meta = self.read_meta()?;
             let before = meta.clone();
             update(&mut meta);
-            write_json_atomic(&self.meta, &meta)?;
+            self.install_meta(&meta)?;
             self.emit_meta_events(&before, &meta);
             Ok((before.session_id != meta.session_id, meta))
         })?;
@@ -1481,7 +1585,7 @@ impl RunPaths {
             let mut meta = self.read_meta()?;
             let before = meta.clone();
             update(&mut meta)?;
-            write_json_atomic(&self.meta, &meta)?;
+            self.install_meta(&meta)?;
             self.emit_meta_events(&before, &meta);
             Ok((before.session_id != meta.session_id, meta))
         })?;
@@ -1902,6 +2006,12 @@ pub fn validate_handle(handle: &str) -> Result<()> {
 }
 
 pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    install_json(path, value).map(|_| ())
+}
+
+/// Replace `path` with `value` by rename, and return the inode installed.
+fn install_json<T: Serialize>(path: &Path, value: &T) -> Result<u64> {
+    use std::os::unix::fs::MetadataExt;
     let temporary = path.with_file_name(format!(
         ".{}.tmp-{}",
         path.file_name()
@@ -1909,12 +2019,16 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
             .unwrap_or("json"),
         std::process::id()
     ));
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<u64> {
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&temporary)
             .with_context(|| format!("create temporary file {}", temporary.display()))?;
+        let inode = file
+            .metadata()
+            .with_context(|| format!("inspect temporary file {}", temporary.display()))?
+            .ino();
         let bytes = serde_json::to_vec_pretty(value).context("serialize run record")?;
         file.write_all(&bytes)
             .with_context(|| format!("write temporary file {}", temporary.display()))?;
@@ -1923,7 +2037,7 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
         file.sync_all()
             .with_context(|| format!("sync temporary file {}", temporary.display()))?;
         fs::rename(&temporary, path).with_context(|| format!("install {}", path.display()))?;
-        Ok(())
+        Ok(inode)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
