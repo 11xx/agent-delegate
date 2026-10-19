@@ -1006,13 +1006,47 @@ fn legacy_prefix_status_resolves_and_refuses_ambiguity_for_every_file_backend() 
     }
 }
 
+const ISOLATED_BOUNDARY_READS: &str = "isolated_boundary_capture_reads_only_candidate_openings";
+
 #[test]
-fn boundary_capture_on_large_prefix_candidates_stays_within_three_seconds() {
+fn boundary_capture_on_large_prefix_candidates_reads_only_candidate_openings() {
+    // The byte count is process-wide, so it runs in a child where no sibling test reads files.
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            ISOLATED_BOUNDARY_READS,
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "isolated boundary read count failed:\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The isolated half of the large-candidate boundary test.
+///
+/// Boundary capture resolves identity and locators from bounded candidate
+/// openings, so the bytes it reads do not grow with the length of the
+/// candidates sharing a prefix. Reporting an ambiguous prefix reads only the
+/// candidates' openings; exact endpoints read the selected recording once for a
+/// resume and once more for a fork's inherited turns. Decoding a transcript to
+/// resolve it reads that transcript whole.
+#[test]
+#[ignore]
+fn isolated_boundary_capture_reads_only_candidate_openings() {
     use agent_delegate::exchange::Stores;
     for harness in ["claude", "codex", "pi"] {
         let fixture = Fixture::new(harness);
         let content = fixture.header.clone()
+            + &fixture.message("opening", "assistant", "opening message")
             + &fixture.message("history", "assistant", &"x".repeat(4 * 1024 * 1024 - 2048));
+        let recording = content.len() as u64;
         fs::write(&fixture.recording, &content).unwrap();
         for index in 2..=65 {
             let id = format!("00000000-0000-4000-8000-{index:012}");
@@ -1051,29 +1085,29 @@ fn boundary_capture_on_large_prefix_candidates_stays_within_three_seconds() {
             })
             .unwrap();
         let stores = Stores::rooted(harness, root).unwrap();
-        let started = Instant::now();
+        let before = bytes_read();
         // The prefix is ambiguous; discovery must report that without decoding every transcript.
         assert!(stores.record_start(&paths).is_err());
+        let read = bytes_read() - before;
         assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "{harness}: {:?}",
-            started.elapsed()
+            read < 2 * recording,
+            "{harness}: ambiguous prefix read {read} bytes of 65 recordings of {recording}"
         );
-        for mode in [
-            agent_delegate::RunMode::Resume,
-            agent_delegate::RunMode::Fork,
+        for (mode, passes) in [
+            (agent_delegate::RunMode::Resume, 1),
+            (agent_delegate::RunMode::Fork, 2),
         ] {
             paths
                 .modify_meta(|meta| meta.session_id = Some(SESSION.into()))
                 .unwrap();
             paths.modify_meta(|meta| meta.mode = mode).unwrap();
-            let started = Instant::now();
+            let before = bytes_read();
             stores.record_start(&paths).unwrap();
             stores.record_end(&paths, chrono::Utc::now()).unwrap();
+            let read = bytes_read() - before;
             assert!(
-                started.elapsed() < Duration::from_secs(3),
-                "{harness}: {:?}",
-                started.elapsed()
+                read < passes * recording + recording / 2,
+                "{harness} {mode:?}: exact capture read {read} bytes of a {recording}-byte recording"
             );
             let boundary: Value = serde_json::from_slice(
                 &fs::read(paths.dir.join("exchange-boundary.json")).unwrap(),
@@ -1083,6 +1117,16 @@ fn boundary_capture_on_large_prefix_candidates_stays_within_three_seconds() {
             assert_eq!(boundary["end"], content.len());
         }
     }
+}
+
+// Bytes this process has read through read(2) and its relatives, page cache included.
+fn bytes_read() -> u64 {
+    let io = fs::read_to_string("/proc/self/io").unwrap();
+    io.lines()
+        .find_map(|line| line.strip_prefix("rchar: "))
+        .unwrap()
+        .parse()
+        .unwrap()
 }
 
 #[test]
@@ -1136,9 +1180,7 @@ fn fork_capture_for_header_identity_decodes_only_selected_large_recording() {
         .unwrap();
     let stores = Stores::rooted("claude", fixture.root.join("claude/projects")).unwrap();
     let reads = RecordingReads::new(alias.parent().unwrap());
-    let started = Instant::now();
     stores.record_start(&paths).unwrap();
-    let elapsed = started.elapsed();
     let counts = reads.counts();
     assert!(counts[&alias] > 1, "the selected transcript must be read");
     for (path, count) in counts.iter().filter(|(path, _)| **path != alias) {
@@ -1149,7 +1191,6 @@ fn fork_capture_for_header_identity_decodes_only_selected_large_recording() {
             path.display()
         );
     }
-    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
     let boundary: Value =
         serde_json::from_slice(&fs::read(paths.dir.join("exchange-boundary.json")).unwrap())
             .unwrap();
