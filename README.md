@@ -2052,8 +2052,11 @@ exit                   # written after the child exits
   ID, first artifact and reroute target fields from `meta.json`. The transition
   writer truncates an incomplete final line before appending. Writers resume
   the fold from `.events-fold.json` and read only the lines after the final
-  line it names, so an append costs the same at any log length; a missing,
-  torn or mismatched checkpoint folds the whole log, as readers always do. Runs without an event file yield synthesized
+  line it names, so an append costs the same at any log length. The
+  checkpoint holds only while the log keeps the inode, length and
+  modification and change times it was saved with; a missing, torn or
+  mismatched checkpoint, or a log written since by anything else, folds the
+  whole log, as readers always do. Runs without an event file yield synthesized
   `dispatched` and, when an exit exists, `exited` events without changing the
   directory. A later rewrite of `exit` appends `exit-annotated` with the new
   status, reason and timestamp; the snapshot applies the annotation.

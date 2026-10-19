@@ -332,8 +332,10 @@ state.json uses agent-delegate-run-state/2 and folds events.jsonl. Missing
 snapshots are rebuilt; incomplete final lines are ignored until a writer
 truncates them. Writers resume the fold from .events-fold.json and read only
 lines after the final line it names, so an append costs the same at any log
-length; a missing or mismatched checkpoint folds the whole log, as readers
-always do. An exit records its terminal kind, which a reader uses to
+length. The checkpoint holds only while the log keeps the inode, length and
+modification and change times it was saved with; a missing or mismatched
+checkpoint, or a log written since by anything else, folds the whole log, as
+readers always do. An exit records its terminal kind, which a reader uses to
 backfill a missing event; older exit records without a kind use exited.
 An exit whose status, reason or end timestamp differs from the folded record
 gains one exit-annotated event. Active runs recover missing child PID, executor

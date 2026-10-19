@@ -360,21 +360,21 @@ fn lock(path: &Path, deadline: Option<Instant>) -> Result<File> {
     Ok(file)
 }
 
-const CHECKPOINT_SCHEMA: &str = "agent-delegate-run-fold/1";
+const CHECKPOINT_SCHEMA: &str = "agent-delegate-run-fold/2";
 
 /// The fold of every complete line of `events.jsonl`, and where those lines end.
 ///
 /// A whole fold reads the entire log. A resumed fold starts from the
 /// checkpoint a previous transition saved and reads only the bytes after it,
 /// so appending costs the same at any log length. The checkpoint is trusted
-/// only while the log still holds its final line, byte for byte, ending at its
-/// offset; otherwise — missing, torn, foreign, past the end of the log or
-/// followed by lines that do not fold — the whole log is folded instead. Lines
-/// past the offset, including any written by a binary that keeps no
-/// checkpoint, fold on top of it. Lines before the boundary are not re-read,
-/// so a writer does not notice them being rewritten; readers fold the whole
-/// log and do. The snapshot is never an input: each transition compares it
-/// with the projection of this fold and rewrites it when they differ.
+/// only while the log keeps the inode, length and modification and change
+/// times it had when the checkpoint was saved, and still holds the
+/// checkpoint's final line ending at its offset. Any write to the log since,
+/// whether an append by a binary that keeps no checkpoint or a line rewritten
+/// in place, changes those times, and a missing, torn or foreign checkpoint
+/// names no log; each folds the whole log instead. The snapshot is never an
+/// input: each transition compares it with the projection of this fold and
+/// rewrites it when they differ.
 struct Log {
     state: RunState,
     complete: u64,
@@ -389,7 +389,29 @@ struct Checkpoint {
     offset: u64,
     boundary_len: u64,
     boundary_sha256: String,
+    log: LogStamp,
     state: RunState,
+}
+
+/// Inode, length, and modification and change times of `events.jsonl`.
+#[derive(Serialize, Deserialize, PartialEq)]
+struct LogStamp {
+    inode: u64,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl LogStamp {
+    fn of(metadata: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            inode: metadata.ino(),
+            len: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
 }
 
 impl Log {
@@ -426,7 +448,7 @@ impl Log {
         }
         let start = saved.offset.checked_sub(saved.boundary_len)?;
         let mut file = crate::state_file::open(&paths.events).ok()?;
-        if file.metadata().ok()?.len() < saved.offset {
+        if LogStamp::of(&file.metadata().ok()?) != saved.log {
             return None;
         }
         let from = start.saturating_sub(1);
@@ -493,20 +515,22 @@ impl Log {
         Ok(())
     }
 
-    fn checkpoint(&self) -> Checkpoint {
+    fn checkpoint(&self, log: LogStamp) -> Checkpoint {
         Checkpoint {
             schema: CHECKPOINT_SCHEMA.into(),
             offset: self.complete,
             boundary_len: self.boundary.len() as u64,
             boundary_sha256: sha256(&self.boundary),
+            log,
             state: self.state.clone(),
         }
     }
 
-    /// Persist the checkpoint unless the one on disk already names this fold.
+    /// Persist the checkpoint unless the one on disk already names this fold
+    /// of the log as it now stands.
     fn save(&self, paths: &RunPaths) -> Result<()> {
         let path = checkpoint_path(paths);
-        let checkpoint = self.checkpoint();
+        let checkpoint = self.checkpoint(LogStamp::of(&fs::metadata(&paths.events)?));
         let current = match &self.saved {
             Some(saved) => saved == &checkpoint,
             None => crate::state_file::read(&path)
