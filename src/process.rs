@@ -52,6 +52,8 @@ struct ScopeStatus {
 
 pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
     use std::os::unix::process::CommandExt;
+    // Started through /proc/<pid>/exe, the helper is otherwise named "exe".
+    unsafe { libc::prctl(libc::PR_SET_NAME, c"agent-delegate".as_ptr()) };
     let paths = paths_for_directory(run_dir)?;
     let meta = paths.read_meta()?;
     let cgroup = fs::read_to_string("/proc/self/cgroup")?
