@@ -292,7 +292,8 @@ and modification time are unchanged, and each other run of the store is
 checked for a shared session once per reader, again only when its meta.json
 changes. Sharing is settled from the run's recorded session id and captured
 boundary; only an abbreviated id that its boundary leaves open is resolved
-through the session stores. Claude recording lookup falls back to the file status
+through the session stores, again on every update, since a recording added
+later can make it ambiguous. Claude recording lookup falls back to the file status
 locates when the observer's configured store cannot locate the run's session.
 Messages are sanitized, carry a time and role header,
 and retain at most 12 text lines or 2000 characters plus an elision marker.

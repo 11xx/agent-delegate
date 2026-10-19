@@ -1945,7 +1945,9 @@ other run in the store is checked for a shared session once per follower,
 again only when its `meta.json` changes. Its recorded session id and captured
 boundary settle the question; only an abbreviated id that the boundary leaves
 open is resolved through the session stores, so no other run's recording is
-read to rule it out.
+read to rule it out. That resolution is repeated on every update, because a
+recording added later can make the abbreviation ambiguous, and an update then
+fails as a fresh read would.
 Legacy live sessions retain
 streaming through their exclusive or estimated attribution. A missing session
 or a recording waiting for its confirmed turn is pending and prints no failure

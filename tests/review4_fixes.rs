@@ -1,16 +1,296 @@
 //! Readers of a run's exchange and writers of its event log agree with a
 //! whole read of the same files.
 //!
+//! - An incremental exchange reader keeps no answer about a peer run that
+//!   rests on resolving an abbreviated session id against the stores, so it
+//!   refuses the same ambiguity a fresh read refuses.
 //! - An event writer resumes its fold only from a log that is byte for byte
 //!   the one its checkpoint was taken from.
 use agent_delegate::events::{self, RunEvent, RunState};
-use agent_delegate::RunStore;
+use agent_delegate::{RunPaths, RunStore};
+use chrono::{Duration as Span, Utc};
 use serde_json::{json, Value};
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn record(session: &str, kind: &str, uuid: &str, at: chrono::DateTime<Utc>, text: &str) -> String {
+    let content = if kind == "assistant" {
+        json!([{"type":"text","text":text}])
+    } else {
+        json!(text)
+    };
+    format!(
+        "{}\n",
+        json!({"type":kind,"sessionId":session,"uuid":uuid,"parentUuid":null,"timestamp":at,
+            "cwd":"/fixtures/project","message":{"role":kind,"content":content}})
+    )
+}
+
+/// A Claude recording of `records` alternating user and assistant records,
+/// the way Claude names one: `<projects>/<encoded cwd>/<uuid>.jsonl`. Each
+/// record's text is `<kind> <index>: <filler>`.
+fn write_recording(path: &Path, session: &str, records: usize, start: chrono::DateTime<Utc>) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let filler = "fixture transcript text ".repeat(20);
+    let mut body = String::new();
+    for index in 0..records {
+        let kind = if index % 2 == 0 { "user" } else { "assistant" };
+        body.push_str(&record(
+            session,
+            kind,
+            &format!("{session}-{index}"),
+            start + Span::milliseconds(index as i64),
+            &format!("{kind} {index}: {filler}"),
+        ));
+    }
+    fs::write(path, body).unwrap();
+}
+
+/// Byte offset at which record `index` of a recording begins.
+fn record_offset(path: &Path, index: usize) -> u64 {
+    let body = fs::read(path).unwrap();
+    body.split_inclusive(|byte| *byte == b'\n')
+        .take(index)
+        .map(|line| line.len() as u64)
+        .sum()
+}
+
+struct Run<'a> {
+    backend: &'a str,
+    label: &'a str,
+    mode: &'a str,
+    session: &'a str,
+    /// The session id and offset the exchange boundary captured; without
+    /// one the run has no boundary.
+    boundary: Option<(&'a str, u64)>,
+    started: chrono::DateTime<Utc>,
+    ended: Option<chrono::DateTime<Utc>>,
+}
+
+struct Fixture {
+    root: PathBuf,
+    state: PathBuf,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/review4-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        Self { root, state }
+    }
+
+    fn store(&self) -> RunStore {
+        RunStore::new(self.state.join("agent-delegate"))
+    }
+
+    fn recording(&self, session: &str) -> PathBuf {
+        self.state
+            .join("claude/projects/-fixtures-project")
+            .join(format!("{session}.jsonl"))
+    }
+
+    fn meta(&self, paths: &RunPaths, run: &Run<'_>) -> Value {
+        json!({
+            "route":{"backend":run.backend,"effort":"low","model":"fixture-model","profile":"implement",
+                "provider":"fixture","route_version":"fixture","stability":"stable"},
+            "backend":run.backend,"mode":run.mode,"program":run.backend,
+            "argv":[],
+            "cwd":"/fixtures/project","repo":"/fixtures/project","brief_path":paths.brief,
+            "brief_source":"fixture","label":run.label,"session_id":run.session,
+            "start_timestamp":run.started,"first_output_deadline":run.started + Span::minutes(1),
+            "child_pid":null
+        })
+    }
+
+    fn add_run(&self, run: Run<'_>) -> RunPaths {
+        let paths = self
+            .store()
+            .create_run(Some(run.label), run.backend)
+            .unwrap();
+        fs::write(&paths.meta, self.meta(&paths, &run).to_string()).unwrap();
+        if let Some((captured, offset)) = run.boundary {
+            fs::write(
+                paths.dir.join("exchange-boundary.json"),
+                json!({
+                    "schema":"agent-delegate-exchange-boundary/1","backend":run.backend,
+                    "session_id":captured,"path":self.recording(captured),"offset":offset,
+                    "after_record":null,"record_mode":false,"end_record":null,
+                    "started_at":run.started,"unavailable":null,"turn_id":null,
+                    "end":null,"end_path":null,"ended_at":run.ended
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        events::append(&paths, "dispatched", json!({})).unwrap();
+        if let Some(ended) = run.ended {
+            fs::write(
+                &paths.exit,
+                json!({"kind":"exited","status":0,"end_timestamp":ended}).to_string(),
+            )
+            .unwrap();
+        }
+        paths
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-delegate"));
+        command
+            .args(args)
+            .env("XDG_STATE_HOME", &self.state)
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("CLAUDE_CONFIG_DIR", self.state.join("claude"))
+            .env("CODEX_HOME", self.state.join("codex"))
+            .env("PI_CODING_AGENT_DIR", self.state.join("pi"))
+            .env(
+                "PI_CODING_AGENT_SESSION_DIR",
+                self.state.join("pi/sessions"),
+            )
+            .env("OPENCODE_DATA_DIR", self.root.join("opencode"))
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID");
+        command
+    }
+
+    fn follow(&self, handle: &str, consumer: &str, output: &Path) -> Child {
+        self.command(&["follow", handle, "--consumer", consumer, "--json"])
+            .stdout(fs::File::create(output).unwrap())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn exchange(&self, handle: &str) -> Output {
+        self.command(&["exchange", handle, "--json", "--tail", "2000"])
+            .output()
+            .unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Wait until `output` contains one of `needles`, and return which.
+fn wait_for_any<'a>(output: &Path, needles: &[&'a str], child: &mut Child) -> &'a str {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let rows = fs::read_to_string(output).unwrap();
+        if let Some(found) = needles.iter().find(|needle| rows.contains(**needle)) {
+            return found;
+        }
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "follow exited early: {rows}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "follow never printed {needles:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn append_record(recording: &Path, session: &str, uuid: &str, text: &str) {
+    OpenOptions::new()
+        .append(true)
+        .open(recording)
+        .unwrap()
+        .write_all(record(session, "assistant", uuid, Utc::now(), text).as_bytes())
+        .unwrap();
+}
+
+/// A follower and a fresh read must agree once a peer's abbreviated session
+/// id stops naming one recording. The peer recorded only an abbreviation and
+/// captured no boundary, so whether it shares the followed session rests on
+/// resolving that abbreviation against the store. A follower that kept the
+/// answer from its first read would keep streaming after another recording
+/// with the same prefix appears, while a fresh read refuses the now
+/// ambiguous peer.
+#[test]
+fn a_follower_refuses_a_peer_whose_abbreviated_id_became_ambiguous() {
+    const SESSION: &str = "00000000-0000-4000-8000-00000000e100";
+    const SIBLING: &str = "00000000-0000-4000-8000-000000ffe1ff";
+    let abbreviated = &SESSION[..30];
+    assert!(SIBLING.starts_with(abbreviated));
+    let fixture = Fixture::new("ambiguous");
+    let started = Utc::now() - Span::minutes(30);
+    let recording = fixture.recording(SESSION);
+    write_recording(&recording, SESSION, 40, started);
+    fixture.add_run(Run {
+        backend: "claude",
+        label: "abbreviated",
+        mode: "run",
+        session: abbreviated,
+        boundary: None,
+        started: started - Span::hours(2),
+        ended: Some(started - Span::hours(1)),
+    });
+    let followed = fixture.add_run(Run {
+        backend: "claude",
+        label: "followed",
+        mode: "resume",
+        session: SESSION,
+        boundary: Some((SESSION, record_offset(&recording, 20))),
+        started,
+        ended: None,
+    });
+
+    let fresh = fixture.exchange(&followed.handle);
+    assert!(
+        fresh.status.success(),
+        "a fresh read of the unambiguous store failed: {}",
+        String::from_utf8_lossy(&fresh.stderr)
+    );
+    let output = fixture.root.join("follow.jsonl");
+    let mut child = fixture.follow(&followed.handle, "ambiguous", &output);
+    wait_for_any(&output, &["\"kind\":\"message\""], &mut child);
+
+    write_recording(&fixture.recording(SIBLING), SIBLING, 2, started);
+    let fresh = fixture.exchange(&followed.handle);
+    assert!(
+        !fresh.status.success(),
+        "a fresh read accepted the ambiguous peer: {}",
+        String::from_utf8_lossy(&fresh.stdout)
+    );
+    append_record(
+        &recording,
+        SESSION,
+        "appended",
+        "appended after the sibling",
+    );
+    let seen = wait_for_any(
+        &output,
+        &["exchange-unavailable", "appended after the sibling"],
+        &mut child,
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(
+        seen,
+        "exchange-unavailable",
+        "the follower kept its first answer about the ambiguous peer, while a fresh read \
+         refused it: {}{}",
+        String::from_utf8_lossy(&fresh.stdout),
+        String::from_utf8_lossy(&fresh.stderr)
+    );
+}
 
 fn stalled(since: &str) -> Value {
     json!({"signal": "unanswered-tool-call", "tool": "shell", "since": since})

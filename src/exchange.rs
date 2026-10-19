@@ -61,9 +61,10 @@ pub struct RunCursor {
     peers: PeerVerdicts,
 }
 
-/// Each peer run's settled answer to whether it shares the cursor's session,
-/// keyed by handle and valid while the peer's `meta.json` keeps its stamp. A
-/// sharing peer keeps the metadata its answer was read from.
+/// Each peer run's answer to whether it shares the cursor's session, keyed by
+/// handle and valid while the peer's `meta.json` keeps its stamp. Only an
+/// answer settled by the peer's own files is kept. A sharing peer keeps the
+/// metadata its answer was read from.
 type PeerVerdicts = BTreeMap<String, (MetaStamp, Option<crate::RunMeta>)>;
 
 /// Length, modification time and inode of a run's `meta.json`, which is
@@ -134,6 +135,16 @@ fn from_updates(
         exchange.earlier = earlier;
     }
     exchange
+}
+
+/// Whether a peer run shares a session, and what the answer rests on.
+#[derive(Clone, Copy)]
+enum Sharing {
+    /// Settled by the peer's recorded session id and captured boundary.
+    Recorded(bool),
+    /// Resolved from an abbreviated id through the stores, whose recordings
+    /// can change while the peer's files do not.
+    Resolved(bool),
 }
 
 /// Runs found sharing one session, and what kept the scan from being complete.
@@ -343,16 +354,16 @@ impl Stores {
         located: &Located,
         peer: &crate::RunPaths,
         other: &crate::RunMeta,
-    ) -> Result<bool> {
+    ) -> Result<Sharing> {
         let Some(id) = other.session_id.as_deref() else {
-            return Ok(false);
+            return Ok(Sharing::Recorded(false));
         };
         let ours = located.session.id.as_str();
         if id == ours {
-            return Ok(true);
+            return Ok(Sharing::Recorded(true));
         }
         if !ours.starts_with(id) {
-            return Ok(false);
+            return Ok(Sharing::Recorded(false));
         }
         if let Some(captured) = peer_boundary(peer, other)
             .ok()
@@ -360,19 +371,21 @@ impl Stores {
             .and_then(|boundary| boundary.session_id)
         {
             if captured == ours {
-                return Ok(true);
+                return Ok(Sharing::Recorded(true));
             }
             if !ours.starts_with(&captured) {
-                return Ok(false);
+                return Ok(Sharing::Recorded(false));
             }
         }
         match locate_run_session(self.harness_backends(&other.backend), other) {
-            Ok(peer) => Ok(peer.session.id == located.session.id
-                || peer
-                    .session
-                    .locator()
-                    .is_some_and(|locator| located.session.locator() == Some(locator))),
-            Err(error) if is_unrecorded(&error) => Ok(false),
+            Ok(peer) => Ok(Sharing::Resolved(
+                peer.session.id == located.session.id
+                    || peer
+                        .session
+                        .locator()
+                        .is_some_and(|locator| located.session.locator() == Some(locator)),
+            )),
+            Err(error) if is_unrecorded(&error) => Ok(Sharing::Resolved(false)),
             Err(error) => Err(error),
         }
     }
@@ -380,7 +393,8 @@ impl Stores {
     /// The other runs of `meta`'s backend that recorded into `located`'s
     /// session, and the first failure to tell whether some run did. Answers
     /// in `known` stand while the peer's `meta.json` is unchanged, so a scan
-    /// reads only the metadata of runs that are new or were rewritten.
+    /// reads only the metadata of runs that are new or were rewritten, and of
+    /// runs whose answer rests on the stores.
     fn session_peers(
         &self,
         paths: &crate::RunPaths,
@@ -417,15 +431,18 @@ impl Stores {
                     continue;
                 }
             };
-            let shares = if other.backend == meta.backend {
+            let sharing = if other.backend == meta.backend {
                 self.shares_session(located, &candidate, &other)
             } else {
-                Ok(false)
+                Ok(Sharing::Recorded(false))
             };
-            match shares {
-                Ok(shares) => {
+            match sharing {
+                Ok(sharing) => {
+                    let (Sharing::Recorded(shares) | Sharing::Resolved(shares)) = sharing;
                     let shared = shares.then_some(other);
-                    if let (Some(known), Some(stamp)) = (known.as_deref_mut(), stamp) {
+                    if let (Sharing::Recorded(_), Some(known), Some(stamp)) =
+                        (sharing, known.as_deref_mut(), stamp)
+                    {
                         known.insert(candidate.handle.clone(), (stamp, shared.clone()));
                     }
                     if let Some(other) = shared {
