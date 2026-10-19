@@ -2688,9 +2688,11 @@ fn validate_owned_identity_reading(
     StopAttempt::Terminated
 }
 
-/// Whether `pid` has exited: it no longer exists, or is a zombie awaiting reaping.
+/// Whether `pid` has exited: it no longer exists, is a zombie awaiting
+/// reaping, or the kernel is already tearing it down.
 fn process_exited(pid: u32) -> bool {
-    if process_is_zombie(pid) {
+    #[cfg(target_os = "linux")]
+    if fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| stat_shows_exit(&stat)) {
         return true;
     }
     #[cfg(unix)]
@@ -2702,6 +2704,27 @@ fn process_exited(pid: u32) -> bool {
     {
         false
     }
+}
+
+/// A `/proc/<pid>/stat` line of a zombie, or of a process past the start of
+/// `do_exit` (`PF_EXITING`). An exiting process can release its memory, and
+/// with it the environment that carries an owner token, well before it becomes
+/// a zombie.
+fn stat_shows_exit(stat: &str) -> bool {
+    const PF_EXITING: u64 = 0x4;
+    let Some((_, fields)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    // Fields after the command name: state, ppid, pgrp, session, tty_nr,
+    // tpgid, flags.
+    let fields: Vec<&str> = fields.split_whitespace().collect();
+    fields
+        .first()
+        .is_some_and(|state| *state == "Z" || *state == "X")
+        || fields
+            .get(6)
+            .and_then(|flags| flags.parse::<u64>().ok())
+            .is_some_and(|flags| flags & PF_EXITING != 0)
 }
 
 fn process_is_zombie(pid: u32) -> bool {

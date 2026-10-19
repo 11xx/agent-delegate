@@ -1,7 +1,9 @@
 //! Ownership verification reads a process's identity from `/proc` in several
 //! steps. Under host load a playground or backend that a concurrent closer
-//! kills can exit between those reads; these tests hold each interleaving by
-//! ending the process inside the owner-token read.
+//! kills can exit between those reads. The reaped and zombie interleavings are
+//! held by ending the process inside the owner-token read; the shorter window
+//! in which a process is exiting but not yet a zombie is checked through the
+//! stat line such a process shows.
 
 use super::{
     process_identity, process_owner_token, validate_owned_identity_reading, StopAttempt,
@@ -94,4 +96,34 @@ fn live_process_whose_token_cannot_be_read_stays_uncertain() {
         matches!(&attempt, StopAttempt::Uncertain(detail) if detail.contains("cannot verify process ownership")),
         "{attempt:?}"
     );
+}
+
+/// The stat line of a playground caught under host load after a concurrent
+/// closer's SIGKILL: still running, but `PF_EXITING` is set and its memory is
+/// released, so its owner token can no longer be read. Treating it as live
+/// makes `cancel` report uncertain ownership of a process that cannot survive.
+const EXITING_STAT: &str = "4242 (python3) R 1 4242 4242 0 -1 4195340 3384 574 0 0 4 1 0 0 20 0 1 0 12424343 0 0 18446744073709551615 0 0 0 0 0 0 0 16781318 0 0 0 0 17 8 0 0 0 0 0 0 0 0 0 0 0 0 9";
+
+#[test]
+fn process_past_the_start_of_exit_counts_as_exited() {
+    assert!(super::stat_shows_exit(EXITING_STAT));
+    assert!(super::stat_shows_exit(
+        &EXITING_STAT
+            .replacen(" R 1 ", " Z 1 ", 1)
+            .replacen("4195340", "4194304", 1)
+    ));
+}
+
+/// A live process's flags lack `PF_EXITING`; reading any other field as the
+/// flags, or any set flag as exit, would count a live owner as gone.
+#[test]
+fn live_process_stat_does_not_count_as_exited() {
+    let mut child = spawn_owned();
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(!super::stat_shows_exit(&stat), "{stat}");
+    assert!(!super::stat_shows_exit(
+        &EXITING_STAT.replacen("4195340", "4195336", 1)
+    ));
 }
