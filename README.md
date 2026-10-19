@@ -1182,7 +1182,7 @@ session's requests from the run's `start_timestamp` to its terminal record's
 
 - `usage.run_span` is this run's span: `handle`, `from`, `to`, `requests` and
   its own `measurement`.
-- `usage.split` is the whole division: `schema` (tapes' `tapes-usage-spans/4`),
+- `usage.split` is the whole division: `schema` (tapes' `tapes-usage-spans/5`),
   every run's span under `spans`, the `remainder` no span holds and `session`,
   the whole session in the spans' accounting basis, each with its `requests`
   and `measurement`. The spans and the remainder conserve `session` per
