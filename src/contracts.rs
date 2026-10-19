@@ -333,7 +333,7 @@ rejects it and names resume.
 follow-up HANDLE --brief FILE [--command-id ID] [--supersedes COMMAND-ID] [--json]
 retains queued briefs in submission order while a run is active. After the run
 ends and host cleanup finishes, one resumed child receives all pending briefs,
-each labeled with its command id. Claude and Pi batches use
+each labeled with its command id. Claude, Pi and OpenCode batches use
 plain-text stdin without a prompt argument. On a terminal run it dispatches immediately,
 including any still-pending briefs. --supersedes replaces only its named queued
 command under that parent; an unknown, dispatched or terminal command is rejected.
@@ -693,10 +693,10 @@ pi
 opencode
   steer: unsupported (no verified live input channel)
   follow-up: supported (supervised resume after exit)
-  Fresh: opencode2 run -m <provider>/<model> -- <prompt>
-  The -- marker preserves flag-like brief text as one literal argument.
-  Argument prompts must be smaller than 64 KiB (65536 UTF-8 bytes); larger
-  prompts are refused before launch.
+  Fresh: opencode2 run -m <provider>/<model> --
+  Prompts use plain-text stdin with no message argument at every size, so the
+  first user message is the prompt as written: opencode2 run joins message
+  arguments and wraps each one holding a space in quotes.
   OpenCode v2 has no --dir flag, so the child cwd is the repository. Its
   --model/-m syntax permits provider/model#variant, but the provider declares
   no variants here, so a `default` route omits #variant. Every effort currently

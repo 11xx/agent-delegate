@@ -24,7 +24,7 @@ pub enum StdinSource {
 }
 
 pub(crate) fn uses_plain_prompt_stdin(program: &str) -> bool {
-    matches!(program, "claude" | "pi")
+    matches!(program, "claude" | "pi" | OPENCODE_PROGRAM)
 }
 
 impl Invocation {
@@ -44,34 +44,17 @@ impl Invocation {
         Ok(invocation)
     }
 
-    fn from_argument_prompt(
-        program: impl Into<String>,
-        args: Vec<String>,
-        cwd: Option<PathBuf>,
-        prompt: String,
-    ) -> Result<Self> {
-        let program = program.into();
-        let invocation = Self {
-            program,
-            args,
-            cwd,
-            stdin: StdinSource::Null,
-        };
-        invocation.validate_prompt_channel(&prompt)?;
-        Ok(invocation)
-    }
-
     /// Check that `prompt` reaches this invocation through one channel only.
     ///
-    /// Codex stdin prompts use a final `-`; Claude and Pi use `--` without a
-    /// prompt argument. Argument prompts are final and have null child stdin.
+    /// Codex stdin prompts use a final `-`; Claude, Pi and OpenCode use `--`
+    /// without a prompt argument. Argument prompts are final and have null
+    /// child stdin.
     pub fn validate_prompt_channel(&self, prompt: &str) -> Result<()> {
         match (&self.stdin, self.args.last()) {
             (StdinSource::Prompt(actual), Some(marker))
                 if actual == prompt
                     && ((self.program == "codex" && marker == "-")
-                        || (matches!(self.program.as_str(), "claude" | "pi")
-                            && marker == "--"))
+                        || (uses_plain_prompt_stdin(&self.program) && marker == "--"))
                     && !self.args[..self.args.len() - 1]
                         .iter()
                         .any(|argument| argument == prompt) =>
@@ -840,10 +823,6 @@ pub fn build_opencode_invocation(
             route.provider
         )
     }
-    let prompt = prompt.into();
-    if prompt.len() >= 64 * 1024 {
-        bail!("refused: OpenCode argument prompts must be smaller than 64 KiB (65536 UTF-8 bytes)");
-    }
     let mut args = vec![
         "run".to_owned(),
         "-m".to_owned(),
@@ -861,10 +840,15 @@ pub fn build_opencode_invocation(
             args.extend(["--session".to_owned(), session_id, "--fork".to_owned()]);
         }
     }
+    // `opencode2 run` joins its message arguments, quoting each one that holds
+    // a space, so only stdin delivers the prompt's bytes as written.
     args.push("--".to_owned());
-    args.push(prompt.clone());
-
-    Invocation::from_argument_prompt(OPENCODE_PROGRAM, args, Some(repo.to_path_buf()), prompt)
+    Invocation::from_stdin_prompt(
+        OPENCODE_PROGRAM,
+        args,
+        Some(repo.to_path_buf()),
+        prompt.into(),
+    )
 }
 
 #[cfg(test)]
@@ -1665,7 +1649,7 @@ mod tests {
     }
 
     #[test]
-    fn opencode_fresh_uses_repository_cwd_and_argument_prompt_without_variant() {
+    fn opencode_fresh_uses_repository_cwd_and_stdin_prompt_without_variant() {
         let invocation = build_opencode_invocation(
             &opencode_route("default"),
             Path::new("/repo"),
@@ -1678,9 +1662,9 @@ mod tests {
         assert_eq!(invocation.cwd, Some(Path::new("/repo").to_path_buf()));
         assert_eq!(
             invocation.args,
-            ["run", "-m", "opencode-go/fixture-model", "--", "brief"]
+            ["run", "-m", "opencode-go/fixture-model", "--"]
         );
-        assert_eq!(invocation.stdin, StdinSource::Null);
+        assert_eq!(invocation.stdin, StdinSource::Prompt("brief".into()));
         assert_prompt(&invocation, "brief");
     }
 
@@ -1736,15 +1720,20 @@ mod tests {
                     brief,
                 )
                 .unwrap();
-                assert_eq!(&invocation.args[invocation.args.len() - 2..], ["--", brief]);
+                assert_eq!(invocation.args.last().map(String::as_str), Some("--"));
+                assert_eq!(invocation.stdin, StdinSource::Prompt(brief.into()));
                 invocation.validate_prompt_channel(brief).unwrap();
             }
         }
     }
 
     #[test]
-    fn opencode_refuses_prompts_at_the_argument_limit_in_every_mode() {
-        for bytes in [64 * 1024 - 1, 64 * 1024, 128 * 1024] {
+    fn opencode_prompts_use_stdin_at_every_size_in_every_mode() {
+        for prompt in [
+            "x".repeat(64 * 1024),
+            "é".repeat(64 * 1024),
+            "a prompt with spaces".to_owned(),
+        ] {
             for mode in [
                 OpenCodeMode::Fresh,
                 OpenCodeMode::Resume {
@@ -1754,29 +1743,18 @@ mod tests {
                     session_id: "fixture".into(),
                 },
             ] {
-                let result = build_opencode_invocation(
+                let invocation = build_opencode_invocation(
                     &opencode_route("default"),
                     Path::new("/repo"),
                     mode,
-                    "x".repeat(bytes),
-                );
-                if bytes < 64 * 1024 {
-                    assert!(result.is_ok());
-                } else {
-                    assert!(result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("smaller than 64 KiB"));
-                }
+                    &prompt,
+                )
+                .unwrap();
+                invocation.validate_prompt_channel(&prompt).unwrap();
+                assert_eq!(invocation.stdin, StdinSource::Prompt(prompt.clone()));
+                assert!(!invocation.args.contains(&prompt));
             }
         }
-        assert!(build_opencode_invocation(
-            &opencode_route("default"),
-            Path::new("/repo"),
-            OpenCodeMode::Fresh,
-            "é".repeat(32 * 1024)
-        )
-        .is_err());
     }
 
     #[test]
