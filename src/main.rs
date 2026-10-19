@@ -515,6 +515,9 @@ struct WaitArgs {
     /// Cancel the run if this waiting process dies before the run finishes.
     #[arg(long)]
     cancel_on_hangup: bool,
+    /// Stream the run log while waiting: the log, then only its appended
+    /// bytes. A log that is truncated or replaced is printed again from its
+    /// start after a notice on stderr.
     #[arg(long)]
     follow: bool,
     /// Stop waiting for the parent exit after this many seconds and exit 124
@@ -734,6 +737,9 @@ struct AttachArgs {
 #[derive(Debug, Args)]
 struct LogArgs {
     handle: String,
+    /// Print the log, then stream its appended bytes until the run exits. A
+    /// log that is truncated or replaced is printed again from its start
+    /// after a notice on stderr.
     #[arg(long)]
     follow: bool,
     #[arg(long, value_name = "LINES")]
@@ -2754,7 +2760,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
     let computer_use = meta.lifecycle.is_some();
     let started_waiting = Instant::now();
     let overall_timeout = args.timeout.map(Duration::from_secs);
-    let mut log_offset = 0;
+    let mut followed_log = FollowedLog::default();
     let first_output_deadline = args
         .first_output_timeout
         .map(|seconds| deadline_from(meta.start_timestamp, seconds))
@@ -2791,7 +2797,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
                 continue;
             }
             if args.follow {
-                stream_log_delta(&paths, &mut log_offset)?;
+                stream_log_delta(&paths, &mut followed_log)?;
             }
             record_arc_end(&paths, &exit);
             collect_wait_result(&paths, &exit, args.follow, args.json)?;
@@ -2922,52 +2928,73 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
             }
         }
         if args.follow {
-            stream_log_delta(&paths, &mut log_offset)?;
+            stream_log_delta(&paths, &mut followed_log)?;
         }
         thread::sleep(Duration::from_millis(200));
     }
 }
 
-fn stream_log_delta(paths: &RunPaths, offset: &mut usize) -> Result<()> {
-    let log = fs::read(&paths.log)
-        .with_context(|| format!("read followed log {}", paths.log.display()))?;
-    let delta = log_delta(&log, offset);
-    if !delta.is_empty() {
-        CliStdout::lock()
-            .write_all(delta)
-            .context("write followed log")?;
-        CliStdout::lock().flush().context("flush followed log")?;
+fn stream_log_delta(paths: &RunPaths, followed: &mut FollowedLog) -> Result<()> {
+    let appended = followed.read_appended(&paths.log)?;
+    if !appended.is_empty() {
+        let mut stdout = CliStdout::lock();
+        stdout.write_all(&appended).context("write followed log")?;
+        stdout.flush().context("flush followed log")?;
     }
     Ok(())
 }
 
-fn log_delta<'a>(log: &'a [u8], offset: &mut usize) -> &'a [u8] {
-    if log.len() < *offset {
-        *offset = 0;
+/// A log read incrementally: each read returns only the bytes appended since
+/// the previous one. A log that shrinks, or whose path now names another file,
+/// is read again from its start after a notice on stderr. A log that has gone
+/// missing after its first read yields nothing until its path exists again.
+#[derive(Default)]
+struct FollowedLog {
+    offset: u64,
+    identity: Option<(u64, u64)>,
+}
+
+impl FollowedLog {
+    fn read_appended(&mut self, path: &Path) -> Result<Vec<u8>> {
+        use std::io::{Seek, SeekFrom};
+        use std::os::unix::fs::MetadataExt;
+
+        let mut file = match fs::File::open(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && self.identity.is_some() => {
+                return Ok(Vec::new())
+            }
+            opened => opened.with_context(|| format!("open followed log {}", path.display()))?,
+        };
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("inspect followed log {}", path.display()))?;
+        let identity = (metadata.dev(), metadata.ino());
+        if self.identity.is_some_and(|known| known != identity) || metadata.len() < self.offset {
+            eprintln!(
+                "followed log {} was truncated or replaced; following it from its start",
+                path.display()
+            );
+            self.offset = 0;
+        }
+        self.identity = Some(identity);
+        let mut appended = Vec::new();
+        if metadata.len() > self.offset {
+            file.seek(SeekFrom::Start(self.offset))
+                .and_then(|_| {
+                    file.take(metadata.len() - self.offset)
+                        .read_to_end(&mut appended)
+                })
+                .with_context(|| format!("read followed log {}", path.display()))?;
+            self.offset += appended.len() as u64;
+        }
+        Ok(appended)
     }
-    let start = *offset;
-    *offset = log.len();
-    &log[start..]
 }
 
 /// The stub-resolver fixture the integration tests share.
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
 mod common;
-
-#[cfg(test)]
-mod wait_follow_tests {
-    use super::log_delta;
-
-    #[test]
-    fn log_delta_emits_only_new_bytes_and_handles_truncation() {
-        let mut offset = 0;
-        assert_eq!(log_delta(b"first\n", &mut offset), b"first\n");
-        assert_eq!(log_delta(b"first\nsecond\n", &mut offset), b"second\n");
-        assert_eq!(log_delta(b"reset\n", &mut offset), b"reset\n");
-        assert_eq!(offset, 6);
-    }
-}
 
 /// Print a finished run's result and record that `wait` collected it.
 fn collect_wait_result(
@@ -4015,33 +4042,19 @@ fn command_log(args: LogArgs) -> Result<()> {
 }
 
 fn follow_log(paths: &RunPaths, tail: Option<usize>) -> Result<()> {
-    let initial =
-        fs::read(&paths.log).with_context(|| format!("read log {}", paths.log.display()))?;
-    if let Some(lines) = tail {
-        CliStdout::lock()
-            .write_all(&tail_bytes(&initial, lines))
-            .context("write initial log tail")?;
-    } else {
-        CliStdout::lock()
-            .write_all(&initial)
-            .context("write initial log")?;
-    }
-    let mut offset = initial.len();
-    CliStdout::lock().flush().context("flush followed log")?;
+    let mut followed = FollowedLog::default();
+    let initial = followed.read_appended(&paths.log)?;
+    let initial = match tail {
+        Some(lines) => tail_bytes(&initial, lines),
+        None => initial,
+    };
+    let mut stdout = CliStdout::lock();
+    stdout.write_all(&initial).context("write initial log")?;
+    stdout.flush().context("flush followed log")?;
+    drop(stdout);
 
     loop {
-        let current = fs::read(&paths.log)
-            .with_context(|| format!("read followed log {}", paths.log.display()))?;
-        if current.len() < offset {
-            offset = 0;
-        }
-        if current.len() > offset {
-            CliStdout::lock()
-                .write_all(&current[offset..])
-                .context("write followed log")?;
-            CliStdout::lock().flush().context("flush followed log")?;
-            offset = current.len();
-        }
+        stream_log_delta(paths, &mut followed)?;
         if paths.read_exit()?.is_some() {
             break;
         }

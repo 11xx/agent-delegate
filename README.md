@@ -1362,6 +1362,10 @@ when no report exists, the streamed log is already the output:
 agent-delegate wait implement-20260828T120000Z-01ab --follow
 ```
 
+The follower reads only the bytes appended since its previous poll. A log that
+is truncated or replaced by another file is printed again from its start after
+a notice on stderr.
+
 It prints the Codex or Claude report when one exists. With an empty or missing
 report, it prints retained terminal status, report and log paths, and at most
 4096 UTF-8 bytes of normalized text from the final 64 KiB of the log. Opaque
@@ -1975,7 +1979,8 @@ agent-delegate log implement-20260828T120000Z-01ab --follow
 
 The first form prints the complete log or its requested tail. The follow form
 prints existing content, streams appended content, and stops after `exit` is
-recorded.
+recorded. It reads only appended bytes, and prints a truncated or replaced log
+again from its start after a notice on stderr, as `wait --follow` does.
 
 ### `backends`
 

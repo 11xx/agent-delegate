@@ -436,6 +436,9 @@ diagnostic, not authorization. A missing, failed, stopped, dead, mismatched,
 or otherwise uncertain watch permits ordinary wait and names the evidence;
 a missing watch needs no warning. Terminal collection, timeout, and startup
 stall outcomes keep precedence, and --follow does not override the guard.
+wait --follow and log --follow print the log, then only its appended bytes;
+a log that is truncated or replaced is printed again from its start after a
+notice on stderr.
 status answers live run observations; a completion watch answers notification
 state. queued means Codex accepted the queue request, not that the parent
 received it; there is no receipt channel, so delivery is never recorded. A
