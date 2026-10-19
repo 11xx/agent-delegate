@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -63,7 +63,14 @@ pub fn emit_best_effort(paths: &RunPaths, kind: &str, data: Value) {
     best_effort(paths, || {
         let deadline = Instant::now() + LOCK_WAIT;
         let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), Some(deadline))?;
-        transition(paths, Some((kind, data)), false, Some(deadline)).map(|_| ())
+        transition(
+            paths,
+            Some((kind, data)),
+            false,
+            Some(deadline),
+            Fold::Resumed,
+        )
+        .map(|_| ())
     })
 }
 
@@ -77,6 +84,7 @@ pub(crate) fn terminal_best_effort(paths: &RunPaths, kind: &str, exit: &ExitReco
             Some((kind, exit_data(paths, exit))),
             false,
             Some(Instant::now() + LOCK_WAIT),
+            Fold::Resumed,
         )
         .map(|_| ())
     })
@@ -89,7 +97,7 @@ pub(crate) fn backfill_best_effort(paths: &RunPaths) {
     best_effort(paths, || {
         let deadline = Instant::now() + LOCK_WAIT;
         let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), Some(deadline))?;
-        transition(paths, None, false, Some(deadline)).map(|_| ())
+        transition(paths, None, false, Some(deadline), Fold::Resumed).map(|_| ())
     })
 }
 
@@ -352,27 +360,183 @@ fn lock(path: &Path, deadline: Option<Instant>) -> Result<File> {
     Ok(file)
 }
 
-fn read_complete(paths: &RunPaths) -> Result<(Vec<RunEvent>, u64)> {
-    let bytes = crate::state_file::read(&paths.events)?;
-    let complete = bytes
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |at| at + 1);
-    let mut events = Vec::new();
-    for line in bytes[..complete]
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-    {
-        events.push(
-            serde_json::from_slice(line)
-                .with_context(|| format!("parse {}", paths.events.display()))?,
-        );
+const CHECKPOINT_SCHEMA: &str = "agent-delegate-run-fold/1";
+
+/// The fold of every complete line of `events.jsonl`, and where those lines end.
+///
+/// A whole fold reads the entire log. A resumed fold starts from the
+/// checkpoint a previous transition saved and reads only the bytes after it,
+/// so appending costs the same at any log length. The checkpoint is trusted
+/// only while the log still holds its final line, byte for byte, ending at its
+/// offset; otherwise — missing, torn, foreign, past the end of the log or
+/// followed by lines that do not fold — the whole log is folded instead. Lines
+/// past the offset, including any written by a binary that keeps no
+/// checkpoint, fold on top of it. Lines before the boundary are not re-read,
+/// so a writer does not notice them being rewritten; readers fold the whole
+/// log and do. The snapshot is never an input: each transition compares it
+/// with the projection of this fold and rewrites it when they differ.
+struct Log {
+    state: RunState,
+    complete: u64,
+    boundary: Vec<u8>,
+    events: Option<Vec<RunEvent>>,
+    saved: Option<Checkpoint>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Checkpoint {
+    schema: String,
+    offset: u64,
+    boundary_len: u64,
+    boundary_sha256: String,
+    state: RunState,
+}
+
+impl Log {
+    fn whole(paths: &RunPaths) -> Result<Self> {
+        let mut log = Self {
+            state: RunState::empty(&paths.handle),
+            complete: 0,
+            boundary: Vec::new(),
+            events: Some(Vec::new()),
+            saved: None,
+        };
+        log.extend(paths, &crate::state_file::read(&paths.events)?)?;
+        Ok(log)
     }
-    RunState::fold(&paths.handle, &events)?;
-    Ok((events, complete as u64))
+
+    fn resumed(paths: &RunPaths) -> Result<Self> {
+        if let Some(log) = Self::from_checkpoint(paths) {
+            return Ok(log);
+        }
+        let mut log = Self::whole(paths)?;
+        log.events = None;
+        Ok(log)
+    }
+
+    fn from_checkpoint(paths: &RunPaths) -> Option<Self> {
+        let saved: Checkpoint =
+            serde_json::from_slice(&crate::state_file::read(&checkpoint_path(paths)).ok()?).ok()?;
+        if saved.schema != CHECKPOINT_SCHEMA
+            || saved.state.schema != STATE_SCHEMA
+            || saved.state.handle != paths.handle
+            || (saved.offset == 0) != (saved.boundary_len == 0)
+        {
+            return None;
+        }
+        let start = saved.offset.checked_sub(saved.boundary_len)?;
+        let mut file = crate::state_file::open(&paths.events).ok()?;
+        if file.metadata().ok()?.len() < saved.offset {
+            return None;
+        }
+        let from = start.saturating_sub(1);
+        file.seek(SeekFrom::Start(from)).ok()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        let (preceding, rest) = bytes.split_at_checked((start - from) as usize)?;
+        let boundary = rest.get(..saved.boundary_len as usize)?;
+        if (start > 0 && preceding != b"\n")
+            || (saved.offset > 0 && !boundary.ends_with(b"\n"))
+            || sha256(boundary) != saved.boundary_sha256
+        {
+            return None;
+        }
+        let mut log = Self {
+            state: saved.state.clone(),
+            complete: saved.offset,
+            boundary: boundary.to_vec(),
+            events: None,
+            saved: Some(saved),
+        };
+        log.extend(paths, &rest[log.boundary.len()..]).ok()?;
+        Some(log)
+    }
+
+    /// Fold the complete lines of `bytes`, which continue the log at `complete`.
+    fn extend(&mut self, paths: &RunPaths, bytes: &[u8]) -> Result<()> {
+        let complete = bytes
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |at| at + 1);
+        let lines: Vec<&[u8]> = bytes[..complete]
+            .split_inclusive(|byte| *byte == b'\n')
+            .collect();
+        let mut events = Vec::new();
+        for line in &lines {
+            if line.len() > 1 {
+                events.push(
+                    serde_json::from_slice::<RunEvent>(line)
+                        .with_context(|| format!("parse {}", paths.events.display()))?,
+                );
+            }
+        }
+        for event in &events {
+            self.state.apply(event)?;
+        }
+        if let Some(last) = lines.last() {
+            self.boundary = last.to_vec();
+        }
+        self.complete += complete as u64;
+        if let Some(retained) = &mut self.events {
+            retained.extend(events);
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, event: RunEvent, line: Vec<u8>) -> Result<()> {
+        self.state.apply(&event)?;
+        self.complete += line.len() as u64;
+        self.boundary = line;
+        if let Some(events) = &mut self.events {
+            events.push(event);
+        }
+        Ok(())
+    }
+
+    fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            schema: CHECKPOINT_SCHEMA.into(),
+            offset: self.complete,
+            boundary_len: self.boundary.len() as u64,
+            boundary_sha256: sha256(&self.boundary),
+            state: self.state.clone(),
+        }
+    }
+
+    /// Persist the checkpoint unless the one on disk already names this fold.
+    fn save(&self, paths: &RunPaths) -> Result<()> {
+        let path = checkpoint_path(paths);
+        let checkpoint = self.checkpoint();
+        let current = match &self.saved {
+            Some(saved) => saved == &checkpoint,
+            None => crate::state_file::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Checkpoint>(&bytes).ok())
+                .is_some_and(|saved| saved == checkpoint),
+        };
+        if !current {
+            atomic_write(&path, &checkpoint, false)?;
+        }
+        Ok(())
+    }
+}
+
+fn checkpoint_path(paths: &RunPaths) -> std::path::PathBuf {
+    paths.dir.join(".events-fold.json")
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    atomic_write(path, value, true)
+}
+
+/// Replace `path` by rename. Without `sync`, a crash may leave the old, new or
+/// an empty file, so only files their reader validates skip it.
+fn atomic_write<T: Serialize>(path: &Path, value: &T, sync: bool) -> Result<()> {
     let suffix = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temporary = path.with_extension(format!("tmp-{}-{suffix}", std::process::id()));
     let result = (|| {
@@ -382,7 +546,9 @@ fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
             .open(&temporary)?;
         serde_json::to_writer(&mut file, value)?;
         file.write_all(b"\n")?;
-        file.sync_all()?;
+        if sync {
+            file.sync_all()?;
+        }
         fs::rename(&temporary, path)?;
         Ok(())
     })();
@@ -392,19 +558,18 @@ fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     result
 }
 
-fn repair_snapshot(paths: &RunPaths, events: &[RunEvent]) -> Result<RunState> {
-    let folded = projected_state(paths, events)?;
+fn repair_snapshot(paths: &RunPaths, folded: &RunState) -> Result<RunState> {
+    let projected = projected_state(paths, folded.clone());
     let current = crate::state_file::read(&paths.state)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<RunState>(&bytes).ok());
-    if current.as_ref() != Some(&folded) {
-        atomic_json(&paths.state, &folded)?;
+    if current.as_ref() != Some(&projected) {
+        atomic_json(&paths.state, &projected)?;
     }
-    Ok(folded)
+    Ok(projected)
 }
 
-fn projected_state(paths: &RunPaths, events: &[RunEvent]) -> Result<RunState> {
-    let mut state = RunState::fold(&paths.handle, events)?;
+fn projected_state(paths: &RunPaths, mut state: RunState) -> RunState {
     if state.terminal.is_some() {
         if let Ok(meta) = paths.read_meta() {
             state.child_pid = state.child_pid.or(meta.child_pid);
@@ -420,7 +585,7 @@ fn projected_state(paths: &RunPaths, events: &[RunEvent]) -> Result<RunState> {
             state.rerouted_to = state.rerouted_to.or(meta.rerouted_to);
         }
     }
-    Ok(state)
+    state
 }
 
 fn exit_matches(data: Option<&Value>, exit: &ExitRecord) -> bool {
@@ -499,7 +664,7 @@ fn missing_meta_events(
 
 pub fn append(paths: &RunPaths, kind: &str, data: Value) -> Result<Option<RunEvent>> {
     let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), None)?;
-    Ok(transition(paths, Some((kind, data)), false, None)?.1)
+    Ok(transition(paths, Some((kind, data)), false, None, Fold::Resumed)?.1)
 }
 
 fn exit_data(paths: &RunPaths, exit: &ExitRecord) -> Value {
@@ -551,11 +716,20 @@ fn exit_data(paths: &RunPaths, exit: &ExitRecord) -> Value {
     data
 }
 
+/// How a transition folds the log: readers take every event, writers only the
+/// fold.
+#[derive(Clone, Copy)]
+enum Fold {
+    Whole,
+    Resumed,
+}
+
 fn transition(
     paths: &RunPaths,
     request: Option<(&str, Value)>,
     initialize: bool,
     deadline: Option<Instant>,
+    fold: Fold,
 ) -> Result<(Vec<RunEvent>, Option<RunEvent>)> {
     if let Some((_, data)) = &request {
         if !data.is_object() {
@@ -572,8 +746,11 @@ fn transition(
             .create_new(true)
             .open(&paths.events)?;
     }
-    let (mut events, complete) = read_complete(paths)?;
-    let state = repair_snapshot(paths, &events)?;
+    let mut log = match fold {
+        Fold::Whole => Log::whole(paths)?,
+        Fold::Resumed => Log::resumed(paths)?,
+    };
+    let state = repair_snapshot(paths, &log.state)?;
     let mut planned: Vec<(String, Value, bool)> = Vec::new();
     let requested_kind = request.as_ref().map(|(kind, _)| *kind);
     let request_is_terminal = request.as_ref().is_some_and(|(kind, _)| is_terminal(kind));
@@ -609,8 +786,8 @@ fn transition(
     let mut requested_event = None;
     if !planned.is_empty() {
         let mut file = OpenOptions::new().append(true).open(&paths.events)?;
-        if file.metadata()?.len() != complete {
-            file.set_len(complete)?;
+        if file.metadata()?.len() != log.complete {
+            file.set_len(log.complete)?;
             file.seek(SeekFrom::End(0))?;
         }
         let attempt = paths
@@ -619,13 +796,13 @@ fn transition(
             .flatten()
             .map_or(1, |context| context.attempt);
         for (kind, data, requested) in planned {
-            let current = RunState::fold(&paths.handle, &events)?;
+            let current = &log.state;
             if (current.terminal.is_some() && is_lifecycle(&kind))
-                || request_matches(&current, &kind, &data)
+                || request_matches(current, &kind, &data)
             {
                 continue;
             }
-            let seq = events.len() as u64 + 1;
+            let seq = current.last_seq + 1;
             let event = RunEvent {
                 schema: EVENT_SCHEMA.into(),
                 handle: paths.handle.clone(),
@@ -638,17 +815,19 @@ fn transition(
                 data,
                 synthesized: false,
             };
-            serde_json::to_writer(&mut file, &event)?;
-            file.write_all(b"\n")?;
+            let mut line = serde_json::to_vec(&event)?;
+            line.push(b'\n');
+            file.write_all(&line)?;
             file.sync_all()?;
-            events.push(event.clone());
-            atomic_json(&paths.state, &projected_state(paths, &events)?)?;
+            log.push(event.clone(), line)?;
+            atomic_json(&paths.state, &projected_state(paths, log.state.clone()))?;
             if requested {
                 requested_event = Some(event);
             }
         }
     }
-    Ok((events, requested_event))
+    let _ = log.save(paths);
+    Ok((log.events.unwrap_or_default(), requested_event))
 }
 
 pub fn dispatch(paths: &RunPaths, meta: &RunMeta) -> Result<()> {
@@ -657,7 +836,7 @@ pub fn dispatch(paths: &RunPaths, meta: &RunMeta) -> Result<()> {
         data["execution"] = json!("codex-daemon");
         data["process_ownership"] = json!("transport-only");
     }
-    transition(paths, Some(("dispatched", data)), true, None)?;
+    transition(paths, Some(("dispatched", data)), true, None, Fold::Resumed)?;
     Ok(())
 }
 
@@ -668,6 +847,7 @@ pub(crate) fn annotated_best_effort(paths: &RunPaths, exit: &ExitRecord) {
             Some(("exit-annotated", exit_data(paths, exit))),
             false,
             Some(Instant::now() + LOCK_WAIT),
+            Fold::Resumed,
         )
         .map(|_| ())
     })
@@ -861,7 +1041,7 @@ pub fn read(paths: &RunPaths) -> Result<Vec<RunEvent>> {
 /// Observe complete retained events without repairing snapshots or backfilling.
 pub(crate) fn read_recorded(paths: &RunPaths) -> Result<Vec<RunEvent>> {
     if paths.events.exists() {
-        Ok(read_complete(paths)?.0)
+        Ok(Log::whole(paths)?.events.unwrap_or_default())
     } else {
         legacy(paths)
     }
@@ -877,7 +1057,7 @@ fn read_with_deadline(paths: &RunPaths, deadline: Option<Instant>) -> Result<Vec
         return legacy(paths);
     }
     let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), deadline)?;
-    Ok(transition(paths, None, false, deadline)?.0)
+    Ok(transition(paths, None, false, deadline, Fold::Whole)?.0)
 }
 
 fn legacy(paths: &RunPaths) -> Result<Vec<RunEvent>> {

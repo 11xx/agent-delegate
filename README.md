@@ -2012,6 +2012,7 @@ meta.json
 events.jsonl           # ordered run events
 state.json              # event-derived snapshot
 .events.lock            # run event transition lock
+.events-fold.json       # event-fold checkpoint that writers append from
 .events-error-reported  # one-time error-report marker, when needed
 .meta.lock              # internal metadata-write lock
 .lifecycle.lock         # at-most-once terminal-record lock
@@ -2046,7 +2047,10 @@ exit                   # written after the child exits
   `agent-delegate-run-state/2` fold and is rebuilt from complete event lines
   when missing or behind. Terminal snapshots fill missing child PID, executor
   ID, first artifact and reroute target fields from `meta.json`. The transition
-  writer truncates an incomplete final line before appending. Runs without an event file yield synthesized
+  writer truncates an incomplete final line before appending. Writers resume
+  the fold from `.events-fold.json` and read only the lines after the final
+  line it names, so an append costs the same at any log length; a missing,
+  torn or mismatched checkpoint folds the whole log, as readers always do. Runs without an event file yield synthesized
   `dispatched` and, when an exit exists, `exited` events without changing the
   directory. A later rewrite of `exit` appends `exit-annotated` with the new
   status, reason and timestamp; the snapshot applies the annotation.

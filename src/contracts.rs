@@ -330,7 +330,10 @@ rerouted names the replacement on the original run, while dispatched carries
 rerouted_from on the replacement. Both relationships fold into state.json.
 state.json uses agent-delegate-run-state/2 and folds events.jsonl. Missing
 snapshots are rebuilt; incomplete final lines are ignored until a writer
-truncates them. An exit records its terminal kind, which a reader uses to
+truncates them. Writers resume the fold from .events-fold.json and read only
+lines after the final line it names, so an append costs the same at any log
+length; a missing or mismatched checkpoint folds the whole log, as readers
+always do. An exit records its terminal kind, which a reader uses to
 backfill a missing event; older exit records without a kind use exited.
 An exit whose status, reason or end timestamp differs from the folded record
 gains one exit-annotated event. Active runs recover missing child PID, executor
