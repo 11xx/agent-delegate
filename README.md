@@ -535,6 +535,15 @@ unanswered-tool-call`, `tool`, `summary`, `since`, and `age_secs`. That call's
 result, or the end of its turn, emits `stall-cleared`; results of other
 parallel calls leave the stall in place. Ordinary runs are
 tailed through child exit; computer-use rounds are outside this tailer.
+A Codex or Pi run's tail stops where the first later run of its backend
+started in the same recording. A tail pass rules out a run whose current
+session key names another backend, and a run of the same backend that has no
+boundary file or whose current boundary key names another recording, without
+reading its files. It reads any other run's `meta.json` and boundary and
+records the keys they settle. Once every run's keys are current, a pass reads
+only the tailed run's own files and those of runs that started in its
+recording, whatever the store holds; each other run still costs a few `stat`
+calls and a `readlink`.
 `exit-annotated` carries a later exit record and updates the snapshot's exit
 fields. `rerouted` names the replacement on the original run, while the
 replacement's `dispatched` event names `rerouted_from`; both fold into the
@@ -2037,9 +2046,14 @@ ${XDG_STATE_HOME:-$HOME/.local/state}/agent-delegate/runs/<handle>/
 ```
 
 Beside `runs/`, `session-keys/<handle>` is a symlink whose target names the
-backend and session id of one version of that run's `meta.json`. It is a
-cache: a missing or out-of-date key is rebuilt from the run's `meta.json`, and
-a key without its run is ignored.
+backend and session id of one version of that run's `meta.json`, and
+`boundary-keys/<handle>` one whose target names the backend and recording of
+one version of the boundary file the run's span start is read from
+(`exchange-boundary.json`, or `codex-activity-boundary.json` when that is
+absent). Each key is a cache, trusted only while its file keeps the length,
+modification and change times and inode the key records: a missing or
+out-of-date key is rebuilt from the run's files, and a key without its run is
+ignored.
 
 Each run directory contains:
 

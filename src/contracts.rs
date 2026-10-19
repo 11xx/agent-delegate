@@ -335,7 +335,12 @@ activity records turn starts and ends, tool calls and results, messages and
 coalesced usage with bounded metadata; raw content stays in backend files.
 The oldest unanswered tool call, paired with results by call_id, emits stalled
 with its tool, since and age; its result or the end of its turn emits
-stall-cleared. Computer-use rounds are not tailed.
+stall-cleared. Computer-use rounds are not tailed. A Codex or Pi run's tail
+stops at the start of the first later run in its recording. A tail pass rules
+out a run whose current session key names another backend, and a run of the
+same backend that has no boundary file or whose boundary-keys/<handle> symlink
+names another recording for the boundary file it holds now, without reading
+its files; it reads any other run's files and records the keys they settle.
 exit-annotated carries a later exit record and updates the snapshot;
 rerouted names the replacement on the original run, while dispatched carries
 rerouted_from on the replacement. Both relationships fold into state.json.

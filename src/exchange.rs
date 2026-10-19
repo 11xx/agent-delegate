@@ -833,27 +833,55 @@ const BOUNDARY_SCHEMA: &str = "agent-delegate-exchange-boundary/1";
 const RECORDING_BYTES: u64 = 4 * 1024 * 1024;
 const RECORD_BYTES: u64 = RECORDING_BYTES;
 
+const EXCHANGE_BOUNDARY: &str = "exchange-boundary.json";
+const CODEX_ACTIVITY_BOUNDARY: &str = "codex-activity-boundary.json";
+/// The files a run's boundary can be read from. Only the first that exists
+/// can hold it.
+const BOUNDARY_FILES: [&str; 2] = [EXCHANGE_BOUNDARY, CODEX_ACTIVITY_BOUNDARY];
+
 fn boundary_path(paths: &crate::RunPaths) -> PathBuf {
-    paths.dir.join("exchange-boundary.json")
+    paths.dir.join(EXCHANGE_BOUNDARY)
+}
+
+/// The boundary file a run's boundary was read from, and the version read.
+type BoundaryVersion = (&'static str, crate::store::FileStamp);
+
+/// The bytes of the run file `name`, with the stamp of the version read.
+fn read_stamped(
+    paths: &crate::RunPaths,
+    name: &'static str,
+) -> std::io::Result<(Vec<u8>, BoundaryVersion)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(paths.dir.join(name))?;
+    let stamp = crate::store::FileStamp::of(&file.metadata()?);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok((bytes, (name, stamp)))
 }
 
 fn run_boundary(paths: &crate::RunPaths, meta: &crate::RunMeta) -> Result<RunBoundary> {
-    match std::fs::read(boundary_path(paths)) {
-        Ok(bytes) => {
+    read_boundary(paths, meta).map(|(boundary, _)| boundary)
+}
+
+fn read_boundary(
+    paths: &crate::RunPaths,
+    meta: &crate::RunMeta,
+) -> Result<(RunBoundary, BoundaryVersion)> {
+    match read_stamped(paths, EXCHANGE_BOUNDARY) {
+        Ok((bytes, version)) => {
             let boundary: RunBoundary = serde_json::from_slice(&bytes)?;
             anyhow::ensure!(
                 boundary.schema == BOUNDARY_SCHEMA && boundary.backend == meta.backend,
                 "run exchange boundary does not match its backend"
             );
-            Ok(boundary)
+            Ok((boundary, version))
         }
         Err(error)
             if error.kind() == std::io::ErrorKind::NotFound
                 && crate::codex::is_app_server(meta) =>
         {
-            let value: Value = serde_json::from_slice(&std::fs::read(
-                paths.dir.join("codex-activity-boundary.json"),
-            )?)?;
+            let (bytes, version) = read_stamped(paths, CODEX_ACTIVITY_BOUNDARY)?;
+            let value: Value = serde_json::from_slice(&bytes)?;
             anyhow::ensure!(
                 value["schema"] == "agent-delegate-codex-activity-boundary/1",
                 "unsupported Codex activity boundary"
@@ -864,7 +892,7 @@ fn run_boundary(paths: &crate::RunPaths, meta: &crate::RunMeta) -> Result<RunBou
             if meta.session_id.as_deref() != Some(session) {
                 return Err(ExecutorMismatch.into());
             }
-            Ok(RunBoundary {
+            let boundary = RunBoundary {
                 schema: BOUNDARY_SCHEMA.into(),
                 backend: "codex".into(),
                 session_id: Some(session.into()),
@@ -881,7 +909,8 @@ fn run_boundary(paths: &crate::RunPaths, meta: &crate::RunMeta) -> Result<RunBou
                 end: None,
                 end_path: None,
                 ended_at: None,
-            })
+            };
+            Ok((boundary, version))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Err(BoundaryAbsent(format!("run exchange boundary unavailable: {error}")).into())
@@ -913,8 +942,17 @@ fn is_boundary_absent(error: &anyhow::Error) -> bool {
 /// belongs to another executor. A boundary that cannot be read is an error:
 /// the peer's span is unknown, not absent.
 fn peer_boundary(paths: &crate::RunPaths, meta: &crate::RunMeta) -> Result<Option<RunBoundary>> {
-    match run_boundary(paths, meta) {
-        Ok(boundary) => Ok(Some(boundary)),
+    Ok(versioned_peer_boundary(paths, meta)?.map(|(boundary, _)| boundary))
+}
+
+/// A peer's captured boundary, as `peer_boundary` reads it, with the version
+/// of the file it was read from.
+fn versioned_peer_boundary(
+    paths: &crate::RunPaths,
+    meta: &crate::RunMeta,
+) -> Result<Option<(RunBoundary, BoundaryVersion)>> {
+    match read_boundary(paths, meta) {
+        Ok(found) => Ok(Some(found)),
         Err(error)
             if is_boundary_absent(&error) || error.downcast_ref::<ExecutorMismatch>().is_some() =>
         {
@@ -922,6 +960,82 @@ fn peer_boundary(paths: &crate::RunPaths, meta: &crate::RunMeta) -> Result<Optio
         }
         Err(error) => Err(error.context(format!("run {} exchange boundary", paths.handle))),
     }
+}
+
+const BOUNDARY_KEY_SCHEMA: &str = "agent-delegate-boundary-key/1";
+const BOUNDARY_KEYS: &str = "boundary-keys";
+
+/// The backend and recording that one version of a run's boundary file
+/// names, kept as the run's key in the store's `boundary-keys` index. It holds
+/// only while that file is the run's first boundary file and keeps the stamp
+/// the key records.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct BoundaryKey {
+    schema: String,
+    file: String,
+    stamp: crate::store::FileStamp,
+    backend: String,
+    path: Option<PathBuf>,
+}
+
+/// What a run's boundary files and key settle about where a run of
+/// `backend` started, without reading its files.
+enum IndexedStart {
+    /// The run has no boundary file, or its current key names another
+    /// recording: it captured no start in the recording asked about.
+    Elsewhere,
+    /// Its current key names the recording asked about.
+    Here,
+    /// Its key is missing, out of date or names another backend.
+    Unknown,
+}
+
+fn indexed_start(
+    candidate: &crate::RunPaths,
+    backend: &str,
+    path: &std::path::Path,
+) -> IndexedStart {
+    for file in BOUNDARY_FILES {
+        let stamp = match std::fs::metadata(candidate.dir.join(file)) {
+            Ok(metadata) => crate::store::FileStamp::of(&metadata),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return IndexedStart::Unknown,
+        };
+        return match candidate.read_key::<BoundaryKey>(BOUNDARY_KEYS) {
+            Some(key)
+                if key.schema == BOUNDARY_KEY_SCHEMA
+                    && key.file == file
+                    && key.stamp == stamp
+                    && key.backend == backend =>
+            {
+                if key.path.as_deref() == Some(path) {
+                    IndexedStart::Here
+                } else {
+                    IndexedStart::Elsewhere
+                }
+            }
+            _ => IndexedStart::Unknown,
+        };
+    }
+    IndexedStart::Elsewhere
+}
+
+/// Record that the boundary file version `version` holds `boundary`.
+fn record_boundary_key(
+    candidate: &crate::RunPaths,
+    (file, stamp): BoundaryVersion,
+    boundary: &RunBoundary,
+) {
+    candidate.record_key(
+        BOUNDARY_KEYS,
+        &BoundaryKey {
+            schema: BOUNDARY_KEY_SCHEMA.into(),
+            file: file.into(),
+            stamp,
+            backend: boundary.backend.clone(),
+            path: boundary.path.clone(),
+        },
+    );
 }
 
 /// The run store holding `paths`.
@@ -1013,6 +1127,10 @@ pub(crate) fn activity_start(paths: &crate::RunPaths, path: &std::path::Path) ->
 /// Runs are compared by recording, which is one canonical locator per session,
 /// so abbreviated and full session ids of a recording agree. A peer whose
 /// boundary cannot be read is an error: the bound is unknown, not absent.
+/// A run whose current session key names another backend, or whose boundary
+/// files and current boundary key show it started in another recording, is
+/// ruled out without reading its files; any other run's files are read and
+/// the keys they settle recorded.
 pub(crate) fn activity_end(paths: &crate::RunPaths, path: &std::path::Path) -> Result<Option<u64>> {
     let meta = paths.read_meta()?;
     let Some(boundary) = peer_boundary(paths, &meta)? else {
@@ -1021,23 +1139,50 @@ pub(crate) fn activity_end(paths: &crate::RunPaths, path: &std::path::Path) -> R
     let mut end = boundary
         .end
         .filter(|_| boundary.end_path.as_deref().is_none_or(|end| end == path));
-    for candidate in store_of(paths)?.list_paths()? {
-        if candidate.handle == paths.handle || !candidate.meta.exists() {
-            continue;
-        }
-        let other = candidate
+    let read_meta = |candidate: &crate::RunPaths| {
+        candidate
             .read_meta()
-            .with_context(|| format!("run {} metadata is unreadable", candidate.handle))?;
-        if other.backend != meta.backend {
+            .with_context(|| format!("run {} metadata is unreadable", candidate.handle))
+    };
+    for candidate in store_of(paths)?.list_paths()? {
+        if candidate.handle == paths.handle {
             continue;
         }
-        if let Some(next) = peer_boundary(&candidate, &other)? {
-            let later = next.offset > boundary.offset
-                || next.started_at.unwrap_or(other.start_timestamp)
-                    > boundary.started_at.unwrap_or(meta.start_timestamp);
-            if next.path.as_deref() == Some(path) && next.offset >= boundary.offset && later {
-                end = Some(end.map_or(next.offset, |end| end.min(next.offset)));
+        let Ok(metadata) = std::fs::metadata(&candidate.meta) else {
+            continue;
+        };
+        let stamp = crate::store::FileStamp::of(&metadata);
+        let mut read = None;
+        let backend = match candidate.session_key(&stamp) {
+            Some(key) => key.backend,
+            None => {
+                let other = read_meta(&candidate)?;
+                candidate.record_session_key(stamp, &other);
+                read.insert(other).backend.clone()
             }
+        };
+        if backend != meta.backend {
+            continue;
+        }
+        let indexed = indexed_start(&candidate, &backend, path);
+        if matches!(indexed, IndexedStart::Elsewhere) {
+            continue;
+        }
+        let other = match read {
+            Some(other) => other,
+            None => read_meta(&candidate)?,
+        };
+        let Some((next, version)) = versioned_peer_boundary(&candidate, &other)? else {
+            continue;
+        };
+        if matches!(indexed, IndexedStart::Unknown) {
+            record_boundary_key(&candidate, version, &next);
+        }
+        let later = next.offset > boundary.offset
+            || next.started_at.unwrap_or(other.start_timestamp)
+                > boundary.started_at.unwrap_or(meta.start_timestamp);
+        if next.path.as_deref() == Some(path) && next.offset >= boundary.offset && later {
+            end = Some(end.map_or(next.offset, |end| end.min(next.offset)));
         }
     }
     Ok(end)
