@@ -62,8 +62,18 @@ pub struct RunCursor {
 }
 
 /// Each peer run's settled answer to whether it shares the cursor's session,
-/// keyed by handle and valid while the peer's recorded session id is unchanged.
-type PeerVerdicts = BTreeMap<String, (Option<String>, bool)>;
+/// keyed by handle and valid while the peer's `meta.json` keeps its stamp. A
+/// sharing peer keeps the metadata its answer was read from.
+type PeerVerdicts = BTreeMap<String, (MetaStamp, Option<crate::RunMeta>)>;
+
+/// Length, modification time and inode of a run's `meta.json`, which is
+/// replaced whole whenever it changes.
+type MetaStamp = (u64, std::time::SystemTime, u64);
+
+fn meta_stamp(metadata: &std::fs::Metadata) -> Option<MetaStamp> {
+    use std::os::unix::fs::MetadataExt;
+    Some((metadata.len(), metadata.modified().ok()?, metadata.ino()))
+}
 
 impl RunCursor {
     /// Retain a bounded window of normalized turns across file appends.
@@ -322,12 +332,39 @@ impl Stores {
     /// identities resolve through the same lookup, so an abbreviated and a
     /// full session id of one recording compare equal. A peer whose identity
     /// cannot be established is an error, never a different session.
-    fn shares_session(&self, located: &Located, other: &crate::RunMeta) -> Result<bool> {
+    ///
+    /// Discovery answers an id with the session of exactly that id or with
+    /// one whose id begins with it, so only a peer whose recorded id
+    /// abbreviates this session's id can share it. The canonical id the
+    /// peer's boundary captured at its start settles most of those; the rest
+    /// resolve through the stores.
+    fn shares_session(
+        &self,
+        located: &Located,
+        peer: &crate::RunPaths,
+        other: &crate::RunMeta,
+    ) -> Result<bool> {
         let Some(id) = other.session_id.as_deref() else {
             return Ok(false);
         };
-        if id == located.session.id {
+        let ours = located.session.id.as_str();
+        if id == ours {
             return Ok(true);
+        }
+        if !ours.starts_with(id) {
+            return Ok(false);
+        }
+        if let Some(captured) = peer_boundary(peer, other)
+            .ok()
+            .flatten()
+            .and_then(|boundary| boundary.session_id)
+        {
+            if captured == ours {
+                return Ok(true);
+            }
+            if !ours.starts_with(&captured) {
+                return Ok(false);
+            }
         }
         match locate_run_session(self.harness_backends(&other.backend), other) {
             Ok(peer) => Ok(peer.session.id == located.session.id
@@ -342,8 +379,8 @@ impl Stores {
 
     /// The other runs of `meta`'s backend that recorded into `located`'s
     /// session, and the first failure to tell whether some run did. Answers
-    /// in `known` are reused, so each peer's session id is resolved once per
-    /// reader rather than once per scan.
+    /// in `known` stand while the peer's `meta.json` is unchanged, so a scan
+    /// reads only the metadata of runs that are new or were rewritten.
     fn session_peers(
         &self,
         paths: &crate::RunPaths,
@@ -353,7 +390,22 @@ impl Stores {
     ) -> Result<PeerScan> {
         let mut scan = PeerScan::default();
         for candidate in store_of(paths)?.list_paths()? {
-            if candidate.handle == paths.handle || !candidate.meta.exists() {
+            if candidate.handle == paths.handle {
+                continue;
+            }
+            let stamp = match std::fs::metadata(&candidate.meta) {
+                Ok(metadata) => meta_stamp(&metadata),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => None,
+            };
+            let settled = known
+                .as_deref()
+                .and_then(|known| known.get(&candidate.handle))
+                .filter(|(known, _)| stamp.as_ref() == Some(known));
+            if let Some((_, shared)) = settled {
+                if let Some(other) = shared {
+                    scan.runs.push((candidate, other.clone()));
+                }
                 continue;
             }
             let other = match candidate.read_meta() {
@@ -365,24 +417,18 @@ impl Stores {
                     continue;
                 }
             };
-            if other.backend != meta.backend {
-                continue;
-            }
-            let settled = known
-                .as_deref()
-                .and_then(|known| known.get(&candidate.handle))
-                .filter(|(id, _)| *id == other.session_id)
-                .map(|(_, shares)| *shares);
-            let shares = match settled {
-                Some(shares) => Ok(shares),
-                None => self.shares_session(located, &other),
+            let shares = if other.backend == meta.backend {
+                self.shares_session(located, &candidate, &other)
+            } else {
+                Ok(false)
             };
             match shares {
                 Ok(shares) => {
-                    if let Some(known) = known.as_deref_mut() {
-                        known.insert(candidate.handle.clone(), (other.session_id.clone(), shares));
+                    let shared = shares.then_some(other);
+                    if let (Some(known), Some(stamp)) = (known.as_deref_mut(), stamp) {
+                        known.insert(candidate.handle.clone(), (stamp, shared.clone()));
                     }
-                    if shares {
+                    if let Some(other) = shared {
                         scan.runs.push((candidate, other));
                     }
                 }
