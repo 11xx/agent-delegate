@@ -104,13 +104,6 @@ exit 0
 "#
             ),
         );
-        // The memory scope's helper runs `agent-delegate` from PATH and
-        // rewrites the run record, so it must be the binary under test.
-        std::os::unix::fs::symlink(
-            env!("CARGO_BIN_EXE_agent-delegate"),
-            bin.join("agent-delegate"),
-        )
-        .unwrap();
         let brief = root.join("brief.md");
         fs::write(&brief, "Do the operator-named fixture task.\n").unwrap();
         Self {

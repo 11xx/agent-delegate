@@ -24,7 +24,8 @@ least the maximum Bash timeout, including for follow-ups.
 run, resume, fork and rerun accept --memory-max SIZE (bytes, K, M or G).
 Each backend runs in a user systemd scope with MemoryMax (default 6G),
 MemorySwapMax=0 and OOMPolicy=continue. agent-delegate.slice bounds all runs
-together (default 16G).
+together (default 16G). The scope's helper is the supervisor's own executable,
+so another agent-delegate on PATH never rewrites the run record.
 Defaults come from ${XDG_CONFIG_HOME:-$HOME/.config}/agent-delegate/config.json:
   {"memory_max":"6G","memory_total":"16G"}
 On a host without a user systemd manager or delegated memory controller,
@@ -731,7 +732,8 @@ run lifecycle
   the brief, and returns a sortable handle immediately. State lives under
   `${XDG_STATE_HOME:-$HOME/.local/state}/agent-delegate/runs/<handle>/` with
   `meta.json`, `log`, `brief`, an optional Codex or Claude `report`, and `exit`.
-  Memory-scope helpers resolve agent-delegate through PATH at launch.
+  The memory-scope helper is the supervisor's own executable image, so a
+  reinstall or another agent-delegate on PATH never rewrites the run record.
   A Rust supervisor owns the backend child; the child starts a new Unix session,
   inherits the recorded cwd, and has merged stdout/stderr appended to `log`.
   The first-artifact deadline defaults to 90 seconds for each supported backend

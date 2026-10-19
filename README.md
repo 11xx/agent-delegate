@@ -233,9 +233,11 @@ recorded as `first-output-timeout`, while a started round that exceeds its
 declared budget is `task-timeout`. `cancel HANDLE` is the explicit user
 cancellation path.
 
-Queued computer-use supervisors and memory-scope helpers resolve
-`agent-delegate` through `PATH` at launch, so that path must contain the
-installed executable while runs are active. A queued supervisor launch
+Queued computer-use supervisors resolve `agent-delegate` through `PATH` at
+launch, so that path must contain the installed executable while runs are
+active. The memory-scope helper is the supervisor's own executable image,
+named through `/proc/<pid>/exe`, so a reinstall or another `agent-delegate` on
+`PATH` never runs as the helper that rewrites the run record. A queued supervisor launch
 failure records a terminal `launch-failed` result and its reason; `wait`
 returns 126.
 

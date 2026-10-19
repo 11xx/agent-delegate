@@ -44,7 +44,7 @@ struct Cli {
     command: Option<Command>,
 }
 
-const MEMORY_HELP: &str = "Memory: each backend runs in a user systemd scope (default 6G per run) under agent-delegate.slice (default 16G total), with swap disabled. Scope helpers resolve agent-delegate through PATH at launch. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a user systemd memory controller, the run records an unavailable per-run limit; inherited caps may still apply.";
+const MEMORY_HELP: &str = "Memory: each backend runs in a user systemd scope (default 6G per run) under agent-delegate.slice (default 16G total), with swap disabled. The scope helper is the supervisor's own executable, so a reinstall or another agent-delegate on PATH never rewrites the run record. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a user systemd memory controller, the run records an unavailable per-run limit; inherited caps may still apply.";
 
 const PROMPT_HELP: &str = "Claude and Pi prompts use plain-text stdin with no prompt argument at every size, including ordered follow-up batches and computer-use runtime context. Steerable runs use their stream protocol. OpenCode argument prompts must be smaller than 64 KiB (65536 UTF-8 bytes); larger prompts are refused before launch.";
 

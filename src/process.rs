@@ -5,7 +5,7 @@ use anyhow::{bail, Context, Result};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1146,13 +1146,17 @@ pub(crate) fn backend_command(
     let log_stderr = log.try_clone()?;
     let mut command = if let Some(unit) = scope {
         let mut command = Command::new("systemd-run");
+        // The helper rewrites meta.json, so it must be this binary. This
+        // process's /proc entry keeps its image executable after a reinstall
+        // unlinks the path it started from.
+        let helper = PathBuf::from(format!("/proc/{}/exe", std::process::id()));
         memory::scope_command(
             &mut command,
             meta.memory
                 .as_ref()
                 .context("scope needs memory settings")?,
             unit,
-            Path::new("agent-delegate"),
+            &helper,
             &paths.dir,
         );
         command
@@ -3856,7 +3860,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_scope_resolves_installed_helper_at_launch() {
+    fn memory_scope_helper_is_the_launching_image() {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(format!("target/scope-helper-{}", std::process::id()));
         let paths = crate::RunStore::new(&root)
@@ -3877,7 +3881,10 @@ mod tests {
         let command = backend_command(&paths, &meta, false, Some("fixture-scope")).unwrap();
         let args: Vec<_> = command.get_args().collect();
         let helper = args.iter().position(|arg| *arg == "__scope_exec").unwrap();
-        assert_eq!(args[helper - 1], "agent-delegate");
+        assert_eq!(
+            args[helper - 1],
+            std::ffi::OsStr::new(&format!("/proc/{}/exe", std::process::id()))
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
