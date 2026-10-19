@@ -2330,6 +2330,9 @@ fn shared_record(harness: &str, session: &str, index: usize, text: &str) -> Stri
 }
 
 fn shared_session_runs(harness: &str) {
+    if rerun_with_owned_host() {
+        return;
+    }
     let fixture = Fixture::new();
     let first = fixture.launch("shared", None);
     let second = fixture.launch("shared", None);
@@ -2670,6 +2673,9 @@ fn regression_terminal_time_excludes_late_untracked_records() {
 }
 
 fn legacy_exchange_case(harness: &str, case: &str) {
+    if rerun_with_owned_host() {
+        return;
+    }
     let fixture = Fixture::new();
     let handle = fixture.launch("legacy", None);
     fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
@@ -2846,20 +2852,23 @@ fn regression_legacy_unshared_claude_exchange_is_available() {
 fn regression_legacy_shared_claude_exchange_is_estimated() {
     legacy_exchange_case("claude", "shared");
 }
-/// Set in a test binary this file re-executes with a host store it owns.
+/// Set in a copy of this test binary that owns its host harness stores.
 const OWNED_HOST: &str = "DASH_TEST_OWNED_HOST";
 
-/// Run `body` in a copy of this test binary whose host harness stores are
-/// empty scratch directories. A Claude run's own recording is looked up in
-/// the host's store when the observer's store misses it, and that lookup
-/// walks every host recording: against a host with live sessions, one that
-/// changes mid-walk leaves absence unproven, so only an owned host store
-/// makes a missing recording read as missing every time.
-fn with_owned_host(test: &str, body: impl FnOnce()) {
+/// Rerun the calling test in a copy of this binary whose host harness stores
+/// are empty scratch directories, and say whether the caller should return
+/// because that copy already ran it. A Claude exchange read that misses the
+/// observer's store falls back to the host's store, for a run's own
+/// recording and for a peer's session, and that lookup walks every host
+/// recording: against a host with live sessions, one that changes mid-walk
+/// leaves the answer unproven. A test whose reads reach that fallback gets
+/// the same answer every time only from a host store it owns.
+fn rerun_with_owned_host() -> bool {
     if std::env::var_os(OWNED_HOST).is_some() {
-        body();
-        return;
+        return false;
     }
+    let current = thread::current();
+    let test = current.name().expect("libtest names each test's thread");
     let home = scratch("dash-host");
     let output = Command::new(std::env::current_exe().unwrap())
         .args([test, "--exact", "--test-threads=1", "--nocapture"])
@@ -2881,14 +2890,12 @@ fn with_owned_host(test: &str, body: impl FnOnce()) {
         "{stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    true
 }
 
 #[test]
 fn regression_legacy_missing_claude_exchange_uses_plain_words() {
-    with_owned_host(
-        "regression_legacy_missing_claude_exchange_uses_plain_words",
-        || legacy_exchange_case("claude", "missing"),
-    );
+    legacy_exchange_case("claude", "missing");
 }
 #[test]
 fn regression_legacy_unshared_codex_exchange_is_available() {
