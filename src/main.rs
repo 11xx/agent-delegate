@@ -46,7 +46,7 @@ struct Cli {
 
 const MEMORY_HELP: &str = "Memory: each backend runs in a user systemd scope (default 6G per run) under agent-delegate.slice (default 16G total), with swap disabled. The scope helper is the supervisor's own executable, so a reinstall or another agent-delegate on PATH never rewrites the run record. Backend processes start with oom_score_adj=1000, so the kernel kills them before that helper. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a user systemd memory controller, the run records an unavailable per-run limit; inherited caps may still apply.";
 
-const PROMPT_HELP: &str = "Claude, Pi and OpenCode prompts use plain-text stdin with no prompt argument at every size, including ordered follow-up batches and computer-use runtime context. Steerable runs use their stream protocol.";
+const PROMPT_HELP: &str = "Claude, Pi and OpenCode prompts use plain-text stdin with no prompt argument at every size, including ordered follow-up batches and computer-use runtime context. Steerable runs use their stream protocol. A run whose dispatch records a caller hands its backend a prompt whose first line is `tapes-parent: <harness>:<session-id>`, naming that caller, with the brief after it; a run with no caller the marker can name hands over the brief as written.";
 
 fn launch_help() -> String {
     format!("{MEMORY_HELP}\n\n{PROMPT_HELP}")
@@ -298,8 +298,12 @@ struct LaunchOptions {
     /// Enable live input: Codex app-server, Claude stream-json, or Pi RPC.
     #[arg(long)]
     steerable: bool,
+    /// Harness of the session dispatching this run, overriding the harness
+    /// session variables.
     #[arg(long, requires = "caller_session")]
     caller_harness: Option<String>,
+    /// Native id of the session dispatching this run; the prompt's first line
+    /// names it as tapes' launch parent.
     #[arg(long, requires = "caller_harness")]
     caller_session: Option<String>,
     #[arg(long)]
@@ -377,8 +381,12 @@ struct FollowOptions {
     /// Enable live input: Codex app-server, Claude stream-json, or Pi RPC.
     #[arg(long)]
     steerable: bool,
+    /// Harness of the session dispatching this run, overriding the harness
+    /// session variables.
     #[arg(long, requires = "caller_session")]
     caller_harness: Option<String>,
+    /// Native id of the session dispatching this run; the prompt's first line
+    /// names it as tapes' launch parent.
     #[arg(long, requires = "caller_harness")]
     caller_session: Option<String>,
     #[command(flatten)]
@@ -554,8 +562,12 @@ struct RerunArgs {
     /// Limit this run's memory (bytes, K, M, or G; default 6G).
     #[arg(long, value_name = "SIZE")]
     memory_max: Option<String>,
+    /// Harness of the session dispatching this run, overriding the harness
+    /// session variables.
     #[arg(long, requires = "caller_session")]
     caller_harness: Option<String>,
+    /// Native id of the session dispatching this run; the prompt's first line
+    /// names it as tapes' launch parent.
     #[arg(long, requires = "caller_harness")]
     caller_session: Option<String>,
     #[arg(value_name = "HANDLE")]
@@ -1377,7 +1389,10 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
                 .flatten(),
         )?
     };
-    let brief = original_paths.read_brief()?;
+    let brief = agent_delegate::launch_parent::without_marker(
+        &original_paths.read_brief()?,
+        original_meta.caller.as_ref(),
+    );
 
     // Route resolution can take long enough for the original child to emit an
     // artifact. Recheck immediately before the destructive action.
@@ -1784,6 +1799,7 @@ fn start_plan(
         Some(context) => with_computer_use_context(&brief, context)?,
         None => brief,
     };
+    let brief = agent_delegate::launch_parent::with_marker(&brief, plan.caller.as_ref());
     let report_path =
         matches!(plan.backend, Backend::Claude | Backend::Codex).then(|| paths.report.clone());
     let fresh_session_id = (plan.backend == Backend::Pi

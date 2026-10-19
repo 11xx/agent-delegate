@@ -77,10 +77,12 @@ else:
 /// Given the reconciliation brief, it joins each verified fact as unmatched,
 /// noting the SHA-256 of the facts file it read, after sleeping when
 /// `behave/reconcile` is `sleep:N`, or leaves out the end record for `noend`.
+/// It reads the brief past the launch-parent marker a run dispatched from a
+/// harness session opens with.
 const FAKE_PI: &str = r##"#!/usr/bin/env python3
 import hashlib, json, os, re, sys, time
 root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-brief = sys.stdin.read()
+brief = re.sub(r"\Atapes-parent: \S+\n", "", sys.stdin.read())
 if brief.startswith("# Pickup reconciliation"):
     open(os.path.join(root, "launched-lanes"), "a").write("reconcile\n")
     verified = re.search(r"^- Read only these two files: `(.+)` and `(.+)`$", brief, re.M).group(1)

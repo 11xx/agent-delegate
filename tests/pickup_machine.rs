@@ -58,11 +58,12 @@ else:
 /// A pi backend: a scout writes one fact citing its lane's first turn; the
 /// reconciliation lane confirms that fact against the first `arc-change`
 /// machine fact, noting the integrated revision it read. Every launch is
-/// logged to `launched`.
+/// logged to `launched`. It reads the brief past the launch-parent marker a
+/// run dispatched from a harness session opens with.
 const FAKE_PI: &str = r##"#!/usr/bin/env python3
 import json, os, re, sys
 root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-brief = sys.stdin.read()
+brief = re.sub(r"\Atapes-parent: \S+\n", "", sys.stdin.read())
 output = re.search(r"^- Write only this file: `(.+)`$", brief, re.M).group(1)
 if brief.startswith("# Pickup reconciliation"):
     open(os.path.join(root, "launched"), "a").write("reconcile\n")

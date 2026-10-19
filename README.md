@@ -463,6 +463,25 @@ variables; an ambiguous environment records candidates and leaves `caller`
 null. A Claude caller's messaging socket is retained as `inbox` only when the
 environment session matches the recorded caller session.
 
+A run whose dispatch records a caller hands its backend a prompt whose first
+line is tapes' launch-parent marker naming that caller, with the brief after
+it:
+
+```text
+tapes-parent: <harness>:<session-id>
+```
+
+This holds for every backend and launch shape: `run`, `resume`, `fork`,
+`rerun`, follow-up batches, steerable stream input and the shared Codex
+daemon's turn. A resume or fork names the session that dispatched it, and a
+rerun names its own caller in place of the original's. A null caller, or one
+whose harness is not `claude`, `codex`, `pi` or `opencode` or whose id is not
+1 to 128 ASCII letters, digits, `-`, `_` or `.`, leaves the prompt the brief
+as written. tapes reads the marker from a session's first prompt only and
+ranks a recorded fork origin above it, so `tapes usage --by parent` groups a
+delegated session under the session that launched it, and a resumed session
+stays under its first launcher.
+
 Lifecycle kinds are `dispatched`, `started`, `executor-identified`,
 `first-output`, `stalled`, `cancel-requested`, `exited`, `cancelled`,
 `launch-failed`, and `executor-lost`. The terminal kinds are `exited`,

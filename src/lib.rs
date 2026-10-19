@@ -12,6 +12,7 @@ pub mod exchange;
 pub mod exchange_cli;
 pub mod follow;
 mod invocation;
+pub mod launch_parent;
 pub mod memory;
 mod native_lookup;
 pub mod pickup;

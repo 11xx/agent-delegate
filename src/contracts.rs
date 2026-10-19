@@ -37,6 +37,19 @@ first collection warns once on stderr. A rising scope memory.events oom_kill
 count ends the run with exit status 137, the memory-limit reason and the
 count, whether the kernel killed the backend or a descendant.
 
+A run whose dispatch records a caller hands its backend a prompt whose
+first line is tapes' launch-parent marker naming that caller, with the brief
+after it:
+  tapes-parent: <harness>:<session-id>
+This holds for every backend and launch shape: run, resume, fork, rerun,
+follow-up batches, steerable stream input and the shared Codex daemon's turn.
+A resume or fork names the session that dispatched it, and a rerun names its
+own caller in place of the original's. A null caller, or one whose harness is
+not claude, codex, pi or opencode or whose id is not 1 to 128 ASCII letters,
+digits, -, _ or ., leaves the prompt the brief as written. tapes reads the
+marker from a session's first prompt only and ranks a recorded fork origin
+above it, so a resumed session stays under its first launcher.
+
 run, resume and fork accept --arc [--change CHANGE | --journal FILE]
 [--on-behalf-of PRINCIPAL]. An Arc-enabled run records arc run dispatch with
 its subject before backend startup, retaining the event ID before spawning

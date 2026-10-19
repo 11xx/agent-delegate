@@ -1,0 +1,588 @@
+//! A run whose dispatch knows its caller hands the backend a prompt whose
+//! first line is tapes' launch-parent marker naming that caller,
+//! `tapes-parent: <harness>:<session-id>`, with the brief following it
+//! unchanged. A run with no caller the marker can name hands the backend the
+//! brief as written.
+//!
+//! The fake backends keep the bytes each launch received on stdin and its
+//! argv, so every assertion reads what the backend was handed.
+
+#[path = "common/executable.rs"]
+mod executable;
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+static FIXTURE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+const BRIEF: &str = "Reply with one word.\nAnything longer is wrong.\n";
+
+const CLAUDE_CALLER: &str = "30000000-0000-4000-8000-000000000001";
+const OTHER_CLAUDE_CALLER: &str = "30000000-0000-4000-8000-000000000002";
+const CODEX_CALLER: &str = "019f0000-0000-7000-8000-000000000001";
+const CLAUDE_CHILD: &str = "40000000-0000-4000-8000-000000000001";
+const CODEX_CHILD: &str = "019f0000-0000-7000-8000-0000000000c1";
+const CODEX_DAEMON_THREAD: &str = "019f0000-0000-7000-8000-0000000000d1";
+
+/// The variables each harness exports for the session a command runs in.
+const CALLER_VARIABLES: [&str; 5] = [
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CODEX_THREAD_ID",
+    "PI_SESSION_ID",
+    "OPENCODE_SESSION",
+];
+
+const ROUTING: &str = r#"#!/bin/sh
+set -eu
+backend=codex profile=explore
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --backend) backend=$2; shift 2 ;;
+    --profile) profile=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+effort=low provider=fixture-provider
+if [ "$backend" = opencode ]; then effort=default provider=opencode-go; fi
+printf '{"backend":"%s","effort":"%s","model":"fixture-model","profile":"%s","provider":"%s","route_version":"fixture","stability":"stable"}\n' "$backend" "$effort" "$profile" "$provider"
+"#;
+
+/// A backend that keeps its stdin and argv under `$PROMPTS`, then answers as
+/// its harness does, or stays silent under `FAKE_SILENT=1`.
+fn backend_script(name: &str, answer: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = auth ]; then printf 'OpenCode Go\n'; exit 0; fi
+stem="$PROMPTS/{name}-$(date +%s%N)-$$"
+printf '%s\n' "$@" > "$stem.argv.tmp"
+if [ "${{FAKE_STREAM:-0}}" = 1 ]; then head -n 1 > "$stem.stdin.tmp"; else cat > "$stem.stdin.tmp"; fi
+mv "$stem.argv.tmp" "$stem.argv"
+mv "$stem.stdin.tmp" "$stem.stdin"
+[ "${{FAKE_SILENT:-0}}" = 1 ] || {answer}
+exit 0
+"#
+    )
+}
+
+/// A shared Codex app-server reached through `codex app-server proxy`: it
+/// keeps each request and completes the one turn it is asked for.
+const CODEX_DAEMON: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+thread_id = os.environ['DAEMON_THREAD']
+def emit(value):
+    print(json.dumps(value), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    with open(os.path.join(os.environ['PROMPTS'], 'daemon-requests.jsonl'), 'a') as log:
+        log.write(json.dumps(request) + '\n')
+    method = request.get('method')
+    if method == 'initialize':
+        emit({'id': request['id'], 'result': {'userAgent': 'codex-fixture/1'}})
+    elif method == 'thread/start':
+        emit({'id': request['id'], 'result': {'thread': {'id': thread_id}}})
+    elif method == 'turn/start':
+        emit({'id': request['id'], 'result': {'turn': {'id': 'turn-1', 'status': 'inProgress'}}})
+        emit({'method': 'turn/started', 'params': {'threadId': thread_id, 'turn': {'id': 'turn-1', 'status': 'inProgress'}}})
+        emit({'method': 'item/completed', 'params': {'threadId': thread_id, 'turnId': 'turn-1', 'item': {'type': 'agentMessage', 'text': 'word'}}})
+        emit({'method': 'turn/completed', 'params': {'threadId': thread_id, 'turn': {'id': 'turn-1', 'status': 'completed', 'items': []}}})
+    elif method == 'thread/archive':
+        emit({'id': request['id'], 'result': {}})
+"#;
+
+/// One launch as the backend received it.
+#[derive(Debug)]
+struct Received {
+    argv: Vec<String>,
+    stdin: String,
+}
+
+struct Fixture {
+    root: PathBuf,
+    bin: PathBuf,
+    state: PathBuf,
+    task: PathBuf,
+    brief: PathBuf,
+    prompts: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/launch-parent-tests-{}-{}",
+            std::process::id(),
+            FIXTURE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        let state = root.join("state");
+        let task = root.join("task");
+        let prompts = root.join("prompts");
+        for dir in [&bin, &state, &task, &prompts] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        executable::write_executable(&bin.join("agent-routing"), ROUTING);
+        executable::write_executable(
+            &bin.join("agent-status"),
+            "#!/bin/sh\nprintf '{\"threads\":[]}\\n'\n",
+        );
+        executable::write_executable(
+            &bin.join("claude"),
+            backend_script(
+                "claude",
+                &format!(
+                    r#"printf '%s\n' '{{"type":"system","subtype":"init","session_id":"{CLAUDE_CHILD}"}}' '{{"type":"result","result":"word"}}'"#
+                ),
+            ),
+        );
+        executable::write_executable(
+            &bin.join("codex-exec"),
+            backend_script("codex", &format!("printf 'session id: {CODEX_CHILD}\\n'")),
+        );
+        executable::write_executable(
+            &bin.join("codex"),
+            "#!/bin/sh\nif [ \"${1:-}\" = app-server ]; then exec codex-daemon \"$@\"; fi\nexec codex-exec \"$@\"\n",
+        );
+        executable::write_executable(&bin.join("codex-daemon"), CODEX_DAEMON);
+        executable::write_executable(&bin.join("pi"), backend_script("pi", "printf 'word\\n'"));
+        executable::write_executable(
+            &bin.join("opencode2"),
+            backend_script("opencode", "printf 'sessionID: ses_fixture\\n'"),
+        );
+        // The memory scope's helper runs `agent-delegate` from PATH and
+        // rewrites the run record, so it must be the binary under test.
+        std::os::unix::fs::symlink(
+            env!("CARGO_BIN_EXE_agent-delegate"),
+            bin.join("agent-delegate"),
+        )
+        .unwrap();
+        let brief = root.join("brief.md");
+        fs::write(&brief, BRIEF).unwrap();
+        Self {
+            root,
+            bin,
+            state,
+            task,
+            brief,
+            prompts,
+        }
+    }
+
+    /// A command that runs in no harness session unless the test names one.
+    fn command(&self) -> Command {
+        let mut path = OsString::from(&self.bin);
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-delegate"));
+        command
+            .env("PATH", path)
+            .env("XDG_STATE_HOME", &self.state)
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("CLAUDE_CONFIG_DIR", self.state.join("claude"))
+            .env("CODEX_HOME", self.state.join("codex"))
+            .env("PI_CODING_AGENT_DIR", self.state.join("pi"))
+            .env(
+                "PI_CODING_AGENT_SESSION_DIR",
+                self.state.join("pi/sessions"),
+            )
+            .env("PROMPTS", &self.prompts)
+            .env("DAEMON_THREAD", CODEX_DAEMON_THREAD)
+            .env_remove("AGENT_DELEGATE_WORKER_OWNER");
+        for variable in CALLER_VARIABLES {
+            command.env_remove(variable);
+        }
+        command
+    }
+
+    fn run(&self, backend: &str) -> Command {
+        let mut command = self.command();
+        command
+            .args(["run", "--profile", "explore", "--backend", backend])
+            .arg("--repo")
+            .arg(&self.task)
+            .arg("--brief")
+            .arg(&self.brief);
+        command
+    }
+
+    fn launch(&self, command: &mut Command) -> String {
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "launch failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        handle(&output)
+    }
+
+    /// The launches `backend` has received, oldest first, once there are
+    /// `count` of them.
+    fn received(&self, backend: &str, count: usize) -> Vec<Received> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let mut stems: Vec<PathBuf> = fs::read_dir(&self.prompts)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.extension()
+                        .is_some_and(|extension| extension == "stdin")
+                        && path
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with(&format!("{backend}-"))
+                })
+                .map(|path| path.with_extension(""))
+                .collect();
+            if stems.len() >= count {
+                stems.sort();
+                return stems
+                    .into_iter()
+                    .map(|stem| Received {
+                        argv: fs::read_to_string(stem.with_extension("argv"))
+                            .unwrap()
+                            .lines()
+                            .map(str::to_owned)
+                            .collect(),
+                        stdin: fs::read_to_string(stem.with_extension("stdin")).unwrap(),
+                    })
+                    .collect();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{backend} received {} of {count} launches",
+                stems.len()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn meta(&self, handle: &str) -> serde_json::Value {
+        let path = self
+            .state
+            .join("agent-delegate/runs")
+            .join(handle)
+            .join("meta.json");
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn wait_for_session(&self, handle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.meta(handle)["session_id"].is_null() {
+            assert!(
+                Instant::now() < deadline,
+                "{handle} never recorded a session"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait(&self, handle: &str) {
+        let output = self
+            .command()
+            .args(["wait", handle, "--timeout", "20"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn handle(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: "))
+        .unwrap_or_else(|| panic!("no handle in {output:?}"))
+        .trim()
+        .to_owned()
+}
+
+fn marked(harness: &str, session: &str, brief: &str) -> String {
+    format!("tapes-parent: {harness}:{session}\n{brief}")
+}
+
+/// Claim: a Claude run dispatched with a known caller hands Claude a stdin
+/// prompt that opens with the marker naming that caller, the brief following
+/// it unchanged. Rejects a prompt that is the bare brief, or that carries the
+/// marker anywhere but its first line.
+#[test]
+fn a_claude_run_prompt_opens_with_the_callers_marker() {
+    let fixture = Fixture::new();
+    fixture.launch(fixture.run("claude").args([
+        "--caller-harness",
+        "claude",
+        "--caller-session",
+        CLAUDE_CALLER,
+    ]));
+    let [received] = <[Received; 1]>::try_from(fixture.received("claude", 1)).unwrap();
+    assert_eq!(received.stdin, marked("claude", CLAUDE_CALLER, BRIEF));
+}
+
+/// Claim: a Codex run started from inside a Codex session, which names
+/// itself only through `CODEX_THREAD_ID`, hands Codex a stdin prompt that
+/// opens with the marker naming that thread. Rejects a marker written only
+/// for callers named by flag.
+#[test]
+fn a_codex_run_prompt_opens_with_the_marker_of_the_session_it_runs_in() {
+    let fixture = Fixture::new();
+    fixture.launch(fixture.run("codex").env("CODEX_THREAD_ID", CODEX_CALLER));
+    let [received] = <[Received; 1]>::try_from(fixture.received("codex", 1)).unwrap();
+    assert_eq!(received.argv.last().map(String::as_str), Some("-"));
+    assert_eq!(received.stdin, marked("codex", CODEX_CALLER, BRIEF));
+}
+
+/// Claim: a Pi run dispatched with a known caller hands Pi a stdin prompt
+/// that opens with the marker naming that caller. Rejects the bare brief.
+#[test]
+fn a_pi_run_prompt_opens_with_the_callers_marker() {
+    let fixture = Fixture::new();
+    fixture.launch(fixture.run("pi").args([
+        "--caller-harness",
+        "claude",
+        "--caller-session",
+        CLAUDE_CALLER,
+    ]));
+    let [received] = <[Received; 1]>::try_from(fixture.received("pi", 1)).unwrap();
+    assert_eq!(received.stdin, marked("claude", CLAUDE_CALLER, BRIEF));
+}
+
+/// Claim: an OpenCode run hands `opencode2 run` its prompt on stdin, opening
+/// with the caller's marker, and passes no message argument. `opencode2 run`
+/// joins message arguments and wraps each one holding a space in quotes, so
+/// a prompt passed as an argument is recorded opening with `"` and its
+/// marker reads as absent. Rejects a prompt delivered as an argument.
+#[test]
+fn an_opencode_run_prompt_reaches_stdin_opening_with_the_callers_marker() {
+    let fixture = Fixture::new();
+    fixture.launch(fixture.run("opencode").args([
+        "--caller-harness",
+        "claude",
+        "--caller-session",
+        CLAUDE_CALLER,
+    ]));
+    let [received] = <[Received; 1]>::try_from(fixture.received("opencode", 1)).unwrap();
+    assert_eq!(received.stdin, marked("claude", CLAUDE_CALLER, BRIEF));
+    assert_eq!(received.argv.last().map(String::as_str), Some("--"));
+    assert!(
+        received
+            .argv
+            .iter()
+            .all(|argument| !argument.contains("Reply with")),
+        "the prompt reached argv: {:?}",
+        received.argv
+    );
+}
+
+/// Claim: a run whose dispatch knows no caller hands the backend the brief
+/// exactly as written, on every backend: no harness session variable, two
+/// sessions' variables at once (the caller is ambiguous and recorded as
+/// none), and a named caller whose id the marker cannot carry. Rejects a
+/// marker with an empty or guessed caller, and a malformed marker line.
+#[test]
+fn a_run_with_no_known_caller_writes_no_marker() {
+    let fixture = Fixture::new();
+    for backend in ["claude", "codex", "pi", "opencode"] {
+        fixture.launch(&mut fixture.run(backend));
+    }
+    fixture.launch(
+        fixture
+            .run("claude")
+            .env("CLAUDE_CODE_SESSION_ID", CLAUDE_CALLER)
+            .env("CODEX_THREAD_ID", CODEX_CALLER),
+    );
+    fixture.launch(fixture.run("claude").args([
+        "--caller-harness",
+        "claude",
+        "--caller-session",
+        "not a session id",
+    ]));
+    fixture.launch(fixture.run("claude").args([
+        "--caller-harness",
+        "gemini",
+        "--caller-session",
+        CLAUDE_CALLER,
+    ]));
+    for (backend, count) in [("claude", 4), ("codex", 1), ("pi", 1), ("opencode", 1)] {
+        for received in fixture.received(backend, count) {
+            assert_eq!(received.stdin, BRIEF, "{backend}");
+        }
+    }
+}
+
+/// Claim: a resume's prompt opens with the marker naming the session that
+/// dispatched the resume, not the parent run's caller. Rejects a resumed turn
+/// without a marker or one naming the earlier launcher.
+#[test]
+fn a_resumed_turn_names_the_session_that_dispatched_the_resume() {
+    let fixture = Fixture::new();
+    let parent = fixture.launch(fixture.run("claude").args([
+        "--caller-harness",
+        "claude",
+        "--caller-session",
+        CLAUDE_CALLER,
+    ]));
+    fixture.wait_for_session(&parent);
+    fixture.wait(&parent);
+    fixture.launch(
+        fixture
+            .command()
+            .args(["resume", &parent, "--brief"])
+            .arg(&fixture.brief)
+            .args([
+                "--caller-harness",
+                "claude",
+                "--caller-session",
+                OTHER_CLAUDE_CALLER,
+            ]),
+    );
+    let received = fixture.received("claude", 2);
+    assert!(received[1].argv.contains(&"--resume".to_owned()));
+    assert_eq!(
+        received[1].stdin,
+        marked("claude", OTHER_CLAUDE_CALLER, BRIEF)
+    );
+}
+
+/// Claim: a fork of a raw session hands the backend a prompt opening with
+/// the marker naming the session that dispatched the fork. Rejects a fork
+/// launched without one.
+#[test]
+fn a_forked_turn_names_the_session_that_dispatched_the_fork() {
+    let fixture = Fixture::new();
+    fixture.launch(
+        fixture
+            .command()
+            .args([
+                "fork",
+                CODEX_CHILD,
+                "--backend",
+                "codex",
+                "--profile",
+                "explore",
+            ])
+            .arg("--repo")
+            .arg(&fixture.task)
+            .arg("--brief")
+            .arg(&fixture.brief)
+            .env("CODEX_THREAD_ID", CODEX_CALLER),
+    );
+    let [received] = <[Received; 1]>::try_from(fixture.received("codex", 1)).unwrap();
+    assert!(received.argv.contains(&"fork".to_owned()));
+    assert_eq!(received.stdin, marked("codex", CODEX_CALLER, BRIEF));
+}
+
+/// Claim: a rerun hands the replacement backend the original brief opening
+/// with exactly one marker, naming the session that dispatched the rerun,
+/// and a rerun with no known caller hands it the bare brief. Rejects a
+/// replacement prompt that keeps the original caller's marker, stacks a
+/// second marker on it, or alters the brief.
+#[test]
+fn a_rerun_names_only_the_session_that_dispatched_the_rerun() {
+    let fixture = Fixture::new();
+    let silent_original = || {
+        fixture.launch(
+            fixture
+                .run("claude")
+                .args([
+                    "--caller-harness",
+                    "claude",
+                    "--caller-session",
+                    CLAUDE_CALLER,
+                ])
+                .args(["--first-output-timeout", "0"])
+                .env("FAKE_SILENT", "1"),
+        )
+    };
+    let named = silent_original();
+    fixture.received("claude", 1);
+    fixture.launch(
+        fixture
+            .command()
+            .args(["rerun", &named])
+            .args([
+                "--caller-harness",
+                "codex",
+                "--caller-session",
+                CODEX_CALLER,
+            ])
+            .env("FAKE_SILENT", "1"),
+    );
+    fixture.received("claude", 2);
+    let unnamed = silent_original();
+    fixture.received("claude", 3);
+    fixture.launch(
+        fixture
+            .command()
+            .args(["rerun", &unnamed])
+            .env("FAKE_SILENT", "1"),
+    );
+
+    let received = fixture.received("claude", 4);
+    for original in [&received[0], &received[2]] {
+        assert_eq!(original.stdin, marked("claude", CLAUDE_CALLER, BRIEF));
+    }
+    assert_eq!(received[1].stdin, marked("codex", CODEX_CALLER, BRIEF));
+    assert_eq!(received[3].stdin, BRIEF);
+}
+
+/// Claim: the stream protocols carry the marker too. A steerable Claude
+/// run's first stream-json user message, and a shared-daemon Codex turn's
+/// `turn/start` input sent through `codex app-server proxy`, both open with
+/// the marker naming the caller. Rejects a marker written only to plain
+/// stdin prompts.
+#[test]
+fn streamed_and_proxied_prompts_open_with_the_callers_marker() {
+    let fixture = Fixture::new();
+    fixture.launch(
+        fixture
+            .run("claude")
+            .arg("--steerable")
+            .args([
+                "--caller-harness",
+                "claude",
+                "--caller-session",
+                CLAUDE_CALLER,
+            ])
+            .env("FAKE_STREAM", "1"),
+    );
+    let [received] = <[Received; 1]>::try_from(fixture.received("claude", 1)).unwrap();
+    let message: serde_json::Value = serde_json::from_str(received.stdin.trim_end()).unwrap();
+    let text = message["message"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no text in {message}"));
+    assert_eq!(text, marked("claude", CLAUDE_CALLER, BRIEF));
+
+    let proxied = fixture.launch(
+        fixture
+            .command()
+            .args(["run", "--profile", "implement", "--backend", "codex"])
+            .arg("--codex-daemon")
+            .arg("--repo")
+            .arg(&fixture.task)
+            .arg("--brief")
+            .arg(&fixture.brief)
+            .env("CODEX_THREAD_ID", CODEX_CALLER),
+    );
+    fixture.wait(&proxied);
+    let requests = fs::read_to_string(fixture.prompts.join("daemon-requests.jsonl")).unwrap();
+    let turn: serde_json::Value = requests
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|request| request["method"] == "turn/start")
+        .unwrap_or_else(|| panic!("no turn/start in {requests}"));
+    assert_eq!(
+        turn["params"]["input"][0]["text"],
+        marked("codex", CODEX_CALLER, BRIEF)
+    );
+}
