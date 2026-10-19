@@ -1182,16 +1182,18 @@ fn frames_keep_their_shape_across_mode_changes() {
     let rows = rows();
     let detail = detail(Indicator::Running);
     let mut state = DashState::default();
-    let list = dash::render(&rows, &state, None, 80, 12, Theme::PLAIN);
+    // One instant for every frame: the running mark alternates with the clock.
+    let now = Utc::now();
+    let list = dash::render_at(&rows, &state, None, 80, 12, Theme::PLAIN, now);
     state.fit(&list);
     state.handle(Key::Enter, &rows);
     state.handle(Key::Char('e'), &rows);
-    let opened = dash::render(&rows, &state, Some(&detail), 80, 12, Theme::PLAIN);
+    let opened = dash::render_at(&rows, &state, Some(&detail), 80, 12, Theme::PLAIN, now);
     state.fit(&opened);
     state.handle(Key::Tab, &rows);
-    let report = dash::render(&rows, &state, Some(&detail), 80, 12, Theme::PLAIN);
+    let report = dash::render_at(&rows, &state, Some(&detail), 80, 12, Theme::PLAIN, now);
     state.handle(Key::Esc, &rows);
-    let back = dash::render(&rows, &state, None, 80, 12, Theme::PLAIN);
+    let back = dash::render_at(&rows, &state, None, 80, 12, Theme::PLAIN, now);
     for frame in [&list, &opened, &report, &back] {
         assert_eq!(frame.lines.len(), 12);
     }

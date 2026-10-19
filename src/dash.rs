@@ -1317,8 +1317,10 @@ pub fn render(
     render_at(rows, state, detail, width, height, theme, Utc::now())
 }
 
+/// Draw the screen as [`render`] does, with elapsed times and the running
+/// mark's frame taken at `now`.
 #[allow(clippy::too_many_arguments)]
-fn render_at(
+pub fn render_at(
     rows: &[Row],
     state: &DashState,
     detail: Option<&Detail>,
