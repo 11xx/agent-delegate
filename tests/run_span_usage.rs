@@ -365,7 +365,7 @@ fn a_fleet_counts_a_shared_session_once_by_its_runs_spans() {
     fixture.claude_series();
 
     let fleet = fixture.json(&["list", "--usage", "--all", "--json"]);
-    assert_eq!(fleet["schema"], "agent-delegate-usage/2");
+    assert_eq!(fleet["schema"], "agent-delegate-usage/3");
     let sessions = fleet["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 1, "{fleet}");
     let split = &sessions[0]["split"];

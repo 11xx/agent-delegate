@@ -629,8 +629,10 @@ struct ListArgs {
     /// Read each selected backend session once and count it once: an
     /// unshared session whole, including its history outside --since, and a
     /// session other runs share by its selected runs' own spans, reporting
-    /// the remainder they leave. Partition by harness and accounting basis; report
-    /// per-counter coverage and bounds for sessions with unproven disjoint lineage.
+    /// the remainder they leave. Partition by harness and accounting basis; sum
+    /// sessions no recording relates, and report per-counter coverage and
+    /// bounds for overlap groups: sessions tapes relates by fork lineage or a
+    /// shared request id or message uuid.
     /// Source gaps, including unrecognized usage, withhold completeness; a
     /// counter is complete only when tapes records no reason against it.
     /// Raw input is never summed across harnesses; token_totals adds tokens

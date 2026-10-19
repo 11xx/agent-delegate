@@ -656,6 +656,9 @@ impl std::error::Error for ExecutorMismatch {}
 pub struct SessionRead {
     pub view: agent_tapes_core::usage::UsageView,
     pub spans: Option<Result<agent_tapes_core::usage::SpanUsage>>,
+    /// The session as the read normalized it, with what its recording and
+    /// its store say about history it shares with other sessions.
+    pub recording: agent_tapes_core::model::Session,
 }
 
 /// One session's recording read whole: turns fold as they stream and the
@@ -672,16 +675,50 @@ fn whole_usage(
         turns.add(&turn);
         Ok(())
     })?;
-    let whole = backend.stream_session(session, &read)?;
+    let mut whole = backend.stream_session(session, &read)?;
     let divided = (!spans.is_empty()).then(|| {
         backend
             .stream_spans(session, &read, spans)
             .map(|figures| agent_tapes_core::usage::spans(&figures, &turns, &read))
     });
+    // A failed store read leaves the recording's own evidence, as a tapes
+    // listing does.
+    if let Ok(Some(declared)) = backend
+        .declared_origins(&[&whole])
+        .map(|mut declared| declared.pop())
+    {
+        declare_origins(&mut whole, declared);
+    }
     Ok(SessionRead {
         view: agent_tapes_core::usage::streamed(&whole, turns, &read),
         spans: divided,
+        recording: whole,
     })
+}
+
+/// Add the fork origins and parents a store declares outside the recording
+/// to the session's copy evidence, each marked copied where the session holds
+/// a copy of its history.
+fn declare_origins(
+    session: &mut agent_tapes_core::model::Session,
+    declared: Vec<agent_tapes_core::overlap::DeclaredOrigin>,
+) {
+    if declared.is_empty() {
+        return;
+    }
+    let evidence = session
+        .usage_detail
+        .get_or_insert_with(Default::default)
+        .copy_evidence
+        .get_or_insert_with(Default::default);
+    for origin in declared {
+        if origin.copied && !evidence.copied_origins.contains(&origin.id) {
+            evidence.copied_origins.push(origin.id.clone());
+        }
+        if !evidence.origins.contains(&origin.id) {
+            evidence.origins.push(origin.id);
+        }
+    }
 }
 
 /// Where a run's session was found: a store of the run's harness group, by

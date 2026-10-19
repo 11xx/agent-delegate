@@ -185,7 +185,7 @@ cost-state total counts its models.
 Served-model attribution is incomplete and never added to session figures.
 Recording paths and raw reader errors are replaced by fixed reason categories.
 list --usage [--label LABEL] [--change CHANGE | --journal FILE] [--by label|change]
-totals the selected runs' consumption as agent-delegate-usage/2: each backend
+totals the selected runs' consumption as agent-delegate-usage/3: each backend
 session counted once, an unshared one whole and a shared one by its selected
 runs' own spans (sessions[].split, with the unselected remainder reported;
 split_reason when a selected run's span is unestablished and the session counts
@@ -197,9 +197,14 @@ is never summed across harnesses, and token_totals (overall and per group, one
 per basis) add them through tapes' disjoint categories uncached_input,
 cache_read, cache_write, output, reasoning and total, naming each harness's
 convention and each category's own completeness. Unshared selected
-sessions count whole, including history outside --since. Distinct sessions
-have unproven disjoint lineage: withhold exact union amounts and summed
-subtotals, preserve individual observations, and report lower/upper bounds.
+sessions count whole, including history outside --since. Sessions tapes
+relates (a declared fork origin or parent, a shared fork source, a shared
+request id or message uuid) form overlap groups within a total: it withholds
+exact amounts and summed subtotals, preserves individual observations, and
+reports bounds from the largest member of each group, plus every unrelated
+session, to the sum, naming each group in overlap.related. Sessions no
+evidence relates add as disjoint, and overlap.disjointness says that is
+inferred from absent, or sampled, copy evidence.
 Missing counters or source gaps leave upper bounds unestablished. A selected
 run no measurement reached (no session id, unreadable exit record) is counted
 in unmeasured_runs of the token totals holding its harness and of every other

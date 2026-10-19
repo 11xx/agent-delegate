@@ -413,7 +413,7 @@ fn a_resumed_session_is_one_shared_scope_and_counts_once() {
     );
 
     let fleet = fixture.json(&["list", "--usage", "--label", "series", "--json"]);
-    assert_eq!(fleet["schema"], "agent-delegate-usage/2");
+    assert_eq!(fleet["schema"], "agent-delegate-usage/3");
     let claude = harness(&fleet["totals"], "claude");
     assert_eq!(claude["sessions"], 1, "{fleet}");
     assert_eq!(claude["runs"], 2);
@@ -465,7 +465,7 @@ fn fleet_totals_by_label_and_by_change_per_harness() {
     assert_eq!(harness(&by_label["totals"], "claude")["sessions"], 2);
     assert!(harness(&by_label["totals"], "claude")["tokens"].is_null());
     assert_eq!(
-        harness(&by_label["totals"], "claude")["coverage"]["unknown_lineage"],
+        harness(&by_label["totals"], "claude")["coverage"]["overlapping"],
         2
     );
     assert_eq!(harness(&by_label["totals"], "pi")["tokens"]["input"], 11);

@@ -1538,8 +1538,8 @@ sessions whose counters a convention does not determine. There is one total
 per accounting basis, so `recorded-total` and `summed-requests` figures are
 never added together. Every category carries its own `complete`, `counted`,
 `missing`, `known_subtotal`, `at_least` and `at_most`: a category some session
-did not record is a known subtotal, a harness with more than one session
-withholds its exact figure and contributes only a lower bound, and a selected
+did not record is a known subtotal, a harness total holding an overlap group
+withholds its exact figure and contributes only its bounds, and a selected
 run no measurement reached, such as one with no session id or an unreadable
 exit record, is counted in `unmeasured_runs` and withholds the amounts and
 upper bounds of the totals holding its harness, and of every other total whose
@@ -1549,15 +1549,22 @@ run whose harness tapes declares no basis for, and an unreadable record whose
 harness cannot be established, qualify every total. The known figures stay
 visible either way.
 
-Distinct sessions have no established disjoint lineage. Their union
-withholds an exact amount and a summed subtotal, including fork/origin and
-parent/child selections. Each session's own figure remains visible, and the
-union reports at least the largest observed value. A finite upper bound is
-the sum of fully measured observations, which holds however the sessions
-overlap; gaps, missing categories, live frontiers or events tapes did not
-count leave the upper bound unestablished.
+Sessions add as disjoint unless tapes relates them. Sessions a recording or
+its store relates form overlap groups: one declares the other as its fork
+origin or parent (Codex `forked_from_id`, Pi's parent header, OpenCode
+`fork_session_id` and `parent_id`), both are forks of the same source, or both
+recorded the same request id or message uuid, which is how a Claude fork
+shows. Relatedness is transitive, and a group counts within a total only
+where the total holds two or more of its members. A total holding an overlap
+group withholds an exact amount and a summed subtotal; each session's own
+figure remains visible, and the total reports at least the largest member of
+each group plus every unrelated session. A finite upper bound is the sum of
+fully measured observations, which holds however the sessions overlap; gaps,
+missing categories, live frontiers or events tapes did not count leave the
+upper bound unestablished. Disjointness without copy evidence is inferred, not
+established, and each total says so in `overlap`.
 
-`--json` prints one `agent-delegate-usage/2` object:
+`--json` prints one `agent-delegate-usage/3` object:
 
 - `selection`: `label`, `change`, `journal`, `caller_session`, and `window`
   (`since`, `until`), which is null under `--all`, and `possibly_incomplete`;
@@ -1573,9 +1580,15 @@ count leave the upper bound unestablished.
   are included even when their membership in the selection cannot be established.
 
 A total carries `sessions`, `figures`, `spans`, `runs`, `basis`, `counters`,
-`counted`, `coverage`, `complete`, `money`, `list_price_estimate`,
-`money_missing_sessions`, `money_unpriced_sessions`, `cost_coverage`, `notes`
-and `models`. `figures` counts what was summed: an unshared session once and
+`counted`, `coverage`, `overlap`, `complete`, `money`,
+`list_price_estimate`, `money_missing_sessions`, `money_unpriced_sessions`,
+`cost_coverage`, `notes` and `models`. `overlap`, present for a total of more
+than one session, is tapes' summary overlap object: `disjointness`
+(`inferred-from-absent-copy-evidence`, or `inferred-from-sampled-copy-evidence`
+with the sessions in `sampled` when a long recording's id check kept only a
+sample of its ids), absent when every session is in one group, and `related`,
+each overlap group's `sessions`, `evidence`, `union` (`withheld`) and the
+`withheld` reasons. `figures` counts what was summed: an unshared session once and
 each selected run's span of a shared one, which `spans` counts. Counters,
 money and money counts are per figure, and a split session's spans share no
 request, so one session's spans add exactly.
@@ -1594,7 +1607,8 @@ complete counter has `amount`. Comparable observed figures use
 `known_subtotal`; overlapping observations withhold it. The compatibility
 `tokens` fields carry those same known subtotals and are omitted for overlap.
 `coverage` counts accounting coverage, partial and forked sessions, source
-gaps, unproven event coverage, unknown lineage and unmeasured runs. Overall
+gaps, unproven event coverage, `overlapping` sessions (those in overlap
+groups) and unmeasured runs. Overall
 `complete` requires all categories and money to be complete. Each monetary
 partition follows the same amount/subtotal/bounds rule, with its kind,
 currency, unknown pricing basis and session coverage.

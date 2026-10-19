@@ -8,21 +8,27 @@
 //! terminal record; the spans and their remainder conserve the session within
 //! the spans' accounting basis. Fleet totals count a session once: an unshared
 //! session whole, a shared one by its selected runs' spans. Figures are
-//! partitioned by harness and accounting basis. Distinct sessions have no
-//! established disjoint lineage, so their union has bounds rather than an exact
-//! sum. A dollar figure a harness wrote is a harness-calculated estimate of
-//! unknown pricing basis; where none was written, money is absent. A
-//! list-price estimate from the caller's price table sits beside it.
+//! partitioned by harness and accounting basis. Sessions tapes relates by fork
+//! lineage or shared ids form overlap groups, whose union has bounds rather
+//! than an exact sum; sessions no evidence relates add as disjoint, which is
+//! inferred from absent copy evidence. A dollar figure a harness wrote is a
+//! harness-calculated estimate of unknown pricing basis; where none was
+//! written, money is absent. A list-price estimate from the caller's price
+//! table sits beside it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use std::path::Path;
 use std::sync::OnceLock;
 
+use agent_tapes_core::consumption_union::UnionWithheld;
 use agent_tapes_core::measurement::{MeasurementCompleteness, MeasurementReason};
 use agent_tapes_core::model::{
     Accounting, AccountingBasis, AccountingCoverage, Cost, CostCoverage, DisjointTokens,
-    ModelObservationStatus, TokenConvention, Tokens, SUMMED_CATEGORIES,
+    ModelObservationStatus, Session, TokenConvention, Tokens, SUMMED_CATEGORIES,
+};
+use agent_tapes_core::overlap::{
+    CopyEvidence, Disjointness, RelatedSessions, RelatedUnion, UsageOverlap,
 };
 use agent_tapes_core::pricing::{ListPriceEstimate, PriceLookup, PriceTable, PricedModel};
 use agent_tapes_core::span::{SpanBounds, SpanPlacement};
@@ -36,7 +42,7 @@ use serde::Serialize;
 use crate::exchange::Stores;
 use crate::store::{ExitRecord, RunMeta, RunMode, RunPaths, RunStore};
 
-pub const FLEET_USAGE_SCHEMA: &str = "agent-delegate-usage/2";
+pub const FLEET_USAGE_SCHEMA: &str = "agent-delegate-usage/3";
 
 /// A run's span is unestablished without a terminal record to end it.
 const RUN_END_UNESTABLISHED: &str = "run-end-unestablished";
@@ -481,7 +487,7 @@ pub fn run_usage_with(stores: &Stores, paths: &RunPaths) -> Option<RunUsage> {
         meta,
     };
     let peers = scope_runs(&retained.runs, &this);
-    let mut usage = measure(stores, &this, &peers, Division::Run);
+    let (mut usage, _) = measure(stores, &this, &peers, Division::Run);
     if store_unreadable {
         usage.scope.membership_incomplete = true;
         usage.scope.notes.push("peer-store-unreadable".to_owned());
@@ -529,7 +535,7 @@ fn measure(
     run: &RetainedRun,
     peers: &[&RetainedRun],
     division: Division<'_>,
-) -> RunUsage {
+) -> (RunUsage, Option<Session>) {
     let scope = Scope {
         kind: "backend-session",
         runs: peers.iter().map(|peer| peer.handle.clone()).collect(),
@@ -551,7 +557,10 @@ fn measure(
         split: None,
     };
     if run.meta.session_id.is_none() {
-        return unavailable("no backend session was recorded for this run".to_owned());
+        return (
+            unavailable("no backend session was recorded for this run".to_owned()),
+            None,
+        );
     }
     let (candidates, required): (&[&RetainedRun], &[&RetainedRun]) = match division {
         Division::Run => (peers, std::slice::from_ref(&run)),
@@ -592,7 +601,7 @@ fn measure(
         .collect();
     let read = match stores.run_usage(&run.meta, &bounds) {
         Ok(read) => read,
-        Err(_) => return unavailable("backend-session-unreadable".to_owned()),
+        Err(_) => return (unavailable("backend-session-unreadable".to_owned()), None),
     };
     let harness = run.meta.backend.as_str();
     let mut view = read.view;
@@ -629,7 +638,7 @@ fn measure(
         }),
         Division::Selected(_) => None,
     };
-    RunUsage {
+    let usage = RunUsage {
         observation: if peers.iter().all(|peer| peer.exited()) {
             Observation::Final
         } else {
@@ -643,7 +652,8 @@ fn measure(
         run_span,
         run_span_reason: refusal,
         split,
-    }
+    };
+    (usage, Some(read.recording))
 }
 
 /// A span read's figures as the runs whose spans they are. The notes tapes
@@ -1313,6 +1323,10 @@ pub struct HarnessTotal {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub disjoint_missing: BTreeMap<&'static str, usize>,
     pub coverage: CoverageCounts,
+    /// How the partition's sessions are known to share no events, and which
+    /// of them the recordings relate, as tapes states it for a summary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlap: Option<UsageOverlap>,
     pub complete: bool,
     /// Figures, not sessions, without a usable amount: each span of a shared
     /// session counts once.
@@ -1386,8 +1400,8 @@ pub struct Counted {
 }
 
 /// Sessions by what their counters cover, and selected runs nothing measured.
-/// `forked` counts sessions branched from another, whose recording can carry
-/// the parent's consumption again until tapes reconciles session families.
+/// `forked` counts sessions a fork run executed in, and `overlapping` the
+/// sessions in overlap groups, whose union is bounded rather than summed.
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct CoverageCounts {
     pub session: usize,
@@ -1398,7 +1412,7 @@ pub struct CoverageCounts {
     pub forked: usize,
     pub unmeasured_runs: usize,
     pub source_incomplete: usize,
-    pub unknown_lineage: usize,
+    pub overlapping: usize,
     pub event_counter_coverage_unavailable: usize,
 }
 
@@ -1837,6 +1851,7 @@ fn fleet_usage_with(
         }
     }
     let mut sessions: BTreeMap<(String, String), SessionUsage> = BTreeMap::new();
+    let mut recordings: BTreeMap<(String, String), Session> = BTreeMap::new();
     let mut unmeasured = Vec::new();
     for run in selected {
         if let Some(reason) = run.read_error {
@@ -1860,7 +1875,10 @@ fn fleet_usage_with(
             continue;
         }
         let peers = scope_runs(retained, run);
-        let usage = measure(stores, run, &peers, Division::Selected(&members[&key]));
+        let (usage, recording) = measure(stores, run, &peers, Division::Selected(&members[&key]));
+        if let Some(recording) = recording.filter(|_| usage.measurement.is_some()) {
+            recordings.insert(key.clone(), recording);
+        }
         if let Some(reason) = usage.reason.clone().filter(|_| usage.measurement.is_none()) {
             unmeasured.push(Unmeasured {
                 handle: run.handle.clone(),
@@ -1899,7 +1917,8 @@ fn fleet_usage_with(
     }
 
     let produces = |harness: &str| stores.accounting_bases(harness);
-    let totals = harness_totals(selected, &sessions, &unmeasured);
+    let relations = Relations::of(&sessions, recordings);
+    let totals = harness_totals(selected, &sessions, &relations, &unmeasured);
     let token_totals = across_harnesses(&totals, &produces);
     let groups = by
         .map(|by| {
@@ -1909,7 +1928,7 @@ fn fleet_usage_with(
             }
             keys.into_iter()
                 .map(|(key, runs)| {
-                    let totals = harness_totals(&runs, &sessions, &unmeasured);
+                    let totals = harness_totals(&runs, &sessions, &relations, &unmeasured);
                     FleetGroup {
                         by,
                         key,
@@ -1933,27 +1952,179 @@ fn fleet_usage_with(
     }
 }
 
+/// The overlap groups tapes forms among the fleet's sessions from what their
+/// recordings and stores declare and hold: a fork origin or parent, a shared
+/// fork source, or a shared request id or message uuid. Sessions of one
+/// harness are related together; no evidence relates sessions of different
+/// harnesses. Sessions are named by their position among the fleet's.
+#[derive(Default)]
+struct Relations {
+    /// Each fleet session's id, by position.
+    ids: Vec<String>,
+    /// The sessions whose id check kept only a sample of their ids.
+    sampled: BTreeSet<usize>,
+    groups: Vec<OverlapGroup>,
+}
+
+/// One overlap group: its members and what tapes says relates them.
+struct OverlapGroup {
+    members: BTreeSet<usize>,
+    related: RelatedSessions,
+}
+
+impl Relations {
+    fn of(
+        sessions: &BTreeMap<(String, String), SessionUsage>,
+        mut recordings: BTreeMap<(String, String), Session>,
+    ) -> Self {
+        let mut relations = Self::default();
+        let mut harnesses: BTreeMap<&str, (Vec<Session>, Vec<usize>)> = BTreeMap::new();
+        for (position, key) in sessions.keys().enumerate() {
+            relations.ids.push(key.1.clone());
+            let Some(recording) = recordings.remove(key) else {
+                continue;
+            };
+            let evidence = recording
+                .usage_detail
+                .as_ref()
+                .and_then(|detail| detail.copy_evidence.as_ref());
+            if evidence.is_some_and(CopyEvidence::sampled) {
+                relations.sampled.insert(position);
+            }
+            let (held, positions) = harnesses.entry(key.0.as_str()).or_default();
+            held.push(recording);
+            positions.push(position);
+        }
+        for (held, positions) in harnesses.into_values() {
+            // No session's event keys are read, so every group's union is
+            // withheld and bounded.
+            let (aggregate, _) = agent_tapes_core::usage::partitioned_aggregate(&held, &[]);
+            for related in aggregate
+                .totals
+                .overlap
+                .into_iter()
+                .flat_map(|overlap| overlap.related)
+            {
+                let members = held
+                    .iter()
+                    .zip(&positions)
+                    .filter(|(session, _)| related.sessions.contains(&session.id))
+                    .map(|(_, position)| *position)
+                    .collect();
+                relations.groups.push(OverlapGroup { members, related });
+            }
+        }
+        relations
+    }
+
+    /// The overlap groups among `members`, each with the members it holds: a
+    /// group of which `members` holds fewer than two adds as unrelated.
+    fn held(&self, members: &BTreeSet<usize>) -> Vec<(&OverlapGroup, Vec<usize>)> {
+        self.groups
+            .iter()
+            .map(|group| {
+                let held: Vec<usize> = group.members.intersection(members).copied().collect();
+                (group, held)
+            })
+            .filter(|(_, held)| held.len() > 1)
+            .collect()
+    }
+
+    /// How `members` are known to share no events, and which of them the
+    /// recordings relate, as tapes states it for a summary.
+    fn overlap(
+        &self,
+        members: &BTreeSet<usize>,
+        held: &[(&OverlapGroup, Vec<usize>)],
+    ) -> Option<UsageOverlap> {
+        if members.len() < 2 {
+            return None;
+        }
+        let grouped: usize = held.iter().map(|(_, held)| held.len()).sum();
+        let disjoint = members.len() - grouped + held.len() > 1;
+        let sampled: Vec<String> = members
+            .iter()
+            .filter(|member| disjoint && self.sampled.contains(member))
+            .map(|member| self.ids[*member].clone())
+            .collect();
+        Some(UsageOverlap {
+            disjointness: disjoint.then_some(if sampled.is_empty() {
+                Disjointness::InferredFromAbsentCopyEvidence
+            } else {
+                Disjointness::InferredFromSampledCopyEvidence
+            }),
+            sampled,
+            related: held
+                .iter()
+                .map(|(group, held)| RelatedSessions {
+                    sessions: held
+                        .iter()
+                        .map(|member| self.ids[*member].clone())
+                        .collect(),
+                    evidence: group.related.evidence.clone(),
+                    union: RelatedUnion::Withheld,
+                    withheld: if held.len() < group.members.len() {
+                        vec![UnionWithheld::PartialSelection]
+                    } else {
+                        group.related.withheld.clone()
+                    },
+                })
+                .collect(),
+        })
+    }
+}
+
+/// The least a union of sessions holds: each unrelated session whole and the
+/// largest member of each overlap group in `units`.
+fn least<T: Copy + PartialOrd + Default>(
+    values: &BTreeMap<usize, T>,
+    units: &[Vec<usize>],
+    add: fn(T, T) -> T,
+) -> T {
+    let grouped: BTreeSet<usize> = units.iter().flatten().copied().collect();
+    let unrelated = values
+        .iter()
+        .filter(|(member, _)| !grouped.contains(member))
+        .fold(T::default(), |sum, (_, value)| add(sum, *value));
+    units
+        .iter()
+        .map(|unit| {
+            unit.iter()
+                .filter_map(|member| values.get(member).copied())
+                .fold(
+                    T::default(),
+                    |max, value| if value > max { value } else { max },
+                )
+        })
+        .fold(unrelated, add)
+}
+
 #[derive(Default)]
 struct Sum {
     total: u64,
-    max: u64,
+    /// Each session's figures added, by its position among the fleet's.
+    sessions: BTreeMap<usize, u64>,
     counted: usize,
     complete: usize,
     overflow: bool,
 }
 
 impl Sum {
-    fn add(&mut self, counter: &Counter) {
+    fn add(&mut self, session: usize, counter: &Counter) {
         if let Some(value) = counter.known_subtotal {
             self.overflow |= self.total.checked_add(value).is_none();
             self.total = self.total.saturating_add(value);
-            self.max = self.max.max(value);
+            let held = self.sessions.entry(session).or_default();
+            *held = held.saturating_add(value);
             self.counted += 1;
             self.complete += usize::from(counter.complete);
         }
     }
 
-    fn counter(&self, scopes: usize, scope_complete: bool, overlap: bool) -> Counter {
+    /// The figures added, as a sum where `units` holds no overlap group, and
+    /// otherwise bounded from the least the union holds to the sum.
+    fn counter(&self, scopes: usize, scope_complete: bool, units: &[Vec<usize>]) -> Counter {
+        let overlap = !units.is_empty();
         let complete = scope_complete
             && !overlap
             && !self.overflow
@@ -1962,7 +2133,13 @@ impl Sum {
         Counter {
             amount: complete.then_some(self.total),
             known_subtotal: (self.counted > 0 && !overlap && !self.overflow).then_some(self.total),
-            at_least: (self.counted > 0).then_some(if overlap { self.max } else { self.total }),
+            at_least: (self.counted > 0).then(|| {
+                if overlap {
+                    least(&self.sessions, units, u64::saturating_add)
+                } else {
+                    self.total
+                }
+            }),
             at_most: (scope_complete
                 && !self.overflow
                 && self.complete == scopes
@@ -1979,6 +2156,8 @@ impl Sum {
 struct HarnessSum {
     basis: Option<AccountingBasis>,
     sessions: usize,
+    /// The positions of the sessions whose figures were added.
+    members: BTreeSet<usize>,
     figures: usize,
     spans: usize,
     runs: usize,
@@ -2012,17 +2191,22 @@ struct DisjointSums {
 }
 
 impl DisjointSums {
-    fn add(&mut self, session: &DisjointCounters) {
-        self.uncached_input.add(&session.uncached_input);
-        self.cache_read.add(&session.cache_read);
-        self.cache_write.add(&session.cache_write);
-        self.output.add(&session.output);
-        self.reasoning.add(&session.reasoning);
-        self.total.add(&session.total);
+    fn add(&mut self, position: usize, session: &DisjointCounters) {
+        self.uncached_input.add(position, &session.uncached_input);
+        self.cache_read.add(position, &session.cache_read);
+        self.cache_write.add(position, &session.cache_write);
+        self.output.add(position, &session.output);
+        self.reasoning.add(position, &session.reasoning);
+        self.total.add(position, &session.total);
     }
 
-    fn counters(&self, sessions: usize, scope_complete: bool, overlap: bool) -> DisjointCounters {
-        let counter = |sum: &Sum| sum.counter(sessions, scope_complete, overlap);
+    fn counters(
+        &self,
+        sessions: usize,
+        scope_complete: bool,
+        units: &[Vec<usize>],
+    ) -> DisjointCounters {
+        let counter = |sum: &Sum| sum.counter(sessions, scope_complete, units);
         DisjointCounters {
             uncached_input: counter(&self.uncached_input),
             cache_read: counter(&self.cache_read),
@@ -2039,14 +2223,16 @@ impl DisjointSums {
 struct MoneySum {
     total: f64,
     max: f64,
+    by_session: BTreeMap<usize, f64>,
     sessions: usize,
     complete: usize,
 }
 
 impl MoneySum {
-    fn add(&mut self, money: &Money) {
+    fn add(&mut self, session: usize, money: &Money) {
         self.total += money.amount;
         self.max = self.max.max(money.amount);
+        *self.by_session.entry(session).or_default() += money.amount;
         self.sessions += 1;
         self.complete += usize::from(money.complete);
     }
@@ -2056,8 +2242,9 @@ impl MoneySum {
         (kind, currency): (String, &'static str),
         sessions: usize,
         scope_complete: bool,
-        overlap: bool,
+        units: &[Vec<usize>],
     ) -> MoneyTotal {
+        let overlap = !units.is_empty();
         let finite = self.total.is_finite();
         let every_session = self.sessions == sessions && self.complete == sessions;
         let complete = scope_complete && !overlap && finite && every_session;
@@ -2066,8 +2253,10 @@ impl MoneySum {
             currency,
             amount: complete.then_some(self.total),
             known_subtotal: (!overlap && finite).then_some(self.total),
-            at_least: if overlap || !finite {
+            at_least: if !finite {
                 self.max
+            } else if overlap {
+                least(&self.by_session, units, |sum, value| sum + value)
             } else {
                 self.total
             },
@@ -2087,13 +2276,14 @@ struct EstimateSum {
     low: f64,
     high: f64,
     max: f64,
+    by_session: BTreeMap<usize, f64>,
     figures: usize,
     complete: usize,
     models: BTreeSet<PricedModel>,
 }
 
 impl EstimateSum {
-    fn add(&mut self, estimate: Option<&ListPriceEstimate>) {
+    fn add(&mut self, session: usize, estimate: Option<&ListPriceEstimate>) {
         let Some(estimate) = estimate else {
             return;
         };
@@ -2108,12 +2298,19 @@ impl EstimateSum {
         self.low += low;
         self.high += high;
         self.max = self.max.max(low);
+        *self.by_session.entry(session).or_default() += low;
         self.figures += 1;
         self.complete += usize::from(estimate.is_complete());
         self.models.extend(estimate.models.iter().cloned());
     }
 
-    fn total(&self, figures: usize, scope_complete: bool, overlap: bool) -> Option<EstimateTotal> {
+    fn total(
+        &self,
+        figures: usize,
+        scope_complete: bool,
+        units: &[Vec<usize>],
+    ) -> Option<EstimateTotal> {
+        let overlap = !units.is_empty();
         let currency = self.currency.clone()?;
         let finite = self.low.is_finite() && self.high.is_finite();
         let every = self.figures == figures && self.complete == figures;
@@ -2124,8 +2321,10 @@ impl EstimateSum {
             currency,
             amount: complete.then_some(self.low),
             known_subtotal: (!overlap && finite && exact).then_some(self.low),
-            at_least: if overlap || !finite {
+            at_least: if !finite {
                 self.max
+            } else if overlap {
+                least(&self.by_session, units, |sum, value| sum + value)
             } else {
                 self.low
             },
@@ -2146,13 +2345,21 @@ fn basis_label(basis: Option<AccountingBasis>) -> &'static str {
     }
 }
 
-/// Comparable totals partitioned by harness and accounting basis. Distinct
-/// sessions have no established disjoint lineage, so their union is bounded.
+/// Comparable totals partitioned by harness and accounting basis. Sessions
+/// no evidence relates add as disjoint; the sessions of an overlap group
+/// within a partition leave its figures bounded, from the largest member of
+/// each group to the sum.
 fn harness_totals(
     runs: &[&RetainedRun],
     sessions: &BTreeMap<(String, String), SessionUsage>,
+    relations: &Relations,
     unmeasured: &[Unmeasured],
 ) -> Vec<HarnessTotal> {
+    let positions: BTreeMap<&(String, String), usize> = sessions
+        .keys()
+        .enumerate()
+        .map(|(position, key)| (key, position))
+        .collect();
     let mut sums: BTreeMap<(String, &'static str), HarnessSum> = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut incomplete = BTreeSet::new();
@@ -2184,6 +2391,8 @@ fn harness_totals(
         if !first && span.is_none() {
             continue;
         }
+        let position = positions[&key];
+        sum.members.insert(position);
         sum.figures += 1;
         if span.is_some() {
             sum.spans += 1;
@@ -2222,15 +2431,18 @@ fn harness_totals(
         if let Some(reason) = session.usage.split_reason {
             sum.notes.insert(reason.to_owned());
         }
-        sum.estimate.add(measurement.list_price_estimate.as_ref());
-        sum.input.add(&measurement.counters.input);
-        sum.output.add(&measurement.counters.output);
-        sum.reasoning.add(&measurement.counters.reasoning);
-        sum.cache_read.add(&measurement.counters.cache_read);
-        sum.cache_write.add(&measurement.counters.cache_write);
+        sum.estimate
+            .add(position, measurement.list_price_estimate.as_ref());
+        sum.input.add(position, &measurement.counters.input);
+        sum.output.add(position, &measurement.counters.output);
+        sum.reasoning.add(position, &measurement.counters.reasoning);
+        sum.cache_read
+            .add(position, &measurement.counters.cache_read);
+        sum.cache_write
+            .add(position, &measurement.counters.cache_write);
         match &measurement.disjoint {
             Some(disjoint) => {
-                sum.disjoint.add(&disjoint.categories);
+                sum.disjoint.add(position, &disjoint.categories);
                 sum.convention = Some(disjoint.convention);
                 for name in &disjoint.missing {
                     *sum.disjoint_missing.entry(name).or_default() += 1;
@@ -2248,7 +2460,7 @@ fn harness_totals(
             sum.money
                 .entry((money.kind.clone(), money.currency))
                 .or_default()
-                .add(money);
+                .add(position, money);
         }
         if let Some(coverage) = &measurement.cost_coverage {
             let total = sum.cost_coverage.get_or_insert(CostCoverage {
@@ -2276,9 +2488,11 @@ fn harness_totals(
                 })
                 .count();
             let figures = sum.figures;
-            let overlap = sum.sessions > 1;
-            if overlap {
-                sum.coverage.unknown_lineage = sum.sessions;
+            let held = relations.held(&sum.members);
+            let overlap = relations.overlap(&sum.members, &held);
+            let units: Vec<Vec<usize>> = held.into_iter().map(|(_, held)| held).collect();
+            if !units.is_empty() {
+                sum.coverage.overlapping = units.iter().map(Vec::len).sum();
                 sum.notes.insert("session-overlap-unresolved".to_owned());
             }
             let coverage = sum.coverage;
@@ -2290,13 +2504,13 @@ fn harness_totals(
                 && coverage.source_incomplete == 0
                 && coverage.unmeasured_runs == 0;
             let counters = Counters {
-                input: sum.input.counter(figures, scope_complete, overlap),
-                output: sum.output.counter(figures, scope_complete, overlap),
-                reasoning: sum.reasoning.counter(figures, scope_complete, overlap),
-                cache_read: sum.cache_read.counter(figures, scope_complete, overlap),
-                cache_write: sum.cache_write.counter(figures, scope_complete, overlap),
+                input: sum.input.counter(figures, scope_complete, &units),
+                output: sum.output.counter(figures, scope_complete, &units),
+                reasoning: sum.reasoning.counter(figures, scope_complete, &units),
+                cache_read: sum.cache_read.counter(figures, scope_complete, &units),
+                cache_write: sum.cache_write.counter(figures, scope_complete, &units),
             };
-            let disjoint = sum.disjoint.counters(figures, scope_complete, overlap);
+            let disjoint = sum.disjoint.counters(figures, scope_complete, &units);
             let tokens = Tokens {
                 input: counters.input.known_subtotal,
                 output: counters.output.known_subtotal,
@@ -2315,7 +2529,7 @@ fn harness_totals(
             .any(|value| value.is_some());
             let money: Vec<_> = std::mem::take(&mut sum.money)
                 .into_iter()
-                .map(|(key, money)| money.total(key, figures, scope_complete, overlap))
+                .map(|(key, money)| money.total(key, figures, scope_complete, &units))
                 .collect();
             let money_complete = !money.is_empty() && money.iter().all(|money| money.complete);
             let complete = counters.input.complete
@@ -2338,7 +2552,7 @@ fn harness_totals(
                 disjoint_missing: sum.disjoint_missing,
                 tokens: any_tokens.then_some(tokens),
                 money,
-                list_price_estimate: sum.estimate.total(figures, scope_complete, overlap),
+                list_price_estimate: sum.estimate.total(figures, scope_complete, &units),
                 money_missing_sessions: figures - sum.money_sessions,
                 money_unpriced_sessions: sum.money_unpriced_sessions,
                 cost_coverage: sum.cost_coverage,
@@ -2349,6 +2563,7 @@ fn harness_totals(
                 spans: sum.spans,
                 runs: sum.runs,
                 coverage,
+                overlap,
                 complete,
                 models: sum.models.into_iter().collect(),
                 notes: sum.notes.into_iter().collect(),
@@ -2534,6 +2749,14 @@ fn render_token_total(total: &TokenTotal, indent: &str) -> String {
     format!("{indent}{}\n", parts.join(" · "))
 }
 
+/// The name tapes gives a value on the wire.
+fn wire_label<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|wire| wire.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
 fn convention_label(convention: &TokenConvention) -> String {
     let wire = serde_json::to_value(convention).unwrap_or_default();
     format!(
@@ -2620,6 +2843,23 @@ fn render_total(total: &HarnessTotal, indent: &str) -> String {
             "money unpriced in {} {figures}",
             total.money_unpriced_sessions
         ));
+    }
+    if let Some(overlap) = &total.overlap {
+        if let Some(disjointness) = &overlap.disjointness {
+            parts.push(format!("sessions disjoint {}", wire_label(disjointness)));
+        }
+        for group in &overlap.related {
+            parts.push(format!(
+                "overlap group of {} sessions by {} (bounded)",
+                group.sessions.len(),
+                group
+                    .evidence
+                    .iter()
+                    .map(wire_label)
+                    .collect::<Vec<_>>()
+                    .join("+")
+            ));
+        }
     }
     parts.extend(total.notes.iter().cloned());
     parts.push(if total.complete {
@@ -2921,18 +3161,21 @@ mod tests {
     #[test]
     fn counter_overflow_withholds_amount_subtotal_and_upper_bound() {
         let mut sum = Sum::default();
-        for value in [u64::MAX, 1] {
-            sum.add(&Counter {
-                amount: Some(value),
-                known_subtotal: Some(value),
-                at_least: Some(value),
-                at_most: Some(value),
-                counted: 1,
-                missing: 0,
-                complete: true,
-            });
+        for (session, value) in [(0, u64::MAX), (1, 1)] {
+            sum.add(
+                session,
+                &Counter {
+                    amount: Some(value),
+                    known_subtotal: Some(value),
+                    at_least: Some(value),
+                    at_most: Some(value),
+                    counted: 1,
+                    missing: 0,
+                    complete: true,
+                },
+            );
         }
-        let counter = sum.counter(2, true, false);
+        let counter = sum.counter(2, true, &[]);
         assert!(!counter.complete);
         assert!(counter.amount.is_none());
         assert!(counter.known_subtotal.is_none());
