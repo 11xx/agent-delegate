@@ -74,6 +74,11 @@ else:
 /// A pi backend that follows the scout brief: it writes one fact and a
 /// coverage record to the brief's output, or what `behave/<lane>` asks for.
 /// `live/` holds one entry per running lane; `peak` logs how many it saw.
+/// A `hold` lane stays live until pickup's `wait-any` collects only lanes of
+/// this fixture and every one of them is live, logs how many it named to
+/// `collected`, and releases every later `hold` lane through `released`.
+/// After five minutes it logs `gave-up` instead, so a pickup that never
+/// collects still ends.
 /// Given the reconciliation brief, it joins each verified fact as unmatched,
 /// noting the SHA-256 of the facts file it read, after sleeping when
 /// `behave/reconcile` is `sleep:N`, or leaves out the end record for `noend`.
@@ -101,6 +106,17 @@ if brief.startswith("# Pickup reconciliation"):
         if behave != "noend":
             out.write(json.dumps({"schema": "pickup-join-end/1", "joins": len(joins)}) + "\n")
     sys.exit(0)
+def collecting():
+    runs = os.path.join(root, "state", "agent-delegate", "runs")
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            argv = open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="replace").split("\0")
+        except OSError:
+            continue
+        handles = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "--run"]
+        if argv[1:2] == ["wait-any"] and handles and all(os.path.isdir(os.path.join(runs, h)) for h in handles):
+            return len(handles)
+    return 0
 lane = re.search(r"^# Pickup scout: lane (\S+)$", brief, re.M).group(1)
 output = re.search(r"^- Write only this file: `(.+)`$", brief, re.M).group(1)
 first, last = re.search(r"from `(\S+)` to `(\S+)`", brief).groups()
@@ -120,7 +136,20 @@ if behave.startswith("cover-sleep-quota:"):
     os.remove(live)
     print("Error: You've hit your usage limit", file=sys.stderr)
     sys.exit(1)
-time.sleep(float(behave[6:]) if behave.startswith("sleep:") else 0.2 if behave != "slow" else 1.5)
+if behave == "hold":
+    released = os.path.join(root, "released")
+    give_up = time.monotonic() + 300
+    while not os.path.exists(released):
+        named = collecting()
+        if named and len(os.listdir(os.path.join(root, "live"))) >= named:
+            open(os.path.join(root, "collected"), "a").write(f"{named}\n")
+            open(released, "w").close()
+        elif time.monotonic() > give_up:
+            open(os.path.join(root, "collected"), "a").write("gave-up\n")
+            open(released, "w").close()
+        time.sleep(0.05)
+else:
+    time.sleep(float(behave[6:]) if behave.startswith("sleep:") else 0.2 if behave != "slow" else 1.5)
 os.remove(live)
 if behave == "usage-limit":
     print("Error: You've hit your usage limit", file=sys.stderr)
@@ -301,13 +330,17 @@ fn by_default_up_to_sixteen_lanes_run_at_once() {
     let fixture = Fixture::new();
     fixture.lane_count(20);
     for lane in 0..20 {
-        fixture.behave(&format!("s0-{lane}"), "slow");
+        fixture.behave(&format!("s0-{lane}"), "hold");
     }
     let output = fixture.pickup(&[]);
     assert_eq!(output.status.code(), Some(0), "{}", report(&output));
     assert_eq!(fixture.launched().len(), 20);
-    let peak = fixture.peak();
-    assert!(peak > 6 && peak <= 16, "{peak} lanes ran at once");
+    let collected = fs::read_to_string(fixture.root.join("collected")).unwrap_or_default();
+    assert!(
+        !collected.is_empty() && collected.lines().all(|named| named == "16"),
+        "pickup first collected from {collected:?} lanes"
+    );
+    assert_eq!(fixture.peak(), 16, "{} lanes ran at once", fixture.peak());
 }
 
 #[test]
