@@ -2295,12 +2295,14 @@ fn acknowledge(store: &RunStore, handle: &str) -> String {
 fn compose(store: &RunStore, handle: &str, kind: &str) -> Result<Option<String>> {
     let directory = store.root().join("dash");
     let path = directory.join(format!("{}-{handle}.md", command_id(kind)));
-    let message = path.clone();
-    message_io(move || {
-        std::fs::create_dir_all(&directory)?;
-        std::fs::write(message, "")?;
-        Ok(())
-    })?;
+    std::fs::create_dir_all(&directory)?;
+    message_file(
+        &path,
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true),
+    )?;
     let editor = std::env::var("EDITOR")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -2312,11 +2314,12 @@ fn compose(store: &RunStore, handle: &str, kind: &str) -> Result<Option<String>>
         .arg("sh")
         .arg(&path)
         .status();
-    let text = message_io(move || {
-        let text = std::fs::read_to_string(&path);
-        let _ = std::fs::remove_file(&path);
-        Ok(text?)
+    let text = message_file(&path, std::fs::OpenOptions::new().read(true)).and_then(|mut file| {
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        Ok(text)
     });
+    let _ = std::fs::remove_file(&path);
     enter_terminal()?;
     let status = edited.context("start editor")?;
     if !status.success() {
@@ -2325,17 +2328,21 @@ fn compose(store: &RunStore, handle: &str, kind: &str) -> Result<Option<String>>
     Ok(Some(text?).filter(|text| !text.trim().is_empty()))
 }
 
-/// Editor message files are read and written off-thread with a short bound.
-fn message_io<T: Send + 'static>(
-    operation: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let (result, receive) = mpsc::sync_channel(1);
-    thread::spawn(move || {
-        let _ = result.send(operation());
-    });
-    receive
-        .recv_timeout(Duration::from_millis(100))
-        .map_err(|_| anyhow::anyhow!("message file is busy; try again"))?
+/// Open an editor message file without blocking. Only a regular file is
+/// accepted, so a FIFO or device in its place is refused instead of waited on.
+fn message_file(
+    path: &std::path::Path,
+    options: &mut std::fs::OpenOptions,
+) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = options
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .context("open message file")?;
+    if !file.metadata()?.is_file() {
+        bail!("message file is not a regular file");
+    }
+    Ok(file)
 }
 
 /// The modification time and size of a file, to tell a change without

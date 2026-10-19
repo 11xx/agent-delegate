@@ -1719,7 +1719,8 @@ Keys:
   is alive and the input channel is open: Claude or Pi started `--steerable`,
   or a Codex app-server run with a live turn. Control-file changes refresh
   the hint, and reachability is checked again before the editor opens.
-  Elsewhere it says why not.
+  Elsewhere it says why not. The message file is opened without waiting and
+  must stay a regular file; anything else left in its place is refused.
 - `f` queues a follow-up: the same editor, delivered with `follow-up`, which
   resumes from the brief when the run ends, or at once for a run that has
   ended. Leaving the editor with nothing written sends nothing.

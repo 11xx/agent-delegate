@@ -1848,7 +1848,7 @@ fn regression_editor_message_file_read_is_bounded() {
     let mut pty = Pty::start(&fixture);
     pty.wait_text("s steer");
     pty.send(b"s");
-    pty.wait_text("steer failed: message file is busy; try again");
+    pty.wait_text("steer failed: message file is not a regular file");
     pty.send(b"q");
     assert!(pty.exited_within(Duration::from_secs(1)));
     pty.assert_restored();
