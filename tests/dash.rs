@@ -2846,9 +2846,49 @@ fn regression_legacy_unshared_claude_exchange_is_available() {
 fn regression_legacy_shared_claude_exchange_is_estimated() {
     legacy_exchange_case("claude", "shared");
 }
+/// Set in a test binary this file re-executes with a host store it owns.
+const OWNED_HOST: &str = "DASH_TEST_OWNED_HOST";
+
+/// Run `body` in a copy of this test binary whose host harness stores are
+/// empty scratch directories. A Claude run's own recording is looked up in
+/// the host's store when the observer's store misses it, and that lookup
+/// walks every host recording: against a host with live sessions, one that
+/// changes mid-walk leaves absence unproven, so only an owned host store
+/// makes a missing recording read as missing every time.
+fn with_owned_host(test: &str, body: impl FnOnce()) {
+    if std::env::var_os(OWNED_HOST).is_some() {
+        body();
+        return;
+    }
+    let home = scratch("dash-host");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--test-threads=1", "--nocapture"])
+        .env(OWNED_HOST, "1")
+        .env("HOME", &home)
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+        .env("CODEX_HOME", home.join(".codex"))
+        .env("PI_CODING_AGENT_DIR", home.join(".pi/agent"))
+        .env(
+            "PI_CODING_AGENT_SESSION_DIR",
+            home.join(".pi/agent/sessions"),
+        )
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&home);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn regression_legacy_missing_claude_exchange_uses_plain_words() {
-    legacy_exchange_case("claude", "missing");
+    with_owned_host(
+        "regression_legacy_missing_claude_exchange_uses_plain_words",
+        || legacy_exchange_case("claude", "missing"),
+    );
 }
 #[test]
 fn regression_legacy_unshared_codex_exchange_is_available() {
