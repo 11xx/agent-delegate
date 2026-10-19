@@ -54,6 +54,7 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
     use std::os::unix::process::CommandExt;
     // Started through /proc/<pid>/exe, the helper is otherwise named "exe".
     unsafe { libc::prctl(libc::PR_SET_NAME, c"agent-delegate".as_ptr()) };
+    lower_inherited_oom_score();
     let paths = paths_for_directory(run_dir)?;
     let meta = paths.read_meta()?;
     let cgroup = fs::read_to_string("/proc/self/cgroup")?
@@ -112,8 +113,7 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
         .current_dir(&meta.cwd)
         .process_group(0);
     // The helper shares the scope's memory limit and records its OOM kills, so
-    // the kernel must pick any backend process over it. Unprivileged
-    // processes can raise their own score but never lower it.
+    // the kernel must pick any backend process over it.
     unsafe {
         command.pre_exec(|| {
             let fd = libc::open(
@@ -201,6 +201,19 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
         thread::sleep(Duration::from_millis(5));
     }
     Ok(status)
+}
+
+/// A helper launched from inside another run's backend inherits that backend's
+/// oom_score_adj of 1000. Tied with its own backend, the helper is the larger
+/// process and the kernel kills it first, so it takes the default score of 0.
+/// The kernel refuses only a score below one a privileged ancestor set.
+fn lower_inherited_oom_score() {
+    let inherited = fs::read_to_string("/proc/self/oom_score_adj")
+        .ok()
+        .and_then(|score| score.trim().parse::<i32>().ok());
+    if inherited.is_some_and(|score| score > 0) {
+        let _ = fs::write("/proc/self/oom_score_adj", "0");
+    }
 }
 
 struct MemoryMonitor {

@@ -31,7 +31,9 @@ Every backend runs in a transient user systemd scope with `MemorySwapMax=0`
 and `OOMPolicy=continue`, so the scope helper survives when the kernel kills
 an over-limit process. Backend processes start with `oom_score_adj=1000`, so
 the kernel kills any of them before the helper that records the kill; this
-also makes them the first candidates of a host-wide OOM. When the scope's `memory.events` `oom_kill` count rises
+also makes them the first candidates of a host-wide OOM. The helper lowers a
+positive score it inherits to 0, so a run launched from inside another run's
+backend keeps that order. When the scope's `memory.events` `oom_kill` count rises
 while the run is alive, the helper terminates the backend's process group:
 the run ends with exit status 137, a `memory-limit` terminal reason and the
 `oom_kill` count, whether the kernel killed the backend itself or a

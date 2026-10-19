@@ -27,7 +27,9 @@ MemorySwapMax=0 and OOMPolicy=continue. agent-delegate.slice bounds all runs
 together (default 16G). The scope's helper is the supervisor's own executable,
 so another agent-delegate on PATH never rewrites the run record. Backend
 processes start with oom_score_adj=1000, so the kernel kills them, here or in
-a host-wide OOM, before the helper that records the kill.
+a host-wide OOM, before the helper that records the kill. The helper lowers a
+positive score it inherits to 0, so a run launched from inside another run's
+backend keeps that order.
 Defaults come from ${XDG_CONFIG_HOME:-$HOME/.config}/agent-delegate/config.json:
   {"memory_max":"6G","memory_total":"16G"}
 On a host without a user systemd manager or delegated memory controller,

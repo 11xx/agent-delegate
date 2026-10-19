@@ -138,10 +138,17 @@ impl Fixture {
         command
     }
 
-    /// Launch a scoped directed run of the fixture backend in `mode`.
-    fn launch(&self, mode: &str, memory_max: &str) -> String {
-        let output = self
-            .command()
+    /// Launch a scoped directed run of the fixture backend in `mode`, with
+    /// the launcher at `oom_score_adj` when one is given.
+    fn launch(&self, mode: &str, memory_max: &str, oom_score_adj: Option<&'static str>) -> String {
+        let mut command = self.command();
+        if let Some(score) = oom_score_adj {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                command.pre_exec(move || fs::write("/proc/self/oom_score_adj", score));
+            }
+        }
+        let output = command
             .env("SCOPE_FIXTURE_MODE", mode)
             .args(["run", "--profile", "implement", "--backend", "pi"])
             .args(["--model", "named-model-1", "--effort", "low"])
@@ -227,7 +234,7 @@ fn scoped_run_record_keeps_launching_binary_fields_when_path_names_another_agent
         return;
     }
     let fixture = Fixture::new();
-    let handle = fixture.launch("complete", "256M");
+    let handle = fixture.launch("complete", "256M", None);
     let exit = fixture.wait_exit(&handle);
     assert_eq!(exit["status"], 0, "{exit}");
     let meta = fixture.meta(&handle);
@@ -249,9 +256,11 @@ fn scoped_run_record_keeps_launching_binary_fields_when_path_names_another_agent
 
 /// Claim: when a backend smaller than the helper exhausts its scope, the
 /// kernel kills the backend, and the run ends with the memory-limit reason
-/// and its OOM count.
-/// Rejects: a helper the kernel ranks beside the backend, which dies first as
-/// the larger process and leaves a 137 exit with no memory evidence.
+/// and its OOM count. This holds for a run launched from inside another run's
+/// backend, whose processes all inherit that backend's oom_score_adj of 1000.
+/// Rejects: a helper the kernel ranks beside the backend, including one that
+/// keeps the inherited 1000, which dies first as the larger process and
+/// leaves a 137 exit with no memory evidence.
 #[test]
 fn scope_oom_kills_the_backend_before_the_helper_that_records_it() {
     if !scope_available() {
@@ -259,7 +268,7 @@ fn scope_oom_kills_the_backend_before_the_helper_that_records_it() {
         return;
     }
     let fixture = Fixture::new();
-    let handle = fixture.launch("memfd", "64M");
+    let handle = fixture.launch("memfd", "64M", Some("1000"));
     let exit = fixture.wait_exit(&handle);
     assert_eq!(exit["status"], 137, "{exit}");
     let reason = exit["reason"].as_str().unwrap_or_default();
