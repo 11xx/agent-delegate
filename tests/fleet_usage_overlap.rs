@@ -171,6 +171,21 @@ impl Fixture {
         .unwrap();
     }
 
+    /// Round prices, no vendor's: a cache write of unrecorded TTL lies
+    /// between the 5-minute and the 1-hour rate.
+    fn prices(&self) -> PathBuf {
+        let path = self.root.join("prices.toml");
+        fs::write(
+            &path,
+            "schema = \"tapes-price-table/1\"\ncurrency = \"USD\"\n\n[[models]]\n\
+             id = \"claude-fixture\"\neffective = 2026-01-01\nsource = \"fixture\"\n\
+             per_million = { uncached_input = 1.0, cache_read = 1.0, cache_write_5m = 1.0, \
+             cache_write_1h = 2.0, output = 1.0 }\n",
+        )
+        .unwrap();
+        path
+    }
+
     fn command(&self, args: &[&str]) -> Command {
         let mut path = OsString::from(&self.bin);
         path.push(":");
@@ -382,4 +397,38 @@ fn a_pi_fork_bounds_money_by_its_pair_and_adds_the_unrelated_session() {
     assert_eq!(related.as_array().map(Vec::len), Some(1), "{pi}");
     assert_eq!(related[0]["sessions"], json!([PI_PARENT, PI_FORK]), "{pi}");
     assert_eq!(related[0]["evidence"], json!(["declared-fork"]), "{pi}");
+}
+
+/// Claim: a list-price estimate whose only qualification is a cache write of
+/// unrecorded TTL, priced between its rates, keeps its upper bound in the
+/// total, so the total's upper bound is the sum of the figures' upper bounds
+/// wherever the token counters' bound is given. Rejects withholding the
+/// total's upper bound because a figure is bounded rather than exact.
+#[test]
+fn a_list_price_between_rates_keeps_the_total_upper_bound() {
+    let fixture = Fixture::new();
+    for (handle, session, tag, scale) in [("first", FIRST, "one", 1), ("second", SECOND, "two", 10)]
+    {
+        fixture.claude(session, &claude_records(session, tag, scale));
+        fixture.run(handle, "claude", session);
+    }
+    let prices = fixture.prices();
+    let fleet = fixture.fleet(&["--prices", prices.to_str().unwrap()]);
+    let claude = total(&fleet, "claude");
+    assert_eq!(claude["counters"]["cache_write"]["at_most"], 44 + 440);
+    let estimate = &claude["list_price_estimate"];
+    // Per million tokens: 1 for every category but a 1-hour cache write,
+    // which costs 2. The sessions hold 121 uncached input, 242 output, 363
+    // cache read and 484 cache write tokens.
+    let low = (121.0 + 242.0 + 363.0 + 484.0) / 1e6;
+    let high = (121.0 + 242.0 + 363.0 + 2.0 * 484.0) / 1e6;
+    let close = |value: &Value, expected: f64| {
+        value
+            .as_f64()
+            .is_some_and(|value| (value - expected).abs() < 1e-12)
+    };
+    assert!(close(&estimate["at_least"], low), "{estimate}");
+    assert!(close(&estimate["at_most"], high), "{estimate}");
+    assert!(estimate["amount"].is_null(), "{estimate}");
+    assert_eq!(estimate["missing"], 0, "{estimate}");
 }

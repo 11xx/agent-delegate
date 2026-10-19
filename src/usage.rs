@@ -1438,7 +1438,8 @@ pub struct MoneyTotal {
 
 /// The list-price estimates of a partition's figures added: an amount, a
 /// known subtotal or overlap bounds, as money totals follow. A figure priced
-/// with bounds, for cache writes of unrecorded TTL, leaves only bounds.
+/// with bounds, for cache writes of unrecorded TTL, leaves only bounds, and
+/// its upper bound counts toward the total's.
 #[derive(Clone, Debug, Serialize)]
 pub struct EstimateTotal {
     pub kind: &'static str,
@@ -2269,6 +2270,14 @@ impl MoneySum {
     }
 }
 
+/// Reasons that leave a figure's list price between its bounds: a price that
+/// lies between rates, never a price or a counter that is missing.
+const BOUNDED_PRICE_REASONS: [MeasurementReason; 3] = [
+    MeasurementReason::TtlUnrecorded,
+    MeasurementReason::RequestTermsUnknown,
+    MeasurementReason::BillingUnestablished,
+];
+
 /// List-price estimates summed over a partition's figures.
 #[derive(Default)]
 struct EstimateSum {
@@ -2279,6 +2288,9 @@ struct EstimateSum {
     by_session: BTreeMap<usize, f64>,
     figures: usize,
     complete: usize,
+    /// Figures whose upper bound holds their price: complete, or between
+    /// rates alone.
+    bounded: usize,
     models: BTreeSet<PricedModel>,
 }
 
@@ -2301,6 +2313,13 @@ impl EstimateSum {
         *self.by_session.entry(session).or_default() += low;
         self.figures += 1;
         self.complete += usize::from(estimate.is_complete());
+        self.bounded += usize::from(
+            estimate
+                .measurement_completeness
+                .iter()
+                .flat_map(|(_, reasons)| reasons)
+                .all(|reason| BOUNDED_PRICE_REASONS.contains(reason)),
+        );
         self.models.extend(estimate.models.iter().cloned());
     }
 
@@ -2314,6 +2333,7 @@ impl EstimateSum {
         let currency = self.currency.clone()?;
         let finite = self.low.is_finite() && self.high.is_finite();
         let every = self.figures == figures && self.complete == figures;
+        let bounded = self.figures == figures && self.bounded == figures;
         let exact = (self.high - self.low).abs() <= f64::EPSILON * self.high.abs().max(1.0);
         let complete = scope_complete && !overlap && finite && every && exact;
         Some(EstimateTotal {
@@ -2328,7 +2348,7 @@ impl EstimateSum {
             } else {
                 self.low
             },
-            at_most: (scope_complete && finite && every).then_some(self.high),
+            at_most: (scope_complete && finite && bounded).then_some(self.high),
             figures: self.figures,
             missing: figures - self.figures,
             complete,

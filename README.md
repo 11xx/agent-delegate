@@ -1594,7 +1594,11 @@ money and money counts are per figure, and a split session's spans share no
 request, so one session's spans add exactly.
 `list_price_estimate` adds the figures' estimates under the amount, known
 subtotal and bounds rule money follows, with `figures`, `missing` and the
-price-table `models` it used; `--prices FILE` selects the table as for
+price-table `models` it used. A figure priced between rates, for a cache
+write of unrecorded TTL, a price-table term priced by the request, or billing
+the recording does not establish, keeps its upper bound, so the total's upper
+bound is the sum of the figures' upper bounds; a figure missing a counter or
+a price has none; `--prices FILE` selects the table as for
 `status`. `money` holds one total per kind and
 currency; kinds are never added together. Despite their names,
 `money_missing_sessions` counts figures without a usable amount, so a shared

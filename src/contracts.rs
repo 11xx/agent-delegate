@@ -191,7 +191,8 @@ runs' own spans (sessions[].split, with the unselected remainder reported;
 split_reason when a selected run's span is unestablished and the session counts
 whole); totals carry figures and spans beside sessions, and, when a price
 table is found (--prices as status takes it), a list_price_estimate total
-beside harness money. Totals are partitioned by
+beside harness money, whose upper bound sums the figures' own, including
+those priced between rates. Totals are partitioned by
 harness and accounting basis; raw input
 is never summed across harnesses, and token_totals (overall and per group, one
 per basis) add them through tapes' disjoint categories uncached_input,
