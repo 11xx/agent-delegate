@@ -481,7 +481,7 @@ struct StatusArgs {
     /// component is a known subtotal.
     #[arg(long, requires = "handle")]
     json: bool,
-    /// Price usage figures with this tapes-price-table/1 file: each figure
+    /// Price usage figures with this tapes-price-table/1 or /2 file: each figure
     /// gains a list_price_estimate beside any harness money, never in its
     /// place. Without the flag the table is the file TAPES_PRICES names, then
     /// tapes' default ($XDG_CONFIG_HOME/tapes/prices.toml). A named or
@@ -653,7 +653,7 @@ struct ListArgs {
     /// Also total the selected runs grouped by label or Arc change.
     #[arg(long, value_enum, value_name = "DIMENSION", requires = "usage")]
     by: Option<UsageGroupArg>,
-    /// Price usage figures with this tapes-price-table/1 file: each figure
+    /// Price usage figures with this tapes-price-table/1 or /2 file: each figure
     /// gains a list_price_estimate beside any harness money, never in its
     /// place. Without the flag the table is the file TAPES_PRICES names, then
     /// tapes' default ($XDG_CONFIG_HOME/tapes/prices.toml). A named or
