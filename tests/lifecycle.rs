@@ -2444,12 +2444,38 @@ fn computer_use_warm_resume_takes_sole_ownership_of_the_playground() {
     assert_eq!(fixture.playground(&child).state, PlaygroundState::Ready);
     assert!(fixture.paths(&child).read_exit().unwrap().is_none());
 
+    // The playground is ready before the follow-up's backend starts; cancel
+    // stops a round whose process identity is recorded.
+    let running = Instant::now() + Duration::from_secs(10);
+    while fixture
+        .paths(&child)
+        .read_meta()
+        .unwrap()
+        .lifecycle
+        .unwrap()
+        .state
+        != WorkerLifecycleState::RunningRound
+    {
+        assert!(
+            Instant::now() < running,
+            "the follow-up never started its round"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
     let cancel_child = fixture
         .command("ignored")
-        .args(["cancel", &child])
+        .args(["cancel", &child, "--json"])
         .output()
         .unwrap();
-    assert!(cancel_child.status.success());
+    assert!(
+        cancel_child.status.success(),
+        "cancel exited {:?}\nstdout: {}\nstderr: {}\nexit: {:?}\nlifecycle: {:?}",
+        cancel_child.status.code(),
+        String::from_utf8_lossy(&cancel_child.stdout),
+        String::from_utf8_lossy(&cancel_child.stderr),
+        fixture.paths(&child).read_exit(),
+        fixture.paths(&child).read_meta().map(|meta| meta.lifecycle),
+    );
     let deadline = Instant::now() + Duration::from_secs(5);
     while process_is_alive(playground_pid) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
