@@ -324,7 +324,7 @@ fn three_runs_of_a_resumed_claude_session_conserve_it() {
     assert_eq!(usages[1]["run_span"]["to"], "2026-01-01T10:15:00Z");
 
     let split = &usages[0]["split"];
-    assert_eq!(split["schema"], "tapes-usage-spans/2");
+    assert_eq!(split["schema"], "tapes-usage-spans/4");
     assert_eq!(split["remainder"]["requests"], 1, "{split}");
     assert_eq!(split["session"]["requests"], 6);
     let whole = &split["session"]["measurement"];

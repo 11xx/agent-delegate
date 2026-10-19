@@ -2691,6 +2691,7 @@ mod tests {
                 measurement_coverage: BTreeMap::new(),
                 measurement_incomplete: Vec::new(),
                 measurement_completeness: MeasurementCompleteness::default(),
+                cache_write_by_ttl: None,
             }]);
             let measurement = measurement("claude", view);
             assert!(measurement.money.is_empty(), "{measurement:?}");
@@ -2747,6 +2748,7 @@ mod tests {
                 measurement_coverage: BTreeMap::new(),
                 measurement_incomplete: Vec::new(),
                 measurement_completeness: MeasurementCompleteness::default(),
+                cache_write_by_ttl: None,
             }]);
             let measurement = measurement("claude", view);
             assert_eq!(measurement.money.is_empty(), !witnessed);
@@ -2776,6 +2778,7 @@ mod tests {
             measurement_coverage: BTreeMap::new(),
             measurement_incomplete: Vec::new(),
             measurement_completeness: MeasurementCompleteness::default(),
+            cache_write_by_ttl: None,
         }]);
         assert_eq!(
             measurement("claude", view).money_status,
@@ -2805,6 +2808,7 @@ mod tests {
             measurement_coverage: BTreeMap::new(),
             measurement_incomplete: Vec::new(),
             measurement_completeness: MeasurementCompleteness::default(),
+            cache_write_by_ttl: None,
         }]);
         assert_eq!(
             measurement("claude", view).money_status,
@@ -2834,6 +2838,7 @@ mod tests {
             measurement_coverage: BTreeMap::new(),
             measurement_incomplete: Vec::new(),
             measurement_completeness: MeasurementCompleteness::default(),
+            cache_write_by_ttl: None,
         }]);
         let measurement = measurement("claude", view);
         assert!(measurement.money.is_empty());
@@ -2857,6 +2862,7 @@ mod tests {
                 measurement_coverage: BTreeMap::new(),
                 measurement_incomplete: Vec::new(),
                 measurement_completeness: MeasurementCompleteness::default(),
+                cache_write_by_ttl: None,
             },
             agent_tapes_core::usage::ModelUsage {
                 list_price_estimate: None,
@@ -2869,6 +2875,7 @@ mod tests {
                 measurement_coverage: BTreeMap::new(),
                 measurement_incomplete: Vec::new(),
                 measurement_completeness: MeasurementCompleteness::default(),
+                cache_write_by_ttl: None,
             },
         ]);
         let measurement = measurement("claude", view);
