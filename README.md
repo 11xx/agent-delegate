@@ -1926,7 +1926,10 @@ located by `status` remain readable when the observer's configured store differs
 from the run's. Every message
 is sanitized and limited to 12 text lines or 2000 characters, followed by
 `… [message elided]` when cut. Reads advance through complete records rather
-than reparsing session history on each update. Legacy live sessions retain
+than reparsing session history on each update. While the recording's length
+and modification time are unchanged, an update reads nothing of it, and each
+other run in the store is checked for a shared session once per follower.
+Legacy live sessions retain
 streaming through their exclusive or estimated attribution. A missing session
 or a recording waiting for its confirmed turn is pending and prints no failure
 notice. A failed exchange prints `exchange unavailable: REASON` once, with a

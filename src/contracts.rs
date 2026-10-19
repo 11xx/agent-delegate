@@ -228,8 +228,8 @@ exchange HANDLE [--json] [--follow] [--tail N] [--message-chars N] [--message-ta
 operator/assistant messages and compact paired tools for adapter viewers.
 It never acknowledges a consumer, holds a follow claim, repairs lifecycle
 artifacts or changes run state. --follow advances through complete records,
-drains available terminal exchange and exits 0, including normal absence;
-read failures exit 1 independently of the backend's status. Unsupported file
+skips an unchanged recording, drains available terminal exchange and exits 0,
+including normal absence; read failures exit 1 independently of the backend's status. Unsupported file
 cursors fall back to bounded snapshots and emit new or changed entries.
 --tail retains the last N normalized backend turns before pairing and omission,
 default 200, range 1-2000, separately per snapshot and incremental follow batch.
@@ -284,7 +284,9 @@ native task title and exact follow argv. --follow watches new dispatches.
 follow interleaves the run's assistant messages with compact lifecycle
 progress. The shared exchange reader applies captured spans or its legacy
 attribution and advances through complete records without reparsing session
-history on each update. Claude recording lookup falls back to the file status
+history on each update. An update reads nothing while the recording's length
+and modification time are unchanged, and each other run of the store is
+checked for a shared session once per reader. Claude recording lookup falls back to the file status
 locates when the observer's configured store cannot locate the run's session.
 Messages are sanitized, carry a time and role header,
 and retain at most 12 text lines or 2000 characters plus an elision marker.

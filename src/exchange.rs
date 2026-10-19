@@ -55,7 +55,15 @@ pub struct RunCursor {
     requested: Option<(String, String)>,
     retained: Option<Vec<(Turn, usize)>>,
     earlier: usize,
+    /// Length and modification time of the recording when it was last read
+    /// through. An unchanged recording holds nothing new to decode.
+    observed: Option<(u64, std::time::SystemTime)>,
+    peers: PeerVerdicts,
 }
+
+/// Each peer run's settled answer to whether it shares the cursor's session,
+/// keyed by handle and valid while the peer's recorded session id is unchanged.
+type PeerVerdicts = BTreeMap<String, (Option<String>, bool)>;
 
 impl RunCursor {
     /// Retain a bounded window of normalized turns across file appends.
@@ -333,12 +341,15 @@ impl Stores {
     }
 
     /// The other runs of `meta`'s backend that recorded into `located`'s
-    /// session, and the first failure to tell whether some run did.
+    /// session, and the first failure to tell whether some run did. Answers
+    /// in `known` are reused, so each peer's session id is resolved once per
+    /// reader rather than once per scan.
     fn session_peers(
         &self,
         paths: &crate::RunPaths,
         meta: &crate::RunMeta,
         located: &Located,
+        mut known: Option<&mut PeerVerdicts>,
     ) -> Result<PeerScan> {
         let mut scan = PeerScan::default();
         for candidate in store_of(paths)?.list_paths()? {
@@ -357,9 +368,24 @@ impl Stores {
             if other.backend != meta.backend {
                 continue;
             }
-            match self.shares_session(located, &other) {
-                Ok(true) => scan.runs.push((candidate, other)),
-                Ok(false) => {}
+            let settled = known
+                .as_deref()
+                .and_then(|known| known.get(&candidate.handle))
+                .filter(|(id, _)| *id == other.session_id)
+                .map(|(_, shares)| *shares);
+            let shares = match settled {
+                Some(shares) => Ok(shares),
+                None => self.shares_session(located, &other),
+            };
+            match shares {
+                Ok(shares) => {
+                    if let Some(known) = known.as_deref_mut() {
+                        known.insert(candidate.handle.clone(), (other.session_id.clone(), shares));
+                    }
+                    if shares {
+                        scan.runs.push((candidate, other));
+                    }
+                }
                 Err(error) => {
                     scan.unknown.get_or_insert(error.context(format!(
                         "cannot tell whether run {} shares this session",
@@ -1339,7 +1365,9 @@ impl Stores {
         );
         let mut input = std::fs::File::open(&path)
             .map_err(|error| anyhow!("open exchange recording {}: {error}", path.display()))?;
-        let length = input.metadata()?.len();
+        let metadata = input.metadata()?;
+        let length = metadata.len();
+        let observed = metadata.modified().ok().map(|modified| (length, modified));
         let relocated = boundary.path.as_ref().is_some_and(|old| old != &path);
         let mut start = if relocated { 0 } else { boundary.offset };
         if let Some(cursor) = cursor.as_ref().filter(|cursor| cursor.path.is_some()) {
@@ -1347,6 +1375,9 @@ impl Stores {
                 cursor.path.as_ref() == Some(&path),
                 "exchange recording changed while following"
             );
+            if observed.is_some() && cursor.observed == observed {
+                return Err(NoExchangeRecorded.into());
+            }
             start = start.max(cursor.offset);
         }
         let inherited = if relocated && cursor.as_ref().is_none_or(|cursor| !cursor.inherited_found)
@@ -1375,7 +1406,11 @@ impl Stores {
             .ended_at
             .or(paths.read_exit_unchecked()?.map(|exit| exit.end_timestamp));
         let store = store_of(paths)?;
-        for (candidate, other) in self.session_peers(paths, &meta, &located)?.complete()? {
+        let known = cursor.as_deref_mut().map(|cursor| &mut cursor.peers);
+        for (candidate, other) in self
+            .session_peers(paths, &meta, &located, known)?
+            .complete()?
+        {
             if let Some(next) = peer_boundary(&candidate, &other)? {
                 let later = next.offset > start
                     || next.started_at.unwrap_or(other.start_timestamp)
@@ -1493,6 +1528,7 @@ impl Stores {
             cursor.found_turn = found_turn;
             cursor.inherited_found = found_inherited;
             cursor.complete = complete || captured_end.is_some_and(|captured| end >= captured);
+            cursor.observed = observed.filter(|_| found_inherited && found_turn);
         }
         anyhow::ensure!(
             found_inherited,
@@ -1611,7 +1647,8 @@ impl Stores {
         let session = located.session.clone();
         // A peer whose session cannot be established may share it, so the
         // attribution is estimated rather than claimed exclusive.
-        let scan = self.session_peers(paths, meta, &located)?;
+        let known = cursor.as_deref_mut().map(|cursor| &mut cursor.peers);
+        let scan = self.session_peers(paths, meta, &located, known)?;
         let shared = !scan.runs.is_empty() || scan.unknown.is_some();
         if let Some(estimated) = estimated {
             *estimated = shared;
@@ -1692,7 +1729,7 @@ impl Stores {
     ) -> Result<Exchange> {
         let session = &located.session;
         let mut ends: BTreeSet<String> = boundary.end_record.iter().cloned().collect();
-        for (candidate, other) in self.session_peers(paths, meta, located)?.complete()? {
+        for (candidate, other) in self.session_peers(paths, meta, located, None)?.complete()? {
             if let Some(next) = peer_boundary(&candidate, &other)? {
                 if next.started_at.unwrap_or(other.start_timestamp)
                     > boundary.started_at.unwrap_or(meta.start_timestamp)
