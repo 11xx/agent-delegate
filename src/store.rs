@@ -22,7 +22,7 @@ pub const PI_FIRST_OUTPUT_TIMEOUT: u64 = 90;
 pub const OPENCODE_FIRST_OUTPUT_TIMEOUT: u64 = 90;
 
 static HANDLE_COUNTER: AtomicU64 = AtomicU64::new(0);
-static SESSION_KEY_COUNTER: AtomicU64 = AtomicU64::new(0);
+static KEY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct DeferredBindings {
@@ -96,18 +96,18 @@ pub struct RunPaths {
     pub completion_watch: PathBuf,
 }
 
-/// Length, modification and change times, and inode of a run's `meta.json`.
-/// The file is replaced whole whenever it changes, so a stamp names one
-/// version of it.
+/// Length, modification and change times, and inode of a run file that is
+/// replaced whole whenever it changes, such as `meta.json`, so a stamp names
+/// one version of it.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
-pub(crate) struct MetaStamp {
+pub(crate) struct FileStamp {
     len: u64,
     modified: (i64, i64),
     changed: (i64, i64),
     inode: u64,
 }
 
-impl MetaStamp {
+impl FileStamp {
     pub(crate) fn of(metadata: &fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
         Self {
@@ -120,6 +120,7 @@ impl MetaStamp {
 }
 
 const SESSION_KEY_SCHEMA: &str = "agent-delegate-session-key/1";
+const SESSION_KEYS: &str = "session-keys";
 
 /// The backend and session id that one version of a run's `meta.json`
 /// records. It is the target of the symlink `session-keys/<handle>` beside
@@ -129,7 +130,7 @@ const SESSION_KEY_SCHEMA: &str = "agent-delegate-session-key/1";
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
 pub(crate) struct SessionKey {
     schema: String,
-    stamp: MetaStamp,
+    stamp: FileStamp,
     pub(crate) backend: String,
     pub(crate) session_id: Option<String>,
 }
@@ -1498,7 +1499,7 @@ impl RunPaths {
     fn install_meta(&self, meta: &RunMeta) -> Result<()> {
         let inode = install_json(&self.meta, meta)?;
         if let Ok(metadata) = fs::symlink_metadata(&self.meta) {
-            let stamp = MetaStamp::of(&metadata);
+            let stamp = FileStamp::of(&metadata);
             if stamp.inode == inode {
                 self.record_session_key(stamp, meta);
             }
@@ -1508,31 +1509,43 @@ impl RunPaths {
 
     /// The session key of the `meta.json` version `stamp` names, or none when
     /// the recorded key is missing or names another version.
-    pub(crate) fn session_key(&self, stamp: &MetaStamp) -> Option<SessionKey> {
-        let target = fs::read_link(self.session_key_path()?).ok()?;
-        let key: SessionKey = serde_json::from_str(target.to_str()?).ok()?;
+    pub(crate) fn session_key(&self, stamp: &FileStamp) -> Option<SessionKey> {
+        let key: SessionKey = self.read_key(SESSION_KEYS)?;
         (key.schema == SESSION_KEY_SCHEMA && key.stamp == *stamp).then_some(key)
     }
 
-    /// Record that the `meta.json` version `stamp` names holds `meta`. A key
-    /// that cannot be written costs only a later read of the metadata.
-    pub(crate) fn record_session_key(&self, stamp: MetaStamp, meta: &RunMeta) {
-        let (Some(path), Ok(target)) = (
-            self.session_key_path(),
-            serde_json::to_string(&SessionKey {
+    /// Record that the `meta.json` version `stamp` names holds `meta`.
+    pub(crate) fn record_session_key(&self, stamp: FileStamp, meta: &RunMeta) {
+        self.record_key(
+            SESSION_KEYS,
+            &SessionKey {
                 schema: SESSION_KEY_SCHEMA.into(),
                 stamp,
                 backend: meta.backend.clone(),
                 session_id: meta.session_id.clone(),
-            }),
-        ) else {
+            },
+        );
+    }
+
+    /// The key this run holds in the store's `index`: the JSON target of the
+    /// symlink `<index>/<handle>` beside the store's runs, which a scan of the
+    /// store reads without touching the run's directory.
+    pub(crate) fn read_key<T: serde::de::DeserializeOwned>(&self, index: &str) -> Option<T> {
+        let target = fs::read_link(self.key_path(index)?).ok()?;
+        serde_json::from_str(target.to_str()?).ok()
+    }
+
+    /// Replace this run's key in the store's `index` with `key`. A key that
+    /// cannot be written costs only a later read of the files it summarizes.
+    pub(crate) fn record_key<T: Serialize>(&self, index: &str, key: &T) {
+        let (Some(path), Ok(target)) = (self.key_path(index), serde_json::to_string(key)) else {
             return;
         };
         let temporary = path.with_file_name(format!(
             ".{}.tmp-{}-{}",
             self.handle,
             std::process::id(),
-            SESSION_KEY_COUNTER.fetch_add(1, Ordering::Relaxed)
+            KEY_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         let mut linked = std::os::unix::fs::symlink(&target, &temporary);
         if linked
@@ -1549,14 +1562,8 @@ impl RunPaths {
         }
     }
 
-    fn session_key_path(&self) -> Option<PathBuf> {
-        Some(
-            self.dir
-                .parent()?
-                .parent()?
-                .join("session-keys")
-                .join(&self.handle),
-        )
+    fn key_path(&self, index: &str) -> Option<PathBuf> {
+        Some(self.dir.parent()?.parent()?.join(index).join(&self.handle))
     }
 
     /// Apply one metadata update while preserving concurrent lifecycle fields.

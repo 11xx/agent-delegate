@@ -65,7 +65,7 @@ pub struct RunCursor {
 /// handle and valid while the peer's `meta.json` keeps its stamp. Only an
 /// answer settled by the peer's own files is kept. A sharing peer keeps the
 /// metadata its answer was read from.
-type PeerVerdicts = BTreeMap<String, (crate::store::MetaStamp, Option<crate::RunMeta>)>;
+type PeerVerdicts = BTreeMap<String, (crate::store::FileStamp, Option<crate::RunMeta>)>;
 
 impl RunCursor {
     /// Retain a bounded window of normalized turns across file appends.
@@ -403,7 +403,7 @@ impl Stores {
                 continue;
             }
             let stamp = match std::fs::metadata(&candidate.meta) {
-                Ok(metadata) => Some(crate::store::MetaStamp::of(&metadata)),
+                Ok(metadata) => Some(crate::store::FileStamp::of(&metadata)),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => None,
             };
