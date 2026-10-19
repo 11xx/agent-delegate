@@ -1314,7 +1314,11 @@ pub struct HarnessTotal {
     pub disjoint_missing: BTreeMap<&'static str, usize>,
     pub coverage: CoverageCounts,
     pub complete: bool,
+    /// Figures, not sessions, without a usable amount: each span of a shared
+    /// session counts once.
     pub money_missing_sessions: usize,
+    /// The figures among `money_missing_sessions` with a zero beside
+    /// positive usage.
     pub money_unpriced_sessions: usize,
     /// One total per money kind; kinds are never added together.
     #[serde(skip_serializing_if = "Vec::is_empty")]

@@ -139,8 +139,9 @@ usage is unpriced. Both withhold the amount. A zero estimate requires a counted
 request usage observation and every normalized session/component counter explicitly zero;
 served-model money uses its own request evidence. Positive model usage or price prevents
 an unknown session zero from becoming a zero estimate. Each model retains its
-own price observation. Fleet/group money_missing_sessions counts unusable
-amounts; money_unpriced_sessions is its unpriced subset. Fleet/group money is
+own price observation. Fleet/group money_missing_sessions counts figures
+without a usable amount, one per span of a shared session;
+money_unpriced_sessions is its unpriced subset. Fleet/group money is
 one total per kind and currency, never added across kinds, with the sessions'
 cost_coverage combined. Each token
 category carries its own complete, counted, missing and known_subtotal or

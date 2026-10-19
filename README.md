@@ -1525,9 +1525,10 @@ request, so one session's spans add exactly.
 subtotal and bounds rule money follows, with `figures`, `missing` and the
 price-table `models` it used; `--prices FILE` selects the table as for
 `status`. `money` holds one total per kind and
-currency; kinds are never added together. `money_missing_sessions` counts
-sessions without a usable amount; `money_unpriced_sessions` is the subset with
-a zero beside positive usage. `cost_coverage` combines the sessions' tapes
+currency; kinds are never added together. Despite their names,
+`money_missing_sessions` counts figures without a usable amount, so a shared
+session's spans count one each, and `money_unpriced_sessions` is the subset
+with a zero beside positive usage. `cost_coverage` combines the sessions' tapes
 cost coverage: complete only when each is, with zero-written counts summed.
 Human output distinguishes unmeasured and unpriced money. Each
 counter has independent `complete`, `counted`, `missing` and bounds. Only a
