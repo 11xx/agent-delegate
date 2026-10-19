@@ -57,10 +57,10 @@ enum Command {
     /// Start a bounded task.
     Run(RunArgs),
     /// Continue a retained task.
-    /// Queued computer-use supervisors resolve agent-delegate through PATH at dispatch.
+    /// A queued computer-use round is supervised by this executable's own image.
     Resume(FollowArgs),
     /// Branch a retained task.
-    /// Queued computer-use supervisors resolve agent-delegate through PATH at dispatch.
+    /// A queued computer-use round is supervised by this executable's own image.
     Fork(FollowArgs),
     /// Reroute a retained task that never produced a first artifact.
     ///
@@ -78,7 +78,7 @@ enum Command {
     /// Steer a live Codex, Claude, or Pi run started with --steerable.
     Steer(SteerArgs),
     /// Resume when a run ends, or resume a terminal run immediately.
-    /// The resume executable is resolved from PATH at dispatch. Status and
+    /// The keeper and its resume run this executable's own image. Status and
     /// completion notices report retained follow-up outcomes and rejection reasons.
     #[command(after_help = PROMPT_HELP)]
     FollowUp(FollowUpControlArgs),
@@ -976,6 +976,8 @@ enum PlaygroundPlan {
 }
 
 fn main() {
+    // Started through /proc/<pid>/exe, the process is otherwise named "exe".
+    unsafe { libc::prctl(libc::PR_SET_NAME, c"agent-delegate".as_ptr()) };
     match run_cli() {
         Ok(Some(status)) => process::exit(status),
         Ok(None) => {}

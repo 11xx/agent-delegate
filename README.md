@@ -237,11 +237,11 @@ recorded as `first-output-timeout`, while a started round that exceeds its
 declared budget is `task-timeout`. `cancel HANDLE` is the explicit user
 cancellation path.
 
-Queued computer-use supervisors resolve `agent-delegate` through `PATH` at
-launch, so that path must contain the installed executable while runs are
-active. The memory-scope helper is the supervisor's own executable image,
-named through `/proc/<pid>/exe`, so a reinstall or another `agent-delegate` on
-`PATH` never runs as the helper that rewrites the run record. A queued supervisor launch
+A queued computer-use supervisor is the queuing process's own executable
+image, and the memory-scope helper is the supervisor's own, each named through
+`/proc/<pid>/exe`. A reinstall during the queue still dispatches, and another
+`agent-delegate` on `PATH` never runs as a process that rewrites the run
+record. A queued supervisor launch
 failure records a terminal `launch-failed` result and its reason; `wait`
 returns 126.
 
@@ -418,9 +418,11 @@ agent-delegate follow-up HANDLE --brief next-step.md \
   --command-id next-step-1 --json
 ```
 
-An active run retains follow-up briefs in submission order. The keeper resolves
-`agent-delegate` from `PATH` when launching `resume`, so replacing the installed
-executable during the parent run does not pin delivery to its starting binary.
+An active run retains follow-up briefs in submission order. The keeper and the
+`resume` it launches are the accepting process's own executable image, named
+through `/proc/<pid>/exe`, so replacing the installed executable during the
+parent run still delivers, and another `agent-delegate` on `PATH` never writes
+the resumed record.
 `status` and completion notices report each retained follow-up outcome,
 including rejection reasons. Each pending command retains its keeper's Linux
 process ID, boot ID and process start time. An exited keeper produces a retained

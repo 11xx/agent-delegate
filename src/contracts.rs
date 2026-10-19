@@ -348,7 +348,10 @@ rejects it and names resume.
 follow-up HANDLE --brief FILE [--command-id ID] [--supersedes COMMAND-ID] [--json]
 retains queued briefs in submission order while a run is active. After the run
 ends and host cleanup finishes, one resumed child receives all pending briefs,
-each labeled with its command id. Claude, Pi and OpenCode batches use
+each labeled with its command id. The keeper and the resume it launches run
+the accepting agent-delegate's own executable image, so a reinstall still
+delivers and another agent-delegate on PATH never writes the resumed record.
+Claude, Pi and OpenCode batches use
 plain-text stdin without a prompt argument. On a terminal run it dispatches immediately,
 including any still-pending briefs. --supersedes replaces only its named queued
 command under that parent; an unknown, dispatched or terminal command is rejected.
@@ -940,8 +943,9 @@ with relevant evidence and unchanged task, intent and stable-resource identity.
 Cancellation or interruption records uncertain in-flight effects that require
 fresh observation; it never replays them. A queued round continues from the
 latest earlier queued round that reached the desktop and was not superseded,
-else from the parent. Queued supervisors resolve agent-delegate through PATH
-at dispatch; PATH must contain the installed executable while runs are active.
+else from the parent. A queued supervisor runs the queuing agent-delegate's own
+executable image, so a reinstall during the queue still dispatches and another
+agent-delegate on PATH never rewrites the round's record.
 A supervisor launch failure records launch-failed and its reason; wait returns 126.
 A backend tool call is indivisible,
 so a correction is applied by a later round rather than interactive steering.

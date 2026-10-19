@@ -52,8 +52,6 @@ struct ScopeStatus {
 
 pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
     use std::os::unix::process::CommandExt;
-    // Started through /proc/<pid>/exe, the helper is otherwise named "exe".
-    unsafe { libc::prctl(libc::PR_SET_NAME, c"agent-delegate".as_ptr()) };
     lower_inherited_oom_score();
     let paths = paths_for_directory(run_dir)?;
     let meta = paths.read_meta()?;
@@ -350,11 +348,19 @@ fn scrub_caller_private_env(command: &mut Command) {
 /// Spawn the Rust supervisor and return the backend child pid without waiting
 /// for either process. The supervisor remains responsible for writing `exit`.
 pub fn spawn_detached(paths: &RunPaths) -> Result<u32> {
-    let supervisor = std::env::current_exe().context("locate agent-delegate supervisor")?;
-    spawn_detached_with_supervisor(&supervisor, paths)
+    spawn_detached_with_supervisor(&own_image(), paths)
 }
 
-/// Spawn with an explicit supervisor executable or a name resolved through PATH.
+/// This process's own executable image, for launching an agent-delegate that
+/// rewrites a run record. Its /proc entry stays executable after a reinstall
+/// unlinks the path this process started from, and no other agent-delegate on
+/// PATH, such as an older build that drops fields it does not know, stands in
+/// for it.
+pub fn own_image() -> PathBuf {
+    PathBuf::from(format!("/proc/{}/exe", std::process::id()))
+}
+
+/// Spawn with an explicit supervisor executable.
 pub fn spawn_detached_with_supervisor(supervisor_program: &Path, paths: &RunPaths) -> Result<u32> {
     let mut supervisor_command = Command::new(supervisor_program);
     supervisor_command
@@ -440,8 +446,7 @@ pub fn spawn_detached_with_supervisor(supervisor_program: &Path, paths: &RunPath
 /// Spawn the small ordered-follow-up keeper. It does not acquire CU access or
 /// start a backend; it waits until the parent queue says this handle is next.
 pub fn spawn_queue_keeper(paths: &RunPaths) -> Result<u32> {
-    let supervisor = std::env::current_exe().context("locate agent-delegate queue keeper")?;
-    let mut command = Command::new(supervisor);
+    let mut command = Command::new(own_image());
     command
         .arg("__queue")
         .arg("--run-dir")
@@ -459,8 +464,7 @@ pub fn spawn_queue_keeper(paths: &RunPaths) -> Result<u32> {
 /// Spawn the detached completion watcher. The watcher owns only notification
 /// state; the backend supervisor remains the sole owner of run execution.
 pub fn spawn_completion_watcher(paths: &RunPaths, attempt: u32) -> Result<u32> {
-    let supervisor = std::env::current_exe().context("locate agent-delegate completion watcher")?;
-    let mut command = Command::new(supervisor);
+    let mut command = Command::new(own_image());
     command
         .arg("__watch")
         .arg("--run-dir")
@@ -560,7 +564,7 @@ pub fn run_queued_follow_up(run_dir: &Path) -> Result<()> {
                     }
                     let predecessor = queued_predecessor(&store, &parent_paths, follow_up.order)?;
                     prepare_queued_context(&predecessor, &paths)?;
-                    spawn_detached_with_supervisor(Path::new("agent-delegate"), &paths)?;
+                    spawn_detached_with_supervisor(&own_image(), &paths)?;
                     Ok(None)
                 })?;
                 if let Some(replacement) = final_decision {
@@ -1177,17 +1181,13 @@ pub(crate) fn backend_command(
     let log_stderr = log.try_clone()?;
     let mut command = if let Some(unit) = scope {
         let mut command = Command::new("systemd-run");
-        // The helper rewrites meta.json, so it must be this binary. This
-        // process's /proc entry keeps its image executable after a reinstall
-        // unlinks the path it started from.
-        let helper = PathBuf::from(format!("/proc/{}/exe", std::process::id()));
         memory::scope_command(
             &mut command,
             meta.memory
                 .as_ref()
                 .context("scope needs memory settings")?,
             unit,
-            &helper,
+            &own_image(),
             &paths.dir,
         );
         command

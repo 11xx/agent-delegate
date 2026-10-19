@@ -7,6 +7,7 @@ use agent_delegate::RunStore;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -210,6 +211,7 @@ for line in sys.stdin:
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-delegate"));
         cmd.env("PATH", path)
             .env("XDG_STATE_HOME", &self.state)
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("HOME", &self.root)
             .env("FAKE_GATE", &self.gate)
             .env("FAKE_SCENARIO", self.root.join("scenario"))
@@ -330,6 +332,65 @@ for line in sys.stdin:
             thread::sleep(Duration::from_millis(20));
         }
     }
+
+    fn config(&self) -> PathBuf {
+        self.root.join("config/agent-delegate/config.json")
+    }
+
+    /// Hold the next launch's read of its memory configuration until
+    /// `release_launch` answers it.
+    fn hold_launch(&self) {
+        fs::create_dir_all(self.config().parent().unwrap()).unwrap();
+        let path = std::ffi::CString::new(self.config().into_os_string().into_vec()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+
+    /// Answer a held launch: `None` lets it proceed, `Some(diagnostic)` makes
+    /// it refuse with an invalid memory size that quotes `diagnostic`.
+    fn release_launch(&self, diagnostic: Option<&str>) {
+        fs::write(self.config(), launch_config(diagnostic)).unwrap();
+    }
+
+    /// Make every later launch refuse with `diagnostic`.
+    fn reject_launches(&self, diagnostic: &str) {
+        fs::create_dir_all(self.config().parent().unwrap()).unwrap();
+        fs::write(self.config(), launch_config(Some(diagnostic))).unwrap();
+    }
+
+    /// Whether a `resume` of `handle` is running, such as one held by
+    /// `hold_launch`.
+    fn resume_running(&self, handle: &str) -> bool {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            fs::read(entry.path().join("cmdline")).is_ok_and(|cmdline| {
+                let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
+                args.windows(2)
+                    .any(|pair| pair[0] == b"resume" && pair[1] == handle.as_bytes())
+            })
+        })
+    }
+
+    fn follow_up_state(&self, handle: &str) -> String {
+        let controls: Value = serde_json::from_slice(
+            &fs::read(self.paths(handle).dir.join("controls.json")).unwrap(),
+        )
+        .unwrap();
+        controls["follow_up"][0]["outcome"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+fn launch_config(diagnostic: Option<&str>) -> String {
+    match diagnostic {
+        // A size suffix that is no unit makes the whole value the diagnostic.
+        Some(diagnostic) => serde_json::json!({ "memory_max": format!("{diagnostic} x") }),
+        None => serde_json::json!({}),
+    }
+    .to_string()
 }
 
 #[test]
@@ -1398,44 +1459,6 @@ fn large_queued_pi_briefs_reach_one_resumed_child_in_order() {
     assert_queued_stdin_batch("pi", 70_000);
 }
 
-#[test]
-fn queued_follow_up_uses_reinstalled_binary() {
-    let fixture = Fixture::new("claude");
-    let installed = fixture.bin.join("agent-delegate");
-    fs::remove_file(&installed).unwrap();
-    executable::write_executable(
-        &installed,
-        fs::read(env!("CARGO_BIN_EXE_agent-delegate")).unwrap(),
-    );
-    let handle = fixture.run("claude", false);
-    let environment = fixture.command();
-    let mut copied = Command::new(&installed);
-    copied
-        .envs(
-            environment
-                .get_envs()
-                .filter_map(|(key, value)| value.map(|value| (key, value))),
-        )
-        .args(["follow-up", &handle, "--brief"])
-        .arg(&fixture.brief)
-        .args(["--command-id", "replace"]);
-    for (key, value) in environment.get_envs() {
-        if value.is_none() {
-            copied.env_remove(key);
-        }
-    }
-    assert!(copied.output().unwrap().status.success());
-    fs::remove_file(&installed).unwrap();
-    executable::write_executable(
-        &installed,
-        "#!/bin/sh\nprintf 'handle: replacement-child\n'\n",
-    );
-
-    fs::write(&fixture.gate, "ready").unwrap();
-    let outcome = fixture.applied(&handle, "replace");
-    assert_eq!(outcome["new_handle"], "replacement-child");
-}
-
 fn settled_outcomes(
     paths: &agent_delegate::RunPaths,
 ) -> Vec<agent_delegate::control::ControlOutcome> {
@@ -1449,12 +1472,13 @@ fn settled_outcomes(
 fn keeper_exiting_at_startup_rejects_without_holding_completion() {
     let fixture = Fixture::new("claude");
     let handle = fixture.run("claude", false);
-    let installed = fixture.bin.join("agent-delegate");
-    fs::remove_file(&installed).unwrap();
-    executable::write_executable(&installed, "#!/bin/sh\nexit 17\n");
     fixture.follow_up(&handle, &fixture.brief, "failed-keeper", None);
-    fs::write(&fixture.gate, "ready").unwrap();
     let paths = fixture.paths(&handle);
+    let controls: Value =
+        serde_json::from_slice(&fs::read(paths.dir.join("controls.json")).unwrap()).unwrap();
+    let pid = controls["follow_up"][0]["keeper"]["pid"].as_u64().unwrap();
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+    fs::write(&fixture.gate, "ready").unwrap();
     fixture.wait_for(|| paths.read_exit().unwrap().is_some());
     let outcomes = settled_outcomes(&paths);
     assert_eq!(outcomes[0].outcome, "rejected");
@@ -1533,28 +1557,17 @@ fn killed_dispatching_keeper_marks_delivery_unverified() {
     let fixture = Fixture::new("claude");
     let handle = fixture.run("claude", false);
     fixture.follow_up(&handle, &fixture.brief, "killed-dispatch", None);
-    let installed = fixture.bin.join("agent-delegate");
-    fs::remove_file(&installed).unwrap();
-    executable::write_executable(
-        &installed,
-        r#"#!/bin/sh
-touch "$HOME/resume-started"
-while [ ! -e "$HOME/resume-release" ]; do sleep .02; done
-touch "$HOME/resume-exited"
-exit 1
-"#,
-    );
+    fixture.hold_launch();
     fs::write(&fixture.gate, "ready").unwrap();
-    fixture.wait_for(|| fixture.root.join("resume-started").exists());
+    fixture.wait_for(|| fixture.follow_up_state(&handle) == "dispatching");
+    fixture.wait_for(|| fixture.resume_running(&handle));
     let paths = fixture.paths(&handle);
     let controls: Value =
         serde_json::from_slice(&fs::read(paths.dir.join("controls.json")).unwrap()).unwrap();
-    assert_eq!(controls["follow_up"][0]["outcome"], "dispatching");
     let pid = controls["follow_up"][0]["keeper"]["pid"].as_u64().unwrap();
     assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
     let outcomes = settled_outcomes(&paths);
-    fs::write(fixture.root.join("resume-release"), "ready").unwrap();
-    fixture.wait_for(|| fixture.root.join("resume-exited").exists());
+    fixture.release_launch(Some("fixture resume rejection"));
     assert_eq!(outcomes[0].outcome, "rejected");
     assert!(outcomes[0]
         .detail
@@ -1573,20 +1586,9 @@ fn legacy_control_writers_cannot_erase_a_live_batch_keeper_identity() {
     let paths = fixture.paths(&handle);
     let owners_path = paths.dir.join("follow-up-keepers.json");
     let initial_owners = fs::read(&owners_path).unwrap();
-    let installed = fixture.bin.join("agent-delegate");
-    fs::remove_file(&installed).unwrap();
-    executable::write_executable(
-        &installed,
-        r#"#!/usr/bin/env python3
-import os, time
-root = os.environ['HOME']
-open(os.path.join(root, 'resume-started'), 'w').close()
-while not os.path.exists(os.path.join(root, 'resume-release')): time.sleep(.02)
-print('handle: legacy-writer-child')
-"#,
-    );
+    fixture.hold_launch();
     fs::write(&fixture.gate, "ready").unwrap();
-    fixture.wait_for(|| fixture.root.join("resume-started").exists());
+    fixture.wait_for(|| fixture.follow_up_state(&handle) == "dispatching");
     paths
         .with_cancel_lock(|| {
             let mut controls: Value =
@@ -1603,12 +1605,13 @@ print('handle: legacy-writer-child')
     let pending = agent_delegate::control::follow_up_outcomes(&paths).unwrap();
     assert_eq!(pending.len(), 2);
     assert!(pending.iter().all(|command| command.outcome == "accepted"));
-    fs::write(fixture.root.join("resume-release"), "ready").unwrap();
+    fixture.release_launch(None);
     let outcomes = settled_outcomes(&paths);
     assert!(outcomes.iter().all(|command| command.outcome == "applied"));
+    assert!(outcomes[0].new_handle.is_some());
     assert!(outcomes
         .iter()
-        .all(|command| command.new_handle.as_deref() == Some("legacy-writer-child")));
+        .all(|command| command.new_handle == outcomes[0].new_handle));
 }
 
 fn rejected_fixture() -> (Fixture, String) {
@@ -1680,20 +1683,7 @@ fn assert_queued_rejection_notice(diagnostic: &str) {
         "follow-up brief",
     )
     .unwrap();
-    fs::write(fixture.root.join("resume-diagnostic"), diagnostic).unwrap();
-    let installed = fixture.bin.join("agent-delegate");
-    fs::remove_file(&installed).unwrap();
-    executable::write_executable(
-        &installed,
-        r#"#!/usr/bin/env python3
-import os, sys, time
-root = os.environ['HOME']
-open(os.path.join(root, 'resume-started'), 'w').close()
-while not os.path.exists(os.path.join(root, 'resume-release')): time.sleep(.02)
-with open(os.path.join(root, 'resume-diagnostic')) as f: print(f.read(), file=sys.stderr)
-sys.exit(1)
-"#,
-    );
+    fixture.hold_launch();
 
     let sessions = fixture.root.join(".codex/sessions");
     fs::create_dir_all(&sessions).unwrap();
@@ -1716,12 +1706,12 @@ sys.exit(1)
         String::from_utf8_lossy(&output.stderr)
     );
     fs::write(&fixture.gate, "ready").unwrap();
-    fixture.wait_for(|| fixture.root.join("resume-started").exists());
+    fixture.wait_for(|| fixture.follow_up_state(&handle) == "dispatching");
     assert!(
         !fixture.root.join("notice").exists(),
         "notice raced unfinished follow-up dispatch"
     );
-    fs::write(fixture.root.join("resume-release"), "ready").unwrap();
+    fixture.release_launch(Some(diagnostic));
     let notice = fixture.root.join("notice");
     fixture.wait_for(|| notice.exists());
     let text = fs::read_to_string(notice).unwrap();
@@ -1749,17 +1739,12 @@ fn oversized_rejection_notice_fits_the_codex_queue_argument() {
 }
 
 #[test]
-fn terminal_follow_up_reports_installed_resume_rejection() {
+fn terminal_follow_up_reports_resume_rejection() {
     let fixture = Fixture::new("claude");
     fs::write(&fixture.gate, "ready").unwrap();
     let handle = fixture.run("claude", false);
     fixture.wait_for(|| fixture.paths(&handle).read_exit().unwrap().is_some());
-    let installed = fixture.bin.join("agent-delegate");
-    fs::remove_file(&installed).unwrap();
-    executable::write_executable(
-        &installed,
-        "#!/bin/sh\necho 'fixture launch refused' >&2\nexit 1\n",
-    );
+    fixture.reject_launches("fixture launch refused");
 
     let outcome = fixture.follow_up(&handle, &fixture.brief, "terminal-rejection", None);
     assert_eq!(outcome["outcome"], "rejected");

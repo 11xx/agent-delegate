@@ -2708,12 +2708,11 @@ fn computer_use_rounds_retain_verified_prefix_without_runtime_bindings() {
     assert_eq!(calls.matches("session end").count(), 2);
 }
 
-fn assert_queued_reinstall(
-    replacement: &str,
-    worker_mode: &str,
-    expected_status: i32,
-    reason: Option<&str>,
-) {
+/// Queue a computer-use round behind an active parent, replace the installed
+/// executable that queued it, then end the parent. The queued round is
+/// dispatched by the queuing binary's own image, which a reinstall unlinks
+/// but cannot break or replace, so `replacement` never runs.
+fn assert_queued_reinstall(replacement: &str, worker_mode: &str, expected_status: i32) {
     let mut fixture = ComputerUseFixture::new();
     let installed = fixture.bin.join("agent-delegate");
     fs::remove_file(&installed).unwrap();
@@ -2756,70 +2755,45 @@ fn assert_queued_reinstall(
         fixture.wait(&child, 10).status.code(),
         Some(expected_status)
     );
-    if let Some(reason) = reason {
-        let exit = paths.read_exit().unwrap().unwrap();
-        assert_eq!(exit.kind.as_deref(), Some("launch-failed"));
-        assert!(exit.reason.as_deref().unwrap().contains(reason), "{exit:?}");
-        assert!(
-            !exit.reason.as_deref().unwrap().contains("(deleted)"),
-            "{exit:?}"
-        );
-        let lifecycle = paths.read_meta().unwrap().lifecycle.unwrap();
-        assert!(lifecycle.state.is_terminal());
-        assert!(lifecycle.cu_session_id.is_none());
-        assert!(!agent_delegate::host_cleanup_pending(&lifecycle));
-    } else {
-        let exit = paths.read_exit().unwrap().unwrap();
-        assert_eq!(exit.kind.as_deref(), Some("exited"));
-        assert_eq!(exit.status, expected_status);
-        assert!(marker.is_file());
-        assert!(paths.read_meta().unwrap().child_pid.is_some());
-        let lifecycle = paths.read_meta().unwrap().lifecycle.unwrap();
-        assert!(lifecycle.state.is_terminal());
-        assert!(!agent_delegate::host_cleanup_pending(&lifecycle));
-    }
+    let exit = paths.read_exit().unwrap().unwrap();
+    assert_eq!(exit.kind.as_deref(), Some("exited"), "{exit:?}");
+    assert_eq!(exit.status, expected_status);
+    assert!(!marker.exists(), "the reinstalled executable ran the round");
+    assert!(paths.read_meta().unwrap().child_pid.is_some());
+    let lifecycle = paths.read_meta().unwrap().lifecycle.unwrap();
+    assert!(lifecycle.state.is_terminal());
+    assert!(!agent_delegate::host_cleanup_pending(&lifecycle));
 }
 
 const REINSTALLED_SUPERVISOR: &str = "#!/bin/sh\nprintf '%s\\n' replacement > \"$REPLACEMENT_MARKER\"\nexec \"$DELEGATE_TEST_BINARY\" \"$@\"\n";
 
 #[test]
 fn computer_use_queued_reinstall_runs_child() {
-    assert_queued_reinstall(REINSTALLED_SUPERVISOR, "fast", 0, None);
+    assert_queued_reinstall(REINSTALLED_SUPERVISOR, "fast", 0);
 }
 
 #[test]
 fn computer_use_queued_reinstall_reports_backend_failure() {
-    assert_queued_reinstall(REINSTALLED_SUPERVISOR, "fail", 7, None);
+    assert_queued_reinstall(REINSTALLED_SUPERVISOR, "fail", 7);
 }
 
 #[test]
-fn computer_use_queued_reinstall_reports_spawn_failure() {
-    assert_queued_reinstall(
-        "#!/nonexistent-supervisor-interpreter\n",
-        "fast",
-        126,
-        Some("spawn supervisor"),
-    );
+fn computer_use_queued_round_survives_unexecutable_reinstall() {
+    assert_queued_reinstall("#!/nonexistent-supervisor-interpreter\n", "fast", 0);
 }
 
 #[test]
-fn computer_use_queued_reinstall_reports_supervisor_refusal() {
+fn computer_use_queued_round_survives_refusing_reinstall() {
     assert_queued_reinstall(
         "#!/bin/sh\nprintf 'supervisor-error: fixture refusal\\n'\n",
         "fast",
-        126,
-        Some("fixture refusal"),
+        0,
     );
 }
 
 #[test]
-fn computer_use_queued_reinstall_reports_missing_announcement() {
-    assert_queued_reinstall(
-        "#!/bin/sh\nexit 0\n",
-        "fast",
-        126,
-        Some("without announcing a child pid"),
-    );
+fn computer_use_queued_round_survives_silent_reinstall() {
+    assert_queued_reinstall("#!/bin/sh\nexit 0\n", "fast", 0);
 }
 
 #[test]

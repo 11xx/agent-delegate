@@ -4,6 +4,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -964,7 +965,7 @@ pub fn request_follow_up_with_images(
         };
         if !terminal && rejection.is_none() {
             let started = (|| -> Result<FollowUpKeeper> {
-                let mut child = Command::new("agent-delegate")
+                let mut child = Command::new(crate::own_image())
                     .arg("__follow_up_keeper")
                     .arg("--run-dir")
                     .arg(&paths.dir)
@@ -1109,8 +1110,8 @@ fn dispatch_follow_ups(paths: &RunPaths, ids: &[String]) -> Result<()> {
             first_index.context("follow-up batch is empty")?
         ));
         fs::write(&brief_path, brief).context("retain follow-up batch brief")?;
-        let mut command = Command::new("agent-delegate");
-        command.arg("resume");
+        let mut command = Command::new(crate::own_image());
+        command.arg0("agent-delegate").arg("resume");
         if let Some(author) = controls
             .follow_up
             .iter()
