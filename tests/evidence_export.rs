@@ -646,6 +646,7 @@ fn the_guide_readme_and_help_document_the_export() {
         for required in [
             "tapes-attribution-evidence/1",
             "tapes usage SESSION --family --evidence",
+            "tapes usage --range A..B --evidence",
         ] {
             assert!(text.contains(required), "{name} is missing {required:?}");
         }

@@ -1668,6 +1668,7 @@ Write the launches the run records hold as lineage evidence for tapes:
 agent-delegate evidence --all > launches.jsonl
 agent-delegate evidence --all --caller-session SESSION > launches.jsonl
 tapes usage SESSION --family --evidence launches.jsonl
+tapes usage --range A..B --evidence launches.jsonl
 ```
 
 The output is a `tapes-attribution-evidence/1` file: UTF-8 JSON Lines whose

@@ -70,6 +70,7 @@ session, both records are written and the conflict is reported. stderr carries
 the summary: runs selected, records written, runs skipped by reason and
 conflicts. tapes reads the file, which covers launches that carry no marker:
   tapes usage SESSION --family --evidence FILE
+  tapes usage --range A..B --evidence FILE
 
 run, resume and fork accept --arc [--change CHANGE | --journal FILE]
 [--on-behalf-of PRINCIPAL]. An Arc-enabled run records arc run dispatch with
