@@ -1660,6 +1660,46 @@ agent-delegate list --summary --caller-session SESSION --json
 run. `--json` prints them in an `agent-delegate-summary/1` object; the plain
 output is one `N running · N ready · N stalled` line.
 
+### `evidence`
+
+Write the launches the run records hold as lineage evidence for tapes:
+
+```sh
+agent-delegate evidence --all > launches.jsonl
+agent-delegate evidence --all --caller-session SESSION > launches.jsonl
+tapes usage SESSION --family --evidence launches.jsonl
+```
+
+The output is a `tapes-attribution-evidence/1` file: UTF-8 JSON Lines whose
+first line is the header (`schema`, `producer` as `agent-delegate/VERSION`,
+`written_at`), followed by one `lineage` record per distinct (caller session,
+executor session) pair among the selected runs whose record names both:
+
+```json
+{"kind":"lineage","parent":{"harness":"claude","id":"..."},"child":{"harness":"codex","id":"..."},"tier":"bound","at":"2026-10-20T07:03:20Z","label":"cc-n2","subject":"change-attribution-dtmda3"}
+```
+
+The parent is the caller's harness and session, the child is the run's backend
+and executor session, and the tier is `bound` because both were recorded when
+the run launched. `at`, `label` and `subject` (the Arc change, else the journal
+artifact) come from the pair's earliest selected run; a resumed run keeps its
+executor session and repeats no pair. Records are sorted by `at`, parent and
+child, so two exports of an unchanged store differ only in `written_at`.
+
+`evidence` takes `list`'s selectors (`--all`, `--since`, `--caller-session`,
+`--label`, `--change`, `--journal`) with the same meaning, but only reads: it
+never reconciles a lost executor, repairs an event log or acknowledges a run. A
+run with no caller, no executor session, an executor that is its caller, a
+caller harness other than `claude`, `codex`, `pi` or `opencode`, or an
+unreadable record writes nothing. When different parents claim one child
+session, as when runs from several callers share an executor session, both
+records are written and the conflict is reported.
+
+The summary goes to stderr: runs selected, records written, runs repeating a
+written pair, runs skipped by reason, and each conflict naming its child and
+parents. This reaches launches that carry no `tapes-parent:` marker, such as
+sessions launched before the marker existed.
+
 ### `dash`
 
 ```sh

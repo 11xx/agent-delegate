@@ -8,6 +8,7 @@ mod cu;
 pub mod daemon;
 pub mod dash;
 pub mod events;
+pub mod evidence;
 pub mod exchange;
 pub mod exchange_cli;
 pub mod follow;

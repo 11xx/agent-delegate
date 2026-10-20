@@ -114,6 +114,9 @@ enum Command {
     Watch(WatchArgs),
     /// List delegated tasks.
     List(ListArgs),
+    /// Write the launches the run records hold as tapes lineage evidence.
+    #[command(after_help = EVIDENCE_HELP)]
+    Evidence(EvidenceArgs),
     /// Show a delegated-task log.
     Log(LogArgs),
     /// Watch delegated runs in a terminal dashboard.
@@ -596,27 +599,19 @@ struct RerunArgs {
     operator_named: bool,
 }
 
+/// The run selection `list` and `evidence` share.
 #[derive(Debug, Args)]
-struct ListArgs {
-    /// List every retained run, whatever its age.
+struct Selectors {
+    /// Select every retained run, whatever its age.
     #[arg(long)]
     all: bool,
-    /// Retain finished runs in the listing for this long after they ended,
+    /// Retain finished runs in the selection for this long after they ended,
     /// written as a duration such as `30s`, `90m`, `24h`, or `7d`.
     #[arg(long, value_name = "DURATION", default_value = DEFAULT_LIST_WINDOW)]
     since: String,
-    /// Print one JSON object per run as a single array.
-    #[arg(long)]
-    json: bool,
     /// Keep only runs dispatched by this caller session.
     #[arg(long, value_name = "SESSION")]
     caller_session: Option<String>,
-    /// Count running, ready and stalled runs instead of listing them.
-    #[arg(long)]
-    summary: bool,
-    /// Consumer whose unacknowledged finished runs count as ready.
-    #[arg(long, value_name = "NAME", requires = "summary", default_value = agent_delegate::events::COLLECT_CONSUMER)]
-    consumer: String,
     /// Keep only runs with this label.
     #[arg(long, value_name = "LABEL")]
     label: Option<String>,
@@ -626,6 +621,29 @@ struct ListArgs {
     /// Keep only runs whose Arc subject is this journal artifact.
     #[arg(long, value_name = "FILE")]
     journal: Option<String>,
+}
+
+const EVIDENCE_HELP: &str = "Writes a tapes-attribution-evidence/1 file (UTF-8 JSON Lines) to stdout: a header, then one lineage record per distinct (caller session, executor session) pair among the selected runs whose record names both, at tier bound. The parent is the caller's harness and session; the child is the run's backend and session. A resumed run keeps its executor session and repeats no pair. Each record's time, label and subject (the Arc change, else the journal artifact) come from the pair's earliest selected run. Records are sorted by time, parent, then child, so two exports of an unchanged store differ only in written_at. A run with no caller, no executor session, an executor that is its caller, a caller harness tapes does not name, or an unreadable record writes nothing. When different parents claim one child session, every record is written and the conflict is reported. The summary (runs selected, records written, runs skipped by reason, conflicts) goes to stderr. Selection is list's; unlike list, it reads run records and never reconciles, repairs or acknowledges them. Read the file with `tapes usage SESSION --family --evidence FILE`.";
+
+#[derive(Debug, Args)]
+struct EvidenceArgs {
+    #[command(flatten)]
+    select: Selectors,
+}
+
+#[derive(Debug, Args)]
+struct ListArgs {
+    #[command(flatten)]
+    select: Selectors,
+    /// Print one JSON object per run as a single array.
+    #[arg(long)]
+    json: bool,
+    /// Count running, ready and stalled runs instead of listing them.
+    #[arg(long)]
+    summary: bool,
+    /// Consumer whose unacknowledged finished runs count as ready.
+    #[arg(long, value_name = "NAME", requires = "summary", default_value = agent_delegate::events::COLLECT_CONSUMER)]
+    consumer: String,
     /// Read each selected backend session once and count it once: an
     /// unshared session whole, including its history outside --since, and a
     /// session other runs share by its selected runs' own spans, reporting
@@ -1061,6 +1079,10 @@ fn run_cli() -> Result<Option<i32>> {
         }
         Command::List(args) => {
             command_list(args)?;
+            Ok(None)
+        }
+        Command::Evidence(args) => {
+            command_evidence(args)?;
             Ok(None)
         }
         Command::Log(args) => {
@@ -3525,8 +3547,70 @@ fn event_run_matches(path: &RunPaths, caller_session: Option<&str>) -> Result<bo
     }
 }
 
+impl Selectors {
+    /// Whether a finished run ended before the retention window opens.
+    fn ended_before(&self, exit: &ExitRecord, cutoff: chrono::DateTime<Utc>) -> bool {
+        !self.all && exit.end_timestamp < cutoff
+    }
+
+    /// Whether a run's record carries the caller, label and Arc subject
+    /// selected. Without a readable record, only an unconstrained selection
+    /// keeps the run.
+    fn matches(&self, meta: Option<&RunMeta>) -> bool {
+        if let Some(session) = &self.caller_session {
+            let caller = meta.and_then(|meta| meta.caller.as_ref());
+            if caller.is_none_or(|caller| &caller.session != session) {
+                return false;
+            }
+        }
+        if self.label.is_none() && self.change.is_none() && self.journal.is_none() {
+            return true;
+        }
+        let Some(meta) = meta else {
+            return false;
+        };
+        let arc = meta.arc.as_ref();
+        self.label.as_ref().is_none_or(|label| &meta.label == label)
+            && self
+                .change
+                .as_ref()
+                .is_none_or(|change| arc.and_then(|arc| arc.change.as_ref()) == Some(change))
+            && self
+                .journal
+                .as_ref()
+                .is_none_or(|journal| arc.and_then(|arc| arc.journal.as_ref()) == Some(journal))
+    }
+}
+
+fn command_evidence(args: EvidenceArgs) -> Result<()> {
+    use agent_delegate::evidence::{export, SelectedRun};
+    let window = parse_window(&args.select.since)?;
+    let store = RunStore::from_env()?;
+    let cutoff = Utc::now() - window;
+    let mut runs = Vec::new();
+    for paths in store.list_paths()? {
+        if let Some(exit) = paths.read_exit_stored()? {
+            if args.select.ended_before(&exit, cutoff) {
+                continue;
+            }
+        }
+        let meta = paths.read_meta().ok();
+        if !args.select.matches(meta.as_ref()) {
+            continue;
+        }
+        runs.push(SelectedRun {
+            handle: paths.handle,
+            meta,
+        });
+    }
+    let export = export(runs);
+    out!("{}", export.render(Utc::now()));
+    eprint!("{}", export.summary.render());
+    Ok(())
+}
+
 fn command_list(args: ListArgs) -> Result<()> {
-    let window = parse_window(&args.since)?;
+    let window = parse_window(&args.select.since)?;
     if args.usage {
         agent_delegate::usage::load_prices(args.prices.as_deref())?;
     }
@@ -3565,7 +3649,7 @@ fn command_list(args: ListArgs) -> Result<()> {
             Err(error) => return Err(error),
         };
         if let Some(exit) = &exit {
-            if !args.all && exit.end_timestamp < cutoff {
+            if args.select.ended_before(exit, cutoff) {
                 hidden += 1;
                 continue;
             }
@@ -3585,13 +3669,7 @@ fn command_list(args: ListArgs) -> Result<()> {
         } else {
             paths.read_meta().ok()
         };
-        if let Some(session) = &args.caller_session {
-            let caller = meta.as_ref().and_then(|meta| meta.caller.as_ref());
-            if caller.is_none_or(|caller| &caller.session != session) {
-                continue;
-            }
-        }
-        if !matches_subject(meta.as_ref(), &args) {
+        if !args.select.matches(meta.as_ref()) {
             continue;
         }
         shown.push(ListedRun { paths, meta, exit });
@@ -3605,7 +3683,7 @@ fn command_list(args: ListArgs) -> Result<()> {
             &store,
             &shown,
             &args,
-            (!args.all).then_some(cutoff),
+            (!args.select.all).then_some(cutoff),
             unreadable,
         );
     }
@@ -3623,29 +3701,9 @@ fn command_list(args: ListArgs) -> Result<()> {
         outln!("{}", list_line(run));
     }
     if hidden > 0 {
-        outln!("{hidden} finished runs ended more than {} ago; use --all to list them, or --since <duration> to widen the window", args.since);
+        outln!("{hidden} finished runs ended more than {} ago; use --all to list them, or --since <duration> to widen the window", args.select.since);
     }
     Ok(())
-}
-
-/// Whether a run carries the label and Arc subject the listing selects.
-fn matches_subject(meta: Option<&RunMeta>, args: &ListArgs) -> bool {
-    if args.label.is_none() && args.change.is_none() && args.journal.is_none() {
-        return true;
-    }
-    let Some(meta) = meta else {
-        return false;
-    };
-    let arc = meta.arc.as_ref();
-    args.label.as_ref().is_none_or(|label| &meta.label == label)
-        && args
-            .change
-            .as_ref()
-            .is_none_or(|change| arc.and_then(|arc| arc.change.as_ref()) == Some(change))
-        && args
-            .journal
-            .as_ref()
-            .is_none_or(|journal| arc.and_then(|arc| arc.journal.as_ref()) == Some(journal))
 }
 
 fn print_usage(
@@ -3684,13 +3742,7 @@ fn usage_view(
             .iter()
             .find(|run| &run.handle == handle)
             .is_none_or(|run| {
-                matches_subject(Some(&run.meta), args)
-                    && args.caller_session.as_ref().is_none_or(|session| {
-                        run.meta
-                            .caller
-                            .as_ref()
-                            .is_some_and(|caller| &caller.session == session)
-                    })
+                args.select.matches(Some(&run.meta))
                     && since.is_none_or(|since| {
                         run.exit
                             .as_ref()
@@ -3734,10 +3786,10 @@ fn usage_view(
         }
     }
     let selection = usage::FleetSelection {
-        label: args.label.clone(),
-        change: args.change.clone(),
-        journal: args.journal.clone(),
-        caller_session: args.caller_session.clone(),
+        label: args.select.label.clone(),
+        change: args.select.change.clone(),
+        journal: args.select.journal.clone(),
+        caller_session: args.select.caller_session.clone(),
         window: since.map(|since| usage::Window {
             since,
             until: Utc::now(),

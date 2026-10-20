@@ -1789,6 +1789,12 @@ impl RunPaths {
         Ok(exit)
     }
 
+    /// The exit record as stored. Unlike [`Self::read_exit`], it never
+    /// repairs the event log, so reading leaves the run directory untouched.
+    pub fn read_exit_stored(&self) -> Result<Option<ExitRecord>> {
+        self.read_exit_unchecked()
+    }
+
     pub(crate) fn read_exit_unchecked(&self) -> Result<Option<ExitRecord>> {
         match read_json(&self.exit) {
             Ok(exit) => Ok(Some(exit)),
