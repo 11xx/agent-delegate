@@ -154,7 +154,7 @@ fn line(value: &impl Serialize) -> String {
 }
 
 fn instant(time: DateTime<Utc>) -> String {
-    time.to_rfc3339_opts(SecondsFormat::Secs, true)
+    time.to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
 
 /// One selected run: its handle, and its record when that was readable.
@@ -217,7 +217,7 @@ pub fn export(runs: Vec<SelectedRun>) -> Export {
             }
         })
         .collect();
-    // The instants print at whole seconds and in one fixed-width form, so
+    // The instants print to the nanosecond in one fixed-width form, so
     // sorting the printed text orders them as a reader sees them.
     records.sort_by(|left, right| {
         (&left.at, &left.parent, &left.child).cmp(&(&right.at, &right.parent, &right.child))

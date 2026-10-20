@@ -512,7 +512,7 @@ fn the_file_conforms_to_the_format_and_is_deterministic() {
         assert_eq!(
             record["at"],
             at.with_timezone(&Utc)
-                .to_rfc3339_opts(SecondsFormat::Secs, true)
+                .to_rfc3339_opts(SecondsFormat::Nanos, true)
         );
     }
     let keys: Vec<_> = first
@@ -531,6 +531,55 @@ fn the_file_conforms_to_the_format_and_is_deterministic() {
     assert_eq!(keys, sorted);
     assert_eq!(keys[0].1, "codex-lead", "the older launch comes first");
     assert_eq!(first.without_written_at(), second.without_written_at());
+}
+
+/// Claim: a record's `at` is its run's recorded start to the nanosecond, and
+/// launches within one second sort by it. Rejects an `at` cut to the second,
+/// which puts a launch up to a second before it began and lets the parent
+/// order launches the clock already ordered.
+#[test]
+fn at_is_the_runs_recorded_start_to_the_nanosecond() {
+    let fixture = Fixture::new();
+    for (handle, caller, session, start) in [
+        ("whole", LEAD, "exec-1", "2026-10-19T22:31:42Z"),
+        (
+            "early",
+            OTHER_LEAD,
+            "exec-2",
+            "2026-10-19T22:31:43.191824199Z",
+        ),
+        ("late", LEAD, "exec-3", "2026-10-19T22:31:43.991824199Z"),
+    ] {
+        fixture.add(Run {
+            handle,
+            caller: Some(("claude", caller)),
+            session: Some(session),
+            ..Run::default()
+        });
+        let meta_path = fixture
+            .state
+            .join("agent-delegate/runs")
+            .join(handle)
+            .join("meta.json");
+        let mut meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        meta["start_timestamp"] = json!(start);
+        fs::write(meta_path, meta.to_string()).unwrap();
+    }
+
+    let export = fixture.evidence(&["--all"]);
+    let at: Vec<&str> = export
+        .records
+        .iter()
+        .map(|record| record["at"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        at,
+        [
+            "2026-10-19T22:31:42.000000000Z",
+            "2026-10-19T22:31:43.191824199Z",
+            "2026-10-19T22:31:43.991824199Z",
+        ]
+    );
 }
 
 /// Claim: each selector selects exactly the runs `list` selects over the same

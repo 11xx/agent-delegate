@@ -58,9 +58,9 @@ tapes-attribution-evidence/1: UTF-8 JSON Lines, a header line (schema, producer
 agent-delegate/VERSION, written_at), then one lineage record per distinct
 (caller session, executor session) pair among the selected runs, with parent
 {harness, id} the caller, child {harness, id} the run's backend and executor
-session, tier bound, and at, label and subject (the Arc change, else the
-journal artifact) from the pair's earliest selected run. A resumed run keeps its
-executor session and repeats no pair. Records are sorted by at, parent and
+session, tier bound, and at (the run's start, to the nanosecond), label and
+subject (the Arc change, else the journal artifact) from the pair's earliest
+selected run. A resumed run keeps its executor session and repeats no pair. Records are sorted by at, parent and
 child, so exports of an unchanged store differ only in written_at. The
 selection is list's, but evidence only reads: it never reconciles, repairs or
 acknowledges a run. A run with no caller, no executor session, an executor that

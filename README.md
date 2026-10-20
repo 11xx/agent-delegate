@@ -1677,14 +1677,15 @@ first line is the header (`schema`, `producer` as `agent-delegate/VERSION`,
 executor session) pair among the selected runs whose record names both:
 
 ```json
-{"kind":"lineage","parent":{"harness":"claude","id":"..."},"child":{"harness":"codex","id":"..."},"tier":"bound","at":"2026-10-20T07:03:20Z","label":"nightly-review","subject":"auth-rework"}
+{"kind":"lineage","parent":{"harness":"claude","id":"..."},"child":{"harness":"codex","id":"..."},"tier":"bound","at":"2026-10-20T07:03:20.512903117Z","label":"nightly-review","subject":"auth-rework"}
 ```
 
 The parent is the caller's harness and session, the child is the run's backend
 and executor session, and the tier is `bound` because both were recorded when
-the run launched. `at`, `label` and `subject` (the Arc change, else the journal
-artifact) come from the pair's earliest selected run; a resumed run keeps its
-executor session and repeats no pair. Records are sorted by `at`, parent and
+the run launched. `at` (the run's start, to the nanosecond), `label` and
+`subject` (the Arc change, else the journal artifact) come from the pair's
+earliest selected run; a resumed run keeps its executor session and repeats no
+pair. Records are sorted by `at`, parent and
 child, so two exports of an unchanged store differ only in `written_at`.
 
 `evidence` takes `list`'s selectors (`--all`, `--since`, `--caller-session`,
