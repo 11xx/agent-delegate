@@ -257,7 +257,7 @@ fn writes_one_record_per_distinct_pair_with_the_executors_harness() {
     fixture.add(Run {
         handle: "first",
         session: Some("claude-exec-1"),
-        label: "cc-first",
+        label: "first-launch",
         change: Some("change-one"),
         started: 90,
         ended: Some(80),
@@ -273,7 +273,7 @@ fn writes_one_record_per_distinct_pair_with_the_executors_harness() {
     fixture.add(Run {
         handle: "resumed",
         session: Some("claude-exec-1"),
-        label: "cc-resumed",
+        label: "resumed-launch",
         change: Some("change-two"),
         parent: Some("first"),
         started: 50,
@@ -300,7 +300,7 @@ fn writes_one_record_per_distinct_pair_with_the_executors_harness() {
         ]
     );
     // The earliest run of a pair labels it, not the run that resumed it.
-    assert_eq!(export.records[0]["label"], "cc-first");
+    assert_eq!(export.records[0]["label"], "first-launch");
     assert_eq!(export.records[0]["subject"], "change-one");
     assert!(
         export.stderr.contains("runs selected: 4"),

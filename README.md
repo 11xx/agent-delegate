@@ -1676,7 +1676,7 @@ first line is the header (`schema`, `producer` as `agent-delegate/VERSION`,
 executor session) pair among the selected runs whose record names both:
 
 ```json
-{"kind":"lineage","parent":{"harness":"claude","id":"..."},"child":{"harness":"codex","id":"..."},"tier":"bound","at":"2026-10-20T07:03:20Z","label":"cc-n2","subject":"change-attribution-dtmda3"}
+{"kind":"lineage","parent":{"harness":"claude","id":"..."},"child":{"harness":"codex","id":"..."},"tier":"bound","at":"2026-10-20T07:03:20Z","label":"nightly-review","subject":"auth-rework"}
 ```
 
 The parent is the caller's harness and session, the child is the run's backend
