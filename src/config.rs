@@ -1,0 +1,38 @@
+//! `${XDG_CONFIG_HOME:-$HOME/.config}/agent-delegate/config.json`: optional
+//! operator defaults. Unknown keys refuse, so a misspelled key never passes
+//! for an absent one.
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Config {
+    #[serde(default)]
+    pub memory_max: Option<String>,
+    #[serde(default)]
+    pub memory_total: Option<String>,
+}
+
+pub(crate) fn path() -> Result<PathBuf> {
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .context("HOME is not set")?;
+    Ok(config_home.join("agent-delegate/config.json"))
+}
+
+/// The configuration file's contents, or the defaults when it is absent.
+pub(crate) fn load() -> Result<Config> {
+    let path = path()?;
+    match fs::read(&path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}

@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 pub const DEFAULT_RUN_BYTES: u64 = 6 * 1024 * 1024 * 1024;
@@ -110,15 +110,6 @@ pub fn observe(
     })
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    #[serde(default)]
-    memory_max: Option<String>,
-    #[serde(default)]
-    memory_total: Option<String>,
-}
-
 pub fn parse_size(value: &str) -> Result<u64> {
     let value = value.trim();
     let digits = value.trim_end_matches(|c: char| c.is_ascii_alphabetic());
@@ -142,19 +133,7 @@ pub fn parse_size(value: &str) -> Result<u64> {
 }
 
 pub fn selected(run: Option<&str>) -> Result<MemoryLimit> {
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .context("HOME is not set")?;
-    let path = config_home.join("agent-delegate/config.json");
-    let config: Config = match fs::read(&path) {
-        Ok(bytes) => {
-            serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Config::default(),
-        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
-    };
+    let config = crate::config::load()?;
     let requested_bytes = run
         .or(config.memory_max.as_deref())
         .map(parse_size)
@@ -265,6 +244,7 @@ pub fn stop(unit: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn retained_scope_evidence_distinguishes_oom_from_unknown() {

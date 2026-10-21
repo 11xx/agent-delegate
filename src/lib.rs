@@ -2,6 +2,7 @@ pub mod activity;
 mod arc;
 mod background;
 mod codex;
+mod config;
 mod contracts;
 pub mod control;
 mod cu;
