@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1091,13 +1092,25 @@ fn a_watcher_appends_a_terminal_event_its_settling_watcher_left_out() {
     while fixture.observe_calls().is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    // A settling watcher's record write without its terminal event append.
+    // A settling watcher's record write without its terminal event append,
+    // under the metadata lock every record writer holds.
     let meta_path = fixture.run_dir(&handle).join("meta.json");
+    let meta_lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(fixture.run_dir(&handle).join(".meta.lock"))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(meta_lock.as_raw_fd(), libc::LOCK_EX) },
+        0
+    );
     let mut meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
     meta["hosted"]["state"] = json!("turn-ended");
     let staged = meta_path.with_file_name(".meta.json.fixture");
     fs::write(&staged, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
     fs::rename(&staged, &meta_path).unwrap();
+    drop(meta_lock);
     while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
