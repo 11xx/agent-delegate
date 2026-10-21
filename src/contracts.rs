@@ -96,6 +96,64 @@ main checkout recorded at dispatch, since arc integrate removes a change's
 worktree. A bind or end that fails keeps no claim and is attempted again by the
 next observer; a run counts as bound or ended only once arc succeeded.
 
+Hosted runs:
+  run --profile P --backend claude --hosted --dispatch FILE --brief FILE
+      [--repo CHECKOUT] [--hosted-adapter PATH] [--hosted-timeout SECS]
+creates one provider-supervised cloud session through the hosted adapter. Its
+truth is that provider session, not a local process: a hosted run has no
+systemd scope, child PID, native recording, event stream or stall clock. The
+adapter is an absolute path, --hosted-adapter or else hosted_adapter in
+config.json beside the memory keys; none, or a relative path, refuses.
+Before anything is reserved the launch refuses an agent-remote-hosted-dispatch/1
+record with another schema or a missing section, a source.revision or
+source.tree that is not a full object id, a ref outside refs/heads/, a
+result_ref equal to its input_ref, an authority.publication other than none,
+a route.model or route.effort other than the resolved route's, a brief whose
+SHA-256 is not task.opening_message.sha256, or a record another run holds
+(reserved, uncertain or dispatched). The record's digest is the SHA-256 of its
+canonical form: sorted keys, no whitespace, UTF-8 strings, Python's numbers.
+The run record is written in state reserved with the request ID
+(agent-delegate-<handle>), the dispatch digest, the adapter path and argv, and
+synced with its directory; the attempt is recorded and synced the same way;
+then
+  hosted-provider session create --dispatch RUN/dispatch.json
+      --request-id ID --checkout CHECKOUT
+runs from an argv, stdin closed, in its own process group, killed after
+--hosted-timeout (default 600 seconds). Its stdout is one JSON document; its
+stderr is kept, bounded, in a 0600 file in the run directory and never shown.
+States:
+  reserved     the record is reserved; no create request was sent
+  uncertain    a create may have reached the provider and no answer settled
+               it; a session may exist. An attempt with no recorded answer
+               reads uncertain.
+  dispatched   the provider accepted the session; work proceeds remotely,
+               awaiting collection. Never completion, task success or delivery.
+  refused      the provider or its CLI definitively created no session
+  not-created  no session exists: reconcile found none, the adapter could not
+               start, or the launcher ended before its attempt
+created or deduplicated with a session id and exit 0 is dispatched; refused
+with a nonzero exit is refused; anything else is uncertain: no document,
+garbage, another request id, the bound passing, an unknown outcome, or an
+outcome its exit status contradicts. run --hosted exits 0 when dispatched, 2
+when refused or not created, 3 when uncertain.
+reconcile HANDLE settles an uncertain run with one read-only
+hosted-provider session find --request-id ID: found becomes dispatched, absent
+not-created, and unavailable leaves it uncertain (exit 3). It refuses a run
+that is not uncertain or whose create is in flight. Every answer is recorded
+with its time, and status names the observation that settled the state. A
+handle sends at most one create and reconcile never sends one; a new attempt
+is a new explicit run, allowed once the earlier run reads refused or
+not-created.
+status, list and dash show hosted states distinctly: status --json prints
+agent-delegate-hosted-status/1 and list prints state=hosted:<state>; none says
+completed or exited or prints an exit status. Until event watching, the
+hosted lane's missing slice, exists, wait, events, follow, follow-up, steer,
+cancel, watch, wait-any, ack, exchange, resume and fork refuse a hosted run,
+rerun refuses it, and none falls back to local-process behavior. --arc
+refuses: an Arc run dispatch binds a native executor session and ends at a
+terminal outcome, and a hosted run has neither; hosted work reaches Arc
+through collection. Options that shape a local process refuse with --hosted.
+
 events [--run HANDLE...] [--caller-session SESSION] [--after HANDLE#SEQ] [--cursor FILE]
        [--follow] [--until-terminal]
 prints JSON lines from agent-delegate-run-event/2. Each event has handle,
@@ -736,6 +794,24 @@ claude
   can echo a requested parent id and does not establish an executor.
   Claude reports its native session to
   agent-status.
+
+claude --hosted
+  A provider-supervised backend: no local backend process. run --hosted
+  --dispatch FILE invokes the hosted adapter (an absolute path from
+  --hosted-adapter or hosted_adapter in config.json) as
+    <adapter> session create --dispatch <run>/dispatch.json
+        --request-id agent-delegate-<handle> --checkout <repo>
+  from an argv in the checkout, stdin closed, in its own process group,
+  bounded by --hosted-timeout. The dispatch record's route.model and
+  route.effort must equal the resolved route's and its
+  task.opening_message.sha256 the brief's, or nothing is reserved. The run
+  record (state reserved) and then the attempt are synced with their
+  directory before the adapter runs. created or deduplicated becomes
+  dispatched, refused becomes refused, anything else uncertain; an attempt
+  without an answer reads uncertain. reconcile runs <adapter> session find
+  --request-id <id> for an uncertain run and never creates. No resume, fork,
+  follow-up, steering, waiting, events or cancellation until event watching
+  exists; --arc refuses.
 
 pi
   steer: supported with run --steerable (RPC input)

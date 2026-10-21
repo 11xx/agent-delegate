@@ -125,6 +125,7 @@ fn terminal(paths: &RunPaths) -> Result<bool> {
 
 /// Print a snapshot or incrementally follow a run without claiming or collecting it.
 pub fn run(store: &RunStore, handle: &str, options: Options, out: &mut impl Write) -> Result<i32> {
+    crate::hosted::refuse_unwatched(&store.paths(handle)?, "exchange")?;
     run_inner(store, handle, options, out)
         .map_err(|error| anyhow::anyhow!("{}", label(&format!("{error:#}"))))
 }

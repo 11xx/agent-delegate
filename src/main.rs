@@ -77,6 +77,15 @@ enum Command {
         after_help = "Backend session files resolve exact IDs or unambiguous legacy prefixes using the native store. Ambiguous prefixes report unavailable."
     )]
     Status(StatusArgs),
+    /// Settle an uncertain hosted run with one read-only provider query.
+    ///
+    /// Runs the recorded hosted adapter's `session find` for the run's
+    /// request ID: found becomes dispatched, absent becomes not-created, and
+    /// unavailable leaves the run uncertain. It never sends a create request.
+    /// It refuses a run that is not hosted, not uncertain, or whose create is
+    /// still in flight. Exit 0 when the answer settled the run, 3 when it
+    /// stays uncertain.
+    Reconcile(ReconcileArgs),
     /// Cancel a delegated run by its retained handle.
     Cancel(CancelArgs),
     /// Steer a live Codex, Claude, or Pi run started with --steerable.
@@ -252,6 +261,32 @@ struct RunArgs {
     directed: DirectedArgs,
     #[command(flatten)]
     options: LaunchOptions,
+    #[command(flatten)]
+    hosted: HostedArgs,
+}
+
+/// A hosted launch: the task runs in a provider session created by the
+/// hosted adapter, not in a local backend process.
+#[derive(Debug, Args, Clone, Default)]
+struct HostedArgs {
+    /// Create a provider-supervised cloud session through the hosted adapter
+    /// instead of starting a local backend. Requires --backend claude and
+    /// --dispatch; the brief is the session's opening message.
+    #[arg(long, requires = "dispatch")]
+    hosted: bool,
+    /// The agent-remote-hosted-dispatch/1 record the session runs. Its
+    /// requested model and effort must equal the resolved route's, and its
+    /// opening message digest the brief's.
+    #[arg(long, value_name = "FILE", requires = "hosted")]
+    dispatch: Option<PathBuf>,
+    /// Absolute path of the hosted adapter, overriding hosted_adapter in
+    /// config.json.
+    #[arg(long, value_name = "PATH", requires = "hosted")]
+    hosted_adapter: Option<PathBuf>,
+    /// Bound each adapter invocation, killing its process group after this
+    /// many seconds (default 600).
+    #[arg(long, value_name = "SECS", requires = "hosted")]
+    hosted_timeout: Option<u64>,
 }
 
 /// A model tuple named directly instead of resolved from the profile.
@@ -492,6 +527,15 @@ struct StatusArgs {
     /// default is reported on stderr and leaves estimates absent.
     #[arg(long, value_name = "FILE")]
     prices: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct ReconcileArgs {
+    #[arg(value_name = "HANDLE")]
+    handle: String,
+    /// Print the resulting agent-delegate-hosted-status/1 object.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1032,10 +1076,7 @@ fn run_cli() -> Result<Option<i32>> {
             out!("{}", backend_contracts());
             Ok(None)
         }
-        Command::Run(args) => {
-            command_run(args)?;
-            Ok(None)
-        }
+        Command::Run(args) => command_run(args),
         Command::Resume(args) => {
             command_follow(args, RunMode::Resume)?;
             Ok(None)
@@ -1052,6 +1093,7 @@ fn run_cli() -> Result<Option<i32>> {
             command_status(args)?;
             Ok(None)
         }
+        Command::Reconcile(args) => command_reconcile(args),
         Command::Cancel(args) => {
             command_cancel(args)?;
             Ok(None)
@@ -1269,7 +1311,10 @@ fn command_pickup(args: PickupArgs) -> Result<Option<i32>> {
     Ok(Some(summary.exit_code))
 }
 
-fn command_run(args: RunArgs) -> Result<()> {
+fn command_run(args: RunArgs) -> Result<Option<i32>> {
+    if args.hosted.hosted {
+        return command_run_hosted(args);
+    }
     let store = RunStore::from_env()?;
     let repo_supplied = args.options.repo.is_some();
     let repo = resolve_repo(args.options.repo.as_deref())?;
@@ -1353,7 +1398,126 @@ fn command_run(args: RunArgs) -> Result<()> {
         brief,
         args.brief.to_string_lossy().into_owned(),
     )?;
+    Ok(None)
+}
+
+/// The launch options that shape a local backend process. A hosted run has
+/// no local process, so each refuses rather than being silently ignored.
+fn refuse_local_options(options: &LaunchOptions) -> Result<()> {
+    let local = [
+        ("--attach", !options.attachments.is_empty()),
+        ("--codex-daemon", options.codex_daemon),
+        ("--memory-max", options.memory_max.is_some()),
+        ("--steerable", options.steerable),
+        ("--sandbox", options.sandbox.is_some()),
+        ("--clean-room", options.clean_room),
+        (
+            "--first-output-timeout",
+            options.first_output_timeout.is_some(),
+        ),
+        ("--stall-after", options.stall_after.is_some()),
+        ("--round-timeout", options.round_timeout.is_some()),
+        ("--context", options.context.is_some()),
+        ("--playground", options.playground),
+        ("--retain-playground", options.retain_playground),
+    ];
+    if let Some((flag, _)) = local.iter().find(|(_, given)| *given) {
+        bail!("--hosted refuses {flag}: a hosted run has no local backend process for it to shape");
+    }
+    if options.arc {
+        bail!("--hosted refuses --arc: an Arc run dispatch binds a native executor session and ends at a terminal outcome, and a hosted run has neither; its provider session is not a native recording, and dispatched is not an end. Hosted work reaches Arc through collection");
+    }
     Ok(())
+}
+
+/// Launch a hosted run: validate, reserve durably, create once, and report
+/// the state the adapter's answer produced. Exit 0 when dispatched, 2 when
+/// refused or not created, and 3 when uncertain.
+fn command_run_hosted(args: RunArgs) -> Result<Option<i32>> {
+    use agent_delegate::hosted::{self, HostedState};
+    refuse_local_options(&args.options)?;
+    if args.backend != Backend::Claude {
+        bail!(
+            "--hosted requires --backend claude; {} has no hosted adapter",
+            args.backend
+        );
+    }
+    if is_computer_use_route_profile(&args.profile) {
+        bail!("--hosted refuses the computer-use profile");
+    }
+    let dispatch = args
+        .hosted
+        .dispatch
+        .clone()
+        .context("--hosted requires --dispatch FILE")?;
+    let adapter = hosted::resolve_adapter(args.hosted.hosted_adapter.as_deref())?;
+    let checkout = resolve_repo(args.options.repo.as_deref())?;
+    let route = requested_route(&args)?;
+    let label = match args.options.label.as_deref() {
+        Some(label) => sanitize_label(label)?,
+        None => hosted::DEFAULT_LABEL.to_owned(),
+    };
+    let (caller, caller_candidates) = agent_delegate::events::capture_caller(
+        args.options.caller_harness.as_deref(),
+        args.options.caller_session.as_deref(),
+    );
+    let store = RunStore::from_env()?;
+    let launched = hosted::launch(
+        &store,
+        hosted::LaunchRequest {
+            route,
+            brief: args.brief.clone(),
+            dispatch,
+            adapter,
+            checkout,
+            label,
+            caller,
+            caller_candidates,
+            adapter_timeout_secs: args
+                .hosted
+                .hosted_timeout
+                .unwrap_or(hosted::DEFAULT_ADAPTER_TIMEOUT_SECS),
+        },
+    )?;
+    out!(
+        "{}",
+        hosted::render_status(&launched.paths.handle, &launched.meta)
+    );
+    outln!();
+    outln!("check:   agent-delegate status {}", launched.paths.handle);
+    let state = launched
+        .meta
+        .hosted
+        .as_ref()
+        .map(|record| record.effective().state);
+    Ok(match state {
+        Some(HostedState::Dispatched) => None,
+        Some(HostedState::Refused | HostedState::NotCreated) => Some(2),
+        _ => Some(3),
+    })
+}
+
+fn is_computer_use_route_profile(profile: &str) -> bool {
+    split_profile(profile).0 == "computer-use"
+}
+
+fn command_reconcile(args: ReconcileArgs) -> Result<Option<i32>> {
+    use agent_delegate::hosted::{self, HostedState};
+    let store = RunStore::from_env()?;
+    let meta = hosted::reconcile(&store, &args.handle)?;
+    if args.json {
+        outln!(
+            "{}",
+            serde_json::to_string(&hosted::status_json(&args.handle, &meta))?
+        );
+    } else {
+        out!("{}", hosted::render_status(&args.handle, &meta));
+    }
+    let uncertain = meta
+        .hosted
+        .as_ref()
+        .is_some_and(|record| record.effective().state == HostedState::Uncertain);
+    Ok(uncertain.then_some(3))
 }
 
 fn command_follow(args: FollowArgs, mode: RunMode) -> Result<()> {
@@ -1369,6 +1533,12 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     let store = RunStore::from_env()?;
     let original_paths = store.paths(&args.handle)?;
     let original_meta = original_paths.read_meta()?;
+    if agent_delegate::hosted::is_hosted(&original_meta) {
+        bail!(
+            "rerun is refused for hosted run {}: its create request was sent once and never again; a new attempt is a new explicit run --hosted",
+            args.handle
+        );
+    }
     if original_meta.codex_daemon.is_some() && original_paths.read_exit()?.is_none() {
         bail!("a shared-daemon turn must reach a terminal notification before rerun; killing its proxy cannot stop its tools");
     }
@@ -1581,6 +1751,12 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
     reject_recorded_route_overrides(&args.options, direct_selection)?;
     let parent_paths = store.paths(&args.target)?;
     let parent = parent_paths.read_meta()?;
+    if agent_delegate::hosted::is_hosted(&parent) {
+        return Err(agent_delegate::hosted::unwatched(
+            &parent_paths.handle,
+            run_mode_name(mode),
+        ));
+    }
     let backend = parse_backend(&parent.backend)?;
     let session_id = parent
         .session_id
@@ -1962,6 +2138,7 @@ fn start_plan(
             ..ArcMeta::default()
         }),
         lifecycle,
+        hosted: None,
     };
     paths.write_brief(&brief)?;
     if let Some(context) = &plan.context {
@@ -2297,6 +2474,13 @@ fn command_status(args: StatusArgs) -> Result<()> {
     if args.json {
         let handle = args.handle.context("status --json requires a handle")?;
         let paths = store.paths(&handle)?;
+        if let Some(meta) = hosted_meta(&paths) {
+            outln!(
+                "{}",
+                serde_json::to_string(&agent_delegate::hosted::status_json(&paths.handle, &meta))?
+            );
+            return Ok(());
+        }
         warn_unverified_memory_once(&paths);
         let _ = reconcile_orphaned_computer_use_run(&paths);
         let _ = agent_delegate::reconcile_lost_executor(&paths);
@@ -2322,7 +2506,12 @@ fn command_status(args: StatusArgs) -> Result<()> {
         store
             .list_paths()?
             .into_iter()
-            .filter(|paths| matches!(paths.read_exit(), Ok(None)))
+            .filter(|paths| match hosted_meta(paths) {
+                Some(meta) => meta
+                    .hosted
+                    .is_some_and(|record| record.effective().state.holds_dispatch()),
+                None => matches!(paths.read_exit(), Ok(None)),
+            })
             .collect()
     };
     if paths.is_empty() {
@@ -2330,6 +2519,13 @@ fn command_status(args: StatusArgs) -> Result<()> {
         return Ok(());
     }
     for paths in paths {
+        if let Some(meta) = hosted_meta(&paths) {
+            out!(
+                "{}",
+                agent_delegate::hosted::render_status(&paths.handle, &meta)
+            );
+            continue;
+        }
         warn_unverified_memory_once(&paths);
         let _ = reconcile_orphaned_computer_use_run(&paths);
         let _ = agent_delegate::reconcile_lost_executor(&paths);
@@ -2362,6 +2558,14 @@ fn command_status(args: StatusArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The run record of a hosted run, or none for any other run.
+fn hosted_meta(paths: &RunPaths) -> Option<RunMeta> {
+    paths
+        .read_meta()
+        .ok()
+        .filter(agent_delegate::hosted::is_hosted)
 }
 
 fn command_dash(args: DashArgs) -> Result<()> {
@@ -2522,6 +2726,7 @@ fn command_watch(args: WatchArgs) -> Result<()> {
     if !paths.dir.is_dir() || !paths.meta.is_file() {
         bail!("unknown run handle {}", args.handle);
     }
+    agent_delegate::hosted::refuse_unwatched(&paths, "watch")?;
     let _ = paths.read_meta()?;
     let result = arm_completion_watch(&paths, &args.notify, args.rearm)?;
     if args.json {
@@ -2768,6 +2973,9 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
     let store = RunStore::from_env()?;
     let paths = store.paths(&args.handle)?;
     let meta = paths.read_meta()?;
+    if agent_delegate::hosted::is_hosted(&meta) {
+        return Err(agent_delegate::hosted::unwatched(&paths.handle, "wait"));
+    }
     let _guardian = if args.cancel_on_hangup && paths.read_exit()?.is_none() {
         Some(WaitGuardian::spawn(&paths)?)
     } else {
@@ -3098,16 +3306,23 @@ fn select_runs(
     store: &RunStore,
     runs: &[String],
     caller_session: Option<&str>,
+    command: &str,
 ) -> Result<Vec<RunPaths>> {
     if runs.is_empty() {
         return matching_event_runs(store, caller_session);
     }
+    named_event_runs(store, runs, command)
+}
+
+/// The named runs, each of which must exist and carry an event stream.
+fn named_event_runs(store: &RunStore, runs: &[String], command: &str) -> Result<Vec<RunPaths>> {
     runs.iter()
         .map(|handle| {
             let paths = store.paths(handle)?;
             if !paths.dir.is_dir() {
                 bail!("run {handle} does not exist");
             }
+            agent_delegate::hosted::refuse_unwatched(&paths, command)?;
             Ok(paths)
         })
         .collect()
@@ -3116,7 +3331,7 @@ fn select_runs(
 fn command_ack(args: AckArgs) -> Result<()> {
     let store = RunStore::from_env()?;
     let mut acknowledged = Vec::new();
-    for paths in select_runs(&store, &args.runs, args.caller_session.as_deref())? {
+    for paths in select_runs(&store, &args.runs, args.caller_session.as_deref(), "ack")? {
         if agent_delegate::events::acknowledge(&paths, &args.consumer)?.is_some() {
             acknowledged.push(paths.handle);
         }
@@ -3277,7 +3492,12 @@ fn command_wait_any(args: WaitAnyArgs) -> Result<Option<i32>> {
     fs::create_dir_all(store.runs_dir())?;
     let monitor = agent_delegate::events::EventMonitor::new(&store.runs_dir())?;
     loop {
-        let selected = select_runs(&store, &args.runs, args.caller_session.as_deref())?;
+        let selected = select_runs(
+            &store,
+            &args.runs,
+            args.caller_session.as_deref(),
+            "wait-any",
+        )?;
         for paths in &selected {
             monitor.watch(&paths.dir)?;
         }
@@ -3378,7 +3598,7 @@ fn command_events(args: EventsArgs) -> Result<()> {
     let store = RunStore::from_env()?;
     if args.pending {
         let consumer = args.consumer.as_deref().expect("pending requires consumer");
-        for paths in select_runs(&store, &args.runs, args.caller_session.as_deref())? {
+        for paths in select_runs(&store, &args.runs, args.caller_session.as_deref(), "events")? {
             let _ = agent_delegate::reconcile_lost_executor(&paths);
             if let Some(terminal) = agent_delegate::events::pending(&paths, consumer)? {
                 outln!("{}", serde_json::to_string(&terminal)?);
@@ -3416,18 +3636,7 @@ fn command_events(args: EventsArgs) -> Result<()> {
         .then(|| agent_delegate::events::EventMonitor::new(&store.runs_dir()))
         .transpose()?;
     let fixed: Option<Vec<RunPaths>> = if !args.runs.is_empty() {
-        Some(
-            args.runs
-                .iter()
-                .map(|handle| {
-                    let paths = store.paths(handle)?;
-                    if !paths.dir.is_dir() {
-                        bail!("run {handle} does not exist");
-                    }
-                    Ok(paths)
-                })
-                .collect::<Result<_>>()?,
-        )
+        Some(named_event_runs(&store, &args.runs, "events")?)
     } else if args.until_terminal {
         Some(matching_event_runs(&store, args.caller_session.as_deref())?)
     } else {
@@ -3528,8 +3737,11 @@ fn matching_event_runs(store: &RunStore, caller_session: Option<&str>) -> Result
         .collect()
 }
 
+/// Whether a run carries an event stream and, when a session is named, was
+/// dispatched by it. A hosted run has no event stream.
 fn event_run_matches(path: &RunPaths, caller_session: Option<&str>) -> Result<bool> {
     match path.read_meta() {
+        Ok(meta) if agent_delegate::hosted::is_hosted(&meta) => Ok(false),
         Ok(meta) => Ok(caller_session.is_none_or(|session| {
             meta.caller
                 .as_ref()
@@ -3807,8 +4019,16 @@ fn usage_view(
 }
 
 fn print_summary(runs: &[ListedRun], consumer: &str, json: bool) -> Result<()> {
-    let (mut running, mut ready, mut stalled) = (0usize, 0usize, 0usize);
+    let (mut running, mut ready, mut stalled, mut hosted) = (0usize, 0usize, 0usize, 0usize);
     for run in runs {
+        // A hosted run is neither running locally nor ever ready to collect
+        // here; it counts apart while it holds its dispatch.
+        if let Some(record) = run.meta.as_ref().and_then(|meta| meta.hosted.as_ref()) {
+            if record.effective().state.holds_dispatch() {
+                hosted += 1;
+            }
+            continue;
+        }
         // An unreadable log leaves only the exit record to classify the run.
         let Ok(events) = agent_delegate::events::read(&run.paths) else {
             if run.exit.is_none() {
@@ -3841,9 +4061,12 @@ fn print_summary(runs: &[ListedRun], consumer: &str, json: bool) -> Result<()> {
             "running": running,
             "ready": ready,
             "stalled": stalled,
+            "hosted": hosted,
             "total": runs.len(),
         });
         outln!("{}", serde_json::to_string(&object)?);
+    } else if hosted > 0 {
+        outln!("{running} running · {ready} ready · {stalled} stalled · {hosted} hosted");
     } else {
         outln!("{running} running · {ready} ready · {stalled} stalled");
     }
@@ -3873,6 +4096,9 @@ fn list_line(run: &ListedRun) -> String {
 }
 
 fn list_state(run: &ListedRun, meta: &RunMeta) -> String {
+    if let Some(hosted) = &meta.hosted {
+        return format!("hosted:{}", hosted.effective().state.as_str());
+    }
     match &run.exit {
         Some(exit) => {
             if let Some(lifecycle) = &meta.lifecycle {
@@ -3923,7 +4149,13 @@ fn list_json(run: &ListedRun) -> serde_json::Value {
             meta.start_timestamp.to_rfc3339().into(),
         );
     }
+    let hosted_state = run
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.hosted.as_ref())
+        .map(|hosted| format!("hosted:{}", hosted.effective().state.as_str()));
     let state = match (&run.exit, &run.meta) {
+        _ if hosted_state.is_some() => hosted_state.as_deref().unwrap_or_default(),
         (Some(_), Some(meta)) if meta.lifecycle.is_some() => meta
             .lifecycle
             .as_ref()
@@ -3956,6 +4188,29 @@ fn list_json(run: &ListedRun) -> serde_json::Value {
         );
         if let Some(reason) = &exit.reason {
             object.insert("reason".to_owned(), reason.clone().into());
+        }
+    }
+    if let Some(hosted) = run.meta.as_ref().and_then(|meta| meta.hosted.as_ref()) {
+        let effective = hosted.effective();
+        object.insert("execution".to_owned(), "hosted".into());
+        object.insert("hosted_state".to_owned(), effective.state.as_str().into());
+        if let Some(reason) = effective.reason {
+            object.insert("hosted_state_reason".to_owned(), reason.into());
+        }
+        object.insert("request_id".to_owned(), hosted.request_id.clone().into());
+        object.insert(
+            "dispatch_digest".to_owned(),
+            hosted.dispatch_digest.clone().into(),
+        );
+        if let Some(session_id) = &hosted.session_id {
+            object.insert("provider_session_id".to_owned(), session_id.clone().into());
+        }
+        object.insert(
+            "adapter".to_owned(),
+            hosted.adapter.to_string_lossy().into_owned().into(),
+        );
+        if let Some(observed) = hosted.last_observed_at() {
+            object.insert("last_observed_at".to_owned(), observed.to_rfc3339().into());
         }
     }
     if let Some(meta) = &run.meta {
@@ -5285,6 +5540,7 @@ mod tests {
             report_path: None,
             arc: None,
             lifecycle: None,
+            hosted: None,
         }
     }
 
@@ -5551,6 +5807,7 @@ mod tests {
             report_path: None,
             arc: None,
             lifecycle: None,
+            hosted: None,
         };
         paths.write_meta(&meta).unwrap();
         fs::write(&paths.log, "started\n").unwrap();

@@ -1864,10 +1864,15 @@ fn fleet_usage_with(
             continue;
         }
         let Some(key) = run.scope_key() else {
+            let reason = if crate::hosted::is_hosted(&run.meta) {
+                "hosted run: its usage is the provider session's, with no local recording"
+            } else {
+                "no backend session was recorded for this run"
+            };
             unmeasured.push(Unmeasured {
                 handle: run.handle.clone(),
                 harness: Some(run.meta.backend.clone()),
-                reason: "no backend session was recorded for this run".to_owned(),
+                reason: reason.to_owned(),
             });
             continue;
         };

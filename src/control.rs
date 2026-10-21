@@ -460,6 +460,7 @@ fn steer_reason(paths: &RunPaths, meta: &RunMeta, controls: &Controls) -> Result
 }
 
 pub fn request_steer(paths: &RunPaths, command_id: &str, text: &str) -> Result<ControlOutcome> {
+    crate::hosted::refuse_unwatched(paths, "steer")?;
     if command_id.trim().is_empty() {
         bail!("command id must not be empty");
     }
@@ -885,6 +886,7 @@ pub fn request_follow_up_with_images(
     author: Option<&str>,
     images: &[PathBuf],
 ) -> Result<ControlOutcome> {
+    crate::hosted::refuse_unwatched(paths, "follow-up")?;
     if let Some(command) = read_controls(paths)?
         .follow_up
         .iter()

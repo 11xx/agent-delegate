@@ -22,6 +22,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::control::ControlOutcome;
 use crate::events::{self, RunEvent, COLLECT_CONSUMER};
 use crate::exchange::{self, cells, fit, Exchange, Limits, LineKind, Position, Speaker, Stores};
+use crate::hosted::{HostedRun, HostedState};
 use crate::{RunMeta, RunPaths, RunStore};
 
 /// Finished runs stay listed this long after their terminal event, matching
@@ -64,6 +65,9 @@ pub enum Indicator {
     Failed,
     Cancelled,
     Unknown,
+    /// A hosted run, whose truth is a provider session; never running,
+    /// stalled or ready here.
+    Hosted(HostedState),
 }
 
 impl Indicator {
@@ -83,6 +87,11 @@ impl Indicator {
             Self::Failed => "✗",
             Self::Cancelled => "⊘",
             Self::Unknown => "?",
+            Self::Hosted(HostedState::Reserved) => "~",
+            Self::Hosted(HostedState::Uncertain) => "?",
+            Self::Hosted(HostedState::Dispatched) => "^",
+            Self::Hosted(HostedState::Refused) => "✗",
+            Self::Hosted(HostedState::NotCreated) => "·",
         }
     }
 
@@ -95,12 +104,17 @@ impl Indicator {
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
             Self::Unknown => "?",
+            Self::Hosted(state) => state.as_str(),
         }
     }
 
-    /// Whether the run is still going, or cannot be told to have ended.
+    /// Whether the run is still going, or cannot be told to have ended. A
+    /// hosted run is live while it holds its dispatch.
     pub fn live(self) -> bool {
-        matches!(self, Self::Running | Self::Stalled | Self::Unknown)
+        match self {
+            Self::Hosted(state) => state.holds_dispatch(),
+            _ => matches!(self, Self::Running | Self::Stalled | Self::Unknown),
+        }
     }
 
     fn colour(self) -> &'static str {
@@ -109,7 +123,13 @@ impl Indicator {
             Self::Stalled => YELLOW,
             Self::Ready => GREEN,
             Self::Failed => RED,
-            Self::Collected | Self::Cancelled | Self::Unknown => "",
+            Self::Hosted(HostedState::Uncertain) => YELLOW,
+            Self::Hosted(HostedState::Dispatched) => BLUE,
+            Self::Hosted(HostedState::Refused) => RED,
+            Self::Collected
+            | Self::Cancelled
+            | Self::Unknown
+            | Self::Hosted(HostedState::Reserved | HostedState::NotCreated) => "",
         }
     }
 
@@ -319,8 +339,45 @@ fn row(paths: &RunPaths) -> Row {
     row_with_events(paths, events::read(paths).ok())
 }
 
+/// A hosted run's row, from its record alone: it has no event stream.
+fn hosted_row(paths: &RunPaths, meta: &RunMeta, hosted: &HostedRun) -> Row {
+    let effective = hosted.effective();
+    let mut activity = format!("hosted {}", effective.state.as_str());
+    match (&hosted.session_id, effective.state) {
+        (Some(session), _) => activity.push_str(&format!(" · {session}")),
+        (None, HostedState::Uncertain) if !effective.in_flight => activity.push_str(" · reconcile"),
+        _ => {}
+    }
+    Row {
+        handle: paths.handle.clone(),
+        label: Some(meta.label.clone())
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| paths.handle.clone()),
+        indicator: Indicator::Hosted(effective.state),
+        backend: meta.backend.clone(),
+        model: meta.route.model.clone(),
+        effort: meta.route.effort.clone(),
+        arc: None,
+        dispatched: Some(hosted.reserved_at),
+        ended: (!effective.state.holds_dispatch())
+            .then(|| hosted.last_observed_at().unwrap_or(hosted.reserved_at)),
+        activity,
+        progress: Progress::default(),
+        session: None,
+        steer: SteerSupport::Blocked(
+            "hosted run: steering needs event watching, which is not built".into(),
+        ),
+    }
+}
+
 fn row_with_events(paths: &RunPaths, events: Option<Vec<RunEvent>>) -> Row {
     let meta = paths.read_meta().ok();
+    if let Some((meta, hosted)) = meta
+        .as_ref()
+        .and_then(|meta| Some((meta, meta.hosted.as_ref()?)))
+    {
+        return hosted_row(paths, meta, hosted);
+    }
     let terminal = events
         .as_deref()
         .and_then(|events| events.iter().find(|event| events::is_terminal(&event.kind)));
@@ -815,11 +872,20 @@ fn row_line(
 
 fn title_text(rows: &[Row]) -> String {
     let count = |indicator: Indicator| rows.iter().filter(|row| row.indicator == indicator).count();
+    let hosted = rows
+        .iter()
+        .filter(|row| matches!(row.indicator, Indicator::Hosted(state) if state.holds_dispatch()))
+        .count();
     format!(
-        "delegated runs   {} running · {} stalled · {} ready · {} shown",
+        "delegated runs   {} running · {} stalled · {} ready{} · {} shown",
         count(Indicator::Running),
         count(Indicator::Stalled),
         count(Indicator::Ready),
+        if hosted > 0 {
+            format!(" · {hosted} hosted")
+        } else {
+            String::new()
+        },
         rows.len()
     )
 }
@@ -1523,6 +1589,36 @@ fn progress_lines(
     theme: Theme,
     now: DateTime<Utc>,
 ) -> Vec<(String, Position)> {
+    if let Indicator::Hosted(state) = row.indicator {
+        return [
+            theme.paint(BOLD, "", &fit(&row.activity, width)),
+            fit(state.meaning(), width),
+            theme.paint(
+                DIM,
+                "",
+                &fit(
+                    &format!(
+                        "no local process or event stream; agent-delegate status {}",
+                        row.handle
+                    ),
+                    width,
+                ),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(part, text)| {
+            (
+                text,
+                Position {
+                    entry: "progress".into(),
+                    part,
+                    offset: 0,
+                },
+            )
+        })
+        .collect();
+    }
     let progress = &row.progress;
     let phase = if !row.indicator.live() || row.indicator == Indicator::Stalled {
         row.activity.as_str()

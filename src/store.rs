@@ -974,6 +974,10 @@ pub struct RunMeta {
     /// Present only for the separately bounded computer-use lifecycle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<ComputerUseLifecycle>,
+    /// Present only for a hosted run, whose truth is a provider session
+    /// rather than a local child process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted: Option<crate::hosted::HostedRun>,
 }
 
 /// The on-disk run record. Route deserialization stays private so persisted
@@ -1042,6 +1046,8 @@ struct RunMetaJson {
     arc: Option<ArcMeta>,
     #[serde(default)]
     lifecycle: Option<ComputerUseLifecycle>,
+    #[serde(default)]
+    hosted: Option<crate::hosted::HostedRun>,
 }
 
 impl From<RunMetaJson> for RunMeta {
@@ -1083,6 +1089,7 @@ impl From<RunMetaJson> for RunMeta {
             report_path: meta.report_path,
             arc: meta.arc,
             lifecycle: meta.lifecycle,
+            hosted: meta.hosted,
         }
     }
 }
@@ -2260,6 +2267,7 @@ mod tests {
             report_path: None,
             arc: None,
             lifecycle: None,
+            hosted: None,
         };
         paths.write_meta(&meta).unwrap();
         assert_eq!(paths.read_meta().unwrap(), meta);
@@ -2311,6 +2319,7 @@ mod tests {
             report_path: None,
             arc: None,
             lifecycle: None,
+            hosted: None,
         };
         original.write_meta(&meta).unwrap();
         rerouted

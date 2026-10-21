@@ -13,6 +13,7 @@ pub mod evidence;
 pub mod exchange;
 pub mod exchange_cli;
 pub mod follow;
+pub mod hosted;
 mod invocation;
 pub mod launch_parent;
 pub mod memory;

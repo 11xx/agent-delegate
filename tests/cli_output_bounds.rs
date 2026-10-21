@@ -90,6 +90,7 @@ impl StoreFixture {
                 report_path: None,
                 arc: None,
                 lifecycle: None,
+                hosted: None,
             })
             .unwrap();
         paths

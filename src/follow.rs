@@ -445,6 +445,7 @@ fn follow_with_stores(
     stores: &mut Stores,
 ) -> Result<i32> {
     let paths = store.paths(handle)?;
+    crate::hosted::refuse_unwatched(&paths, "follow")?;
     let _claim = claim(&paths, consumer)?;
     let monitor = EventMonitor::new(&store.runs_dir())?;
     monitor.watch(&paths.dir)?;
@@ -582,6 +583,14 @@ pub fn attach(
                 continue;
             }
             if dispatch.is_none() {
+                // A hosted run has no event stream for a native task to follow.
+                if paths
+                    .read_meta()
+                    .is_ok_and(|meta| crate::hosted::is_hosted(&meta))
+                {
+                    seen.insert(handle.clone());
+                    continue;
+                }
                 *dispatch = if !paths.events.exists() && paths.meta.exists() {
                     events::read(paths)?.into_iter().next()
                 } else {

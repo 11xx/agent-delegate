@@ -278,6 +278,108 @@ only after it reuses and re-verifies the owned process. Exactly one run record
 owns a playground: a warm resume takes it over, and the parent's record stays
 `handed-off`.
 
+## Hosted runs
+
+A hosted run is a provider-supervised backend. Its truth is a provider cloud
+session reached through an external adapter command, agent-remote's
+`hosted-provider`, not a local child process: it has no systemd scope, child
+PID, native recording, event stream or stall clock.
+
+```sh
+agent-delegate run --profile implement --backend claude --hosted \
+  --dispatch dispatch.json --brief opening-message.md --repo /path/to/checkout
+agent-delegate status HANDLE
+agent-delegate reconcile HANDLE
+```
+
+The adapter is an absolute path: `--hosted-adapter PATH`, else
+`hosted_adapter` in `config.json` beside the memory keys:
+
+```json
+{"memory_max":"6G","memory_total":"16G","hosted_adapter":"/abs/path/to/hosted-provider"}
+```
+
+No adapter, or a relative path from either source, refuses the launch.
+
+Before anything is reserved, the launch reads the
+`agent-remote-hosted-dispatch/1` record and refuses it when:
+
+- `schema` is not `agent-remote-hosted-dispatch/1`, or a required section
+  (`repository`, `source`, `packet`, `task`, `authority`, `route`, `budget`,
+  `environment`, `prepared`) is missing;
+- `source.revision` or `source.tree` is not a full object ID, a ref is not
+  under `refs/heads/`, or `source.result_ref` equals `source.input_ref`;
+- `authority.publication` is not `none`, or `task.receipt_path` is missing;
+- `route.model` or `route.effort` differs from the route the profile resolves
+  to on the claude backend;
+- the brief's SHA-256 is not `task.opening_message.sha256`;
+- another run holds the same record: it is reserved, uncertain or dispatched.
+
+The record's digest is the SHA-256 of its canonical form: keys sorted, no
+whitespace, strings as UTF-8 with only `"`, `\` and control characters
+escaped, and numbers as Python's `json.dumps` writes them.
+
+The launch writes the run record, `meta.json` with a `hosted` object, in state
+`reserved` with the request ID (`agent-delegate-<handle>`), the dispatch
+digest, the resolved adapter path and the adapter argv, and syncs the file and
+its directory. It then records the attempt and syncs again, and only then runs:
+
+```sh
+hosted-provider session create --dispatch RUN_DIR/dispatch.json \
+  --request-id agent-delegate-HANDLE --checkout CHECKOUT
+```
+
+`dispatch.json` is the run's private copy of the validated record. The adapter
+runs from an argv, in the checkout, with stdin closed, in its own process
+group, bounded by `--hosted-timeout SECS` (default 600), after which the group
+is killed. Its stdout is read as one JSON document. Its stderr is kept,
+bounded, in a 0600 file in the run directory and is never shown. Each answer
+is retained privately beside it and recorded in the run record as an
+observation: the command, its outcome, the state it produced and when.
+
+| State | Meaning |
+| --- | --- |
+| `reserved` | The run record is reserved; no create request has been sent. |
+| `uncertain` | A create request may have reached the provider and no answer settled it; a session may exist. An attempt with no recorded answer reads uncertain. |
+| `dispatched` | The provider accepted the session and work proceeds remotely, awaiting collection. It is never completion, task success or delivery. |
+| `refused` | The provider or its CLI definitively created no session for this request. |
+| `not-created` | No session exists: reconciliation found none, the adapter could not be started, or the launcher ended before its attempt. |
+
+`created` or `deduplicated` with a session ID and exit status 0 becomes
+`dispatched`; `refused` with a nonzero exit status becomes `refused`. Anything
+else becomes `uncertain`: no document, an unparseable one, a request ID other
+than the run's, the bound passing, an unknown outcome, or an outcome its exit
+status contradicts. `run --hosted` exits 0 when dispatched, 2 when refused or
+not created, and 3 when uncertain.
+
+`reconcile HANDLE` settles an uncertain run with one read-only
+`hosted-provider session find --request-id ID`: `found` becomes `dispatched`,
+`absent` becomes `not-created`, and `unavailable` leaves the run `uncertain`
+and exits 3. It refuses a run that is not uncertain or whose create is still
+in flight. A handle sends at most one create request and reconciliation never
+sends one; a new attempt is a new explicit run, which the launch allows once
+the earlier run of the same record reads `refused` or `not-created`.
+
+`status`, `list` and `dash` show the hosted state distinctly: `status --json`
+prints `agent-delegate-hosted-status/1` (state, request ID, dispatch digest,
+provider session once established, adapter, last observation time and the
+observation that settled the state), `list` prints `state=hosted:<state>`, and
+`list --summary` counts hosted runs apart from running ones. None reports a
+hosted run as completed, succeeded or exited, or prints an exit status.
+
+Until event watching exists, `wait`, `events`, `follow`, `follow-up`, `steer`,
+`cancel`, `watch`, `wait-any`, `ack`, `exchange`, `resume` and `fork` refuse a
+hosted run with a message naming event watching as the missing slice, and
+`rerun` refuses it; none falls back to local-process behavior. Selection by
+caller session leaves hosted runs out. Options that shape a local process
+(`--steerable`, `--memory-max`, `--sandbox`, `--attach` and the others) refuse
+with `--hosted`.
+
+`--arc` refuses with `--hosted`. An Arc run dispatch binds a native executor
+session and ends at a terminal outcome, and a hosted run has neither: its
+provider session is not a native recording, and `dispatched` is not an end.
+Hosted work reaches Arc through collection.
+
 ## Boundaries
 
 The sibling tools have separate authorities because each answers a different
@@ -1309,6 +1411,13 @@ An Arc-enabled run that has exited without a recorded end, as after a failed
 attempt, has it recorded by `status`. The call is best effort and never
 changes the status command's answer.
 
+### `reconcile`
+
+`agent-delegate reconcile HANDLE [--json]` settles an uncertain hosted run with
+one read-only provider query; see [Hosted runs](#hosted-runs). It prints the
+run's hosted status, `--json` as `agent-delegate-hosted-status/1`, and exits 0
+when the answer settled the run and 3 when it stays uncertain.
+
 ### `cancel`
 
 Cancel a live run by its retained handle:
@@ -2204,6 +2313,7 @@ context. Steerable runs use their stream protocol.
 | `codex` | Without `--steerable`: `codex exec -s <sandbox> -C <repo> [--add-dir <git-common-dir>] -m <model> -c model_reasoning_effort="<effort>" [-o <report>] -` | The sandbox defaults to `danger-full-access`, the same unfenced user access every Claude and Pi run has, and a full-access run requires `--repo`; `--sandbox read-only`, `workspace-write` or `approve-for-me` narrows it. All exec runs pass `--skip-git-repo-check`, so task directories need not be Git work trees, including under `workspace-write`. The brief is on stdin through the final `-`. A workspace-write linked worktree automatically receives exactly one canonical Git common directory through `--add-dir` so Git objects, refs, and the Arc store remain writable, while read-only runs and ordinary repositories whose Git directory is inside the workspace receive no additional root. Under workspace-write, Codex keeps every writable root's `.git` read-only, and for a linked worktree it also keeps the per-worktree Git directory that the `.git` pointer resolves to, which holds the index and HEAD. The executor therefore cannot stage or commit; the caller commits its changes. | Global flags precede `resume` or `fork`; resume accepts an ID or `--last`, fork accepts an ID; the same root rule applies to fresh, raw-session, and stored-handle follow-ups; the session ID is printed in a `session id:` header. |
 | `codex --steerable` | `codex app-server` with stdio JSON-RPC | `initialize`, `thread/start`, and `turn/start` carry the brief and recorded settings; approval policy is `never`, or `on-request` with `approvalsReviewer=auto_review` for `approve-for-me`. The sandbox and linked-worktree writable roots match exec. `turn/steer` requires the live turn ID and a server receipt. The returned thread establishes activity identity; its pre-brief rollout position and the confirmed turn's matching native start/end records bound activity independently of timestamps. A persistent native rollout provides session and activity evidence; the final agent message supplies the report. The run supervisor owns memory limits and cancellation. | `thread/resume` and `thread/fork` select the recorded thread; a run without a live turn rejects steering. |
 | `claude` | `claude -p --model <model> --effort <effort> --output-format stream-json --verbose --disable-slash-commands --no-chrome --disallowedTools Agent --permission-mode bypassPermissions --append-system-prompt <headless-notice>[ <read-only-instruction>] --settings <bash-timeout-settings> --` | The child cwd is the explicit repository. Every run uses `bypassPermissions` and has unfenced user access. A read-only profile, or an explicit `--sandbox read-only`, appends the read-only instruction to the system prompt; `implement`, `execute`, and `computer-use` omit it and require `--repo`. Slash commands, Chrome, and the Agent tool are disabled; `bypassPermissions` still leaves Bash. The appended system prompt says the session is non-interactive and ends with its turn, so commands run in the foreground and a turn never ends on background work; every launch and follow-up carries it. A record carrying Claude's `plan` permission mode reads as read-only, and its follow-ups launch with `bypassPermissions` and the instruction. The end-of-options marker keeps a brief opening with a Markdown list or frontmatter from being read as a flag. | Resume uses `--resume <id>`; fork adds `--fork-session`; stream-json supplies the session ID and final report, while the native session file and agent-status provide liveness evidence. |
+| `claude --hosted` | `<hosted-adapter> session create --dispatch <run>/dispatch.json --request-id agent-delegate-<handle> --checkout <repo>` | No local backend process: the adapter runs from an argv in the checkout with stdin closed, in its own process group, under `--hosted-timeout`. The run record is reserved and synced, then the attempt, before it runs. See [Hosted runs](#hosted-runs). | No resume, fork or follow-up; `reconcile` runs `session find --request-id <id>` and never creates. |
 | `pi` | `pi -p --provider <provider> --model <model> --thinking <effort> --session-id <caller-minted-id> [isolation flags] [--append-system-prompt <read-only-instruction>] --` | The child cwd is the repository because Pi has no `-C`. Every run keeps Pi's default tools and has full user access. When `--sandbox` is omitted, `implement`, `execute`, and `computer-use` use write mode and every other profile passes the read-only instruction with `--append-system-prompt`; an explicit `--sandbox` override wins and a profile mismatch is warned before launch. Every invocation excludes the `subagent` tool with `--exclude-tools subagent` while retaining default extensions for registry reporting. Write mode requires an explicit `--repo`; clean-room mode adds `--no-extensions`, `--no-skills`, and `--no-context-files`. A record carrying a tool allowlist drawn only from `read`, `grep`, `find` and `ls` reads as read-only, and its follow-ups launch with the instruction and no allowlist. | Resume uses `--session`; fork uses `--fork`; the provider is always explicit. |
 | `opencode` | `opencode2 run -m <provider>/<model> --` | OpenCode v2 has no `--dir` flag, so the child working directory is the repository; it has no OS sandbox. The `OpenCode Go` auth entry from `opencode2 auth list` is required before launch. The provider declares no variants, so a `default` route omits `#variant`; every effort currently resolved by `agent-routing` is concrete (`low` or `max`) and is refused before launch. No routing profile names this backend; reinstating one needs the provider to declare those variants, `agent-routing` to add a variant with `backends = ["opencode"]`, and an unattended-approval answer, because a permission prompt ends a non-interactive run with exit 0 and no verdict. The brief is on stdin with no message argument, so OpenCode records it as written; `opencode2 run` wraps each message argument holding a space in quotes. | Resume uses `--session <id>`; fork uses `--session <id> --fork`. |
 

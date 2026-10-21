@@ -1217,6 +1217,7 @@ mod tests {
                 report_path: None,
                 arc: None,
                 lifecycle: None,
+                hosted: None,
             })
             .unwrap();
         (store, paths)

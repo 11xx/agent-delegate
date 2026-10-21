@@ -2844,7 +2844,7 @@ fn validate_ordinary_child(meta: &RunMeta) -> StopAttempt {
 }
 
 /// A zombie keeps its start time until its parent reaps it, but has exited.
-fn recorded_process_alive(pid: u32, start: u64) -> bool {
+pub(crate) fn recorded_process_alive(pid: u32, start: u64) -> bool {
     process_start_time_ticks(pid) == Some(start) && !process_is_zombie(pid)
 }
 
@@ -2861,6 +2861,9 @@ fn recorded_process_gone(pid: Option<u32>, start: Option<u64>) -> bool {
 
 pub fn reconcile_lost_executor(paths: &RunPaths) -> Result<Option<ExitRecord>> {
     let meta = paths.read_meta()?;
+    if meta.hosted.is_some() {
+        return Ok(None);
+    }
     if meta.lifecycle.is_some() || paths.read_exit()?.is_some() {
         return paths.read_exit();
     }
@@ -2918,6 +2921,7 @@ pub fn cancel_run(
     command_id: &str,
     reason: Option<&str>,
 ) -> Result<CancelOutcome> {
+    crate::hosted::refuse_unwatched(paths, "cancel")?;
     if paths.read_meta()?.codex_daemon.is_some() {
         return crate::daemon::cancel(paths, command_id, reason);
     }
@@ -3970,6 +3974,7 @@ mod tests {
             report_path: None,
             arc: None,
             lifecycle: Some(lifecycle),
+            hosted: None,
         }
     }
 
@@ -4157,6 +4162,7 @@ mod tests {
                 report_path: None,
                 arc: None,
                 lifecycle: Some(lifecycle),
+                hosted: None,
             })
             .unwrap();
 
@@ -4247,6 +4253,7 @@ mod tests {
                 report_path: None,
                 arc: None,
                 lifecycle: Some(child_lifecycle),
+                hosted: None,
             })
             .unwrap();
 
