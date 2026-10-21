@@ -337,6 +337,26 @@ impl Fixture {
             .collect()
     }
 
+    /// Run a command that must end by itself within `limit`.
+    fn bounded(&self, args: &[&str], limit: Duration) -> Output {
+        let mut child = self
+            .command()
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + limit;
+        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if child.try_wait().unwrap().is_none() {
+            child.kill().unwrap();
+            panic!("{args:?} did not end within {limit:?}");
+        }
+        child.wait_with_output().unwrap()
+    }
+
     fn wait(&self, handle: &str, extra: &[&str]) -> Output {
         let mut args = vec!["wait", handle, "--poll-seconds", "1"];
         args.extend_from_slice(extra);
@@ -793,14 +813,17 @@ fn events_print_exactly_one_terminal_kind() {
     let fixture = Fixture::new();
     let all = [input(1), output(2), result(3, false)];
     let handle = fixture.dispatched(vec![step("running", &all[..2]), step("idle", &all)]);
-    let output = fixture.agent_delegate(&[
-        "events",
-        "--run",
-        &handle,
-        "--follow",
-        "--poll-seconds",
-        "1",
-    ]);
+    let output = fixture.bounded(
+        &[
+            "events",
+            "--run",
+            &handle,
+            "--follow",
+            "--poll-seconds",
+            "1",
+        ],
+        Duration::from_secs(30),
+    );
     assert!(output.status.success(), "{}", text(&output));
     let printed: Vec<Value> = String::from_utf8_lossy(&output.stdout)
         .lines()
