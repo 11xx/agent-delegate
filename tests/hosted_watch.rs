@@ -1028,18 +1028,68 @@ fn attach_names_hosted_runs_whose_follow_ends() {
     );
 }
 
-/// Claim: --poll-seconds takes a positive integer, and the hosted watching
-/// options refuse on a run that is not hosted. Rejects a zero interval that
-/// would poll without pause.
+/// Claim: --poll-seconds takes a positive integer. Rejects a zero interval
+/// that would poll without pause.
 #[test]
 fn poll_seconds_takes_a_positive_integer() {
     let fixture = Fixture::new();
     let handle = fixture.dispatched(vec![step("running", &[input(1)])]);
     for value in ["0", "-1", "soon"] {
-        let output = fixture.agent_delegate(&["wait", &handle, "--poll-seconds", value]);
+        let output =
+            fixture.agent_delegate(&["wait", &handle, "--timeout", "1", "--poll-seconds", value]);
         assert_eq!(output.status.code(), Some(2), "{value}: {}", text(&output));
     }
     assert!(fixture.observe_calls().is_empty());
+}
+
+/// Claim: a watcher that finds a run final whose log lacks its terminal
+/// event, as when the watcher that settled it stopped before writing it,
+/// appends that event once and ends. Rejects an events --follow that polls a
+/// final run forever.
+#[test]
+fn a_watcher_appends_a_terminal_event_its_settling_watcher_left_out() {
+    let fixture = Fixture::new();
+    let handle = fixture.dispatched(vec![step("running", &[input(1)])]);
+    let mut child = fixture
+        .command()
+        .args([
+            "events",
+            "--run",
+            &handle,
+            "--follow",
+            "--poll-seconds",
+            "1",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while fixture.observe_calls().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // A settling watcher's record write without its terminal event append.
+    let meta_path = fixture.run_dir(&handle).join("meta.json");
+    let mut meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    meta["hosted"]["state"] = json!("turn-ended");
+    let staged = meta_path.with_file_name(".meta.json.fixture");
+    fs::write(&staged, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+    fs::rename(&staged, &meta_path).unwrap();
+    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if child.try_wait().unwrap().is_none() {
+        child.kill().unwrap();
+        panic!("events --follow kept polling a final run");
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let printed: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(terminal_kinds(&printed), vec!["exited"], "{printed:?}");
+    assert_eq!(terminal_kinds(&fixture.events(&handle)), vec!["exited"]);
 }
 
 /// Claim: each observe call is `session observe --session-id ID --after

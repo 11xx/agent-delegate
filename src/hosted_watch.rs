@@ -605,6 +605,15 @@ fn sync_terminal(paths: &RunPaths, meta: &RunMeta) -> Result<()> {
     Ok(())
 }
 
+/// Append a final run's terminal event, under the watch lock, when the
+/// watcher that settled its state stopped before writing it.
+fn repair_terminal(paths: &RunPaths) -> Result<()> {
+    let _lock = lock(paths)?;
+    let meta = paths.read_meta()?;
+    ensure_log(paths, &meta)?;
+    sync_terminal(paths, &meta)
+}
+
 /// Where a watching command starts on a hosted run.
 pub enum Entry {
     /// The run is final; its log holds its terminal event.
@@ -698,6 +707,7 @@ impl Watcher {
             let hosted = hosted_of(&meta)?;
             let state = hosted.effective().state;
             if state.is_final() {
+                repair_terminal(&self.paths)?;
                 return Ok(Step::Final(state));
             }
             if state != HostedState::Dispatched {
@@ -730,6 +740,7 @@ impl Watcher {
             let answer = interpret(&run, &session, after);
             match record(&self.paths, &run, answer)? {
                 Recorded::NotDispatched(state) if state.is_final() => {
+                    repair_terminal(&self.paths)?;
                     return Ok(Step::Final(state));
                 }
                 Recorded::NotDispatched(state) => bail!(
@@ -806,11 +817,11 @@ pub fn watch(
         std::thread::sleep(wake.saturating_duration_since(Instant::now()));
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             let state = hosted_of(&paths.read_meta()?)?.effective().state;
-            return Ok(if state.is_final() {
-                WatchEnd::Final(state)
-            } else {
-                WatchEnd::TimedOut
-            });
+            if state.is_final() {
+                repair_terminal(paths)?;
+                return Ok(WatchEnd::Final(state));
+            }
+            return Ok(WatchEnd::TimedOut);
         }
     }
 }
