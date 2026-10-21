@@ -116,6 +116,13 @@ enum Command {
     /// Terminal collection waits for queued automatic follow-up launch attempts
     /// and includes their outcomes and rejection reasons.
     /// The report outcome and `--timeout` leave the child running.
+    ///
+    /// A hosted run is waited for by reading its provider session every
+    /// `--poll-seconds` with the adapter's `session observe`: turn-ended
+    /// returns 0, turn-failed 1, and archived, refused and not-created 126.
+    /// It returns 69 when the run cannot be observed, including an uncertain
+    /// run, which `reconcile` settles first, and 124 when `--timeout`
+    /// expires; both leave the run as it was.
     Wait(WaitArgs),
     /// Queue completion for a resolved native session (Codex delivery only).
     /// Notices wait for queued automatic follow-up launch attempts and include
@@ -137,7 +144,7 @@ enum Command {
     Exchange(ExchangeArgs),
     /// Surface one run as a native task with progress and assistant messages.
     #[command(
-        after_help = "Harness adapters discover runs with attach and register follow as a native task. While live, follow interleaves sanitized assistant messages from the run-scoped exchange with lifecycle progress. Each message has a time and role header and at most 12 text lines or 2000 characters, plus an elision marker. Exchange reads advance through complete records, including legacy live sessions with unambiguous session-ID prefixes. A wake reads nothing of a recording whose length and modification time are unchanged, and each other run is checked for a shared session once per follower, except that an abbreviated session id its boundary leaves open is resolved through the stores on every wake. Missing sessions and pending turns print no failure notice; a failed exchange produces one bounded, sanitized reason while lifecycle progress continues. Lifecycle lines use source timestamps, and the event log drains after exchange reads before messages print. First output appears once before the first assistant message or when output activity is observed. Tool counts remain coalesced at most once per 10 seconds and flush before turn end when permitted; throttled counts for closed turns stay in the summary. --json emits agent-delegate-follow/1 lines, including message kind, time, role and bounded text. follow holds a consumer claim, drains the final exchange after observing termination, waits for queued automatic follow-up launch attempts, prints their outcomes and rejection reasons in the terminal summary, and acknowledges the consumer. It exits with the child's status for terminal kind exited (including legacy kindless records), or 126 for every other terminal kind, including cancelled, executor-lost and launch-failed. Summary and JSON status remain the child's status."
+        after_help = "Harness adapters discover runs with attach and register follow as a native task. While live, follow interleaves sanitized assistant messages from the run-scoped exchange with lifecycle progress. Each message has a time and role header and at most 12 text lines or 2000 characters, plus an elision marker. Exchange reads advance through complete records, including legacy live sessions with unambiguous session-ID prefixes. A wake reads nothing of a recording whose length and modification time are unchanged, and each other run is checked for a shared session once per follower, except that an abbreviated session id its boundary leaves open is resolved through the stores on every wake. Missing sessions and pending turns print no failure notice; a failed exchange produces one bounded, sanitized reason while lifecycle progress continues. Lifecycle lines use source timestamps, and the event log drains after exchange reads before messages print. First output appears once before the first assistant message or when output activity is observed. Tool counts remain coalesced at most once per 10 seconds and flush before turn end when permitted; throttled counts for closed turns stay in the summary. --json emits agent-delegate-follow/1 lines, including message kind, time, role and bounded text. follow holds a consumer claim, drains the final exchange after observing termination, waits for queued automatic follow-up launch attempts, prints their outcomes and rejection reasons in the terminal summary, and acknowledges the consumer. It exits with the child's status for terminal kind exited (including legacy kindless records), or 126 for every other terminal kind, including cancelled, executor-lost and launch-failed. Summary and JSON status remain the child's status. A hosted run is followed by reading its provider session every --poll-seconds with the adapter's session observe: a header, a line per kept observe answer, then the terminal summary and the consumer's acknowledgement. It exits 0 for turn-ended, 1 for turn-failed and 126 for archived, refused and not-created, and 69 with an unobservable line when the run cannot be observed."
     )]
     Follow(NativeFollowArgs),
     /// Discover live and pending terminal runs needing native harness tasks.
@@ -146,6 +153,10 @@ enum Command {
     )]
     Attach(AttachArgs),
     /// Print ordered run events as JSON lines.
+    ///
+    /// A hosted run named with --run prints its recorded events; under
+    /// --follow its provider session is read every --poll-seconds until its
+    /// terminal event, and the command exits 69 when it cannot be observed.
     Events(EventsArgs),
     /// Acknowledge finished runs for a named consumer.
     Ack(AckArgs),
@@ -587,6 +598,53 @@ struct WaitArgs {
     /// Print the result as one JSON object instead of the report.
     #[arg(long)]
     json: bool,
+    #[command(flatten)]
+    hosted: HostedWatchArgs,
+}
+
+/// How a hosted run is watched: its provider session is read with the
+/// adapter's `session observe`.
+#[derive(Debug, Args, Clone, Copy)]
+struct HostedWatchArgs {
+    /// Read a hosted run's provider session every SECS seconds (default 20).
+    #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..=agent_delegate::hosted_watch::MAX_POLL_SECS))]
+    poll_seconds: Option<u64>,
+    /// Bound each `session observe` call to SECS seconds (default 60); a
+    /// call that passes it counts as unavailable.
+    #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..=agent_delegate::hosted_watch::MAX_OBSERVE_TIMEOUT_SECS))]
+    observe_timeout: Option<u64>,
+}
+
+impl HostedWatchArgs {
+    fn given(&self) -> Option<&'static str> {
+        if self.poll_seconds.is_some() {
+            Some("--poll-seconds")
+        } else if self.observe_timeout.is_some() {
+            Some("--observe-timeout")
+        } else {
+            None
+        }
+    }
+
+    fn options(&self) -> agent_delegate::hosted_watch::WatchOptions {
+        use agent_delegate::hosted_watch::{
+            WatchOptions, DEFAULT_OBSERVE_TIMEOUT_SECS, DEFAULT_POLL_SECS,
+        };
+        WatchOptions {
+            poll: Duration::from_secs(self.poll_seconds.unwrap_or(DEFAULT_POLL_SECS)),
+            observe_timeout: Duration::from_secs(
+                self.observe_timeout.unwrap_or(DEFAULT_OBSERVE_TIMEOUT_SECS),
+            ),
+        }
+    }
+}
+
+/// Refuse hosted-only watching options on a run that is not hosted.
+fn refuse_hosted_options(handle: &str, options: &HostedWatchArgs) -> Result<()> {
+    match options.given() {
+        Some(flag) => bail!("{flag} applies to hosted runs only; {handle} is not hosted"),
+        None => Ok(()),
+    }
 }
 
 #[derive(Debug, Args)]
@@ -763,6 +821,8 @@ struct NativeFollowArgs {
     /// Emit agent-delegate-follow/1 JSON lines instead of compact text.
     #[arg(long)]
     json: bool,
+    #[command(flatten)]
+    hosted: HostedWatchArgs,
 }
 
 #[derive(Debug, Args)]
@@ -832,6 +892,9 @@ struct EventsArgs {
     /// Acknowledge each pending run after printing its terminal event.
     #[arg(long, requires = "pending")]
     ack: bool,
+    /// With --follow, how a named hosted run's provider session is read.
+    #[command(flatten)]
+    hosted: HostedWatchArgs,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1153,12 +1216,16 @@ fn run_cli() -> Result<Option<i32>> {
         }
         Command::Follow(args) => {
             let store = RunStore::from_env()?;
+            if hosted_meta(&store.paths(&args.handle)?).is_none() {
+                refuse_hosted_options(&args.handle, &args.hosted)?;
+            }
             agent_delegate::follow::follow(
                 &store,
                 &args.handle,
                 &args.consumer,
                 args.json,
                 &mut CliStdout::lock(),
+                args.hosted.options(),
             )
             .map(Some)
         }
@@ -1173,10 +1240,7 @@ fn run_cli() -> Result<Option<i32>> {
             )?;
             Ok(None)
         }
-        Command::Events(args) => {
-            command_events(args)?;
-            Ok(None)
-        }
+        Command::Events(args) => command_events(args),
         Command::Ack(args) => {
             command_ack(args)?;
             Ok(None)
@@ -2509,7 +2573,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
             .filter(|paths| match hosted_meta(paths) {
                 Some(meta) => meta
                     .hosted
-                    .is_some_and(|record| record.effective().state.holds_dispatch()),
+                    .is_some_and(|record| !record.effective().state.is_final()),
                 None => matches!(paths.read_exit(), Ok(None)),
             })
             .collect()
@@ -2974,8 +3038,9 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
     let paths = store.paths(&args.handle)?;
     let meta = paths.read_meta()?;
     if agent_delegate::hosted::is_hosted(&meta) {
-        return Err(agent_delegate::hosted::unwatched(&paths.handle, "wait"));
+        return command_wait_hosted(&paths, &args);
     }
+    refuse_hosted_options(&paths.handle, &args.hosted)?;
     let _guardian = if args.cancel_on_hangup && paths.read_exit()?.is_none() {
         Some(WaitGuardian::spawn(&paths)?)
     } else {
@@ -3166,6 +3231,102 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
     }
 }
 
+/// Wait for a hosted run's final state by reading its provider session.
+/// The exit status follows the retained-terminal rule; a run that cannot be
+/// observed exits [`agent_delegate::hosted_watch::UNOBSERVABLE_EXIT`] and an
+/// expired `--timeout` 124, each leaving the run dispatched.
+fn command_wait_hosted(paths: &RunPaths, args: &WaitArgs) -> Result<Option<i32>> {
+    use agent_delegate::hosted_watch::{self, Entry, Refusal, WatchEnd, UNOBSERVABLE_EXIT};
+    for (given, flag, reason) in [
+        (
+            args.cancel_on_hangup,
+            "--cancel-on-hangup",
+            "cancelling a hosted session is not built",
+        ),
+        (
+            args.follow,
+            "--follow",
+            "it has no local log; `agent-delegate follow HANDLE` prints each observation",
+        ),
+        (
+            args.first_output_timeout.is_some(),
+            "--first-output-timeout",
+            "it has no first-output clock",
+        ),
+        (
+            matches!(args.on_stall, StallAction::Kill),
+            "--on-stall kill",
+            "it has no stall clock and cannot be cancelled",
+        ),
+    ] {
+        if given {
+            bail!(
+                "wait {flag} is refused for hosted run {}: {reason}",
+                paths.handle
+            );
+        }
+    }
+    let state = match hosted_watch::enter(paths, "wait") {
+        Ok(Entry::Final(state)) => state,
+        Ok(Entry::Watch) => {
+            let deadline = args
+                .timeout
+                .map(|seconds| Instant::now() + Duration::from_secs(seconds));
+            match hosted_watch::watch(paths, args.hosted.options(), deadline, &mut |_| Ok(()))? {
+                WatchEnd::Final(state) => state,
+                WatchEnd::TimedOut => {
+                    eprintln!(
+                        "wait timeout for {}; the hosted run stays dispatched",
+                        paths.handle
+                    );
+                    print_wait_outcome(paths, args.json, "timeout", None)?;
+                    return Ok(Some(WAIT_TIMEOUT_EXIT));
+                }
+                WatchEnd::Unobservable(reason) => {
+                    eprintln!(
+                        "hosted run {} cannot be observed: {reason}; it stays dispatched",
+                        paths.handle
+                    );
+                    print_wait_outcome(paths, args.json, "unobservable", Some(&reason))?;
+                    return Ok(Some(UNOBSERVABLE_EXIT));
+                }
+            }
+        }
+        Err(Refusal::Unwatchable(message)) => {
+            eprintln!("{message}");
+            print_wait_outcome(paths, args.json, "unwatchable", Some(&message))?;
+            return Ok(Some(UNOBSERVABLE_EXIT));
+        }
+        Err(Refusal::Error(error)) => return Err(error),
+    };
+    let meta = paths.read_meta()?;
+    if args.json {
+        let terminal = hosted_watch::terminal_event(paths)?;
+        outln!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "schema": "agent-delegate-wait/2",
+                "handle": paths.handle,
+                "terminal": terminal.as_ref().map(|event| event.kind.clone()),
+                "status": terminal.as_ref().map(|event| event.data["status"].clone()),
+                "reason": terminal.as_ref().map(|event| event.data["reason"].clone()),
+                "execution": "hosted",
+                "hosted": agent_delegate::hosted::status_json(&paths.handle, &meta),
+            }))?
+        );
+    } else {
+        out!(
+            "{}",
+            agent_delegate::hosted::render_status(&paths.handle, &meta)
+        );
+    }
+    agent_delegate::events::acknowledge_best_effort(
+        paths,
+        agent_delegate::events::COLLECT_CONSUMER,
+    );
+    Ok(state.caller_status())
+}
+
 fn stream_log_delta(paths: &RunPaths, followed: &mut FollowedLog) -> Result<()> {
     let appended = followed.read_appended(&paths.log)?;
     if !appended.is_empty() {
@@ -3316,13 +3477,25 @@ fn select_runs(
 
 /// The named runs, each of which must exist and carry an event stream.
 fn named_event_runs(store: &RunStore, runs: &[String], command: &str) -> Result<Vec<RunPaths>> {
+    named_runs(store, runs, Some(command))
+}
+
+/// The named runs, each of which must exist. With `refuse_hosted`, a hosted
+/// run refuses under that command's name.
+fn named_runs(
+    store: &RunStore,
+    runs: &[String],
+    refuse_hosted: Option<&str>,
+) -> Result<Vec<RunPaths>> {
     runs.iter()
         .map(|handle| {
             let paths = store.paths(handle)?;
             if !paths.dir.is_dir() {
                 bail!("run {handle} does not exist");
             }
-            agent_delegate::hosted::refuse_unwatched(&paths, command)?;
+            if let Some(command) = refuse_hosted {
+                agent_delegate::hosted::refuse_unwatched(&paths, command)?;
+            }
             Ok(paths)
         })
         .collect()
@@ -3594,11 +3767,17 @@ struct ListedRun {
     exit: Option<ExitRecord>,
 }
 
-fn command_events(args: EventsArgs) -> Result<()> {
+fn command_events(args: EventsArgs) -> Result<Option<i32>> {
+    use agent_delegate::hosted_watch::{self, Entry, Refusal, Step, UNOBSERVABLE_EXIT};
     let store = RunStore::from_env()?;
     if args.pending {
         let consumer = args.consumer.as_deref().expect("pending requires consumer");
-        for paths in select_runs(&store, &args.runs, args.caller_session.as_deref(), "events")? {
+        for paths in select_runs(
+            &store,
+            &args.runs,
+            args.caller_session.as_deref(),
+            "events --pending",
+        )? {
             let _ = agent_delegate::reconcile_lost_executor(&paths);
             if let Some(terminal) = agent_delegate::events::pending(&paths, consumer)? {
                 outln!("{}", serde_json::to_string(&terminal)?);
@@ -3608,7 +3787,12 @@ fn command_events(args: EventsArgs) -> Result<()> {
                 }
             }
         }
-        return Ok(());
+        return Ok(None);
+    }
+    if let Some(flag) = args.hosted.given() {
+        if !args.follow {
+            bail!("{flag} requires --follow");
+        }
     }
     let mut cursor: BTreeMap<String, u64> = match &args.cursor {
         Some(path) if path.exists() => serde_json::from_slice(&fs::read(path)?)
@@ -3636,7 +3820,7 @@ fn command_events(args: EventsArgs) -> Result<()> {
         .then(|| agent_delegate::events::EventMonitor::new(&store.runs_dir()))
         .transpose()?;
     let fixed: Option<Vec<RunPaths>> = if !args.runs.is_empty() {
-        Some(named_event_runs(&store, &args.runs, "events")?)
+        Some(named_runs(&store, &args.runs, None)?)
     } else if args.until_terminal {
         Some(matching_event_runs(&store, args.caller_session.as_deref())?)
     } else {
@@ -3645,6 +3829,41 @@ fn command_events(args: EventsArgs) -> Result<()> {
     if let Some(monitor) = &monitor {
         for path in store.list_paths()? {
             monitor.watch(&path.dir)?;
+        }
+    }
+    // A named hosted run gets its event log; under --follow a dispatched one
+    // is read every poll interval, starting now.
+    let mut watchers: BTreeMap<String, (hosted_watch::Watcher, Instant)> = BTreeMap::new();
+    for path in fixed.iter().flatten() {
+        if hosted_meta(path).is_none() {
+            continue;
+        }
+        match hosted_watch::enter(path, "events --follow") {
+            Ok(Entry::Watch) if args.follow => {
+                watchers.insert(
+                    path.handle.clone(),
+                    (
+                        hosted_watch::Watcher::new(path, args.hosted.options()),
+                        Instant::now(),
+                    ),
+                );
+            }
+            Ok(_) => {}
+            Err(Refusal::Unwatchable(message)) if args.follow => {
+                eprintln!("{message}");
+                return Ok(Some(UNOBSERVABLE_EXIT));
+            }
+            Err(Refusal::Unwatchable(_)) => {}
+            Err(Refusal::Error(error)) => return Err(error),
+        }
+    }
+    if let Some(flag) = args.hosted.given() {
+        if !fixed
+            .iter()
+            .flatten()
+            .any(|path| hosted_meta(path).is_some())
+        {
+            bail!("{flag} applies to hosted runs only; no named run is hosted");
         }
     }
     let mut pending = match &fixed {
@@ -3681,10 +3900,37 @@ fn command_events(args: EventsArgs) -> Result<()> {
                     .all(|path| terminal_runs.contains(&path.handle))
             })
         {
-            return Ok(());
+            return Ok(None);
+        }
+        watchers.retain(|handle, _| !terminal_runs.contains(handle));
+        let mut polled = Vec::new();
+        for (handle, (watcher, due)) in watchers.iter_mut() {
+            if Instant::now() < *due {
+                continue;
+            }
+            if let Step::Unobservable(reason) = watcher.poll(&mut |_| Ok(()))? {
+                eprintln!("hosted run {handle} cannot be observed: {reason}; it stays dispatched");
+                return Ok(Some(UNOBSERVABLE_EXIT));
+            }
+            *due = Instant::now() + watcher.poll_interval();
+            polled.push(store.paths(handle)?);
+        }
+        if !polled.is_empty() {
+            pending = polled;
+            continue;
         }
         let monitor = monitor.as_ref().expect("follow has monitor");
-        let changes = monitor.wait()?;
+        let next_poll = watchers.values().map(|(_, due)| *due).min();
+        let changes = match next_poll {
+            Some(due) => match monitor.wait_until(Some(due))? {
+                Some(changes) => changes,
+                None => {
+                    pending = Vec::new();
+                    continue;
+                }
+            },
+            None => monitor.wait()?,
+        };
         let mut candidates = BTreeMap::new();
         if changes.rescan {
             monitor.watch(&store.runs_dir())?;
@@ -4022,9 +4268,9 @@ fn print_summary(runs: &[ListedRun], consumer: &str, json: bool) -> Result<()> {
     let (mut running, mut ready, mut stalled, mut hosted) = (0usize, 0usize, 0usize, 0usize);
     for run in runs {
         // A hosted run is neither running locally nor ever ready to collect
-        // here; it counts apart while it holds its dispatch.
+        // here; it counts apart until its state is final.
         if let Some(record) = run.meta.as_ref().and_then(|meta| meta.hosted.as_ref()) {
-            if record.effective().state.holds_dispatch() {
+            if !record.effective().state.is_final() {
                 hosted += 1;
             }
             continue;
@@ -4091,6 +4337,17 @@ fn list_line(run: &ListedRun) -> String {
     );
     if let Some(exit) = &run.exit {
         line.push_str(&format!(" ended={}", exit.end_timestamp.to_rfc3339()));
+    }
+    if let Some(observed) = meta
+        .hosted
+        .as_ref()
+        .and_then(|hosted| hosted.last_observed_at())
+    {
+        line.push_str(&format!(
+            " observed={} observed_age={}",
+            observed.to_rfc3339(),
+            agent_delegate::hosted::age(observed)
+        ));
     }
     line
 }
@@ -4211,6 +4468,16 @@ fn list_json(run: &ListedRun) -> serde_json::Value {
         );
         if let Some(observed) = hosted.last_observed_at() {
             object.insert("last_observed_at".to_owned(), observed.to_rfc3339().into());
+            object.insert(
+                "last_observed_age_secs".to_owned(),
+                (Utc::now() - observed).num_seconds().max(0).into(),
+            );
+        }
+        if let Some(watch) = &hosted.watch {
+            if let Some(status) = &watch.session_status {
+                object.insert("session_status".to_owned(), status.clone().into());
+            }
+            object.insert("needs_input".to_owned(), watch.needs_input.into());
         }
     }
     if let Some(meta) = &run.meta {

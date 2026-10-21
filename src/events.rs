@@ -860,6 +860,10 @@ pub fn dispatch(paths: &RunPaths, meta: &RunMeta) -> Result<()> {
         data["execution"] = json!("codex-daemon");
         data["process_ownership"] = json!("transport-only");
     }
+    if let Some(hosted) = &meta.hosted {
+        data["execution"] = json!("hosted");
+        data["reserved_at"] = json!(hosted.reserved_at);
+    }
     transition(paths, Some(("dispatched", data)), true, None, Fold::Resumed)?;
     Ok(())
 }

@@ -92,6 +92,9 @@ impl Indicator {
             Self::Hosted(HostedState::Dispatched) => "^",
             Self::Hosted(HostedState::Refused) => "✗",
             Self::Hosted(HostedState::NotCreated) => "·",
+            Self::Hosted(HostedState::TurnEnded) => "■",
+            Self::Hosted(HostedState::TurnFailed) => "✗",
+            Self::Hosted(HostedState::Archived) => "□",
         }
     }
 
@@ -109,10 +112,10 @@ impl Indicator {
     }
 
     /// Whether the run is still going, or cannot be told to have ended. A
-    /// hosted run is live while it holds its dispatch.
+    /// hosted run is live until its state is final.
     pub fn live(self) -> bool {
         match self {
-            Self::Hosted(state) => state.holds_dispatch(),
+            Self::Hosted(state) => !state.is_final(),
             _ => matches!(self, Self::Running | Self::Stalled | Self::Unknown),
         }
     }
@@ -125,11 +128,14 @@ impl Indicator {
             Self::Failed => RED,
             Self::Hosted(HostedState::Uncertain) => YELLOW,
             Self::Hosted(HostedState::Dispatched) => BLUE,
-            Self::Hosted(HostedState::Refused) => RED,
+            Self::Hosted(HostedState::Refused | HostedState::TurnFailed) => RED,
+            Self::Hosted(HostedState::TurnEnded) => GREEN,
             Self::Collected
             | Self::Cancelled
             | Self::Unknown
-            | Self::Hosted(HostedState::Reserved | HostedState::NotCreated) => "",
+            | Self::Hosted(
+                HostedState::Reserved | HostedState::NotCreated | HostedState::Archived,
+            ) => "",
         }
     }
 
@@ -339,7 +345,8 @@ fn row(paths: &RunPaths) -> Row {
     row_with_events(paths, events::read(paths).ok())
 }
 
-/// A hosted run's row, from its record alone: it has no event stream.
+/// A hosted run's row, from its record alone: what watching recorded, never
+/// a provider call.
 fn hosted_row(paths: &RunPaths, meta: &RunMeta, hosted: &HostedRun) -> Row {
     let effective = hosted.effective();
     let mut activity = format!("hosted {}", effective.state.as_str());
@@ -347,6 +354,14 @@ fn hosted_row(paths: &RunPaths, meta: &RunMeta, hosted: &HostedRun) -> Row {
         (Some(session), _) => activity.push_str(&format!(" · {session}")),
         (None, HostedState::Uncertain) if !effective.in_flight => activity.push_str(" · reconcile"),
         _ => {}
+    }
+    if let Some(watch) = &hosted.watch {
+        if let Some(status) = &watch.session_status {
+            activity.push_str(&format!(" · session {status}"));
+        }
+        if watch.needs_input && !effective.state.is_final() {
+            activity.push_str(" · needs input");
+        }
     }
     Row {
         handle: paths.handle.clone(),
@@ -359,14 +374,14 @@ fn hosted_row(paths: &RunPaths, meta: &RunMeta, hosted: &HostedRun) -> Row {
         effort: meta.route.effort.clone(),
         arc: None,
         dispatched: Some(hosted.reserved_at),
-        ended: (!effective.state.holds_dispatch())
+        ended: effective
+            .state
+            .is_final()
             .then(|| hosted.last_observed_at().unwrap_or(hosted.reserved_at)),
         activity,
         progress: Progress::default(),
         session: None,
-        steer: SteerSupport::Blocked(
-            "hosted run: steering needs event watching, which is not built".into(),
-        ),
+        steer: SteerSupport::Blocked("hosted run: steering a hosted session is not built".into()),
     }
 }
 
@@ -874,7 +889,7 @@ fn title_text(rows: &[Row]) -> String {
     let count = |indicator: Indicator| rows.iter().filter(|row| row.indicator == indicator).count();
     let hosted = rows
         .iter()
-        .filter(|row| matches!(row.indicator, Indicator::Hosted(state) if state.holds_dispatch()))
+        .filter(|row| matches!(row.indicator, Indicator::Hosted(state) if !state.is_final()))
         .count();
     format!(
         "delegated runs   {} running · {} stalled · {} ready{} · {} shown",

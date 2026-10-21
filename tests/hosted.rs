@@ -699,20 +699,18 @@ fn a_record_launches_again_only_after_its_run_reads_not_created() {
     assert_eq!(fixture.calls("create"), 3);
 }
 
-/// Claim: wait, events, follow-up, steer and cancel, and every other command
-/// that would watch, steer or restart a run, refuse a hosted run with a
-/// message naming event watching as the missing slice, and never fall back to
-/// local-process behavior. Rejects a wait that blocks, an event stream that
-/// is synthesized, or a cancel that writes an exit.
+/// Claim: follow-up, steer and cancel, and every other command that would
+/// act on, restart or collect a run through local machinery, refuse a hosted
+/// run with a message naming what is missing, steering and cancelling a
+/// hosted session, and never fall back to local-process behavior. Rejects a
+/// cancel that writes an exit or a follow-up that starts a local run.
 #[test]
-fn watching_commands_refuse_a_hosted_run() {
+fn steering_and_restarting_commands_refuse_a_hosted_run() {
     let fixture = Fixture::new();
     let adapter = fixture.adapter("dispatched", CREATED, NO_FIND);
     let handle = handle_of(&fixture.launch_with(&adapter, &[]));
     let brief = fixture.brief.to_string_lossy().into_owned();
     for args in [
-        vec!["wait", handle.as_str()],
-        vec!["events", "--run", handle.as_str()],
         vec![
             "events",
             "--pending",
@@ -724,7 +722,7 @@ fn watching_commands_refuse_a_hosted_run() {
         vec!["follow-up", handle.as_str(), "--brief", brief.as_str()],
         vec!["steer", handle.as_str(), "--message", "faster"],
         vec!["cancel", handle.as_str()],
-        vec!["follow", handle.as_str(), "--consumer", "fixture"],
+        vec!["ack", "--consumer", "fixture", "--run", handle.as_str()],
         vec![
             "watch",
             handle.as_str(),
@@ -740,7 +738,7 @@ fn watching_commands_refuse_a_hosted_run() {
         assert!(!output.status.success(), "{args:?}: {}", text(&output));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("event watching") && stderr.contains("missing slice"),
+            stderr.contains("steering and cancelling a hosted session are not built"),
             "{args:?}: {}",
             text(&output)
         );
@@ -928,8 +926,9 @@ fn arc_and_local_process_options_refuse_a_hosted_launch() {
 
 /// Claim: the no-argument guide, the backend contracts and the README state
 /// the hosted backend's contract: its states and their meanings,
-/// reconciliation, and what refuses until event watching exists. Rejects a
-/// guide that leaves a caller to guess what dispatched means.
+/// reconciliation, watching, its exit statuses including the
+/// cannot-be-observed one, and what still refuses and why. Rejects a guide
+/// that leaves a caller to guess what dispatched or turn-ended means.
 #[test]
 fn the_guide_states_the_hosted_contract() {
     let single = |bytes: &[u8]| {
@@ -962,7 +961,15 @@ fn the_guide_states_the_hosted_contract() {
         "not-created no session exists",
         "reconcile HANDLE settles an uncertain run",
         "found becomes dispatched, absent not-created, and unavailable leaves it uncertain",
-        "Until event watching, the hosted lane's missing slice, exists, wait, events, follow, follow-up, steer, cancel",
+        "turn-ended the session went idle after a result newer than every input, and that result was not an error. Never task success or delivery: collection decides the work's outcome.",
+        "turn-failed the same, with the newest result an error (is_error true)",
+        "archived the session was archived before a turn ended",
+        "hosted-provider session observe --session-id ID --after CURSOR",
+        "turn-ended returns 0 and turn-failed 1, as exited with that status; archived returns 126 as executor-lost; refused and not-created return 126 as launch-failed",
+        "69, the cannot-be-observed status, means the watcher stopped and the run stays dispatched",
+        "five unavailable answers in a row",
+        "wait and follow refuse it with 69, and an uncertain one names reconcile",
+        "cancel, steer, follow-up, exchange, resume, fork, watch, wait-any, ack and events --pending refuse a hosted run: steering and cancelling a hosted session are not built",
         "--arc refuses",
         "hosted_adapter in config.json",
     ] {
@@ -972,6 +979,7 @@ fn the_guide_states_the_hosted_contract() {
         "claude --hosted",
         "<adapter> session create --dispatch <run>/dispatch.json --request-id agent-delegate-<handle> --checkout <repo>",
         "an attempt without an answer reads uncertain",
+        "<adapter> session observe --session-id <id> --after <cursor> every --poll-seconds until turn-ended, turn-failed or archived",
     ] {
         assert!(backends.contains(required), "backends is missing {required:?}");
     }
@@ -979,6 +987,10 @@ fn the_guide_states_the_hosted_contract() {
         "## Hosted runs",
         "| `dispatched` | The provider accepted the session and work proceeds remotely, awaiting collection. It is never completion, task success or delivery. |",
         "`reconcile HANDLE` settles an uncertain run",
+        "| `turn-ended` | The session went idle after a result newer than every input, and that result was not an error. It is never task success or delivery: collection decides the work's outcome. |",
+        "| `archived` | `executor-lost` | `126` |",
+        "`69` means the run cannot be observed.",
+        "steering and cancelling a hosted session are not built",
         "`--arc` refuses with `--hosted`",
     ] {
         assert!(readme.contains(required), "README is missing {required:?}");

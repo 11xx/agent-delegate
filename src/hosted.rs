@@ -1,18 +1,21 @@
 //! Hosted runs: a provider-supervised backend. A hosted run's truth is a
 //! provider session reached through an external adapter command
-//! (`hosted-provider session create|find`), not a local child process, so it
-//! has no systemd scope, child PID, native recording or stall clock.
+//! (`hosted-provider session create|find|observe`), not a local child
+//! process, so it has no systemd scope, child PID, native recording or stall
+//! clock.
 //!
 //! The run record is reserved durably before the adapter is invoked, and the
 //! attempt is recorded durably before the request is sent. A handle sends at
 //! most one create request; an uncertain answer is settled by a provider read
-//! (`reconcile`), never by a second create.
+//! (`reconcile`), never by a second create. A dispatched run is watched to a
+//! final state by [`crate::hosted_watch`].
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -55,6 +58,9 @@ pub enum HostedState {
     Dispatched,
     Refused,
     NotCreated,
+    TurnEnded,
+    TurnFailed,
+    Archived,
 }
 
 impl HostedState {
@@ -65,6 +71,9 @@ impl HostedState {
             Self::Dispatched => "dispatched",
             Self::Refused => "refused",
             Self::NotCreated => "not-created",
+            Self::TurnEnded => "turn-ended",
+            Self::TurnFailed => "turn-failed",
+            Self::Archived => "archived",
         }
     }
 
@@ -83,13 +92,53 @@ impl HostedState {
                 "the provider or its CLI definitively created no session for this request"
             }
             Self::NotCreated => "no session exists for this request",
+            Self::TurnEnded => {
+                "the session went idle after a result newer than every input, and that result was not an error; never task success or delivery: collection decides the work's outcome"
+            }
+            Self::TurnFailed => {
+                "the session went idle after a result newer than every input, and that result was an error; collection decides the work's outcome"
+            }
+            Self::Archived => "the provider session was archived before a turn ended",
         }
     }
 
     /// Whether the run still holds its dispatch record: another hosted launch
-    /// of the same record refuses while one does.
+    /// of the same record refuses while one does, since a session may exist.
     pub const fn holds_dispatch(self) -> bool {
-        matches!(self, Self::Reserved | Self::Uncertain | Self::Dispatched)
+        !matches!(self, Self::Refused | Self::NotCreated)
+    }
+
+    /// Whether the state never changes again.
+    pub const fn is_final(self) -> bool {
+        matches!(
+            self,
+            Self::Refused | Self::NotCreated | Self::TurnEnded | Self::TurnFailed | Self::Archived
+        )
+    }
+
+    /// The run-event terminal kind and retained status of a final state.
+    /// `turn-ended` and `turn-failed` end as `exited` with status 0 and 1;
+    /// the others end as a kind whose caller status is 126.
+    pub const fn terminal(self) -> Option<(&'static str, i32)> {
+        match self {
+            Self::TurnEnded => Some(("exited", 0)),
+            Self::TurnFailed => Some(("exited", 1)),
+            Self::Archived => Some(("executor-lost", 1)),
+            Self::Refused | Self::NotCreated => Some(("launch-failed", 1)),
+            Self::Reserved | Self::Uncertain | Self::Dispatched => None,
+        }
+    }
+
+    /// The exit status `wait` and `follow` return at this final state, by the
+    /// retained-terminal rule: an `exited` kind returns its status and every
+    /// other kind 126.
+    pub const fn caller_status(self) -> Option<i32> {
+        match self {
+            Self::TurnEnded => Some(0),
+            Self::TurnFailed => Some(1),
+            Self::Archived | Self::Refused | Self::NotCreated => Some(126),
+            Self::Reserved | Self::Uncertain | Self::Dispatched => None,
+        }
     }
 }
 
@@ -99,6 +148,7 @@ impl HostedState {
 pub enum AdapterCommand {
     Create,
     Find,
+    Observe,
 }
 
 impl AdapterCommand {
@@ -106,6 +156,7 @@ impl AdapterCommand {
         match self {
             Self::Create => "create",
             Self::Find => "find",
+            Self::Observe => "observe",
         }
     }
 }
@@ -164,9 +215,82 @@ pub struct HostedRun {
     /// The provider session, once an answer established it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// Every adapter answer in order; the last one produced `state`.
+    /// Every create and find answer in order, and the observe answer that
+    /// settled a final state; the last one produced `state`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observations: Vec<HostedObservation>,
+    /// What watching the provider session has seen, once a watcher asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<HostedWatch>,
+}
+
+/// What `session observe` answers have shown about a dispatched run's
+/// provider session. Every field is written under the run's watch lock.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
+pub struct HostedWatch {
+    /// The `--after` of the next observe call: the highest event sequence
+    /// number an observed answer reported.
+    pub cursor: u64,
+    /// The highest sequence number of an `input` event seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_seq: Option<u64>,
+    /// The highest sequence number of a `result` event seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_seq: Option<u64>,
+    /// The newest result's facts: `subtype`, `is_error`, `num_turns`,
+    /// `duration_ms` and `total_cost_usd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    /// The provider's `session_status` in the newest observed answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_status: Option<String>,
+    /// The session's `last_event_at`, as the provider reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_at: Option<String>,
+    /// The session's usage; `cost_usd` is a list-price estimate, not a charge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Value>,
+    /// When the newest observed answer was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<DateTime<Utc>>,
+    /// When the newest answer of any outcome was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<DateTime<Utc>>,
+    /// The session required action in the newest observed answer.
+    #[serde(default)]
+    pub needs_input: bool,
+    /// Events seen, by kind.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub event_counts: BTreeMap<String, u64>,
+    /// Every observe answer read, whether or not it was kept.
+    #[serde(default)]
+    pub answers: u64,
+    /// Answers kept in the run directory because they added events or
+    /// changed the state or whether input is needed.
+    #[serde(default)]
+    pub kept: u64,
+    /// The newest kept answer's file in the run directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_kept: Option<String>,
+    /// Answers that were not a usable observation.
+    #[serde(default)]
+    pub unavailable: u64,
+    /// Unavailable answers since the newest observed one.
+    #[serde(default)]
+    pub unavailable_streak: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_unavailable: Option<UnavailableAnswer>,
+}
+
+/// An observe answer that observed nothing usable, and why.
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct UnavailableAnswer {
+    /// The adapter's reason for an `unavailable` outcome, or a fixed
+    /// category for an answer that was not a usable document.
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub at: DateTime<Utc>,
 }
 
 /// The state a reader reports, and why when the record alone does not say.
@@ -218,9 +342,12 @@ impl HostedRun {
 
     /// The time of the newest adapter answer, when one was recorded.
     pub fn last_observed_at(&self) -> Option<DateTime<Utc>> {
-        self.observations
+        let recorded = self
+            .observations
             .last()
-            .map(|observation| observation.observed_at)
+            .map(|observation| observation.observed_at);
+        let watched = self.watch.as_ref().and_then(|watch| watch.answered_at);
+        recorded.max(watched)
     }
 }
 
@@ -229,13 +356,14 @@ pub fn is_hosted(meta: &RunMeta) -> bool {
     meta.hosted.is_some()
 }
 
-/// The refusal of a command that would watch, steer or stop a hosted run.
+/// The refusal of a command that would steer, stop or restart a hosted run.
 pub fn unwatched(handle: &str, command: &str) -> anyhow::Error {
     anyhow!(
-        "{command} is refused for hosted run {handle}: its truth is a provider session, and \
-event watching, the hosted lane's missing slice, is not built, so agent-delegate has no local \
-process or event stream for it. Read it with `agent-delegate status {handle}`; an uncertain \
-run is settled with `agent-delegate reconcile {handle}`."
+        "{command} is refused for hosted run {handle}: its truth is a provider session that \
+agent-delegate observes but cannot act on, since steering and cancelling a hosted session are \
+not built, and it has no local process. Watch it with `agent-delegate wait {handle}`, \
+`agent-delegate follow {handle}` or `agent-delegate events --run {handle}`, and read it with \
+`agent-delegate status {handle}`; an uncertain run is settled with `agent-delegate reconcile {handle}`."
     )
 }
 
@@ -579,8 +707,8 @@ dispatch record's task.opening_message.sha256 {}",
 }
 
 /// Append one observation. A create answer that establishes a session wins
-/// over any other state; any other answer applies only to a run that is
-/// still reserved or uncertain.
+/// over any state that is not final by watching; any other answer applies
+/// only to a run that is still reserved or uncertain.
 fn record_observation(
     paths: &RunPaths,
     observation: HostedObservation,
@@ -588,7 +716,11 @@ fn record_observation(
 ) -> Result<RunMeta> {
     let meta = paths.try_modify_meta(|meta| {
         let hosted = meta.hosted.as_mut().context("hosted record vanished")?;
-        let applies = observation.state == HostedState::Dispatched
+        let watched_final = matches!(
+            hosted.state,
+            HostedState::TurnEnded | HostedState::TurnFailed | HostedState::Archived
+        );
+        let applies = (observation.state == HostedState::Dispatched && !watched_final)
             || matches!(hosted.state, HostedState::Reserved | HostedState::Uncertain);
         if applies {
             hosted.state = observation.state;
@@ -646,7 +778,10 @@ fn refuse_held_dispatch(store: &RunStore, digest: &str) -> Result<()> {
                     "settle it with `agent-delegate reconcile {}`; a new run is allowed once it reads not-created",
                     paths.handle
                 ),
-                HostedState::Dispatched => {
+                HostedState::Dispatched
+                | HostedState::TurnEnded
+                | HostedState::TurnFailed
+                | HostedState::Archived => {
                     "its session exists; a new attempt needs a new dispatch record".to_owned()
                 }
                 _ => "its launch is in progress".to_owned(),
@@ -742,6 +877,7 @@ fn reserve(
             attempt_started_at: None,
             session_id: None,
             observations: Vec::new(),
+            watch: None,
         }),
     };
     paths.write_meta(&meta)?;
@@ -767,7 +903,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn sync_directory(path: &Path) -> Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     File::open(path)
         .and_then(|directory| directory.sync_all())
         .with_context(|| format!("sync directory {}", path.display()))
@@ -776,13 +912,13 @@ fn sync_directory(path: &Path) -> Result<()> {
 /// What one bounded adapter invocation produced.
 #[derive(Debug, Default)]
 pub(crate) struct AdapterRun {
-    not_started: Option<String>,
-    status: Option<ExitStatus>,
-    timed_out: bool,
-    stdout: Vec<u8>,
-    stdout_truncated: bool,
-    stderr: Vec<u8>,
-    stderr_truncated: bool,
+    pub(crate) not_started: Option<String>,
+    pub(crate) status: Option<ExitStatus>,
+    pub(crate) timed_out: bool,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stdout_truncated: bool,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) stderr_truncated: bool,
 }
 
 /// Run the adapter with an argv, stdin closed, in its own process group, for
@@ -875,7 +1011,7 @@ fn collect(pipe: Option<impl Read + Send + 'static>, limit: usize) -> Collected 
 /// ended and its bounded stderr, in 0600 files in the run directory. Returns
 /// the answer file's name, or why it could not be kept; the answer is
 /// interpreted either way.
-fn retain_answer(
+pub(crate) fn retain_answer(
     paths: &RunPaths,
     command: AdapterCommand,
     run: &AdapterRun,
@@ -955,7 +1091,7 @@ fn valid_session_id(value: &Value) -> Option<String> {
     .then(|| id.to_owned())
 }
 
-fn bounded(text: &str) -> String {
+pub(crate) fn bounded(text: &str) -> String {
     text.chars()
         .filter(|character| !character.is_control())
         .take(DETAIL_LIMIT)
@@ -972,7 +1108,7 @@ fn document_detail(document: &Value) -> Option<String> {
 
 /// An answer that could not be retained keeps the reason in `detail` when
 /// the adapter supplied none.
-type Retained = std::result::Result<String, String>;
+pub(crate) type Retained = std::result::Result<String, String>;
 
 fn observation(
     command: AdapterCommand,
@@ -1166,19 +1302,27 @@ pub fn reconcile(store: &RunStore, handle: &str) -> Result<RunMeta> {
 }
 
 /// What a caller does next with a run in `effective`.
-fn next_action(handle: &str, effective: Effective) -> String {
+pub fn next_action(handle: &str, effective: Effective) -> String {
     match effective.state {
         HostedState::Reserved => "the launch is reserving the run; nothing has been sent".into(),
         HostedState::Uncertain if effective.in_flight => {
             "the create request is in flight; read status again once it answers".into()
         }
         HostedState::Uncertain => format!("agent-delegate reconcile {handle}"),
-        HostedState::Dispatched => {
-            "collect the dispatch record's declared result ref once the session has pushed it"
-                .into()
-        }
+        HostedState::Dispatched => format!(
+            "watch it with `agent-delegate wait {handle}` or `agent-delegate follow {handle}`; \
+collect the dispatch record's declared result ref once the session has pushed it"
+        ),
         HostedState::Refused | HostedState::NotCreated => {
             "no session exists; a new attempt is a new explicit run".into()
+        }
+        HostedState::TurnEnded => {
+            "collect the dispatch record's declared result ref; collection decides the work's outcome"
+                .into()
+        }
+        HostedState::TurnFailed | HostedState::Archived => {
+            "collect the dispatch record's declared result ref if the session pushed it; collection decides the work's outcome"
+                .into()
         }
     }
 }
@@ -1189,6 +1333,7 @@ fn describe(observation: &HostedObservation) -> String {
         match observation.command {
             AdapterCommand::Create => "create",
             AdapterCommand::Find => "reconcile (find)",
+            AdapterCommand::Observe => "observe",
         },
         observation
             .outcome
@@ -1243,17 +1388,21 @@ route: profile={} model={} effort={} backend={}\nreserved: {}\n",
             attempt.to_rfc3339()
         ));
     }
-    match hosted.observations.last() {
-        Some(last) => {
-            text.push_str(&format!(
-                "last observation: {}\n",
-                last.observed_at.to_rfc3339()
-            ));
-            if effective.reason.is_none() {
-                text.push_str(&format!("settled by: {}\n", describe(last)));
-            }
-        }
+    match hosted.last_observed_at() {
+        Some(last) => text.push_str(&format!(
+            "last observation: {} ({} ago)\n",
+            last.to_rfc3339(),
+            age(last)
+        )),
         None => text.push_str("last observation: none\n"),
+    }
+    if effective.reason.is_none() {
+        if let Some(settled) = hosted.observations.last() {
+            text.push_str(&format!("settled by: {}\n", describe(settled)));
+        }
+    }
+    if let Some(watch) = &hosted.watch {
+        text.push_str(&render_watch(watch));
     }
     for (index, observation) in hosted.observations.iter().enumerate() {
         text.push_str(&format!(
@@ -1263,6 +1412,104 @@ route: profile={} model={} effort={} backend={}\nreserved: {}\n",
         ));
     }
     text.push_str(&format!("next: {}\n", next_action(handle, effective)));
+    text
+}
+
+/// How long ago `time` was, as `45s`, `3m12s` or `2h5m`.
+pub fn age(time: DateTime<Utc>) -> String {
+    let seconds = (Utc::now() - time).num_seconds().max(0);
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3600 {
+        format!("{}m{}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h{}m", seconds / 3600, (seconds % 3600) / 60)
+    }
+}
+
+fn facts(value: &Value) -> String {
+    value
+        .as_object()
+        .map(|object| {
+            object
+                .iter()
+                .map(|(key, value)| format!("{key} {value}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+}
+
+/// The status lines of what watching has seen.
+fn render_watch(watch: &HostedWatch) -> String {
+    let mut text = String::new();
+    if let Some(status) = &watch.session_status {
+        text.push_str(&format!("session status: {status}"));
+        if let Some(observed) = watch.observed_at {
+            text.push_str(&format!(
+                ", observed {} ({} ago)",
+                observed.to_rfc3339(),
+                age(observed)
+            ));
+        }
+        text.push('\n');
+    }
+    text.push_str(&format!(
+        "needs input: {}\n",
+        if watch.needs_input { "yes" } else { "no" }
+    ));
+    let seen: u64 = watch.event_counts.values().sum();
+    let kinds = watch
+        .event_counts
+        .iter()
+        .map(|(kind, count)| format!("{kind} {count}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let seq = |seq: Option<u64>| seq.map_or_else(|| "none".to_owned(), |seq| seq.to_string());
+    text.push_str(&format!(
+        "events seen: {seen} through seq {}{}; newest input seq {}, newest result seq {}\n",
+        watch.cursor,
+        if kinds.is_empty() {
+            String::new()
+        } else {
+            format!(" ({kinds})")
+        },
+        seq(watch.input_seq),
+        seq(watch.result_seq)
+    ));
+    if let Some(result) = &watch.result {
+        text.push_str(&format!("newest result: {}\n", facts(result)));
+    }
+    if let Some(usage) = &watch.usage {
+        text.push_str(&format!(
+            "session usage: {} (cost_usd is a list-price estimate, not a charge)\n",
+            facts(usage)
+        ));
+    }
+    text.push_str(&format!(
+        "observe answers: {} read, {} kept{}, {} unavailable, {} unavailable in a row\n",
+        watch.answers,
+        watch.kept,
+        watch
+            .last_kept
+            .as_deref()
+            .map(|kept| format!(" (newest {kept})"))
+            .unwrap_or_default(),
+        watch.unavailable,
+        watch.unavailable_streak
+    ));
+    if let Some(unavailable) = &watch.last_unavailable {
+        text.push_str(&format!(
+            "last unavailable answer: {} at {}{}\n",
+            unavailable.reason,
+            unavailable.at.to_rfc3339(),
+            unavailable
+                .detail
+                .as_deref()
+                .map(|detail| format!("; detail: {detail}"))
+                .unwrap_or_default()
+        ));
+    }
     text
 }
 
@@ -1304,6 +1551,10 @@ pub fn status_json(handle: &str, meta: &RunMeta) -> Value {
     }
     if let Some(last) = hosted.last_observed_at() {
         put("last_observed_at", last.to_rfc3339().into());
+        put(
+            "last_observed_age_secs",
+            (Utc::now() - last).num_seconds().max(0).into(),
+        );
     }
     if effective.reason.is_none() {
         if let Some(last) = hosted.observations.last() {
@@ -1317,6 +1568,16 @@ pub fn status_json(handle: &str, meta: &RunMeta) -> Value {
         "observations",
         serde_json::to_value(&hosted.observations).unwrap_or(Value::Null),
     );
+    if let Some(watch) = &hosted.watch {
+        let mut value = serde_json::to_value(watch).unwrap_or(Value::Null);
+        if let (Some(object), Some(observed)) = (value.as_object_mut(), watch.observed_at) {
+            object.insert(
+                "observed_age_secs".to_owned(),
+                (Utc::now() - observed).num_seconds().max(0).into(),
+            );
+        }
+        put("watch", value);
+    }
     put("next", next_action(handle, effective).into());
     Value::Object(object)
 }
@@ -1360,6 +1621,7 @@ mod tests {
             attempt_started_at: attempt.then(Utc::now),
             session_id: None,
             observations: Vec::new(),
+            watch: None,
         }
     }
 

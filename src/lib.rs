@@ -14,6 +14,7 @@ pub mod exchange;
 pub mod exchange_cli;
 pub mod follow;
 pub mod hosted;
+pub mod hosted_watch;
 mod invocation;
 pub mod launch_parent;
 pub mod memory;

@@ -101,7 +101,7 @@ Hosted runs:
       [--repo CHECKOUT] [--hosted-adapter PATH] [--hosted-timeout SECS]
 creates one provider-supervised cloud session through the hosted adapter. Its
 truth is that provider session, not a local process: a hosted run has no
-systemd scope, child PID, native recording, event stream or stall clock. The
+systemd scope, child PID, native recording or stall clock. The
 adapter is an absolute path, --hosted-adapter or else hosted_adapter in
 config.json beside the memory keys; none, or a relative path, refuses.
 Before anything is reserved the launch refuses an agent-remote-hosted-dispatch/1
@@ -131,6 +131,13 @@ States:
   refused      the provider or its CLI definitively created no session
   not-created  no session exists: reconcile found none, the adapter could not
                start, or the launcher ended before its attempt
+  turn-ended   the session went idle after a result newer than every input,
+               and that result was not an error. Never task success or
+               delivery: collection decides the work's outcome.
+  turn-failed  the same, with the newest result an error (is_error true)
+  archived     the session was archived before a turn ended
+refused, not-created, turn-ended, turn-failed and archived are final and never
+change again: a session archived after its turn ended stays turn-ended.
 created or deduplicated with a session id and exit 0 is dispatched; refused
 with a nonzero exit is refused; anything else is uncertain: no document,
 garbage, another request id, the bound passing, an unknown outcome, or an
@@ -144,15 +151,62 @@ with its time, and status names the observation that settled the state. A
 handle sends at most one create and reconcile never sends one; a new attempt
 is a new explicit run, allowed once the earlier run reads refused or
 not-created.
-status, list and dash show hosted states distinctly: status --json prints
-agent-delegate-hosted-status/1 and list prints state=hosted:<state>; none says
-completed or exited or prints an exit status. Until event watching, the
-hosted lane's missing slice, exists, wait, events, follow, follow-up, steer,
-cancel, watch, wait-any, ack, exchange, resume and fork refuse a hosted run,
-rerun refuses it, and none falls back to local-process behavior. --arc
-refuses: an Arc run dispatch binds a native executor session and ends at a
-terminal outcome, and a hosted run has neither; hosted work reaches Arc
-through collection. Options that shape a local process refuse with --hosted.
+Watching a dispatched run:
+  wait HANDLE [--timeout SECS] [--poll-seconds SECS] [--observe-timeout SECS] [--json]
+  follow HANDLE [--consumer NAME] [--poll-seconds SECS] [--observe-timeout SECS] [--json]
+  events --run HANDLE [--follow [--until-terminal] [--poll-seconds SECS] [--observe-timeout SECS]]
+read the provider session every --poll-seconds (a positive integer, default
+20) with
+  hosted-provider session observe --session-id ID --after CURSOR
+from an argv, stdin closed, each call bounded by --observe-timeout (default
+60 seconds); a call past its bound counts as unavailable. CURSOR is the one
+the run record holds. An answer reporting complete false is followed at once
+at its cursor, and a final state is decided only on a complete read: idle
+with a recorded result newer than every recorded input ends the turn, failed
+when that result is an error, and archived archives the run. requires_action
+is not final: the run records that it needs input and keeps waiting. A
+document that is not observed or unavailable, names another session or
+reports a cursor below the recorded one is recorded as unavailable with its
+reason and moves nothing. Under the run's lock, synced, the record keeps the
+cursor, the newest input and result sequence numbers, the newest result's
+facts, the last session_status, usage (cost_usd is a list-price estimate,
+not a charge) and observation time, whether input is needed, and event
+counts by kind. An answer that adds events or changes the state or whether
+input is needed is kept as RUN/hosted-observe-N.json; the rest are counted,
+not kept. The observe answer that settles a final state is named as its
+observation. follow prints a line per kept answer; events --run prints
+agent-delegate-run-event/2 lines: dispatched, an activity event per kept
+answer (type hosted-observation) with the counts and cursor, needs-input
+when the session starts requiring action, and exactly one terminal kind at
+the final state. events --follow polls the named hosted runs as follow does.
+Exit statuses follow the retained-terminal rule: turn-ended returns 0 and
+turn-failed 1, as exited with that status; archived returns 126 as
+executor-lost; refused and not-created return 126 as launch-failed, at once
+and without an adapter call. wait records consumer collect and follow its
+consumer when they return a final state.
+69, the cannot-be-observed status, means the watcher stopped and the run
+stays dispatched: one quota, unauthorized, forbidden, capability, credential
+or identity answer stops wait, follow and events --follow at once, as do
+five unavailable answers in a row within one command, with a message naming
+the reason. Other unavailable answers are recorded and polling continues at
+the same interval; no answer is retried at once. An uncertain or reserved run
+has no session to observe: wait and follow refuse it with 69, and an
+uncertain one names reconcile. wait --timeout exits 124 with the run still
+dispatched. wait refuses --follow, --cancel-on-hangup, --first-output-timeout
+and --on-stall kill on a hosted run, and --poll-seconds and --observe-timeout
+refuse on a run that is not hosted.
+status, list and dash show hosted states distinctly from the run record alone,
+never calling the provider, with the last observation and its age: status
+--json prints agent-delegate-hosted-status/1 with its watch object and list
+prints state=hosted:<state> observed=TIME observed_age=AGE; none says
+completed or exited or prints an exit status. attach leaves hosted runs out.
+cancel, steer, follow-up, exchange, resume, fork,
+watch, wait-any, ack and events --pending refuse a hosted run: steering and
+cancelling a hosted session are not built. rerun refuses it, and none falls
+back to local-process behavior. --arc refuses: an Arc run dispatch binds a
+native executor session, and a hosted run's provider session is not one; its
+final states end a turn, not the task. Hosted work reaches Arc through
+collection. Options that shape a local process refuse with --hosted.
 
 events [--run HANDLE...] [--caller-session SESSION] [--after HANDLE#SEQ] [--cursor FILE]
        [--follow] [--until-terminal]
@@ -809,9 +863,11 @@ claude --hosted
   directory before the adapter runs. created or deduplicated becomes
   dispatched, refused becomes refused, anything else uncertain; an attempt
   without an answer reads uncertain. reconcile runs <adapter> session find
-  --request-id <id> for an uncertain run and never creates. No resume, fork,
-  follow-up, steering, waiting, events or cancellation until event watching
-  exists; --arc refuses.
+  --request-id <id> for an uncertain run and never creates. wait, follow and
+  events --run watch a dispatched run with <adapter> session observe
+  --session-id <id> --after <cursor> every --poll-seconds until turn-ended,
+  turn-failed or archived. No resume, fork, follow-up, steering or
+  cancellation; --arc refuses.
 
 pi
   steer: supported with run --steerable (RPC input)

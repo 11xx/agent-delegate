@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::events::{self, EventMonitor, RunEvent};
 use crate::exchange::{self, Body, Entry, Limits, RunCursor, Speaker, Stores};
+use crate::hosted_watch;
 use crate::{RunMeta, RunPaths, RunStore};
 
 pub const FOLLOW_SCHEMA: &str = "agent-delegate-follow/1";
@@ -419,13 +420,23 @@ fn summary(
 }
 
 /// Run the process a harness owns as a native background task for one handle.
+/// A hosted run is followed by reading its provider session every
+/// `hosted.poll`.
 pub fn follow(
     store: &RunStore,
     handle: &str,
     consumer: &str,
     json_output: bool,
     out: &mut impl Write,
+    hosted: hosted_watch::WatchOptions,
 ) -> Result<i32> {
+    let paths = store.paths(handle)?;
+    if paths
+        .read_meta()
+        .is_ok_and(|meta| crate::hosted::is_hosted(&meta))
+    {
+        return follow_hosted(&paths, consumer, json_output, out, hosted);
+    }
     follow_with_stores(
         store,
         handle,
@@ -445,7 +456,6 @@ fn follow_with_stores(
     stores: &mut Stores,
 ) -> Result<i32> {
     let paths = store.paths(handle)?;
-    crate::hosted::refuse_unwatched(&paths, "follow")?;
     let _claim = claim(&paths, consumer)?;
     let monitor = EventMonitor::new(&store.runs_dir())?;
     monitor.watch(&paths.dir)?;
@@ -554,6 +564,149 @@ fn follow_with_stores(
         }
         monitor.wait_until(Some(Instant::now() + Duration::from_secs(1)))?;
     }
+}
+
+/// Follow a hosted run: a line per kept observe answer until a final state,
+/// then the terminal summary and the consumer's acknowledgement. A run that
+/// cannot be observed ends with an `unobservable` line and
+/// [`hosted_watch::UNOBSERVABLE_EXIT`], leaving it unacknowledged.
+fn follow_hosted(
+    paths: &RunPaths,
+    consumer: &str,
+    json_output: bool,
+    out: &mut impl Write,
+    options: hosted_watch::WatchOptions,
+) -> Result<i32> {
+    use hosted_watch::{Entry, Refusal, WatchEnd};
+    let handle = paths.handle.as_str();
+    let _claim = claim(paths, consumer)?;
+    let unobservable = |out: &mut dyn Write, reason: &str| -> Result<i32> {
+        let text = format!("hosted run {handle} cannot be observed: {reason}");
+        if json_output {
+            let row = json!({"schema": FOLLOW_SCHEMA, "kind": "unobservable", "handle": handle,
+                "reason": reason, "text": text});
+            writeln!(out, "{row}")?;
+        } else {
+            writeln!(out, "{text}")?;
+        }
+        out.flush()?;
+        Ok(hosted_watch::UNOBSERVABLE_EXIT)
+    };
+    match hosted_watch::enter(paths, "follow") {
+        Ok(Entry::Final(state)) => return hosted_summary(out, json_output, paths, consumer, state),
+        Ok(Entry::Watch) => {}
+        Err(Refusal::Unwatchable(message)) => return unobservable(out, &message),
+        Err(Refusal::Error(error)) => return Err(error),
+    }
+    let meta = paths.read_meta()?;
+    let session = meta
+        .hosted
+        .as_ref()
+        .and_then(|hosted| hosted.session_id.clone());
+    emit(
+        out,
+        json_output,
+        "header",
+        handle,
+        json!({"label": meta.label, "model": meta.route.model, "effort": meta.route.effort, "backend": meta.backend,
+            "arc_change": null, "repo": meta.repo, "execution": "hosted", "provider_session_id": session}),
+        &format!(
+            "{} · {}#{} · {} (hosted)\nprovider session: {} · repo: {}",
+            meta.label,
+            meta.route.model,
+            meta.route.effort,
+            meta.backend,
+            session.as_deref().unwrap_or("none"),
+            meta.repo.display()
+        ),
+    )?;
+    let end = hosted_watch::watch(paths, options, None, &mut |report| {
+        emit(
+            out,
+            json_output,
+            "observation",
+            handle,
+            json!({"cursor": report.cursor, "added": report.added, "counts": report.counts,
+                "session_status": report.session_status, "hosted_state": report.state.as_str(),
+                "needs_input": report.needs_input, "answer": report.answer}),
+            &hosted_watch::describe_report(report),
+        )?;
+        if report.needs_input_started {
+            emit(
+                out,
+                json_output,
+                "lifecycle",
+                handle,
+                json!({"event": "needs-input", "cursor": report.cursor}),
+                "needs input",
+            )?;
+        }
+        Ok(())
+    })?;
+    match end {
+        WatchEnd::Final(state) => hosted_summary(out, json_output, paths, consumer, state),
+        WatchEnd::Unobservable(reason) => unobservable(out, &reason),
+        WatchEnd::TimedOut => unobservable(out, "the watch ended without a final state"),
+    }
+}
+
+/// The terminal summary of a final hosted run, then the consumer's
+/// acknowledgement; returns the retained-terminal exit status.
+fn hosted_summary(
+    out: &mut impl Write,
+    json_output: bool,
+    paths: &RunPaths,
+    consumer: &str,
+    state: crate::hosted::HostedState,
+) -> Result<i32> {
+    let meta = paths.read_meta()?;
+    let terminal =
+        hosted_watch::terminal_event(paths)?.context("a final hosted run has no terminal event")?;
+    let hosted = meta.hosted.as_ref().context("the run is not hosted")?;
+    let watch = hosted.watch.as_ref();
+    let status = &terminal.data["status"];
+    let mut text = format!(
+        "{} · status: {} · hosted {}\n{}",
+        terminal.kind,
+        status,
+        state.as_str(),
+        state.meaning()
+    );
+    if let Some(session) = &hosted.session_id {
+        text.push_str(&format!("\nprovider session: {session}"));
+    }
+    if let Some(watch) = watch {
+        text.push_str(&format!(
+            "\nevents seen: {} through seq {} · session {}",
+            watch.event_counts.values().sum::<u64>(),
+            watch.cursor,
+            watch.session_status.as_deref().unwrap_or("not observed")
+        ));
+    }
+    if let Some(reason) = terminal.data["reason"].as_str() {
+        text.push_str(&format!("\nreason: {reason}"));
+    }
+    text.push_str(&format!(
+        "\nnext: {}",
+        crate::hosted::next_action(&paths.handle, hosted.effective())
+    ));
+    emit(
+        out,
+        json_output,
+        "summary",
+        &paths.handle,
+        json!({"terminal": terminal.kind, "status": status, "signal": null, "reason": terminal.data["reason"],
+            "execution": "hosted", "hosted_state": state.as_str(), "provider_session_id": hosted.session_id,
+            "session_status": watch.and_then(|watch| watch.session_status.clone()),
+            "result": watch.and_then(|watch| watch.result.clone()),
+            "session_usage": watch.and_then(|watch| watch.usage.clone()),
+            "cursor": watch.map(|watch| watch.cursor),
+            "event_counts": watch.map(|watch| watch.event_counts.clone()),
+            "arc_change": null, "warnings": [], "pending_background_work": [], "follow_up": []}),
+        &text,
+    )?;
+    events::acknowledge(paths, consumer)?;
+    Ok(state.caller_status().unwrap_or(126))
 }
 
 /// Discover live runs and pending terminal results since the first attach.
