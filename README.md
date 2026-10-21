@@ -2233,7 +2233,15 @@ watch.json             # durable completion notification state, when armed
 exit                   # written after the child exits
 .arc-bind-claimed      # Arc-enabled runs only, while a bind is in flight or done
 .arc-end-claimed       # Arc-enabled runs only, while an end is in flight or done
+dispatch.json          # hosted runs: private copy of the validated dispatch record
+hosted-create-1.json   # hosted runs: the create answer, kept privately (0600)
+hosted-create-1.stderr # hosted runs: the adapter's bounded stderr (0600)
+hosted-find-N.json     # hosted runs: each reconcile answer, with its .stderr
+.hosted-reconcile.lock # hosted runs: one reconcile at a time
 ```
+
+Beside `runs/`, `hosted.lock` serializes hosted reservations, so two launches
+of one dispatch record cannot both reserve it.
 
 - `meta.json` records the resolved route, exact program and arguments, child
   cwd, repository, brief provenance, session ID, child PID, timestamps,
@@ -2242,7 +2250,11 @@ exit                   # written after the child exits
   `journal` subject, `on_behalf_of`, `dispatch_event_id`, `bind_event_id`,
   `bound_session`, `bind_failure`, `main_checkout`, and `end_recorded` state. Computer-use
   lifecycle metadata also records any supervisor-owned playground identity,
-  URL, readiness, lifetime, retention and cleanup state.
+  URL, readiness, lifetime, retention and cleanup state. A hosted run's
+  `hosted` object records its state, request ID, dispatch digest, adapter and
+  argv, checkout, reservation and attempt times, launcher identity, provider
+  session once established, and every adapter observation; `program` and
+  `argv` are the adapter's create invocation.
 - `events.jsonl` carries `agent-delegate-run-event/2` objects with per-run
   sequence numbers starting at 1. `state.json` carries the
   `agent-delegate-run-state/2` fold and is rebuilt from complete event lines
