@@ -199,8 +199,10 @@ status, list and dash show hosted states distinctly from the run record alone,
 never calling the provider, with the last observation and its age: status
 --json prints agent-delegate-hosted-status/1 with its watch object and list
 prints state=hosted:<state> observed=TIME observed_age=AGE; none says
-completed or exited or prints an exit status. attach leaves hosted runs out.
-cancel, steer, follow-up, exchange, resume, fork,
+completed or exited or prints an exit status. attach names a dispatched
+hosted run, and one final since the consumer's first attach that the consumer
+has not acknowledged, with a follow argv; an uncertain or reserved run waits
+until it has a session. cancel, steer, follow-up, exchange, resume, fork,
 watch, wait-any, ack and events --pending refuse a hosted run: steering and
 cancelling a hosted session are not built. rerun refuses it, and none falls
 back to local-process behavior. --arc refuses: an Arc run dispatch binds a

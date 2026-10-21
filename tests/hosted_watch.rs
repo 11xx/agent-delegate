@@ -975,6 +975,59 @@ fn status_and_list_show_watched_states_and_never_completion() {
     }
 }
 
+/// Claim: attach names a dispatched hosted run, and one that reached a final
+/// state since the consumer's first attach, with a follow argv, and leaves
+/// out an uncertain run, whose follow would refuse, and a final run the
+/// consumer acknowledged. Rejects a delegated row that never ends.
+#[test]
+fn attach_names_hosted_runs_whose_follow_ends() {
+    let fixture = Fixture::new();
+    let attach = || {
+        let output = fixture.agent_delegate(&[
+            "attach",
+            "--caller-session",
+            CALLER,
+            "--consumer",
+            "fixture",
+        ]);
+        assert!(output.status.success(), "{}", text(&output));
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert!(attach().is_empty());
+    let dispatched = fixture.launch("created");
+    let refused = fixture.launch("refused");
+    let uncertain = fixture.launch("garbage");
+    let named: Vec<String> = attach()
+        .iter()
+        .map(|row| {
+            assert_eq!(
+                row["argv"],
+                json!([
+                    "agent-delegate",
+                    "follow",
+                    row["handle"],
+                    "--consumer",
+                    "fixture"
+                ])
+            );
+            row["handle"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert!(named.contains(&dispatched), "{named:?}");
+    assert!(named.contains(&refused), "{named:?}");
+    assert!(!named.contains(&uncertain), "{named:?}");
+    let output = fixture.agent_delegate(&["follow", &refused, "--consumer", "fixture"]);
+    assert_eq!(output.status.code(), Some(126), "{}", text(&output));
+    let named: Vec<Value> = attach();
+    assert!(
+        !named.iter().any(|row| row["handle"] == refused.as_str()),
+        "{named:?}"
+    );
+}
+
 /// Claim: --poll-seconds takes a positive integer, and the hosted watching
 /// options refuse on a run that is not hosted. Rejects a zero interval that
 /// would poll without pause.

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::events::{self, EventMonitor, RunEvent};
 use crate::exchange::{self, Body, Entry, Limits, RunCursor, Speaker, Stores};
+use crate::hosted::HostedState;
 use crate::hosted_watch;
 use crate::{RunMeta, RunPaths, RunStore};
 
@@ -735,15 +736,18 @@ pub fn attach(
             if seen.contains(handle) {
                 continue;
             }
+            let hosted = paths.read_meta().ok().and_then(|meta| meta.hosted);
+            // A hosted run with no session to observe waits until it has one
+            // or is final: its follow would refuse.
+            if hosted.as_ref().is_some_and(|hosted| {
+                matches!(
+                    hosted.effective().state,
+                    HostedState::Reserved | HostedState::Uncertain
+                )
+            }) {
+                continue;
+            }
             if dispatch.is_none() {
-                // A hosted run has no event stream for a native task to follow.
-                if paths
-                    .read_meta()
-                    .is_ok_and(|meta| crate::hosted::is_hosted(&meta))
-                {
-                    seen.insert(handle.clone());
-                    continue;
-                }
                 *dispatch = if !paths.events.exists() && paths.meta.exists() {
                     events::read(paths)?.into_iter().next()
                 } else {
@@ -761,7 +765,20 @@ pub fn attach(
             {
                 continue;
             }
-            if paths.exit.exists() {
+            if let Some(hosted) = hosted
+                .as_ref()
+                .filter(|hosted| hosted.effective().state.is_final())
+            {
+                let acknowledged = paths.events.exists()
+                    && events::read(paths)?
+                        .iter()
+                        .any(|event| events::is_terminal(&event.kind))
+                    && events::pending(paths, consumer)?.is_none();
+                let settled = hosted.last_observed_at().unwrap_or(hosted.reserved_at);
+                if acknowledged || settled < watermark {
+                    continue;
+                }
+            } else if paths.exit.exists() {
                 let Some(_) = events::pending(paths, consumer)? else {
                     continue;
                 };

@@ -449,7 +449,10 @@ is recorded, and `list --summary`
 counts hosted runs apart from running ones until they are final. None reports
 a hosted run as completed, succeeded or exited, or prints an exit status.
 
-`attach` leaves hosted runs out.
+`attach` names a dispatched hosted run, and one final since the consumer's
+first attach that the consumer has not acknowledged, with a `follow` argv, so
+a harness row mirroring it ends at its final state. An uncertain or reserved
+run waits until it has a session.
 
 `cancel`, `steer`, `follow-up`, `exchange`, `resume`, `fork`, `watch`,
 `wait-any`, `ack` and `events --pending` refuse a hosted run with a message
