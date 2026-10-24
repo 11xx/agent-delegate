@@ -27,7 +27,9 @@ their own: the queued follow-up keeper (`agent-delegate-queue-<handle>`), the
 `follow-up` keeper (`agent-delegate-follow-up-<handle>-<index>`), each
 completion watcher (`agent-delegate-watch-<handle>-<attempt>`) and the
 `wait --cancel-on-hangup` guardian (`agent-delegate-wait-<handle>-<pid>`), so
-a waiter killed together with its unit still cancels its run. The run record's
+a waiter killed together with its unit still cancels its run. A unit name
+past systemd's 255-character limit, as a long `--label` produces, keeps its
+leading part and ends in a digest of the whole name. The run record's
 `supervisor_unit` holds the unit and the cgroup the supervisor read from its
 own `/proc/self/cgroup`, and `status` reports both.
 

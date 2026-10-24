@@ -3,6 +3,7 @@
 
 #[path = "common/executable.rs"]
 mod executable;
+use agent_delegate::user_unit::scope_unit;
 use agent_delegate::RunStore;
 use serde_json::Value;
 use std::ffi::OsString;
@@ -136,9 +137,14 @@ impl Fixture {
     }
 
     fn run(&self) -> (String, String) {
+        self.run_with(&[])
+    }
+
+    fn run_with(&self, extra: &[&str]) -> (String, String) {
         let output = self
             .agent_delegate()
             .args(self.run_arguments())
+            .args(extra)
             .output()
             .unwrap();
         assert!(
@@ -192,7 +198,10 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         if let Ok(runs) = self.store().list_paths() {
             for run in runs {
-                stop_unit(&format!("agent-delegate-supervisor-{}.scope", run.handle));
+                stop_unit(&scope_unit(&format!(
+                    "agent-delegate-supervisor-{}",
+                    run.handle
+                )));
                 stop_unit(&format!("agent-delegate-{}.scope", run.handle));
             }
         }
@@ -372,12 +381,27 @@ fn the_supervisor_unit_is_recorded_and_reported_by_status() {
 /// working for a caller that is gone.
 #[test]
 fn a_hangup_guardian_cancels_its_run_when_the_waiters_unit_stops() {
+    hangup_guardian_cancels_its_run(&[]);
+}
+
+/// The guardian of a run whose handle is near the file-name limit still gets
+/// a unit of its own. The rejected behaviour is a guardian unit name past
+/// systemd's limit, which leaves the guardian in the waiter's unit to die with
+/// it.
+#[test]
+fn a_long_label_keeps_the_hangup_guardian_in_its_own_unit() {
+    let label = "x".repeat(230);
+    hangup_guardian_cancels_its_run(&["--label", &label]);
+}
+
+fn hangup_guardian_cancels_its_run(run_options: &[&str]) {
     if let Some(reason) = user_manager_unavailable() {
         eprintln!("skipping caller-unit test: no reachable user systemd manager: {reason}");
         return;
     }
     let fixture = Fixture::with_backend("hangup", LONG_BACKEND_SECONDS);
-    let (handle, _) = fixture.run();
+    let (handle, stderr) = fixture.run_with(run_options);
+    assert!(!stderr.contains("shares the caller's cgroup"), "{stderr}");
     let unit = format!(
         "agent-delegate-test-waiter-{}-{}",
         std::process::id(),

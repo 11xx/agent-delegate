@@ -7,9 +7,13 @@
 //! new scope and only then executes the helper, so the helper never runs in the
 //! caller's control group. Without a reachable user manager the helper runs
 //! where its caller does, and the caller's unit decides its lifetime.
+//!
+//! A unit name stays within systemd's 255-character limit: a longer one keeps
+//! its leading part and ends in a digest of the whole name.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 use std::process::{Child, Command};
@@ -19,6 +23,12 @@ use std::time::{Duration, Instant};
 /// How long `systemd-run` may take to register a scope and start the helper.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
 const LAUNCH_POLL: Duration = Duration::from_millis(5);
+
+/// systemd's limit on a unit name, suffix included.
+const UNIT_NAME_MAX: usize = 255;
+const SCOPE_SUFFIX: &str = ".scope";
+/// Hex digits of the full name's SHA-256 kept in a shortened unit name.
+const DIGEST_DIGITS: usize = 32;
 
 /// Where a detached process runs relative to its caller's control group.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
@@ -79,6 +89,26 @@ pub fn manager_available() -> std::result::Result<(), String> {
     }
 }
 
+/// The scope unit for `name`, within systemd's unit-name limit. A name too
+/// long for it keeps its leading part and ends in a digest of the whole name,
+/// so distinct names keep distinct units.
+pub fn scope_unit(name: &str) -> String {
+    let stem_max = UNIT_NAME_MAX - SCOPE_SUFFIX.len();
+    if name.len() <= stem_max {
+        return format!("{name}{SCOPE_SUFFIX}");
+    }
+    let digest = format!("{:x}", Sha256::digest(name.as_bytes()));
+    let mut keep = stem_max - 1 - DIGEST_DIGITS;
+    while !name.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    format!(
+        "{}-{}{SCOPE_SUFFIX}",
+        &name[..keep],
+        &digest[..DIGEST_DIGITS]
+    )
+}
+
 /// This process's unified control group.
 pub fn own_cgroup() -> Option<String> {
     process_cgroup("self")
@@ -92,17 +122,17 @@ fn process_cgroup(process: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Spawn `program` in the transient scope `<name>.scope`. `configure` adds the
-/// helper's arguments, stdio and pre-exec hooks; it runs once for the scoped
-/// launch and again for a launch in the caller's control group when the scope
-/// cannot be created. The scoped child is returned only once it is running
+/// Spawn `program` in the transient scope [`scope_unit`] names for `name`.
+/// `configure` adds the helper's arguments, stdio and pre-exec hooks; it runs
+/// once for the scoped launch and again for a launch in the caller's control
+/// group when the scope cannot be created. The scoped child is returned only once it is running
 /// `program` inside the scope, so the caller may exit as soon as this returns.
 pub fn spawn(
     name: &str,
     program: &Path,
     configure: impl Fn(&mut Command) -> Result<()>,
 ) -> Result<(Child, Placement)> {
-    let unit = format!("{name}.scope");
+    let unit = scope_unit(name);
     let shared = |reason: String| -> Result<(Child, Placement)> {
         let mut command = Command::new(program);
         configure(&mut command)?;
@@ -117,7 +147,7 @@ pub fn spawn(
     let mut command = Command::new("systemd-run");
     command
         .args(["--user", "--scope", "--quiet", "--collect"])
-        .arg(format!("--unit={name}"))
+        .arg(format!("--unit={unit}"))
         .arg("--")
         .arg(program);
     configure(&mut command)?;
@@ -132,7 +162,7 @@ pub fn spawn(
     // whole helper command line that never names the unit counts. A zombie
     // keeps its cgroup, so an exit inside the scope was the helper's and one
     // outside it was systemd-run failing.
-    let unit_argument = format!("--unit={name}");
+    let unit_argument = format!("--unit={unit}");
     let mut helper_cmdline = Vec::new();
     for argument in command
         .get_args()
@@ -286,6 +316,59 @@ mod tests {
             .collect();
         for launch in launches {
             launch.join().unwrap();
+        }
+    }
+
+    /// A helper whose name is longer than systemd's unit-name limit still runs
+    /// in a scope of its own, and names that differ only past the limit keep
+    /// distinct scopes. The rejected behaviours are a scope name systemd
+    /// refuses, which leaves the helper in its caller's cgroup, and a
+    /// shortening that lets two helpers contend for one unit.
+    #[test]
+    fn a_name_past_the_unit_name_limit_still_gets_a_scope_of_its_own() {
+        let long = |tail: &str| {
+            format!(
+                "agent-delegate-test-long-{}-{}-{tail}",
+                std::process::id(),
+                "x".repeat(UNIT_NAME_MAX)
+            )
+        };
+        let (first, second) = (long("0"), long("1"));
+        assert_ne!(scope_unit(&first), scope_unit(&second));
+        assert_eq!(scope_unit(&first), scope_unit(&first));
+        for name in [&first, &second] {
+            let unit = scope_unit(name);
+            assert_eq!(unit.len(), UNIT_NAME_MAX, "{unit}");
+            assert!(unit.starts_with(&name[..64]), "{unit}");
+        }
+        let short = "agent-delegate-test-short";
+        assert_eq!(scope_unit(short), format!("{short}.scope"));
+
+        if let Err(reason) = manager_available() {
+            eprintln!("skipping user-unit test: {reason}");
+            return;
+        }
+        let helpers: Vec<_> = [&first, &second]
+            .into_iter()
+            .map(|name| {
+                spawn(name, Path::new("/bin/sleep"), |command| {
+                    command.arg("30");
+                    Ok(())
+                })
+                .unwrap()
+            })
+            .collect();
+        for (mut child, placement) in helpers {
+            let cgroup = process_cgroup(&child.id().to_string());
+            let _ = child.kill();
+            let _ = child.wait();
+            let unit = placement
+                .unit
+                .unwrap_or_else(|| panic!("long name fell back: {:?}", placement.shared_reason));
+            assert!(
+                cgroup.is_some_and(|cgroup| cgroup.ends_with(&format!("/{unit}"))),
+                "{unit}"
+            );
         }
     }
 

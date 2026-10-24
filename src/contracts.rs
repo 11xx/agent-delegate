@@ -983,6 +983,8 @@ run lifecycle
   transient agent-delegate-supervisor-<handle>.scope, and the backend runs
   inside it or in its memory scope. Queue and follow-up keepers, completion
   watchers and --cancel-on-hangup guardians start in scopes of their own.
+  A unit name past systemd's 255-character limit keeps its leading part and
+  ends in a digest of the whole name.
   meta.json supervisor_unit and status name the unit and the cgroup the
   supervisor read from inside it. Without a reachable user systemd manager
   the supervisor shares the caller's cgroup; `run` says so in one stderr line
