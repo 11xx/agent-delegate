@@ -1660,3 +1660,106 @@ fn usage_is_coalesced_once_per_turn() {
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].data["tokens"]["input"], 2);
 }
+
+/// The `events --pending --json` answers for `handles` and `consumer`.
+fn pending_answers(fixture: &Fixture, consumer: &str, handles: &[&str], ack: bool) -> Vec<Value> {
+    let mut command = fixture.command();
+    command.args(["events", "--pending", "--json", "--consumer", consumer]);
+    for handle in handles {
+        command.args(["--run", handle]);
+    }
+    if ack {
+        command.arg("--ack");
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// Claim: `events --pending --json --run` answers each named local run with
+/// its delivery state for the consumer: pending with the terminal event,
+/// acknowledged with the acknowledgement's seq and time, no-terminal, or
+/// no-log, and `--ack` reports the state it left. Rejects an answer a caller
+/// has to infer from empty output.
+#[test]
+fn pending_json_names_each_local_runs_delivery_state() {
+    let fixture = Fixture::new();
+    let finished = fixture.launch(&[], None);
+    fixture.finish(&finished);
+    let unlogged = fixture.launch(&[], None);
+    fixture.finish(&unlogged);
+    let paths = fixture.paths(&unlogged);
+    fs::remove_file(&paths.events).unwrap();
+    fs::remove_file(&paths.state).unwrap();
+    let gate = fixture.root.join("gate");
+    let running = fixture.launch(&[], Some(&gate));
+    fixture.await_event(&running, "started");
+
+    let answers = pending_answers(&fixture, "lead", &[&finished, &unlogged, &running], false);
+    let states: Vec<&str> = answers
+        .iter()
+        .map(|answer| answer["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["pending", "no-log", "no-terminal"], "{answers:?}");
+    assert_eq!(answers[0]["schema"], "agent-delegate-pending/1");
+    assert_eq!(answers[0]["run"], finished.as_str());
+    assert_eq!(answers[0]["consumer"], "lead");
+    assert_eq!(answers[0]["terminal"]["kind"], "exited");
+
+    let acked = pending_answers(&fixture, "lead", &[&finished], true);
+    assert_eq!(acked[0]["state"], "acknowledged", "{acked:?}");
+    let acknowledgement = fixture
+        .events(&finished)
+        .into_iter()
+        .rfind(|event| event.kind == "acknowledged")
+        .unwrap();
+    assert_eq!(acknowledgement.data["consumer"], "lead");
+    assert_eq!(acked[0]["acknowledged"]["seq"], acknowledgement.seq);
+    assert_eq!(
+        acked[0]["acknowledged"]["ts"],
+        json!(acknowledgement.ts),
+        "{acked:?}"
+    );
+    assert_eq!(
+        pending_answers(&fixture, "lead", &[&finished], true),
+        acked,
+        "a repeated --ack writes nothing new"
+    );
+    fs::write(&gate, "").unwrap();
+    fixture.finish(&running);
+}
+
+/// Claim: an unreadable event log is an error with a non-zero exit under
+/// `events --pending --json`. Rejects reporting it as a delivery state.
+#[test]
+fn pending_json_refuses_an_unreadable_log() {
+    let fixture = Fixture::new();
+    let handle = fixture.launch(&[], None);
+    fixture.finish(&handle);
+    let paths = fixture.paths(&handle);
+    fs::set_permissions(&paths.events, fs::Permissions::from_mode(0o000)).unwrap();
+    let output = fixture
+        .command()
+        .args([
+            "events",
+            "--pending",
+            "--json",
+            "--consumer",
+            "lead",
+            "--run",
+        ])
+        .arg(&handle)
+        .output()
+        .unwrap();
+    fs::set_permissions(&paths.events, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "{output:?}");
+}

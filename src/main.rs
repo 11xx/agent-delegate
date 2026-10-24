@@ -896,6 +896,10 @@ struct EventsArgs {
     /// Acknowledge each pending run after printing its terminal event.
     #[arg(long, requires = "pending")]
     ack: bool,
+    /// With --pending --run, print one agent-delegate-pending/1 answer per
+    /// named run instead of the pending terminal events.
+    #[arg(long, requires_all = ["pending", "runs"])]
+    json: bool,
     /// With --follow, how a named hosted run's provider session is read.
     #[command(flatten)]
     hosted: HostedWatchArgs,
@@ -3864,13 +3868,25 @@ fn command_events(args: EventsArgs) -> Result<Option<i32>> {
     let store = RunStore::from_env()?;
     if args.pending {
         let consumer = args.consumer.as_deref().expect("pending requires consumer");
-        for paths in select_runs(
-            &store,
-            &args.runs,
-            args.caller_session.as_deref(),
-            "events --pending",
-        )? {
+        // A named hosted run is read from its recorded log, never its provider.
+        let selected = if args.runs.is_empty() {
+            matching_event_runs(&store, args.caller_session.as_deref())?
+        } else {
+            named_runs(&store, &args.runs, None)?
+        };
+        for paths in selected {
             let _ = agent_delegate::reconcile_lost_executor(&paths);
+            if args.json {
+                use agent_delegate::events::{self, Delivery};
+                let mut delivery = events::delivery(&paths, consumer)?;
+                if args.ack && matches!(delivery, Delivery::Pending(_)) {
+                    events::acknowledge(&paths, consumer)?;
+                    delivery = events::delivery(&paths, consumer)?;
+                }
+                outln!("{}", delivery.to_json(&paths.handle, consumer));
+                CliStdout::lock().flush()?;
+                continue;
+            }
             if let Some(terminal) = agent_delegate::events::pending(&paths, consumer)? {
                 outln!("{}", serde_json::to_string(&terminal)?);
                 CliStdout::lock().flush()?;

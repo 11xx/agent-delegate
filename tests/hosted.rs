@@ -711,14 +711,6 @@ fn steering_and_restarting_commands_refuse_a_hosted_run() {
     let handle = handle_of(&fixture.launch_with(&adapter, &[]));
     let brief = fixture.brief.to_string_lossy().into_owned();
     for args in [
-        vec![
-            "events",
-            "--pending",
-            "--consumer",
-            "collect",
-            "--run",
-            handle.as_str(),
-        ],
         vec!["follow-up", handle.as_str(), "--brief", brief.as_str()],
         vec!["steer", handle.as_str(), "--message", "faster"],
         vec!["cancel", handle.as_str()],
@@ -969,7 +961,8 @@ fn the_guide_states_the_hosted_contract() {
         "69, the cannot-be-observed status, means the watcher stopped and the run stays dispatched",
         "five unavailable answers in a row",
         "wait and follow refuse it with 69, and an uncertain one names reconcile",
-        "cancel, steer, follow-up, exchange, resume, fork, watch, wait-any, ack and events --pending refuse a hosted run: steering and cancelling a hosted session are not built",
+        "cancel, steer, follow-up, exchange, resume, fork, watch, wait-any and ack refuse a hosted run: steering and cancelling a hosted session are not built",
+        "events --pending --run reads a hosted run's recorded event log and calls no provider",
         "--arc refuses",
         "hosted_adapter in config.json",
     ] {

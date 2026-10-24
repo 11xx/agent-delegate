@@ -1155,3 +1155,81 @@ fn observe_runs_from_an_argv_with_the_recorded_cursor() {
     );
     assert!(calls.iter().all(|call| call["stdin"] == ""));
 }
+
+/// `events --pending --consumer CONSUMER --run HANDLE` with `extra` flags.
+fn pending(fixture: &Fixture, handle: &str, consumer: &str, extra: &[&str]) -> Output {
+    let mut args = vec![
+        "events",
+        "--pending",
+        "--consumer",
+        consumer,
+        "--run",
+        handle,
+    ];
+    args.extend_from_slice(extra);
+    let output = fixture.agent_delegate(&args);
+    assert!(output.status.success(), "{}", text(&output));
+    output
+}
+
+fn answer(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// Claim: `events --pending --run` reads a finished hosted run's recorded
+/// event log like a local run's: it prints the terminal event, `--ack`
+/// acknowledges that consumer only, and a second read is empty. Rejects
+/// refusing a hosted run, which leaves its lead never prompted.
+#[test]
+fn pending_reads_and_acknowledges_a_hosted_run() {
+    let fixture = Fixture::new();
+    let all = [input(1), output(2), result(3, false)];
+    let handle = fixture.dispatched(vec![step("idle", &all)]);
+    assert!(fixture.wait(&handle, &[]).status.success());
+    let observed = fixture.observe_calls().len();
+
+    let printed = pending(&fixture, &handle, "lead", &[]);
+    let terminal = answer(&printed);
+    assert_eq!(terminal["kind"], "exited", "{}", text(&printed));
+    assert_eq!(terminal["data"]["hosted_state"], "turn-ended");
+    let acked = pending(&fixture, &handle, "lead", &["--ack"]);
+    assert_eq!(answer(&acked), terminal);
+    assert!(pending(&fixture, &handle, "lead", &[]).stdout.is_empty());
+    assert_eq!(
+        answer(&pending(&fixture, &handle, "other", &[])),
+        terminal,
+        "another consumer stays pending"
+    );
+    let json = answer(&pending(&fixture, &handle, "lead", &["--json"]));
+    assert_eq!(json["state"], "acknowledged", "{json}");
+    assert_eq!(fixture.observe_calls().len(), observed, "a provider call");
+}
+
+/// Claim: a hosted run whose terminal event is not recorded is not pending,
+/// `--json` names it no-terminal, or no-log before it has a log, and the
+/// read calls no provider. Rejects observing the provider session from a
+/// delivery check.
+#[test]
+fn a_hosted_run_without_a_recorded_terminal_is_not_pending() {
+    let fixture = Fixture::new();
+    let handle = fixture.dispatched(vec![step("running", &[input(1)])]);
+    let unlogged = answer(&pending(&fixture, &handle, "lead", &["--json"]));
+    let events = fixture.run_dir(&handle).join("events.jsonl");
+    assert!(!events.exists(), "an unwatched run has no log");
+    assert_eq!(unlogged["state"], "no-log", "{unlogged}");
+    let output = fixture.wait(&handle, &["--timeout", "2"]);
+    assert_eq!(output.status.code(), Some(124), "{}", text(&output));
+    assert!(events.exists());
+    fixture.observe(vec![unavailable("pending-must-not-observe")]);
+    let observed = fixture.observe_calls().len();
+
+    assert!(pending(&fixture, &handle, "lead", &[]).stdout.is_empty());
+    assert!(pending(&fixture, &handle, "lead", &["--ack"])
+        .stdout
+        .is_empty());
+    let json = answer(&pending(&fixture, &handle, "lead", &["--json", "--ack"]));
+    assert_eq!(json["state"], "no-terminal", "{json}");
+    assert_eq!(json["run"], handle.as_str());
+    assert_eq!(fixture.observe_calls().len(), observed, "a provider call");
+    assert_eq!(fixture.status_json(&handle)["state"], "dispatched");
+}

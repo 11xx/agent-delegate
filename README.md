@@ -463,10 +463,12 @@ a harness row mirroring it ends at its final state. An uncertain or reserved
 run waits until it has a session.
 
 `cancel`, `steer`, `follow-up`, `exchange`, `resume`, `fork`, `watch`,
-`wait-any`, `ack` and `events --pending` refuse a hosted run with a message
-naming what is missing: steering and cancelling a hosted session are not
-built. `rerun` refuses it; none falls back to local-process behavior.
-Selection by caller session leaves hosted runs out. Options that shape a local
+`wait-any` and `ack` refuse a hosted run with a message naming what is
+missing: steering and cancelling a hosted session are not built. `rerun`
+refuses it; none falls back to local-process behavior. `events --pending
+--run HANDLE` reads a hosted run's recorded event log as it does a local
+run's and calls no provider; a hosted run whose terminal event is not yet
+recorded is not pending. Selection by caller session leaves hosted runs out. Options that shape a local
 process (`--steerable`, `--memory-max`, `--sandbox`, `--attach` and the
 others) refuse with `--hosted`.
 
@@ -802,6 +804,20 @@ the run log. `events` reports malformed or unreadable event logs as errors.
 selected run pending for that consumer, and exits. With `--ack` each printed
 run is then acknowledged, so repeated calls print each terminal event once.
 `--pending` does not combine with `--follow`, `--after` or `--cursor`.
+
+With `--json`, which requires `--run`, `--pending` prints one
+`agent-delegate-pending/1` line per named run instead, so a caller never
+infers a state from empty output:
+
+```json
+{"schema":"agent-delegate-pending/1","run":"HANDLE","consumer":"NAME","state":"pending","terminal":{"kind":"exited","seq":4,"...":"..."}}
+{"schema":"agent-delegate-pending/1","run":"HANDLE","consumer":"NAME","state":"acknowledged","acknowledged":{"seq":5,"ts":"2026-01-01T00:00:00Z"}}
+```
+
+`state` is `pending` (with the `terminal` event), `acknowledged` (with the
+`seq` and `ts` of the consumer's `acknowledged` event), `no-terminal` or
+`no-log`. With `--ack` the line reports the state the acknowledgement left.
+An unreadable event log exits 1 rather than reporting a state.
 
 ### `ack`
 

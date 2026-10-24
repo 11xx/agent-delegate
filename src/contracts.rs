@@ -203,9 +203,11 @@ completed or exited or prints an exit status. attach names a dispatched
 hosted run, and one final since the consumer's first attach that the consumer
 has not acknowledged, with a follow argv; an uncertain or reserved run waits
 until it has a session. cancel, steer, follow-up, exchange, resume, fork,
-watch, wait-any, ack and events --pending refuse a hosted run: steering and
-cancelling a hosted session are not built. rerun refuses it, and none falls
-back to local-process behavior. --arc refuses: an Arc run dispatch binds a
+watch, wait-any and ack refuse a hosted run: steering and cancelling a
+hosted session are not built. events --pending --run reads a hosted run's
+recorded event log and calls no provider; one without a recorded terminal
+event is not pending, and selection by caller session leaves hosted runs
+out. rerun refuses it, and none falls back to local-process behavior. --arc refuses: an Arc run dispatch binds a
 native executor session, and a hosted run's provider session is not one; its
 final states end a turn, not the task. Hosted work reaches Arc through
 collection. Options that shape a local process refuse with --hosted.
@@ -250,7 +252,12 @@ the failed write on stderr and leaves the results pending.
 acknowledged {consumer, through_seq} records that a consumer took a run's
 terminal result; a run is pending for a consumer until then. wait records
 consumer collect when it returns a terminal result. Runs without an event log
-are never pending.
+are never pending. events --pending --json --consumer NAME --run HANDLE...
+[--ack] prints one agent-delegate-pending/1 line per named run: {schema, run,
+consumer, state}, state pending with terminal (the terminal event),
+acknowledged with acknowledged {seq, ts} of the consumer's acknowledgement,
+no-terminal, or no-log. With --ack it reports the state the acknowledgement
+left. An unreadable event log exits 1 with no answer for that run.
 
 Harness adapters read JSON: status HANDLE --json, wait --json, watch --json,
 list --caller-session SESSION, and list --summary [--consumer NAME] --json for

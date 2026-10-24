@@ -1150,29 +1150,94 @@ pub const COLLECT_CONSUMER: &str = "collect";
 /// The terminal event of a run that `consumer` has not yet acknowledged. A run
 /// without an event log is never pending.
 pub fn pending(paths: &RunPaths, consumer: &str) -> Result<Option<RunEvent>> {
-    if !paths.events.exists() {
-        return Ok(None);
+    Ok(match delivery(paths, consumer)? {
+        Delivery::Pending(terminal) => Some(terminal),
+        _ => None,
+    })
+}
+
+/// Where a run's terminal result stands for one consumer.
+#[derive(Debug, Clone)]
+pub enum Delivery {
+    /// The run has no event log.
+    NoLog,
+    /// The log records no terminal event.
+    NoTerminal,
+    /// The terminal event, not yet acknowledged by the consumer.
+    Pending(RunEvent),
+    /// The consumer's earliest `acknowledged` event reaching the terminal.
+    Acknowledged(RunEvent),
+}
+
+pub const DELIVERY_SCHEMA: &str = "agent-delegate-pending/1";
+
+impl Delivery {
+    pub fn state(&self) -> &'static str {
+        match self {
+            Self::NoLog => "no-log",
+            Self::NoTerminal => "no-terminal",
+            Self::Pending(_) => "pending",
+            Self::Acknowledged(_) => "acknowledged",
+        }
     }
-    Ok(pending_in(&read(paths)?, consumer))
+
+    /// The `agent-delegate-pending/1` answer for `handle` and `consumer`.
+    pub fn to_json(&self, handle: &str, consumer: &str) -> Value {
+        let mut answer = json!({
+            "schema": DELIVERY_SCHEMA,
+            "run": handle,
+            "consumer": consumer,
+            "state": self.state(),
+        });
+        match self {
+            Self::Pending(terminal) => answer["terminal"] = json!(terminal),
+            Self::Acknowledged(event) => {
+                answer["acknowledged"] = json!({"seq": event.seq, "ts": event.ts});
+            }
+            Self::NoLog | Self::NoTerminal => {}
+        }
+        answer
+    }
+}
+
+/// Read the run's recorded event log for `consumer`'s delivery state. An
+/// unreadable log is an error.
+pub fn delivery(paths: &RunPaths, consumer: &str) -> Result<Delivery> {
+    if !paths.events.exists() {
+        return Ok(Delivery::NoLog);
+    }
+    Ok(delivery_in(&read(paths)?, consumer))
+}
+
+/// [`delivery`] among a logged run's events.
+pub fn delivery_in(events: &[RunEvent], consumer: &str) -> Delivery {
+    let Some(terminal) = events.iter().find(|event| is_terminal(&event.kind)) else {
+        return Delivery::NoTerminal;
+    };
+    events
+        .iter()
+        .find(|event| {
+            event.kind == "acknowledged"
+                && event.data.get("consumer").and_then(Value::as_str) == Some(consumer)
+                && event
+                    .data
+                    .get("through_seq")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|through| through >= terminal.seq)
+        })
+        .map_or_else(
+            || Delivery::Pending(terminal.clone()),
+            |event| Delivery::Acknowledged(event.clone()),
+        )
 }
 
 /// The terminal event among a logged run's events that `consumer` has not yet
 /// acknowledged.
 pub fn pending_in(events: &[RunEvent], consumer: &str) -> Option<RunEvent> {
-    let terminal = events
-        .iter()
-        .find(|event| is_terminal(&event.kind))?
-        .clone();
-    let acknowledged = events.iter().any(|event| {
-        event.kind == "acknowledged"
-            && event.data.get("consumer").and_then(Value::as_str) == Some(consumer)
-            && event
-                .data
-                .get("through_seq")
-                .and_then(Value::as_u64)
-                .is_some_and(|through| through >= terminal.seq)
-    });
-    (!acknowledged).then_some(terminal)
+    match delivery_in(events, consumer) {
+        Delivery::Pending(terminal) => Some(terminal),
+        _ => None,
+    }
 }
 
 /// Record that `consumer` took the run's terminal result. Returns the
