@@ -3539,8 +3539,11 @@ fn command_hook_codex() -> Result<()> {
     let (runs, unattributed) = thread_event_runs(&store, thread)?;
     // A bare wake is rejected only while every run in the store reads as
     // owing this thread nothing. A run without metadata cannot be attributed,
-    // so it reads that way only while it holds no result at all.
+    // so it reads that way only while it holds no result at all. A watcher on
+    // one of the thread's runs queued the wake, so a store holding none of
+    // them is not the history the wake came from.
     let mut stale_wake = is_bare_completion_wake(&payload, thread)
+        && !runs.is_empty()
         && unattributed
             .iter()
             .all(|paths| !paths.events.exists() && holds_no_result(paths));

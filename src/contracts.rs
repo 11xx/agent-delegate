@@ -576,13 +576,14 @@ installed as a UserPromptSubmit hook in ~/.codex/hooks.json:
 Hook run blocks fit within 6000 UTF-8 bytes with explicit context elision and
 their full-result collection command.
 A prompt that is exactly the thread's wake line is answered with decision
-block when a complete, readable scan of the store shows each of the thread's
-runs reported or collected with its launches settled, or still without an
-exit record, and no run without metadata holding an exit record or event
-log. Codex consumes that stale wake before normal sampling; the block carries
-no results and acknowledges nothing. A decorated wake, any other prompt, and
-a scan with an unreadable or deferred run, or an exit record whose terminal
-event is not visible, keep the wake and its recovery path.
+block when a complete, readable scan of the store finds the thread's runs and
+shows each of them reported or collected with its launches settled, or still
+without an exit record, and no run without metadata holding an exit record or
+event log. Codex consumes that stale wake before normal sampling; the block
+carries no results and acknowledges nothing. A decorated wake, any other
+prompt, and a scan with no run of the thread, an unreadable or deferred run,
+or an exit record whose terminal event is not visible, keep the wake and its
+recovery path.
 Without the hook, run the command the wake line names. A caller explicitly
 collecting a retained result can use agent-delegate wait <HANDLE>.
 

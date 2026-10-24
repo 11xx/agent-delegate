@@ -777,3 +777,26 @@ fn a_run_finishing_after_a_rejection_is_attached_by_the_next_wake() {
     assert_eq!(block_handles(&hook_context(&output.stdout)), vec![live]);
     assert!(rejection(&fixture.wake("T1").stdout).is_some());
 }
+
+/// A watcher on one of the thread's runs queued the wake, so a store holding
+/// none of the thread's runs cannot prove it stale: the wake is kept, also
+/// when only other threads' runs are there.
+#[test]
+fn a_store_without_the_threads_runs_keeps_the_wake() {
+    let fixture = Fixture::new();
+    let output = fixture.wake("T1");
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    fixture.finished_run("T2");
+    fixture.hook_stdout("T2");
+    assert!(rejection(&fixture.wake("T2").stdout).is_some());
+    let output = fixture.wake("T1");
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}

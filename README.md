@@ -830,11 +830,12 @@ scan of the store shows that nothing is owed to the thread, the hook writes
 {"decision":"block","reason":"[agent-delegate] no delegated result is owed to this thread"}
 ```
 
-and Codex consumes the wake before normal sampling. Nothing is owed when each
-of the thread's runs was reported or collected and has no automatic follow-up
-launch still dispatching or in flight, or has neither an exit record nor a
-terminal event, and no run without metadata has an exit record or an event
-log. The rejection carries no context and acknowledges nothing. A wake
+and Codex consumes the wake before normal sampling. Nothing is owed when the
+store holds runs of the thread, each of them was reported or collected and has
+no automatic follow-up launch still dispatching or in flight, or has neither an
+exit record nor a terminal event, and no run without metadata has an exit
+record or an event log. A watcher on one of the thread's runs queued the wake,
+so a store holding none of them is not the history it came from. The rejection carries no context and acknowledges nothing. A wake
 decorated with follow-up outcomes, a prompt that quotes, embeds, trims or
 extends the line, another thread's line and a payload missing either field are
 never rejected, and neither is a wake whose scan meets an unreadable log, a
