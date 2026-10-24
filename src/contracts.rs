@@ -686,7 +686,11 @@ prompt is submitted, typed or queued. The PostToolUse entry, with no matcher,
 runs after every successful tool call and carries them into a turn still busy
 with its own tools, labelled PostToolUse, at no request of its own; it never
 writes a decision or blocks the tool. A payload naming another event, or
-none, is answered as a UserPromptSubmit.
+none, is answered as a UserPromptSubmit. A prompt scans the whole store; a
+tool call reads only the runs listed under callers/<session>/ beside runs/,
+which dispatch and each prompt scan write, so a run missing there waits for
+the next prompt, and a tool call with nothing to carry makes no backend
+call.
 Hook run blocks fit within 6000 UTF-8 bytes with explicit context elision and
 their full-result collection command, and all blocks within 8000 bytes, inside
 Codex's default 2500-token hook context limit; an N more finished runs line

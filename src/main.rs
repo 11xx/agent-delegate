@@ -2326,6 +2326,14 @@ fn start_plan(
         }
     }
     paths.write_meta(&meta)?;
+    if let Some(caller) = &meta.caller {
+        if let Err(error) = store.index_caller_run(&caller.session, &paths.handle) {
+            eprintln!(
+                "warning: caller-index-unrecorded: run {}: {error:#}",
+                paths.handle
+            );
+        }
+    }
     agent_delegate::events::dispatch(&paths, &meta)?;
     if let Some(session_id) = &meta.session_id {
         agent_delegate::events::emit_best_effort(
@@ -3855,7 +3863,11 @@ fn command_hook_codex() -> Result<()> {
         .context("hook payload has no session_id")?;
     let event = codex_hook_event(&payload);
     let store = RunStore::from_env()?;
-    let (runs, unattributed) = thread_event_runs(&store, thread)?;
+    // A tool call is never a wake, so it reads no unattributed run.
+    let (runs, unattributed) = match event {
+        "PostToolUse" => (indexed_thread_event_runs(&store, thread)?, Vec::new()),
+        _ => thread_event_runs(&store, thread)?,
+    };
     // A bare wake is rejected only while every run in the store reads as
     // owing this thread nothing. A run without metadata cannot be attributed,
     // so it reads that way only while it holds no result at all. A watcher on
@@ -4475,13 +4487,19 @@ fn matching_event_runs(store: &RunStore, caller_session: Option<&str>) -> Result
 }
 
 /// The event runs `thread` dispatched, and the runs without metadata to
-/// attribute them by.
+/// attribute them by, from a scan of the whole store. Each run found is
+/// listed in the thread's caller index, so once the thread has been
+/// scanned the index holds every run of it, those whose dispatch wrote no
+/// entry included.
 fn thread_event_runs(store: &RunStore, thread: &str) -> Result<(Vec<RunPaths>, Vec<RunPaths>)> {
     let mut runs = Vec::new();
     let mut unattributed = Vec::new();
     for path in store.list_paths()? {
         match event_run_attribution(&path, Some(thread))? {
-            Some(true) => runs.push(path),
+            Some(true) => {
+                let _ = store.index_caller_run(thread, &path.handle);
+                runs.push(path);
+            }
             Some(false) => {}
             None => unattributed.push(path),
         }
@@ -4493,6 +4511,19 @@ fn thread_event_runs(store: &RunStore, thread: &str) -> Result<(Vec<RunPaths>, V
 /// dispatched by it. A hosted run has no event stream.
 fn event_run_matches(path: &RunPaths, caller_session: Option<&str>) -> Result<bool> {
     Ok(event_run_attribution(path, caller_session)?.unwrap_or(false))
+}
+
+/// The event runs the caller index lists for `thread` whose recorded caller
+/// is that thread. Reading only these keeps the scan's cost proportional to
+/// the thread's runs rather than the store's.
+fn indexed_thread_event_runs(store: &RunStore, thread: &str) -> Result<Vec<RunPaths>> {
+    let mut runs = Vec::new();
+    for path in store.indexed_caller_paths(thread)? {
+        if event_run_attribution(&path, Some(thread))? == Some(true) {
+            runs.push(path);
+        }
+    }
+    Ok(runs)
 }
 
 /// [`event_run_matches`], or `None` for a run without metadata.

@@ -1039,3 +1039,80 @@ fn stage_names(paths: &RunPaths) -> Vec<String> {
         .map(|event| event.data["stage"].as_str().unwrap().to_owned())
         .collect()
 }
+
+/// Claim: a tool call's scan reads only the runs its own thread dispatched,
+/// so another caller's run, even one whose record cannot be read, neither
+/// slows nor stops the carry. Rejects a carry that scans every run in the
+/// store.
+#[test]
+fn post_tool_use_reads_only_the_threads_runs() {
+    let fixture = Fixture::new();
+    let other = fixture.finished_run("T2");
+    fs::write(fixture.paths(&other).meta, "{broken").unwrap();
+    let handle = fixture.finished_run("T1");
+    assert_eq!(block_handles(&fixture.carried("T1")), vec![handle]);
+}
+
+/// Claim: a run the caller index does not list, such as one whose dispatch
+/// wrote no entry, is carried by tool calls once a prompt of its
+/// thread has scanned the store and indexed it. Rejects a prompt scan that
+/// leaves the index as it found it.
+#[test]
+fn a_prompt_indexes_the_threads_unlisted_runs_for_tool_calls() {
+    let fixture = Fixture::new();
+    let handle = fixture.held_run("T1");
+    let entry = fixture
+        .state
+        .join("agent-delegate/callers/T1")
+        .join(&handle);
+    fs::remove_file(&entry).unwrap();
+    assert!(fixture.submit("T1", "continue").stdout.is_empty());
+    fixture.release();
+    fixture.await_finished(&handle);
+    assert_eq!(block_handles(&fixture.carried("T1")), vec![handle]);
+}
+
+/// Claim: a tool call meeting a run whose lock another process holds waits
+/// no longer than the scan's 1.5-second budget, prints nothing for it and
+/// leaves it pending, and a later tool call carries it once the lock is
+/// free. Rejects a carry that waits on the lock, which holds the tool call
+/// up until Codex times the hook out.
+#[test]
+fn a_locked_run_holds_a_tool_call_no_longer_than_the_scan_budget() {
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+    let fixture = Fixture::new();
+    let handle = fixture.finished_run("T1");
+    let paths = fixture.paths(&handle);
+    let lock = fs::File::open(paths.dir.join(".lifecycle.lock")).unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let mut child = fixture
+        .command()
+        .args(["hook", "codex"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(tool_use_payload("T1").to_string().as_bytes())
+        .unwrap();
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > Duration::from_secs(4) {
+            let _ = child.kill();
+            panic!("the tool call waited on the run's lock");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("skip {handle}")));
+    drop(lock);
+    assert!(events::pending(&paths, "codex-hook").unwrap().is_some());
+    assert_eq!(block_handles(&fixture.carried("T1")), vec![handle]);
+}

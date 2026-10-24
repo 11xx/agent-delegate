@@ -1068,6 +1068,14 @@ developer message after the tool's output, so the result costs no request of
 its own and the wake queued for it is later rejected as stale. A payload
 naming any other event, or none, is answered as a `UserPromptSubmit`.
 
+A prompt scans every run in the store. A tool call, which runs the hook far
+more often, reads only the runs the [caller index](#run-store) lists for the
+thread, so its cost follows the thread's runs, not the store's, and with
+nothing to carry it makes no backend call. A run the
+index does not list, such as one whose dispatch wrote no entry, waits
+for the thread's next prompt, which delivers it if it has finished and
+indexes it for later tool calls otherwise.
+
 It selects runs whose caller session is that thread and that are
 pending for both consumer `codex-hook` and `collect`, so a run already
 collected with `wait` is not reported. For each, oldest terminal `ts` first, it
@@ -2612,7 +2620,13 @@ one version of the boundary file the run's span start is read from
 absent). Each key is a cache, trusted only while its file keeps the length,
 modification and change times and inode the key records: a missing or
 out-of-date key is rebuilt from the run's files, and a key without its run is
-ignored.
+ignored. `callers/<session>/<handle>` is an empty entry listing a run the
+session dispatched, written at dispatch and by each `hook codex` prompt scan
+for the runs of its thread. The index is a list of candidates for
+[`hook codex`](#hook-codex) on a tool call: a reader still checks each run's
+recorded caller, and an entry without its run is ignored. A session id that
+is not a single path component of letters, digits, `-`, `_` and `.` has no
+index.
 
 Each run directory contains:
 

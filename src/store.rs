@@ -1239,6 +1239,56 @@ impl RunStore {
         Ok(RunPaths::from_dir(handle.to_owned(), dir))
     }
 
+    /// The directory indexing the runs `session` dispatched, one empty entry
+    /// per run named by its handle, or `None` for a session id that is not a
+    /// single safe path component.
+    fn caller_index_dir(&self, session: &str) -> Option<PathBuf> {
+        validate_handle(session).ok()?;
+        Some(self.root.join("callers").join(session))
+    }
+
+    /// Record in the caller index that `session` dispatched `handle`. The
+    /// index lists candidates only: a reader still checks each run's recorded
+    /// caller, and a run it misses is found by a full scan of the store.
+    pub fn index_caller_run(&self, session: &str, handle: &str) -> Result<()> {
+        validate_handle(handle)?;
+        let Some(dir) = self.caller_index_dir(session) else {
+            return Ok(());
+        };
+        create_dir_all(&dir).with_context(|| format!("create caller index {}", dir.display()))?;
+        let entry = dir.join(handle);
+        match OpenOptions::new().write(true).create_new(true).open(&entry) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => {
+                Err(error).with_context(|| format!("index caller run {}", entry.display()))
+            }
+        }
+    }
+
+    /// The runs the caller index lists for `session`, sorted by handle.
+    pub fn indexed_caller_paths(&self, session: &str) -> Result<Vec<RunPaths>> {
+        let Some(dir) = self.caller_index_dir(session) else {
+            return Ok(Vec::new());
+        };
+        let entries = match read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("read caller index {}", dir.display()))
+            }
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry = entry.context("read caller index entry")?;
+            if let Ok(paths_for) = self.paths(&entry.file_name().to_string_lossy()) {
+                paths.push(paths_for);
+            }
+        }
+        paths.sort_by(|left, right| left.handle.cmp(&right.handle));
+        Ok(paths)
+    }
+
     pub fn has_handle(&self, handle: &str) -> bool {
         self.paths(handle)
             .map(|paths| paths.dir.is_dir())
