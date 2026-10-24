@@ -306,12 +306,17 @@ each transport-accepted wake, taken in release order, claims the first
 unclaimed turn of the caller's rollout with turn_attribution.turn_trigger
 queue that started after the wake's released stage and is not another
 sender's queued message (a turn recording user messages, none of them the
-wake line). A turn's requests are its token_count events, a repeat of the
-previous cumulative total not counted. Its outcome is context-emitted or
-suppressed when hook codex recorded that stage between the turn's start and
-the next turn's, else nothing. requests sums the wake turns and
-carrying_nothing_new those whose outcome is not context-emitted, so a stale
-wake the hook blocked counts zero. The rollout is found through the native
+wake line). A turn's requests are the distinct response ids of its
+token_usage_records, a remote compaction's included, and the token_count
+events mirroring them add none; a rollout without usage records counts each
+token_count that moved the cumulative total, which a compaction never does.
+request_basis (usage-records or token-count-advances) names the basis. A
+turn's outcome is context-emitted or suppressed when hook codex recorded that
+stage between the turn's start and the next turn's, else nothing. requests
+sums the wake turns and carrying_nothing_new those whose outcome is not
+context-emitted. A stale wake the hook blocked counts zero below Codex's
+compaction threshold; a wake turn opening above it compacts before the hook
+runs, and that compaction is counted. The rollout is found through the native
 Codex store and read from its last 16 MiB: a wake released before that
 window reads read-window, one with no matching turn wake-turn-not-found. A
 caller reads as not attributed, never zero, when its rollout is missing

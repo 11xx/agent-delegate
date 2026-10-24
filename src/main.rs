@@ -176,10 +176,11 @@ enum Command {
     /// Report recorded delivery stages and the lead provider requests that
     /// delegated delivery cost each caller.
     ///
-    /// Read only. A Codex caller's requests are the `token_count` events of
-    /// the queue-triggered turns its runs' wakes opened, read from the last
-    /// 16 MiB of its rollout; a caller whose turns cannot be correlated reads
-    /// as not attributed. No stage says a model read or understood a result.
+    /// Read only. A Codex caller's requests are the distinct responses of
+    /// the queue-triggered turns its runs' wakes opened, compactions
+    /// included, read from the last 16 MiB of its rollout; a caller whose
+    /// turns cannot be correlated reads as not attributed. No stage says a
+    /// model read or understood a result.
     Delivery(DeliveryArgs),
     /// Wait for whichever selected run finishes next and collect it.
     ///

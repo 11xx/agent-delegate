@@ -988,12 +988,19 @@ Requests are counted, not turns. For a Codex caller, each
 turn of the caller's rollout whose `turn_attribution.turn_trigger` is
 `queue`, that started after the wake's `released` stage, and that is not
 another sender's queued message: a turn recording user messages, none of
-which is the wake line. A turn's requests are its `token_count` events, a
-repeat of the previous cumulative total not counted. Its outcome is
-`context-emitted` or `suppressed` when `hook codex` recorded that stage
-between the turn's start and the next turn's, else `nothing`. `requests`
-sums the wake turns and `carrying_nothing_new` the subset whose outcome is
-not `context-emitted`, so a stale wake the hook blocked counts zero.
+which is the wake line. A turn's requests are the distinct response ids of
+its `token_usage_record`s, a remote compaction's included; the `token_count`
+events mirroring them add none. A rollout without usage records counts
+instead each `token_count` that moved the cumulative total, which a
+compaction never does, and `request_basis` (`usage-records` or
+`token-count-advances`) names which basis a caller was counted on. A turn's
+outcome is `context-emitted` or `suppressed` when `hook codex` recorded that
+stage between the turn's start and the next turn's, else `nothing`.
+`requests` sums the wake turns and `carrying_nothing_new` the subset whose
+outcome is not `context-emitted`. A stale wake the hook blocked counts zero
+while the thread is below Codex's compaction threshold; a wake turn that
+opens above it compacts before the hook runs, and that compaction is
+counted.
 
 The rollout is located through the native Codex store and only its last
 16 MiB is read. A wake released before that window has its run's requests

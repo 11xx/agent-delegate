@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -283,9 +283,27 @@ struct Turn {
     id: String,
     trigger: Option<String>,
     started: DateTime<Utc>,
+    /// The turn's requests on the recording's [`RequestBasis`].
     requests: usize,
+    /// Distinct responses among its `token_usage_record`s.
+    responses: usize,
+    /// Its `token_count` events that moved the cumulative total.
+    advances: usize,
     /// It records a user message, and none is the agent-delegate wake.
     foreign: bool,
+}
+
+/// What a recording's provider requests are counted from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RequestBasis {
+    /// One request per distinct response id among `token_usage_record`s,
+    /// compaction requests included; `token_count` events only mirror them.
+    UsageRecords,
+    /// A recording without usage records: one request per `token_count`
+    /// that moved the cumulative total. A compaction, which never moves it,
+    /// goes uncounted.
+    TokenCountAdvances,
 }
 
 /// The turns a recording's tail holds. `window_start` is the first record's
@@ -294,99 +312,156 @@ struct Turn {
 struct Recording {
     turns: Vec<Turn>,
     window_start: Option<DateTime<Utc>>,
+    basis: RequestBasis,
 }
 
 /// Read the last [`RECORDING_WINDOW`] bytes of a Codex rollout into turns.
-/// A turn's requests are its `token_count` events; one repeating the previous
-/// cumulative total records no new request and is not counted.
 fn read_codex_recording(path: &Path) -> std::io::Result<Recording> {
-    let mut file = File::open(path)?;
-    let length = file.metadata()?.len();
-    let offset = length.saturating_sub(RECORDING_WINDOW);
-    file.seek(SeekFrom::Start(offset))?;
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
-    if offset > 0 {
-        reader.read_until(b'\n', &mut line)?;
+    let file = File::open(path)?;
+    let offset = file.metadata()?.len().saturating_sub(RECORDING_WINDOW);
+    let mut reader = RolloutReader::default();
+    reader.read(file, offset, offset > 0)?;
+    Ok(reader.finish())
+}
+
+/// Turns and request evidence accumulated from a rollout.
+#[derive(Default)]
+struct RolloutReader {
+    turns: Vec<Turn>,
+    window_start: Option<DateTime<Utc>>,
+    turn_ids: HashSet<String>,
+    responses: HashSet<String>,
+    usage_records: bool,
+    total: Option<Value>,
+}
+
+impl RolloutReader {
+    /// Read a rollout from `offset`; `boundary` marks its first record as the
+    /// start of the window.
+    fn read(&mut self, mut file: File, offset: u64, boundary: bool) -> std::io::Result<()> {
+        file.seek(SeekFrom::Start(offset))?;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        if offset > 0 {
+            reader.read_until(b'\n', &mut line)?;
+        }
+        let mut first = boundary;
+        let mut open = false;
+        let mut wake_seen = false;
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                return Ok(());
+            }
+            let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+                continue;
+            };
+            let Some(ts) = record
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                .map(|ts| ts.with_timezone(&Utc))
+            else {
+                continue;
+            };
+            if std::mem::take(&mut first) {
+                self.window_start = Some(ts);
+            }
+            let payload = &record["payload"];
+            match (record["type"].as_str(), payload["type"].as_str()) {
+                (Some("event_msg"), Some("task_started" | "turn_started")) => {
+                    let id = payload["turn_id"].as_str().unwrap_or_default().to_owned();
+                    wake_seen = false;
+                    open = id.is_empty() || self.turn_ids.insert(id.clone());
+                    if open {
+                        self.turns.push(Turn {
+                            id,
+                            trigger: payload
+                                .pointer("/turn_attribution/turn_trigger")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            started: ts,
+                            requests: 0,
+                            responses: 0,
+                            advances: 0,
+                            foreign: false,
+                        });
+                    }
+                }
+                (Some("event_msg"), Some("task_complete" | "turn_complete" | "turn_aborted")) => {
+                    open = false
+                }
+                (Some("event_msg"), Some("token_count")) => {
+                    let Some(cumulative) = payload
+                        .pointer("/info/total_token_usage")
+                        .filter(|usage| !usage.is_null())
+                    else {
+                        continue;
+                    };
+                    if self.total.as_ref() == Some(cumulative) {
+                        continue;
+                    }
+                    self.total = Some(cumulative.clone());
+                    if let Some(turn) = self.turns.last_mut().filter(|_| open) {
+                        turn.advances += 1;
+                    }
+                }
+                (Some("token_usage_record"), _) if payload["usage"].is_object() => {
+                    self.usage_records = true;
+                    if let Some(response) =
+                        payload["response_id"].as_str().filter(|id| !id.is_empty())
+                    {
+                        if !self.responses.insert(response.to_owned()) {
+                            continue;
+                        }
+                    }
+                    let named = payload["turn_id"].as_str().and_then(|id| {
+                        self.turns
+                            .iter()
+                            .rposition(|turn| !id.is_empty() && turn.id == id)
+                    });
+                    let index =
+                        named.or_else(|| open.then(|| self.turns.len().checked_sub(1)).flatten());
+                    if let Some(turn) = index.and_then(|index| self.turns.get_mut(index)) {
+                        turn.responses += 1;
+                    }
+                }
+                (Some("response_item"), Some("message")) if payload["role"] == "user" => {
+                    let wake = payload["content"].as_array().is_some_and(|blocks| {
+                        blocks.iter().any(|block| {
+                            block["text"]
+                                .as_str()
+                                .is_some_and(|text| text.starts_with(crate::watch::WAKE_PREFIX))
+                        })
+                    });
+                    wake_seen |= wake;
+                    if let Some(turn) = self.turns.last_mut().filter(|_| open) {
+                        turn.foreign = !wake_seen;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
-    let mut recording = Recording {
-        turns: Vec::new(),
-        window_start: None,
-    };
-    let mut first = offset > 0;
-    let mut open = false;
-    let mut total: Option<Value> = None;
-    let mut wake_seen = false;
-    loop {
-        line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
-            break;
-        }
-        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
-            continue;
+
+    fn finish(mut self) -> Recording {
+        let basis = if self.usage_records {
+            RequestBasis::UsageRecords
+        } else {
+            RequestBasis::TokenCountAdvances
         };
-        let Some(ts) = record
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
-            .map(|ts| ts.with_timezone(&Utc))
-        else {
-            continue;
-        };
-        if std::mem::take(&mut first) {
-            recording.window_start = Some(ts);
+        for turn in &mut self.turns {
+            turn.requests = match basis {
+                RequestBasis::UsageRecords => turn.responses,
+                RequestBasis::TokenCountAdvances => turn.advances,
+            };
         }
-        let payload = &record["payload"];
-        match (record["type"].as_str(), payload["type"].as_str()) {
-            (Some("event_msg"), Some("task_started" | "turn_started")) => {
-                open = true;
-                wake_seen = false;
-                recording.turns.push(Turn {
-                    id: payload["turn_id"].as_str().unwrap_or_default().to_owned(),
-                    trigger: payload
-                        .pointer("/turn_attribution/turn_trigger")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    started: ts,
-                    requests: 0,
-                    foreign: false,
-                });
-            }
-            (Some("event_msg"), Some("task_complete" | "turn_complete" | "turn_aborted")) => {
-                open = false
-            }
-            (Some("event_msg"), Some("token_count")) => {
-                let Some(cumulative) = payload
-                    .pointer("/info/total_token_usage")
-                    .filter(|usage| !usage.is_null())
-                else {
-                    continue;
-                };
-                if total.as_ref() == Some(cumulative) {
-                    continue;
-                }
-                total = Some(cumulative.clone());
-                if let Some(turn) = recording.turns.last_mut().filter(|_| open) {
-                    turn.requests += 1;
-                }
-            }
-            (Some("response_item"), Some("message")) if payload["role"] == "user" => {
-                let wake = payload["content"].as_array().is_some_and(|blocks| {
-                    blocks.iter().any(|block| {
-                        block["text"]
-                            .as_str()
-                            .is_some_and(|text| text.starts_with(crate::watch::WAKE_PREFIX))
-                    })
-                });
-                wake_seen |= wake;
-                if let Some(turn) = recording.turns.last_mut().filter(|_| open) {
-                    turn.foreign = !wake_seen;
-                }
-            }
-            _ => {}
+        Recording {
+            turns: self.turns,
+            window_start: self.window_start,
+            basis,
         }
     }
-    Ok(recording)
 }
 
 /// Why a caller's or a run's requests are not counted.
@@ -474,6 +549,9 @@ pub struct CallerDelivery {
     /// Lead provider requests in turns that delegated delivery opened.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requests: Option<usize>,
+    /// What `requests` was counted from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_basis: Option<RequestBasis>,
     /// The subset of `requests` in turns no result reached as context.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub carrying_nothing_new: Option<usize>,
@@ -572,6 +650,7 @@ fn not_attributed(
         attribution: "not-attributed",
         reason: Some(reason),
         requests: None,
+        request_basis: None,
         carrying_nothing_new: None,
         wakes: Vec::new(),
         runs: runs
@@ -727,6 +806,7 @@ fn attribute_codex(
         attribution: "attributed",
         reason: None,
         requests: Some(requests),
+        request_basis: Some(recording.basis),
         carrying_nothing_new: Some(carrying_nothing_new),
         wakes: wake_turns,
         runs,
