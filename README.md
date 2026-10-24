@@ -1014,7 +1014,8 @@ resolves, which is the newest, and every earlier rollout of the thread beside
 it, since a resumed thread continues in a newer file. They are read from the
 end of the newest back, 16 MiB in all, and a turn or response repeated in a
 later rollout is read once. When earlier history is left unread, by that
-bound, an unreadable rollout or a directory the search could not read, a
+bound, an unreadable or compressed (`.jsonl.zst`) rollout, or a directory
+the search could not read, a
 wake released before the first record read has its run's requests not
 attributed with reason `outside-recording-window`, since its turn may lie in
 that history. A wake with no matching turn yet reads `wake-turn-not-found`. A whole caller reads as not attributed, never as

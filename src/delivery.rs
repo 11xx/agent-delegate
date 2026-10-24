@@ -642,11 +642,18 @@ fn codex_occurrences(thread: &str) -> std::result::Result<Option<(Vec<PathBuf>, 
 }
 
 /// Collect the rollouts of `thread` below `directory`, plain or resumed
-/// (`rollout-STAMP-THREAD[_ROLLOUT].jsonl`), returning whether every
-/// directory could be read.
+/// (`rollout-STAMP-THREAD[_ROLLOUT].jsonl`), returning whether every one of
+/// them can be read: a directory that cannot be listed, or a rollout Codex
+/// compressed to `.jsonl.zst`, holds history this read leaves out.
 fn rollouts_of(directory: &Path, thread: &str, found: &mut Vec<PathBuf>) -> bool {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return false;
+    };
+    let of_thread = |name: &str| {
+        name.strip_prefix("rollout-")
+            .and_then(|rest| rest.split('_').next())
+            .and_then(|stem| stem.strip_suffix(thread))
+            .is_some_and(|stamp| stamp.ends_with('-'))
     };
     let mut complete = true;
     for entry in entries {
@@ -658,15 +665,12 @@ fn rollouts_of(directory: &Path, thread: &str, found: &mut Vec<PathBuf>) -> bool
         match entry.file_type() {
             Ok(kind) if kind.is_dir() => complete &= rollouts_of(&path, thread, found),
             Ok(kind) if kind.is_file() => {
-                let named = entry.file_name().to_str().is_some_and(|name| {
-                    name.strip_prefix("rollout-")
-                        .and_then(|rest| rest.strip_suffix(".jsonl"))
-                        .and_then(|rest| rest.split('_').next())
-                        .and_then(|stem| stem.strip_suffix(thread))
-                        .is_some_and(|stamp| stamp.ends_with('-'))
-                });
-                if named {
+                let name = entry.file_name();
+                let name = name.to_str().unwrap_or_default();
+                if name.strip_suffix(".jsonl").is_some_and(of_thread) {
                     found.push(path);
+                } else if name.strip_suffix(".jsonl.zst").is_some_and(of_thread) {
+                    complete = false;
                 }
             }
             Ok(_) => {}
@@ -1171,6 +1175,44 @@ mod tests {
             unsearched.window_start,
             Some("2026-10-24T12:00:00Z".parse().unwrap())
         );
+    }
+
+    /// Claim: a thread's rollouts are its plain and resumed files, and a
+    /// rollout Codex compressed marks the search incomplete. Rejects taking
+    /// another thread's rollout, and treating history the read cannot open
+    /// as absent, which lets an older wake claim a newer file's turn.
+    #[test]
+    fn a_threads_rollouts_and_its_unreadable_ones() {
+        let thread = "019f0000-0000-7000-8000-0000000000d1";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("delivery-unit-{}-occurrences", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let day = root.join("2026/10/24");
+        std::fs::create_dir_all(&day).unwrap();
+        let names = [
+            format!("rollout-2026-10-24T12-00-00-{thread}.jsonl"),
+            format!(
+                "rollout-2026-10-24T12-00-10-{thread}_019f0000-0000-7000-8000-0000000000d2.jsonl"
+            ),
+            "rollout-2026-10-24T12-00-00-019f0000-0000-7000-8000-0000000000d3.jsonl".to_owned(),
+        ];
+        for name in &names {
+            std::fs::write(day.join(name), "").unwrap();
+        }
+        let mut found = Vec::new();
+        let complete = rollouts_of(&root, thread, &mut found);
+        found.sort();
+        assert!(complete);
+        assert_eq!(found, [day.join(&names[0]), day.join(&names[1])]);
+        std::fs::write(
+            day.join(format!("rollout-2026-10-23T12-00-00-{thread}.jsonl.zst")),
+            "",
+        )
+        .unwrap();
+        let complete = rollouts_of(&root, thread, &mut Vec::new());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!complete);
     }
 
     /// Claim: a read that starts inside the file skips the partial first
