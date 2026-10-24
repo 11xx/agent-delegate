@@ -546,6 +546,17 @@ A cold resume resends the whole history at full input price. One hour of
 inactivity is the only horizon worth planning against. Providers describe
 caching as best effort and do not commit to a cache duration.
 
+## Versions
+
+A release is named by its date, `YYYY.M.D` with no leading zeros, and its
+head is tagged `v<version>`. Cargo accepts no fourth field, so a second
+release waits for the next date. Between releases the manifest keeps the
+latest release's version, and the build line says what a binary was built
+from. `agent-delegate --version` prints the release, then
+`build: <commit> (clean|dirty)` for a build from a checkout of this
+repository, where `dirty` means tracked files differed from that commit, or
+`build: unknown` for any other build. `-V` prints the release line alone.
+
 ## Commands
 
 A command whose stdout reader closes, as when its output is piped into

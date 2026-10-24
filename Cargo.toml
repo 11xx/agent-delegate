@@ -1,6 +1,6 @@
 [package]
 name = "agent-delegate"
-version = "0.1.0"
+version = "2026.10.23"
 edition = "2021"
 description = "Construct bounded coding-agent backend invocations"
 license = "Unlicense"

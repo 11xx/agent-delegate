@@ -36,10 +36,14 @@ use agent_delegate::{
 };
 use cli_stdout::CliStdout;
 
+/// `--version` prints the release on its first line and the compiled build as
+/// `build: <commit> (clean|dirty)`, or `build: unknown`, on a second; `-V`
+/// prints the release line alone.
 #[derive(Debug, Parser)]
 #[command(
     name = "agent-delegate",
     version,
+    long_version = concat!(env!("CARGO_PKG_VERSION"), "\nbuild: ", env!("AGENT_DELEGATE_BUILD")),
     about = "Run bounded tasks through coding-agent CLI backends",
     after_help = "Harness adapters use attach to discover runs and follow to surface each run as a native background task."
 )]
