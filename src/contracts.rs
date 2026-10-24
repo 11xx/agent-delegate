@@ -34,7 +34,7 @@ wins. Every scoped launch sets both at runtime, replacing values set on the
 slice by hand. Bare status prints the effective budget, throttle and the live
 runs' requests.
 Admission: a run starts only while its --memory-max plus those of the store's
-live runs, each with no exit record and a live supervisor, fit
+live runs in its slice, each with no exit record and a live supervisor, fit
 the budget. Otherwise it refuses before recording anything, naming the
 in-flight total and the budget: pass a smaller --memory-max, wait for a run
 to finish, or pass --memory-overcommit to start it with a warning, still
@@ -46,6 +46,10 @@ Memory scopes and their start probes are agent-delegate-<handle> and
 agent-delegate-probe-<handle>, bounded like helper units, with the helper's
 arguments verbatim; systemd collects them once they end, failed or not. The
 manager query, slice update and probe share the 10-second launch deadline.
+AGENT_DELEGATE_SLICE names another slice, such as agent-delegate-test.slice,
+which systemd nests inside agent-delegate.slice; its scopes are then named
+after it (agent-delegate-test-<handle>). The repository's cargo
+configuration sets it for every process cargo starts, tests included.
 The scope's helper is the supervisor's own executable,
 so another agent-delegate on PATH never rewrites the run record. Backend
 processes start with oom_score_adj=1000, so the kernel kills them, here or in

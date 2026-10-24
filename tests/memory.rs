@@ -24,6 +24,10 @@ const EVENT_WAIT: Duration = Duration::from_secs(60);
 /// descendant's output, not an answer.
 const QUERY_PIPE_LIMIT: usize = 64 * 1024;
 
+/// The slice every test run shares, beneath the operator's
+/// agent-delegate.slice.
+const TEST_SLICE: &str = "agent-delegate-test.slice";
+
 const GIB: u64 = 1024 * 1024 * 1024;
 
 fn wait_until(deadline: Instant, awaited: &str, mut arrived: impl FnMut() -> bool) {
@@ -235,6 +239,7 @@ struct Fixture {
     state: PathBuf,
     repo: PathBuf,
     brief: PathBuf,
+    slice: String,
 }
 
 impl Fixture {
@@ -277,6 +282,7 @@ impl Fixture {
             state,
             repo,
             brief,
+            slice: TEST_SLICE.to_owned(),
         }
     }
 
@@ -298,7 +304,8 @@ impl Fixture {
             )
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("MEMORY_FIXTURE_MODE", mode)
-            .env("MEMORY_FIXTURE_CHILD", self.root.join("child.pid"));
+            .env("MEMORY_FIXTURE_CHILD", self.root.join("child.pid"))
+            .env("AGENT_DELEGATE_SLICE", &self.slice);
         command
     }
 
@@ -395,20 +402,24 @@ fn start_ticks(pid: u32) -> u64 {
 }
 
 /// A run record in the fixture's store holding a memory request of
-/// `requested` bytes, supervised by `supervisor`.
+/// `requested` bytes from `slice`, supervised by `supervisor`.
 fn recorded_run(
     fixture: &Fixture,
     label: &str,
     requested: u64,
+    slice: Option<&str>,
     supervisor: (u32, u64),
     exited: bool,
 ) -> String {
     let paths = RunStore::new(fixture.state.join("agent-delegate"))
         .create_run(Some(label), "pi")
         .unwrap();
-    let memory = serde_json::json!({
+    let mut memory = serde_json::json!({
         "requested_bytes": requested, "total_bytes": 16 * GIB, "applied": true, "oom_kill": 0
     });
+    if let Some(slice) = slice {
+        memory["slice"] = slice.into();
+    }
     fs::write(&paths.meta, serde_json::json!({
         "route":{"backend":"pi","provider":"fixture","model":"fixture-model","effort":"low","profile":"extract","route_version":"fixture","stability":"stable"},
         "backend":"pi","mode":"run","program":"pi","argv":[],"cwd":fixture.repo,
@@ -438,11 +449,12 @@ fn run_count(fixture: &Fixture) -> usize {
         .len()
 }
 
-/// A run whose --memory-max plus the requests of the live runs passes the
-/// slice budget refuses before it records anything, naming the
+/// A run whose --memory-max plus the requests of the live runs in its slice
+/// passes the slice budget refuses before it records anything, naming the
 /// in-flight total, the budget and the remedies; one that fits starts, and
 /// --memory-overcommit starts an excess run with a warning. Runs that have
-/// exited or whose supervisor is gone do not count. The rejected behaviour is admitting every run whose own limit fits
+/// exited, whose supervisor is gone, or that share another slice do not
+/// count. The rejected behaviour is admitting every run whose own limit fits
 /// the slice, however many runs already share it.
 #[test]
 fn admission_refuses_a_run_the_live_runs_leave_no_budget_for() {
@@ -454,9 +466,17 @@ fn admission_refuses_a_run_the_live_runs_leave_no_budget_for() {
     let gone_supervisor = (gone.id(), start_ticks(gone.id()));
     gone.kill().unwrap();
     gone.wait().unwrap();
-    recorded_run(&fixture, "live", 12 * GIB, me, false);
-    recorded_run(&fixture, "exited", 12 * GIB, me, true);
-    recorded_run(&fixture, "lost", 12 * GIB, gone_supervisor, false);
+    recorded_run(&fixture, "live", 12 * GIB, Some(TEST_SLICE), me, false);
+    recorded_run(&fixture, "exited", 12 * GIB, Some(TEST_SLICE), me, true);
+    recorded_run(
+        &fixture,
+        "lost",
+        12 * GIB,
+        Some(TEST_SLICE),
+        gone_supervisor,
+        false,
+    );
+    recorded_run(&fixture, "elsewhere", 12 * GIB, None, me, false);
     let recorded = run_count(&fixture);
 
     let refused = fixture.launch("fast", &["--memory-max", "8G"]);
@@ -465,7 +485,7 @@ fn admission_refuses_a_run_the_live_runs_leave_no_budget_for() {
     for expected in [
         "memory admission refused",
         "1 live run request 12.0 GiB",
-        "16.0 GiB agent-delegate.slice budget",
+        "16.0 GiB agent-delegate-test.slice budget",
         "20.0 GiB",
         "--memory-max",
         "wait for a run to finish",
@@ -835,4 +855,82 @@ fn a_long_label_keeps_the_memory_scope() {
     let unit = memory.unit.unwrap();
     assert!(unit.len() + ".scope".len() <= 255, "{unit}");
     wait_scope_stopped(deadline, &unit);
+}
+
+/// Stops a test's own slice and removes the runtime limits `prepare` set on
+/// it, so systemd unloads it.
+struct RevertSlice(String);
+
+impl Drop for RevertSlice {
+    fn drop(&mut self) {
+        for verb in ["stop", "revert"] {
+            let _ = Command::new("systemctl")
+                .args(["--user", verb, &self.0])
+                .output();
+        }
+    }
+}
+
+/// Test runs share agent-delegate-test.slice, nested in the operator's
+/// slice: their memory scopes are named agent-delegate-test-*, systemd
+/// collects one the kernel OOM-killed in, and the slice a run joins
+/// throttles below its MemoryMax. A slice of this test's own, nested in the
+/// test slice, starts with no MemoryHigh, so only the run's own preparation
+/// can set it. The rejected behaviours are test scopes indistinguishable
+/// from the operator's runs, failed scopes left loaded after their run, test
+/// runs resetting the operator's slice limits, and a MemoryHigh that never
+/// throttles.
+#[test]
+fn test_runs_use_a_collected_and_throttled_test_slice() {
+    assert_eq!(
+        std::env::var("AGENT_DELEGATE_SLICE").as_deref(),
+        Ok(TEST_SLICE),
+        "cargo's [env] must place every suite's runs in the test slice"
+    );
+    if !scope_available() {
+        eprintln!("skipping scope test: systemd-run --user with MemoryMax is unavailable");
+        return;
+    }
+    let deadline = Instant::now() + EVENT_WAIT;
+    let mut fixture = Fixture::new(false);
+    let stem = format!("agent-delegate-test-throttle{}", std::process::id());
+    fixture.slice = format!("{stem}.slice");
+    let _revert = RevertSlice(fixture.slice.clone());
+    let (handle, _) = fixture.run("oom", Some("64M"));
+    assert_eq!(fixture.wait_exit(&handle, deadline)["status"], 137);
+    let memory = fixture.paths(&handle).read_meta().unwrap().memory.unwrap();
+    assert!(memory.applied && memory.oom_kill > 0, "{memory:?}");
+    assert_eq!(memory.slice.as_deref(), Some(&*fixture.slice));
+    let unit = memory.unit.clone().unwrap();
+    assert_eq!(unit, format!("{stem}-{handle}"));
+    let cgroup = memory.cgroup.clone().unwrap();
+    assert!(
+        cgroup.ends_with(&format!(
+            "/agent-delegate.slice/{TEST_SLICE}/{}/{unit}.scope",
+            fixture.slice
+        )),
+        "{cgroup}"
+    );
+    let slice = Path::new("/sys/fs/cgroup")
+        .join(cgroup.trim_start_matches('/'))
+        .parent()
+        .unwrap()
+        .to_owned();
+    let read = |name: &str| {
+        fs::read_to_string(slice.join(name))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(read("memory.max"), memory.total_bytes.to_string());
+    let high: u64 = read("memory.high").parse().unwrap();
+    assert!(high < memory.total_bytes, "memory.high {high}");
+    assert_eq!(high, memory.high_bytes.unwrap() / 4096 * 4096);
+    wait_until(deadline, &format!("{unit}.scope was not collected"), || {
+        Command::new("systemctl")
+            .args(["--user", "show", "--property=LoadState", "--value"])
+            .arg(format!("{unit}.scope"))
+            .output()
+            .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "not-found")
+    });
 }

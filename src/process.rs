@@ -4049,6 +4049,7 @@ mod tests {
             requested_bytes: 1024,
             total_bytes: 2048,
             high_bytes: None,
+            slice: None,
             applied: false,
             unavailable_reason: None,
             unit: None,

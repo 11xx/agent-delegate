@@ -19,6 +19,9 @@ pub const RESERVE_MIN_BYTES: u64 = 6 * GIB;
 /// `memory_high` names a lower one.
 pub const DEFAULT_HIGH_PERCENT: u64 = 90;
 pub const SLICE: &str = "agent-delegate.slice";
+/// Names the slice that memory-scoped runs share in place of [`SLICE`]. Each
+/// run's scope and probe unit names begin with the slice's name.
+pub const SLICE_VARIABLE: &str = "AGENT_DELEGATE_SLICE";
 const PROBE_LIMIT_BYTES: u64 = 16 * MIB;
 
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
@@ -28,6 +31,9 @@ pub struct MemoryLimit {
     /// The slice's MemoryHigh, below `total_bytes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high_bytes: Option<u64>,
+    /// The slice the run's scope joins; absent means [`SLICE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice: Option<String>,
     #[serde(default)]
     pub applied: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,6 +51,10 @@ pub struct MemoryLimit {
 }
 
 impl MemoryLimit {
+    pub fn slice(&self) -> &str {
+        self.slice.as_deref().unwrap_or(SLICE)
+    }
+
     /// The MemoryHigh `prepare` sets: the recorded one while it sits below
     /// the total, the default share of the total otherwise.
     pub fn effective_high_bytes(&self) -> u64 {
@@ -52,13 +62,14 @@ impl MemoryLimit {
             .filter(|high| *high < self.total_bytes)
             .unwrap_or_else(|| default_high(self.total_bytes))
     }
-}
 
-/// The memory unit `agent-delegate-<name>`, without its `.scope` suffix and
-/// within systemd's unit-name limit.
-fn unit(name: &str) -> String {
-    let unit = crate::user_unit::scope_unit(&format!("agent-delegate-{name}"));
-    unit.trim_end_matches(".scope").to_owned()
+    /// The unit for `name` beneath this run's slice, without its `.scope`
+    /// suffix and within systemd's unit-name limit.
+    fn unit(&self, name: &str) -> String {
+        let stem = self.slice().trim_end_matches(".slice");
+        let unit = crate::user_unit::scope_unit(&format!("{stem}-{name}"));
+        unit.trim_end_matches(".scope").to_owned()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Eq, PartialEq)]
@@ -168,6 +179,7 @@ pub fn parse_size(value: &str) -> Result<u64> {
 /// The slice's budget and throttle, and where they came from.
 #[derive(Debug, Clone, Serialize, Eq, PartialEq)]
 pub struct Budget {
+    pub slice: String,
     pub total_bytes: u64,
     pub high_bytes: u64,
     /// The `MemTotal` a default budget was derived from.
@@ -200,7 +212,8 @@ impl Budget {
             )
         });
         format!(
-            "{SLICE} MemoryMax {} ({source}), MemoryHigh {}{corrected}",
+            "{} MemoryMax {} ({source}), MemoryHigh {}{corrected}",
+            self.slice,
             gib(self.total_bytes),
             gib(self.high_bytes)
         )
@@ -267,6 +280,26 @@ pub fn high_bytes(total: u64, configured: Option<&str>) -> Result<(u64, Option<u
     }
 }
 
+/// The slice runs share: [`SLICE_VARIABLE`] when set, [`SLICE`] otherwise.
+pub fn slice_name() -> Result<String> {
+    let Some(slice) = std::env::var_os(SLICE_VARIABLE).filter(|value| !value.is_empty()) else {
+        return Ok(SLICE.to_owned());
+    };
+    let slice = slice
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("{SLICE_VARIABLE} is not valid UTF-8"))?;
+    let valid = slice.strip_suffix(".slice").is_some_and(|stem| {
+        !stem.is_empty()
+            && stem.split('-').all(|part| {
+                !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+    });
+    if !valid {
+        bail!("{SLICE_VARIABLE}={slice:?} is not a slice name such as agent-delegate-test.slice");
+    }
+    Ok(slice)
+}
+
 fn budget_from(config: &crate::config::Config, meminfo: Option<&str>) -> Result<Budget> {
     let configured_total = config.memory_total.as_deref().map(parse_size).transpose()?;
     let mem_total_bytes = meminfo.and_then(mem_total);
@@ -275,6 +308,7 @@ fn budget_from(config: &crate::config::Config, meminfo: Option<&str>) -> Result<
         .unwrap_or(FALLBACK_TOTAL_BYTES);
     let (high_bytes, high_corrected_from) = high_bytes(total_bytes, config.memory_high.as_deref())?;
     Ok(Budget {
+        slice: slice_name()?,
         total_bytes,
         high_bytes,
         mem_total_bytes: configured_total
@@ -310,6 +344,7 @@ pub fn selected(run: Option<&str>) -> Result<MemoryLimit> {
         requested_bytes: requested.unwrap_or(DEFAULT_RUN_BYTES.min(budget.total_bytes)),
         total_bytes: budget.total_bytes,
         high_bytes: Some(budget.high_bytes),
+        slice: Some(budget.slice),
         applied: false,
         unavailable_reason: None,
         unit: None,
@@ -327,9 +362,9 @@ pub struct InFlight {
     pub requested_bytes: u64,
 }
 
-/// The requests of `store`'s runs that hold a memory scope: each has no exit
-/// record and its recorded supervisor is alive.
-pub fn in_flight(store: &crate::RunStore) -> Result<InFlight> {
+/// The requests of `store`'s runs that hold a memory scope in `slice`: each
+/// has no exit record and its recorded supervisor is alive.
+pub fn in_flight(store: &crate::RunStore, slice: &str) -> Result<InFlight> {
     let mut total = InFlight::default();
     for paths in store.list_paths()? {
         if !matches!(paths.read_exit(), Ok(None)) {
@@ -347,6 +382,7 @@ pub fn in_flight(store: &crate::RunStore) -> Result<InFlight> {
         };
         if meta.codex_daemon.is_some()
             || meta.hosted.is_some()
+            || memory.slice() != slice
             || !crate::process::recorded_process_alive(pid, start)
         {
             continue;
@@ -370,11 +406,12 @@ pub fn admit(
         return Ok(None);
     }
     let account = format!(
-        "{} live run{} request {} of the {} {SLICE} budget, and this run's {} would bring that to {}",
+        "{} live run{} request {} of the {} {} budget, and this run's {} would bring that to {}",
         in_flight.runs,
         if in_flight.runs == 1 { "" } else { "s" },
         gib(in_flight.requested_bytes),
         gib(limit.total_bytes),
+        limit.slice(),
         gib(limit.requested_bytes),
         gib(after)
     );
@@ -415,7 +452,7 @@ pub fn prepare(limit: &MemoryLimit, handle: &str) -> std::result::Result<Scope, 
             "--user",
             "set-property",
             "--runtime",
-            SLICE,
+            limit.slice(),
             &format!("MemoryMax={}", limit.total_bytes),
             &format!("MemoryHigh={}", limit.effective_high_bytes()),
             "MemorySwapMax=0",
@@ -429,10 +466,10 @@ pub fn prepare(limit: &MemoryLimit, handle: &str) -> std::result::Result<Scope, 
         Command::new("systemd-run")
             .args(["--user", "--scope", "--quiet", "--collect"])
             .args(verbatim)
-            .arg(format!("--unit={}", unit(&format!("probe-{handle}"))))
+            .arg(format!("--unit={}", limit.unit(&format!("probe-{handle}"))))
             .args([
                 "-p",
-                &format!("Slice={SLICE}"),
+                &format!("Slice={}", limit.slice()),
                 "-p",
                 &format!("MemoryMax={PROBE_LIMIT_BYTES}"),
                 "-p",
@@ -446,7 +483,7 @@ pub fn prepare(limit: &MemoryLimit, handle: &str) -> std::result::Result<Scope, 
     )
     .map_err(|error| format!("delegated memory scope unavailable: {error}"))?;
     Ok(Scope {
-        unit: unit(handle),
+        unit: limit.unit(handle),
         verbatim,
     })
 }
@@ -464,7 +501,7 @@ pub fn scope_command(
         .arg(format!("--unit={}", scope.unit))
         .args([
             "-p",
-            &format!("Slice={SLICE}"),
+            &format!("Slice={}", limit.slice()),
             "-p",
             &format!("MemoryMax={}", limit.requested_bytes),
             "-p",
@@ -565,6 +602,7 @@ mod tests {
             requested_bytes: GIB,
             total_bytes: total,
             high_bytes: Some(20 * GIB),
+            slice: None,
             applied: false,
             unavailable_reason: None,
             unit: None,
@@ -580,17 +618,20 @@ mod tests {
         assert_eq!(limit.effective_high_bytes(), 8 * GIB);
     }
 
-    /// A memory unit name stays within systemd's limit. The rejected
-    /// behaviour is a name systemd refuses to mangle for a long handle, which
-    /// leaves the run without its limit.
+    /// A memory unit name stays within systemd's limit and begins with its
+    /// slice's name. The rejected behaviour is a name systemd refuses to
+    /// mangle for a long handle, which leaves the run without its limit.
     #[test]
-    fn memory_units_are_bounded() {
+    fn memory_units_are_bounded_and_named_after_their_slice() {
+        let mut limit = selected_fixture();
         let handle = format!("{}-20261024T000000Z-abcd", "x".repeat(230));
-        let name = unit(&handle);
-        assert!(name.len() + ".scope".len() <= 255, "{name}");
-        assert!(name.starts_with("agent-delegate-xxx"), "{name}");
-        assert_ne!(name, unit(&format!("{handle}0")));
-        assert_eq!(unit("pi-1"), "agent-delegate-pi-1");
+        let unit = limit.unit(&handle);
+        assert!(unit.len() + ".scope".len() <= 255, "{unit}");
+        assert!(unit.starts_with("agent-delegate-xxx"), "{unit}");
+        assert_ne!(unit, limit.unit(&format!("{handle}0")));
+        assert_eq!(limit.unit("pi-1"), "agent-delegate-pi-1");
+        limit.slice = Some("agent-delegate-test.slice".into());
+        assert_eq!(limit.unit("probe-pi-1"), "agent-delegate-test-probe-pi-1");
     }
 
     fn selected_fixture() -> MemoryLimit {
@@ -598,6 +639,7 @@ mod tests {
             requested_bytes: GIB,
             total_bytes: 2 * GIB,
             high_bytes: None,
+            slice: None,
             applied: false,
             unavailable_reason: None,
             unit: None,

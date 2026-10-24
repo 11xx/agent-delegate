@@ -1,0 +1,8 @@
+# Processes cargo starts from this repository, its test suites and `cargo run`
+# included, share agent-delegate-test.slice instead of the operator's
+# agent-delegate.slice. Their memory scopes are named agent-delegate-test-*,
+# and setting the test slice's limits never changes the operator's budget.
+# systemd nests agent-delegate-test.slice inside agent-delegate.slice, so the
+# operator's MemoryMax still bounds them.
+[env]
+AGENT_DELEGATE_SLICE = "agent-delegate-test.slice"

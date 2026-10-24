@@ -2199,7 +2199,7 @@ fn start_plan(
     plan.attachments =
         agent_delegate::resolve_codex_images(plan.backend, plan.steerable, &plan.attachments)?;
     if !plan.codex_daemon && plan.queue_parent.is_none() {
-        let in_flight = memory::in_flight(store)?;
+        let in_flight = memory::in_flight(store, plan.memory.slice())?;
         if let Some(warning) = memory::admit(&plan.memory, &in_flight, plan.memory_overcommit)? {
             eprintln!("agent-delegate: {warning}");
         }
@@ -2912,7 +2912,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
 /// store's live runs request from it.
 fn render_memory_budget(store: &RunStore) -> String {
     let rendered = memory::budget().and_then(|budget| {
-        let in_flight = memory::in_flight(store)?;
+        let in_flight = memory::in_flight(store, &budget.slice)?;
         Ok(format!(
             "memory: {}; {} live run{} request {}",
             budget.render(),

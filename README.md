@@ -93,7 +93,7 @@ slice at runtime, so a value set on it by hand lasts only until the next run.
 throttle and what the live runs request.
 
 Before it records a run, `run` admits it against the budget: the requested
-`MemoryMax` of the store's live runs, each with no exit
+`MemoryMax` of the store's live runs in the same slice, each with no exit
 record and a live supervisor, plus the new run's, must fit. Otherwise `run`
 refuses with the in-flight total and the budget, and the remedies: a smaller
 `--memory-max`, waiting for a run to finish, or `--memory-overcommit`, which
@@ -112,7 +112,12 @@ units, the helper's arguments reach it verbatim, and systemd collects each
 scope when it ends, whether or not the kernel killed in it. The manager
 query, the slice update and the probe share the 10-second launch deadline,
 so a stalled manager leaves the run without a verified limit rather than
-blocking `run`.
+blocking `run`. `AGENT_DELEGATE_SLICE` names another slice, which must be a
+plain slice name; a name such as `agent-delegate-test.slice` nests inside
+`agent-delegate.slice`, and its scopes are then
+`agent-delegate-test-<handle>.scope`. The repository's
+`.cargo/config.toml` sets that test slice for every process cargo starts, so
+test suites and `cargo run` never change the operator's slice limits.
 
 Optional defaults live in
 `${XDG_CONFIG_HOME:-$HOME/.config}/agent-delegate/config.json`:
