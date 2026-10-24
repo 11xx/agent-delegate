@@ -2,6 +2,8 @@
 mod executable;
 #[path = "common/run_wait.rs"]
 mod run_wait;
+#[path = "common/stage_writers.rs"]
+mod stage_writers;
 use agent_delegate::control::{render_follow_up_notice, ControlOutcome};
 use agent_delegate::events::{self, COLLECT_CONSUMER};
 use agent_delegate::{completion_notification_message, RunPaths, RunStore};
@@ -168,6 +170,7 @@ impl Fixture {
             .unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
+        stage_writers::settle(&self.root);
         output
     }
 

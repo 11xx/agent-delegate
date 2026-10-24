@@ -818,7 +818,7 @@ prints or returns.
 `notified` records one stage of a run's result on its way to a caller:
 
 ```json
-{"consumer":"codex-hook","stage":"transport-accepted","adapter":"codex-watch","caller":{"harness":"codex","session":"THREAD"},"detail":null}
+{"consumer":"codex-hook","stage":"transport-accepted","adapter":"codex-watch","caller":{"harness":"codex","session":"THREAD"},"detail":null,"at":"2026-01-01T00:00:00Z"}
 ```
 
 `caller` is the session the stage concerns, which need not be the run's
@@ -829,16 +829,22 @@ context), `suppressed` (a wake was withheld or could not be sent) or
 `collected` (a command printed the result for the consumer and acknowledged
 it). No stage says that a model read or understood a result. `adapter` is
 `codex-watch`, `codex-hook`, `claude-plugin`, `pi-extension` or `wait`, and
-`detail` is a reason of at most 200 characters, or `null`. `notified` is not
-a lifecycle kind: it may follow the terminal event, and recorded stages are
-never rewritten. Recording a stage is best effort and never fails the
-delivery it describes.
+`detail` is a reason of at most 200 characters, or `null`, and `at` is when
+the adapter observed the stage. `notified` is not a lifecycle kind: it may
+follow the terminal event, and recorded stages are never rewritten.
+Recording a stage is best effort and never fails or delays the delivery it
+describes: agent-delegate's own adapters hand their stages, once the delivery
+is done, to a detached writer that holds no stdio, so no answer, queue
+command or acknowledgement waits on the event log's lock or fsync. The
+event's `ts` is when that writer appended it.
 
-- The Codex completion watcher records `released` once it decides to notify,
-  then `transport-accepted` when `codex queue` succeeds, or `suppressed` with
-  the queue or refusal error, all for consumer `codex-hook`.
+- The Codex completion watcher records `released`, observed when it decides
+  to notify, then `transport-accepted` when `codex queue` succeeds, or
+  `suppressed` with the queue or refusal error, all for consumer
+  `codex-hook`, once the queue command has returned.
 - `hook codex` records `context-emitted` on each run whose result it printed
-  as context. A rejected stale wake records `suppressed` with detail
+  as context, after its answer is written and the result acknowledged. A
+  rejected stale wake records `suppressed`, after the block, with detail
   `stale-wake` on one run: of the runs already taken, the one whose watch
   queued to the thread last, else the one that finished last. One rejected
   wake is then one stage however many runs the thread holds; a scan with no
@@ -972,9 +978,9 @@ agent-delegate delivery [--caller-session SESSION] [--since DURATION] [--json]
 ```
 
 For each caller, and each run within it, the report lists the stages and
-when they were recorded; `--json` prints one `agent-delegate-delivery/1`
+when each was observed; `--json` prints one `agent-delegate-delivery/1`
 document. `--caller-session` keeps the stages concerning that session and
-`--since` those recorded within the duration. It only reads: it never
+`--since` those observed within the duration. It only reads: it never
 repairs, backfills or acknowledges a run.
 
 Requests are counted, not turns. For a Codex caller, each
@@ -1019,8 +1025,8 @@ the reason, the report path, the first 1500 characters of the report, and the
 `wait` command that collects the full result. Follow-up notices use the same
 2000-byte bound as watcher notifications. Each run block fits within 6000 UTF-8
 bytes, marks elided context and retains its full-result collection command.
-After writing the object, it records `context-emitted` and acknowledges
-those runs for `codex-hook`.
+After writing the object, it acknowledges those runs for `codex-hook` and
+then records `context-emitted` on each.
 The included run blocks together fit within 8000 UTF-8 bytes; an
 `N more finished runs` line names the command that lists any
 remainder. Unprinted runs stay pending for the next invocation. With
@@ -1042,9 +1048,9 @@ collected with no automatic follow-up launch still dispatching or in flight,
 or has neither an exit record nor a terminal event, and when no run without
 metadata has an exit record or an event log. A watcher on one of the thread's
 runs queued the wake, so a store holding none of them is not the history it
-came from. The rejection carries no context and acknowledges nothing; it
-records a [`suppressed`](#events) stage on the taken run the wake most
-plausibly came from.
+came from. The rejection carries no context and acknowledges nothing; after the
+block it records a [`suppressed`](#events) stage on the taken run the wake
+most plausibly came from.
 
 A wake decorated with follow-up outcomes, a prompt that quotes, embeds, trims
 or extends the line, another thread's line and a payload missing either field

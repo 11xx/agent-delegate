@@ -246,6 +246,9 @@ enum Command {
     /// Internal guardian for a waiter's lifetime.
     #[command(name = "__wait_guardian", hide = true)]
     WaitGuardian(WaitGuardianArgs),
+    /// Internal detached writer of an adapter's delivery stages.
+    #[command(name = "__record-stages", hide = true)]
+    RecordStages(RecordStagesArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1138,6 +1141,15 @@ struct WatchInternalArgs {
 }
 
 #[derive(Debug, Args)]
+struct RecordStagesArgs {
+    #[arg(long)]
+    run_dir: PathBuf,
+    /// The stages' `notified` data, as one JSON array.
+    #[arg(long)]
+    stages: String,
+}
+
+#[derive(Debug, Args)]
 struct WaitGuardianArgs {
     #[arg(long)]
     run_dir: PathBuf,
@@ -1360,6 +1372,9 @@ fn run_cli() -> Result<Option<i32>> {
         }
         Command::WatchInternal(args) => {
             run_completion_watcher(&args.run_dir, args.attempt).map(|_| None)
+        }
+        Command::RecordStages(args) => {
+            agent_delegate::delivery::write_deferred(&args.run_dir, &args.stages).map(|_| None)
         }
     }
 }
@@ -3786,13 +3801,13 @@ fn command_notified(args: NotifiedArgs) -> Result<()> {
     };
     let event = delivery::record(
         &paths,
-        &StageRecord {
-            consumer: args.consumer,
-            stage: args.stage,
-            adapter: args.adapter,
+        &StageRecord::new(
+            &args.consumer,
+            args.stage,
+            args.adapter,
             caller,
-            detail: args.detail,
-        },
+            args.detail.as_deref(),
+        ),
     )?;
     outln!("{}", serde_json::to_string(&event)?);
     Ok(())
@@ -3859,33 +3874,31 @@ fn command_hook_codex() -> Result<()> {
             CodexHookRun::Unsettled => stale_wake = false,
         }
     }
-    let stage = |paths: &RunPaths, stage, detail: Option<&str>| {
-        agent_delegate::delivery::record_best_effort(
-            paths,
-            &agent_delegate::delivery::StageRecord {
-                consumer: CODEX_HOOK_CONSUMER.to_owned(),
-                stage,
-                adapter: agent_delegate::delivery::Adapter::CodexHook,
-                caller: Some(agent_delegate::delivery::Target {
-                    harness: "codex".to_owned(),
-                    session: thread.to_owned(),
-                }),
-                detail: detail.map(str::to_owned),
-            },
+    let stage = |stage, detail| {
+        agent_delegate::delivery::StageRecord::new(
+            CODEX_HOOK_CONSUMER,
+            stage,
+            agent_delegate::delivery::Adapter::CodexHook,
+            Some(agent_delegate::delivery::Target {
+                harness: "codex".to_owned(),
+                session: thread.to_owned(),
+            }),
+            detail,
         )
     };
     if stale_wake {
-        if let Some(source) = stale_wake_source(&taken, thread) {
-            stage(
-                source,
-                agent_delegate::delivery::Stage::Suppressed,
-                Some("stale-wake"),
-            );
-        }
-        return write_codex_hook_output(&serde_json::json!({
+        let rejected = stage(
+            agent_delegate::delivery::Stage::Suppressed,
+            Some("stale-wake"),
+        );
+        write_codex_hook_output(&serde_json::json!({
             "decision": "block",
             "reason": CODEX_HOOK_STALE_WAKE_REASON,
-        }));
+        }))?;
+        if let Some(source) = stale_wake_source(&taken, thread) {
+            agent_delegate::delivery::defer(source, &[rejected]);
+        }
+        return Ok(());
     }
     finished.sort_by_key(|(_, terminal, _)| terminal.ts);
 
@@ -3913,13 +3926,16 @@ fn command_hook_codex() -> Result<()> {
             }
         }))?;
     }
-    for (paths, seq) in delivered {
-        stage(paths, agent_delegate::delivery::Stage::ContextEmitted, None);
+    let emitted = stage(agent_delegate::delivery::Stage::ContextEmitted, None);
+    for (paths, seq) in &delivered {
         agent_delegate::events::emit_best_effort(
             paths,
             "acknowledged",
             serde_json::json!({"consumer": CODEX_HOOK_CONSUMER, "through_seq": seq}),
         );
+    }
+    for (paths, _) in delivered {
+        agent_delegate::delivery::defer(paths, std::slice::from_ref(&emitted));
     }
     Ok(())
 }

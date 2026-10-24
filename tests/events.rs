@@ -1,5 +1,7 @@
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/stage_writers.rs"]
+mod stage_writers;
 use agent_delegate::events::{self, RunEvent, RunState};
 use agent_delegate::{
     record_supervisor_failure, spawn_detached_with_supervisor, ExitRecord, FirstArtifact,
@@ -131,6 +133,7 @@ impl Fixture {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        stage_writers::settle(&self.paths(handle).dir);
     }
 
     fn events(&self, handle: &str) -> Vec<RunEvent> {

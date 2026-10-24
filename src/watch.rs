@@ -284,9 +284,11 @@ fn revoke_failed_startup_locked(paths: &RunPaths, attempt: u32, detail: &str) ->
 
 /// Run the detached watcher for one attempt. Only the exit record is a
 /// terminal input; process state, cwd and harness registry observations are
-/// intentionally outside this path. Once it decides to notify it records the
-/// `released` stage, then `transport-accepted` when `codex queue` succeeds or
-/// `suppressed` with the reason it did not; none of them fails the attempt.
+/// intentionally outside this path. Once the notification is sent or refused
+/// it hands its stages to a detached writer: `released`, observed when it
+/// decided to notify, then `transport-accepted` when `codex queue` succeeded
+/// or `suppressed` with the reason it did not. The queue never waits on them,
+/// and none of them fails the attempt.
 pub fn run_completion_watcher(run_dir: &Path, attempt: u32) -> Result<()> {
     let paths = paths_for_directory(run_dir)?;
     let watch = paths
@@ -328,21 +330,18 @@ pub fn run_completion_watcher(run_dir: &Path, attempt: u32) -> Result<()> {
         None => return Ok(()),
     };
     let stage = |stage, detail: Option<&str>| {
-        crate::delivery::record_best_effort(
-            &paths,
-            &StageRecord {
-                consumer: crate::delivery::CODEX_HOOK_CONSUMER.to_owned(),
-                stage,
-                adapter: Adapter::CodexWatch,
-                caller: Some(Target {
-                    harness: notify_target.harness.clone(),
-                    session: notify_target.session_id.clone(),
-                }),
-                detail: detail.map(str::to_owned),
-            },
+        StageRecord::new(
+            crate::delivery::CODEX_HOOK_CONSUMER,
+            stage,
+            Adapter::CodexWatch,
+            Some(Target {
+                harness: notify_target.harness.clone(),
+                session: notify_target.session_id.clone(),
+            }),
+            detail,
         )
     };
-    stage(Stage::Released, None);
+    let released = stage(Stage::Released, None);
     let mut message = completion_notification_message(&notify_target.session_id);
     if !follow_up.is_empty() {
         message.push('\n');
@@ -350,20 +349,20 @@ pub fn run_completion_watcher(run_dir: &Path, attempt: u32) -> Result<()> {
     }
     if let Err(error) = ensure_codex_target(&notify_target) {
         let detail = format!("completion notification refused: {error:#}");
-        stage(Stage::Suppressed, Some(&detail));
+        crate::delivery::defer(&paths, &[released, stage(Stage::Suppressed, Some(&detail))]);
         record_watch_failure(&paths, attempt, &detail, DeliveryOutcome::NothingSent)?;
         return Err(error);
     }
     match enqueue_codex(&notify_target, &message) {
         Ok(()) => {
-            stage(Stage::TransportAccepted, None);
+            crate::delivery::defer(&paths, &[released, stage(Stage::TransportAccepted, None)]);
             record_queued(&paths, attempt, &exit)
         }
         Err(error) => {
             // A queue command that fails after it was invoked may still have
             // been accepted, so the attempt is retained as uncertain.
             let detail = format!("Codex queue failed: {error:#}");
-            stage(Stage::Suppressed, Some(&detail));
+            crate::delivery::defer(&paths, &[released, stage(Stage::Suppressed, Some(&detail))]);
             record_watch_failure(&paths, attempt, &detail, DeliveryOutcome::Uncertain)?;
             Err(error)
         }

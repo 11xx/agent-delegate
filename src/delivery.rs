@@ -6,7 +6,7 @@
 //! reads those records beside the caller's own recording and counts the
 //! provider requests of the turns that delivery opened.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
@@ -84,7 +84,7 @@ pub struct Target {
     pub session: String,
 }
 
-/// One stage of a run's result for one consumer.
+/// One stage of a run's result for one consumer, observed at `at`.
 #[derive(Clone, Debug)]
 pub struct StageRecord {
     pub consumer: String,
@@ -92,9 +92,28 @@ pub struct StageRecord {
     pub adapter: Adapter,
     pub caller: Option<Target>,
     pub detail: Option<String>,
+    pub at: DateTime<Utc>,
 }
 
 impl StageRecord {
+    /// A stage observed now.
+    pub fn new(
+        consumer: &str,
+        stage: Stage,
+        adapter: Adapter,
+        caller: Option<Target>,
+        detail: Option<&str>,
+    ) -> Self {
+        Self {
+            consumer: consumer.to_owned(),
+            stage,
+            adapter,
+            caller,
+            detail: detail.map(str::to_owned),
+            at: Utc::now(),
+        }
+    }
+
     fn data(&self) -> Value {
         json!({
             "consumer": self.consumer,
@@ -102,6 +121,7 @@ impl StageRecord {
             "adapter": self.adapter,
             "caller": self.caller,
             "detail": self.detail.as_deref().map(bounded),
+            "at": self.at,
         })
     }
 }
@@ -121,48 +141,105 @@ pub fn record(paths: &RunPaths, stage: &StageRecord) -> Result<RunEvent> {
     }
 }
 
-/// [`record`] for an adapter whose delivery must not depend on the record.
-pub fn record_best_effort(paths: &RunPaths, stage: &StageRecord) {
-    events::emit_best_effort(paths, NOTIFIED, stage.data());
+/// The hidden command a detached stage writer runs.
+pub const STAGE_WRITER_COMMAND: &str = "__record-stages";
+
+/// Test seam: a whole number of milliseconds here delays every stage append
+/// before it starts, so a test can show that no delivery waits on one.
+const STAGE_DELAY_OVERRIDE: &str = "AGENT_DELEGATE_STAGE_DELAY_MS";
+
+/// Hand `stages` to a detached writer that appends them to the run in order.
+///
+/// An adapter calls this once its delivery is done, and the call returns as
+/// soon as the writer starts: no delivery waits on the event log's lock or
+/// its fsync. The writer holds no stdio, so a caller that waits for this
+/// process's output, as Codex does for `hook codex`, never waits for it, and
+/// it outlives this process. Each stage keeps the time it was observed as
+/// `at`; the event's own `ts` is when the writer appended it.
+pub fn defer(paths: &RunPaths, stages: &[StageRecord]) {
+    if stages.is_empty() || !paths.events.exists() {
+        return;
+    }
+    let stages = Value::Array(stages.iter().map(StageRecord::data).collect());
+    events::best_effort(paths, || {
+        let mut command = std::process::Command::new(crate::process::own_image());
+        command
+            .arg(STAGE_WRITER_COMMAND)
+            .arg("--run-dir")
+            .arg(&paths.dir)
+            .arg("--stages")
+            .arg(stages.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        crate::process::install_new_session(&mut command, false)?;
+        command.spawn()?;
+        Ok(())
+    });
+}
+
+/// Append stage data a detached writer was handed, in order, each best
+/// effort.
+pub fn write_deferred(run_dir: &Path, stages: &str) -> Result<()> {
+    let handle = run_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("stage writer directory has no handle")?;
+    crate::store::validate_handle(handle)?;
+    let paths = RunPaths::from_dir(handle.to_owned(), run_dir.to_owned());
+    let stages: Vec<Value> = serde_json::from_str(stages).context("parse deferred stages")?;
+    if let Some(delay) = std::env::var(STAGE_DELAY_OVERRIDE)
+        .ok()
+        .and_then(|millis| millis.parse().ok())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+    }
+    for data in stages {
+        events::emit_best_effort(&paths, NOTIFIED, data);
+    }
+    Ok(())
 }
 
 /// Record that `command` took the run's result for `consumer`, attributed to
 /// the session the command runs in when its environment names exactly one.
-pub fn collected_best_effort(paths: &RunPaths, consumer: &str, command: &str) {
+fn collected(paths: &RunPaths, consumer: &str, command: &str) {
     let caller = events::capture_caller(None, None).0.map(|caller| Target {
         harness: caller.harness,
         session: caller.session,
     });
-    record_best_effort(
+    defer(
         paths,
-        &StageRecord {
-            consumer: consumer.to_owned(),
-            stage: Stage::Collected,
-            adapter: Adapter::Wait,
+        &[StageRecord::new(
+            consumer,
+            Stage::Collected,
+            Adapter::Wait,
             caller,
-            detail: Some(command.to_owned()),
-        },
+            Some(command),
+        )],
     );
 }
 
-/// [`events::acknowledge`], recording `collected` when it took the result.
+/// [`events::acknowledge`], recording `collected` when this call claimed the
+/// result.
 pub fn take(paths: &RunPaths, consumer: &str, command: &str) -> Result<Option<RunEvent>> {
     let taken = events::acknowledge(paths, consumer)?;
     if taken.is_some() {
-        collected_best_effort(paths, consumer, command);
+        collected(paths, consumer, command);
     }
     Ok(taken)
 }
 
-/// [`events::acknowledge_best_effort`], recording `collected` when it took
-/// the result.
+/// [`events::acknowledge_best_effort`], recording `collected` when this call
+/// claimed the result.
 pub fn take_best_effort(paths: &RunPaths, consumer: &str, command: &str) {
     if events::acknowledge_best_effort(paths, consumer) {
-        collected_best_effort(paths, consumer, command);
+        collected(paths, consumer, command);
     }
 }
 
-/// A recorded stage as the report reads it back.
+/// A recorded stage as the report reads it back. `ts` is when the adapter
+/// observed it, which is the event's own time for a stage recorded without
+/// one.
 #[derive(Clone, Debug, Serialize)]
 pub struct StageEntry {
     #[serde(skip)]
@@ -183,7 +260,10 @@ fn stage_entry(event: &RunEvent) -> Option<StageEntry> {
     let data = &event.data;
     Some(StageEntry {
         run: event.handle.clone(),
-        ts: event.ts,
+        ts: data
+            .get("at")
+            .and_then(|at| serde_json::from_value(at.clone()).ok())
+            .unwrap_or(event.ts),
         stage: serde_json::from_value(data.get("stage")?.clone()).ok()?,
         adapter: serde_json::from_value(data.get("adapter")?.clone()).ok()?,
         consumer: data.get("consumer")?.as_str()?.to_owned(),

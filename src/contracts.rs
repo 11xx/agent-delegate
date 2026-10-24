@@ -261,7 +261,7 @@ acknowledged with acknowledged {seq, ts} of the consumer's acknowledgement,
 no-terminal, or no-log. With --ack it reports the state the acknowledgement
 left. An unreadable event log exits 1 with no answer for that run.
 
-notified {consumer, stage, adapter, caller, detail} records one stage of a
+notified {consumer, stage, adapter, caller, detail, at} records one stage of a
 run's result on its way to caller {harness, session}, the session the stage
 concerns (null when unknown), which need not be the dispatching caller. stage
 is released (the adapter decided to deliver), transport-accepted (the
@@ -270,14 +270,20 @@ caller's context), suppressed (a wake was withheld or could not be sent) or
 collected (a command printed the result for the consumer and acknowledged
 it). No stage says a model read or understood a result. adapter is
 codex-watch, codex-hook, claude-plugin, pi-extension or wait; detail is a
-reason of at most 200 characters, or null. notified is not a lifecycle kind:
-it may follow the terminal event and is never rewritten. Recording a stage is
-best effort and never fails the delivery it describes.
-The Codex completion watcher records released once it decides to notify,
-then transport-accepted when codex queue succeeds or suppressed with the
-queue or refusal error, for consumer codex-hook. hook codex records
-context-emitted on each run whose result it printed as context; a rejected
-stale wake records suppressed, detail stale-wake, on one run: of the runs
+reason of at most 200 characters, or null; at is when the adapter observed
+the stage. notified is not a lifecycle kind: it may follow the terminal event
+and is never rewritten. Recording a stage is best effort and never fails or
+delays the delivery it describes: agent-delegate's own adapters hand their
+stages, once the delivery is done, to a detached writer holding no stdio, so
+no answer, queue command or acknowledgement waits on the event log's lock or
+fsync; the event's ts is when that writer appended it.
+The Codex completion watcher records released, observed when it decides to
+notify, then transport-accepted when codex queue succeeds or suppressed with
+the queue or refusal error, for consumer codex-hook, once the queue command
+has returned. hook codex records context-emitted on each run whose result it
+printed as context, after its answer is written and the result acknowledged;
+a rejected stale wake records suppressed, after the block, detail stale-wake,
+on one run: of the runs
 already taken, the one whose watch queued to the thread last, else the one
 that finished last. A scan with no taken run records nothing. wait, wait-any,
 follow and events --pending --ack record collected (adapter wait, detail the
@@ -292,7 +298,8 @@ refuses with status 2 and records nothing, the caller defaults to the run's
 recorded caller, and a run without an event log refuses with status 1.
 
 delivery [--caller-session SESSION] [--since DURATION] [--json] reports, per
-caller and run, the recorded stages and when, and the lead provider requests
+caller and run, the recorded stages and when each was observed, and the lead
+provider requests
 delegated delivery cost; --json prints one agent-delegate-delivery/1
 document. It only reads. Requests are counted, not turns. For a Codex caller
 each transport-accepted wake, taken in release order, claims the first

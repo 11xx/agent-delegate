@@ -22,7 +22,7 @@ static REPORTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const LOCK_BACKOFF: Duration = Duration::from_millis(10);
 
-fn best_effort(paths: &RunPaths, operation: impl FnOnce() -> Result<()>) {
+pub(crate) fn best_effort(paths: &RunPaths, operation: impl FnOnce() -> Result<()>) {
     let Err(error) = operation() else {
         return;
     };

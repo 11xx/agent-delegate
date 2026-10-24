@@ -3,14 +3,16 @@
 //! provider requests in the turns those deliveries opened.
 //!
 //! The fake `claude` backend holds its run open while the fixture's hold file
-//! exists, and the fake `codex` answers only `codex queue`, logging each call
-//! and failing it when `WATCH_QUEUE_FAIL=1`, so no test reaches a real Codex
-//! thread.
+//! exists, and the fake `codex` answers only `codex queue`, logging each call,
+//! copying every run's event log as the queue found it, and failing the call
+//! when `WATCH_QUEUE_FAIL=1`, so no test reaches a real Codex thread.
 
 #[path = "common/executable.rs"]
 mod executable;
 #[path = "common/run_wait.rs"]
 mod run_wait;
+#[path = "common/stage_writers.rs"]
+mod stage_writers;
 
 use agent_delegate::events::{self, RunState, COLLECT_CONSUMER};
 use agent_delegate::{completion_notification_message, CompletionWatchState, RunPaths, RunStore};
@@ -48,6 +50,7 @@ if [ "$1" = queue ] && [ "${2:-}" = --help ]; then
   exit 0
 fi
 if [ "$1" = queue ]; then
+  cat "$XDG_STATE_HOME"/agent-delegate/runs/*/events.jsonl > "$WATCH_QUEUE_SNAPSHOT"
   if [ "${WATCH_QUEUE_FAIL:-0}" = 1 ]; then
     printf '%s\n' 'queue refused' >&2
     exit 1
@@ -135,7 +138,8 @@ printf '%s\n' '{{"type":"result","session_id":"00000000-0000-4000-8000-000000000
                 "PI_CODING_AGENT_SESSION_DIR",
                 self.state.join("pi/sessions"),
             )
-            .env("WATCH_CODEX_CALLS", &self.calls);
+            .env("WATCH_CODEX_CALLS", &self.calls)
+            .env("WATCH_QUEUE_SNAPSHOT", self.root.join("queue-snapshot"));
         for name in CALLER_VARIABLES {
             command.env_remove(name);
         }
@@ -249,6 +253,41 @@ printf '%s\n' '{{"type":"result","session_id":"00000000-0000-4000-8000-000000000
         output
     }
 
+    /// Run `command` with every stage append stalled past Codex's
+    /// five-second hook timeout, and return its output if it exits within
+    /// that timeout. A command that outlasts it is killed.
+    fn within_hook_timeout(&self, mut command: Command, stdin: &str) -> Option<Output> {
+        let mut child = command
+            .env("AGENT_DELEGATE_STAGE_DELAY_MS", "6000")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(output)
+    }
+
     fn report(&self, args: &[&str]) -> Value {
         let output = self
             .command()
@@ -272,8 +311,10 @@ impl Drop for Fixture {
     }
 }
 
-/// The run's `notified` events, in order.
+/// The run's `notified` events, in order, once every stage writer handed
+/// one of them has finished.
 fn stages(paths: &RunPaths) -> Vec<events::RunEvent> {
+    stage_writers::settle(&paths.dir);
     events::read(paths)
         .unwrap()
         .into_iter()
@@ -397,6 +438,90 @@ fn the_hook_records_emitted_context_and_a_rejected_wake() {
     assert_eq!(stages(&paths).pop().unwrap().data["detail"], "stale-wake");
 }
 
+/// Claim: `hook codex` answers, and acknowledges what it emitted, within
+/// Codex's five-second hook timeout while every stage append stalls for six
+/// seconds, and both stages still reach the log. Rejects a hook whose answer
+/// or acknowledgement waits on its own stage telemetry, which times the hook
+/// out and loses the block or the context it was delivering.
+#[test]
+fn a_stalled_stage_append_delays_no_hook_answer() {
+    let fixture = Fixture::new();
+    let handle = fixture.dispatch(THREAD, false);
+    fixture.release();
+    fixture.await_finished(&handle);
+    let paths = fixture.paths(&handle);
+    let mut hook = fixture.command();
+    hook.args(["hook", "codex"]);
+    let prompt = |prompt: &str| {
+        json!({"hook_event_name": "UserPromptSubmit", "session_id": THREAD, "prompt": prompt})
+            .to_string()
+    };
+
+    let output = fixture
+        .within_hook_timeout(hook, &prompt("continue"))
+        .expect("the hook answered within its timeout");
+    assert!(String::from_utf8_lossy(&output.stdout).contains(&handle));
+    assert!(events::pending(&paths, "codex-hook").unwrap().is_none());
+
+    let mut hook = fixture.command();
+    hook.args(["hook", "codex"]);
+    let output = fixture
+        .within_hook_timeout(hook, &prompt(&completion_notification_message(THREAD)))
+        .expect("the hook rejected the stale wake within its timeout");
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["decision"], "block");
+
+    assert_eq!(
+        stage_names(&paths, "codex-hook"),
+        ["context-emitted", "suppressed"]
+    );
+}
+
+/// Claim: `wait` returns its result, acknowledged, while its `collected`
+/// append stalls past Codex's hook timeout. Rejects a collector whose exit
+/// waits on the stage that describes the collection.
+#[test]
+fn a_stalled_stage_append_delays_no_wait() {
+    let fixture = Fixture::new();
+    let handle = fixture.dispatch(THREAD, false);
+    fixture.release();
+    fixture.await_finished(&handle);
+    let paths = fixture.paths(&handle);
+    let mut wait = fixture.codex_caller(THREAD);
+    wait.args(["wait", &handle]);
+
+    fixture
+        .within_hook_timeout(wait, "")
+        .expect("wait returned within the timeout");
+    assert!(events::pending(&paths, COLLECT_CONSUMER).unwrap().is_none());
+    assert_eq!(stage_names(&paths, "wait"), ["collected"]);
+}
+
+/// Claim: the watcher's `codex queue` runs before any of its stages is
+/// appended, and the `released` stage it then records keeps the time the
+/// watcher decided to notify. Rejects a wake that waits on the event log's
+/// lock or fsync before it is sent.
+#[test]
+fn the_codex_queue_never_waits_on_a_stage_append() {
+    let fixture = Fixture::new();
+    let handle = fixture.dispatch(THREAD, true);
+    fixture.release();
+    let paths = fixture.paths(&handle);
+    assert_eq!(watch_settled(&paths), CompletionWatchState::Queued);
+
+    let snapshot = fs::read_to_string(fixture.root.join("queue-snapshot")).unwrap();
+    assert!(snapshot.contains("\"kind\":\"exited\""), "{snapshot}");
+    assert!(!snapshot.contains("\"kind\":\"notified\""), "{snapshot}");
+    let recorded = stages(&paths);
+    let watch: Vec<_> = recorded
+        .iter()
+        .filter(|event| event.data["adapter"] == "codex-watch")
+        .collect();
+    assert_eq!(watch.len(), 2, "{recorded:#?}");
+    assert!(observed(watch[0]) <= observed(watch[1]));
+    assert!(observed(watch[1]) <= watch[0].ts);
+}
+
 /// Claim: `wait` records `collected` for consumer `collect`, attributed to
 /// the session it runs in, once: a second `wait` takes nothing and records
 /// nothing. Rejects a collection that leaves no stage, and one that counts
@@ -495,8 +620,18 @@ fn notified_records_a_known_stage_and_refuses_an_unknown_one() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut printed: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(printed["kind"], "notified");
+    let at: DateTime<Utc> =
+        serde_json::from_value(printed["data"]["at"].take()).expect("the stage records when");
+    assert!(
+        at <= printed["ts"]
+            .as_str()
+            .unwrap()
+            .parse::<DateTime<Utc>>()
+            .unwrap()
+    );
+    printed["data"].as_object_mut().unwrap().remove("at");
     assert_eq!(
         printed["data"],
         json!({"consumer": "lead", "stage": "context-emitted", "adapter": "claude-plugin",
@@ -572,12 +707,18 @@ fn token_count(ts: DateTime<Utc>, total: u64) -> Value {
     )
 }
 
+/// When the adapter observed a recorded stage.
+fn observed(event: &events::RunEvent) -> DateTime<Utc> {
+    serde_json::from_value(event.data["at"].clone()).expect("the stage records when")
+}
+
 fn stage_time(paths: &RunPaths, adapter: &str, stage: &str) -> DateTime<Utc> {
-    stages(paths)
-        .into_iter()
-        .find(|event| event.data["adapter"] == adapter && event.data["stage"] == stage)
-        .unwrap_or_else(|| panic!("{} records no {adapter} {stage}", paths.handle))
-        .ts
+    observed(
+        &stages(paths)
+            .into_iter()
+            .find(|event| event.data["adapter"] == adapter && event.data["stage"] == stage)
+            .unwrap_or_else(|| panic!("{} records no {adapter} {stage}", paths.handle)),
+    )
 }
 
 /// Claim: the report counts a Codex caller's provider requests in the
@@ -612,8 +753,8 @@ fn the_report_counts_wake_turn_requests_from_the_rollout() {
                 .into_iter()
                 .find(|event| event.data["stage"] == "suppressed")
         })
-        .expect("the blocked wake records suppressed")
-        .ts;
+        .map(|event| observed(&event))
+        .expect("the blocked wake records suppressed");
     let millisecond = Span::milliseconds(1);
     let carried = emitted - millisecond;
     let blocked = suppressed - millisecond;
