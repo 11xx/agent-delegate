@@ -1,6 +1,6 @@
 ---
-name: implement-opus
-description: Implementer on the resolved implement:opus route (Opus, xhigh effort) for a curated, self-contained change brief. Owns one worktree and one change; reports what it landed, what it verified, and what it left.
+name: implement-opus-xhigh
+description: Implementer on the resolved implement:opus-xhigh route (Opus, xhigh effort) for a curated, self-contained change brief. Owns one worktree and one change; reports what it landed, what it verified, and what it left.
 tools: "*"
 model: opus
 effort: xhigh
