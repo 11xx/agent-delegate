@@ -1005,7 +1005,9 @@ pub fn request_follow_up_with_images(
         if !terminal && rejection.is_none() {
             let started = (|| -> Result<FollowUpKeeper> {
                 // Its own user unit lets the keeper outlive the requesting caller.
-                let (mut child, _) = crate::user_unit::spawn(
+                let mut child = crate::process::spawn_helper(
+                    paths,
+                    "follow-up keeper",
                     &format!("agent-delegate-follow-up-{}-{index}", paths.handle),
                     &crate::own_image(),
                     |command| {

@@ -452,11 +452,46 @@ pub fn spawn_detached_with_supervisor(supervisor_program: &Path, paths: &RunPath
     Ok(pid)
 }
 
+/// Spawn a helper that outlives its caller in its own user unit, as
+/// [`crate::user_unit::spawn`] does. One that shares the caller's control group
+/// instead is recorded on the run and reported on stderr, since the caller's
+/// unit then decides its lifetime.
+pub fn spawn_helper(
+    paths: &RunPaths,
+    helper: &str,
+    name: &str,
+    program: &Path,
+    configure: impl Fn(&mut Command) -> Result<()>,
+) -> Result<std::process::Child> {
+    let (child, placement) = crate::user_unit::spawn(name, program, configure)?;
+    if let Some(reason) = placement.shared_reason {
+        let shared = crate::user_unit::SharedHelper {
+            helper: helper.to_owned(),
+            unit: crate::user_unit::scope_unit(name),
+            reason,
+        };
+        eprintln!("agent-delegate: {}", shared.render());
+        if let Err(error) = paths.modify_meta(|meta| {
+            meta.shared_helpers
+                .retain(|entry| entry.helper != shared.helper);
+            meta.shared_helpers.push(shared.clone());
+        }) {
+            eprintln!(
+                "warning: shared-helper-unrecorded: run {}: {error:#}",
+                paths.handle
+            );
+        }
+    }
+    Ok(child)
+}
+
 /// Spawn the small ordered-follow-up keeper. It does not acquire CU access or
 /// start a backend; it waits until the parent queue says this handle is next.
 /// Like the supervisor, it runs in its own transient user unit.
 pub fn spawn_queue_keeper(paths: &RunPaths) -> Result<u32> {
-    let (child, _) = crate::user_unit::spawn(
+    let child = spawn_helper(
+        paths,
+        "queue keeper",
         &format!("agent-delegate-queue-{}", paths.handle),
         &own_image(),
         |command| {
@@ -478,7 +513,9 @@ pub fn spawn_queue_keeper(paths: &RunPaths) -> Result<u32> {
 /// state; the backend supervisor remains the sole owner of run execution. It
 /// runs in its own transient user unit so it outlives the arming caller.
 pub fn spawn_completion_watcher(paths: &RunPaths, attempt: u32) -> Result<u32> {
-    let (child, _) = crate::user_unit::spawn(
+    let child = spawn_helper(
+        paths,
+        "completion watcher",
         &format!("agent-delegate-watch-{}-{attempt}", paths.handle),
         &own_image(),
         |command| {
@@ -3984,6 +4021,7 @@ mod tests {
             supervisor_pid: None,
             supervisor_start_time_ticks: None,
             supervisor_unit: None,
+            shared_helpers: Vec::new(),
             cancel_commands: Vec::new(),
             cancel_signal_command_id: None,
             cancel_signal_sent: None,
@@ -4173,6 +4211,7 @@ mod tests {
                 supervisor_pid: None,
                 supervisor_start_time_ticks: None,
                 supervisor_unit: None,
+                shared_helpers: Vec::new(),
                 cancel_commands: Vec::new(),
                 cancel_signal_command_id: None,
                 cancel_signal_sent: None,
@@ -4265,6 +4304,7 @@ mod tests {
                 supervisor_pid: None,
                 supervisor_start_time_ticks: None,
                 supervisor_unit: None,
+                shared_helpers: Vec::new(),
                 cancel_commands: Vec::new(),
                 cancel_signal_command_id: None,
                 cancel_signal_sent: None,

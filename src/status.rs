@@ -129,6 +129,10 @@ pub struct StatusSignals {
     /// dispatching caller's control group.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supervisor_unit: Option<crate::user_unit::Placement>,
+    /// Caller-outliving helpers that share their caller's control group
+    /// because their own scope could not be started.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shared_helpers: Vec<crate::user_unit::SharedHelper>,
     pub stall: Option<String>,
     pub completion_watch: Option<String>,
     pub follow_up: Vec<crate::control::ControlOutcome>,
@@ -224,6 +228,9 @@ pub fn render_status(signals: &StatusSignals) -> String {
     );
     if let Some(placement) = &signals.supervisor_unit {
         report.push_str(&format!("supervisor unit: {}\n", placement.render()));
+    }
+    for helper in &signals.shared_helpers {
+        report.push_str(&format!("helper unit: {}\n", helper.render()));
     }
     if let Some(memory) = &signals.memory {
         report.push_str(&format!(
@@ -368,6 +375,7 @@ fn build_status_signals(
         backend_session: session_file,
         exit,
         supervisor_unit: meta.supervisor_unit.clone(),
+        shared_helpers: meta.shared_helpers.clone(),
         stall: crate::activity::active_stall(paths).map(|(tool, age)| {
             format!(
                 "last event: unanswered `{tool}` call, {} ago",
@@ -1210,6 +1218,7 @@ mod tests {
                 supervisor_pid: None,
                 supervisor_start_time_ticks: None,
                 supervisor_unit: None,
+                shared_helpers: Vec::new(),
                 cancel_commands: Vec::new(),
                 cancel_signal_command_id: None,
                 cancel_signal_sent: None,

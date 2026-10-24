@@ -991,7 +991,9 @@ run lifecycle
   within the 10-second launch deadline the supervisor shares the caller's
   cgroup; `run` says so in one stderr line and the record keeps the reason.
   A caller under a unit with KillMode=control-group then needs
-  KillMode=process.
+  KillMode=process. A helper left in its caller's cgroup is said on the
+  starting command's stderr, kept in meta.json shared_helpers and shown by
+  status as a `helper unit:` line.
   The first-artifact deadline defaults to 90 seconds for each supported backend
   and can be overridden with `--first-output-timeout`. `status` reports process,
   log, first-artifact, harness-status, backend-session, stall, and exit signals

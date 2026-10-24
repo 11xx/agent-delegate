@@ -2201,6 +2201,7 @@ fn start_plan(
         supervisor_pid: None,
         supervisor_start_time_ticks: None,
         supervisor_unit: None,
+        shared_helpers: Vec::new(),
         cancel_commands: Vec::new(),
         cancel_signal_command_id: None,
         cancel_signal_sent: None,
@@ -3010,7 +3011,9 @@ impl WaitGuardian {
     /// with its unit still has its hangup observed and the run cancelled.
     fn spawn(paths: &RunPaths) -> Result<Self> {
         use std::os::unix::process::CommandExt;
-        let (mut child, _) = agent_delegate::user_unit::spawn(
+        let mut child = agent_delegate::spawn_helper(
+            paths,
+            "wait guardian",
             &format!("agent-delegate-wait-{}-{}", paths.handle, process::id()),
             &std::env::current_exe()?,
             |command| {
@@ -6093,6 +6096,7 @@ mod tests {
             supervisor_pid: None,
             supervisor_start_time_ticks: None,
             supervisor_unit: None,
+            shared_helpers: Vec::new(),
             cancel_commands: Vec::new(),
             cancel_signal_command_id: None,
             cancel_signal_sent: None,
@@ -6361,6 +6365,7 @@ mod tests {
             supervisor_pid: None,
             supervisor_start_time_ticks: None,
             supervisor_unit: None,
+            shared_helpers: Vec::new(),
             cancel_commands: Vec::new(),
             cancel_signal_command_id: None,
             cancel_signal_sent: None,

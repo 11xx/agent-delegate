@@ -84,6 +84,15 @@ impl Fixture {
         }
     }
 
+    /// Replace systemd-run with one that cannot start a scope, while the
+    /// user manager still answers.
+    fn without_scopes(&self) {
+        executable::write_executable(
+            &self.bin.join("systemd-run"),
+            "#!/bin/sh\n[ \"$1\" = --help ] && exit 0\necho 'Failed to start transient scope unit: Access denied' >&2\nexit 1\n",
+        );
+    }
+
     fn environment(&self) -> Vec<(&'static str, OsString)> {
         let mut path = OsString::from(&self.bin);
         path.push(":");
@@ -132,7 +141,10 @@ impl Fixture {
 
     fn agent_delegate(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-delegate"));
-        command.envs(self.environment());
+        // A Codex caller's dispatch also arms a completion watcher.
+        command
+            .env_remove("CODEX_THREAD_ID")
+            .envs(self.environment());
         command
     }
 
@@ -352,6 +364,69 @@ fn without_a_user_manager_a_run_dispatches_in_the_callers_cgroup_and_says_so() {
             .as_str()
             .is_some_and(|reason| reason.contains("user systemd manager unavailable")),
         "{placement}"
+    );
+}
+
+/// A caller-outliving helper whose own scope cannot be started while the
+/// user manager answers is said on stderr, recorded on its run and reported
+/// by `status`. The rejected behaviour is a helper that silently stays in its
+/// caller's cgroup, where the caller's unit ends it unseen.
+#[test]
+fn a_helper_left_in_its_callers_cgroup_is_recorded_and_reported() {
+    if let Some(reason) = user_manager_unavailable() {
+        eprintln!("skipping caller-unit test: no reachable user systemd manager: {reason}");
+        return;
+    }
+    let fixture = Fixture::new("shared-helper");
+    fixture.without_scopes();
+    let (handle, _) = fixture.run();
+    let mut command = fixture.agent_delegate();
+    command.args(["wait", &handle, "--cancel-on-hangup"]);
+    let waited = bounded(command, EVENT_WAIT);
+    let stderr = String::from_utf8_lossy(&waited.stderr);
+    assert!(waited.status.success(), "{stderr}");
+    let notices: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.contains("wait guardian shares the caller's cgroup"))
+        .collect();
+    assert_eq!(notices.len(), 1, "{stderr}");
+
+    let shared = fixture.meta(&handle)["shared_helpers"].clone();
+    assert_eq!(shared.as_array().map(Vec::len), Some(1), "{shared}");
+    assert_eq!(shared[0]["helper"], "wait guardian", "{shared}");
+    let unit = shared[0]["unit"].as_str().unwrap_or_default().to_owned();
+    assert!(
+        unit.starts_with(&format!("agent-delegate-wait-{handle}-")) && unit.ends_with(".scope"),
+        "{shared}"
+    );
+    let reason = shared[0]["reason"].as_str().unwrap_or_default().to_owned();
+    assert!(
+        reason.starts_with("systemd-run could not start"),
+        "{shared}"
+    );
+
+    let status = fixture
+        .agent_delegate()
+        .args(["status", &handle])
+        .output()
+        .unwrap();
+    let status = String::from_utf8(status.stdout).unwrap();
+    assert!(
+        status.contains(&format!(
+            "helper unit: wait guardian shares the caller's cgroup instead of {unit}: {reason}\n"
+        )),
+        "{status}"
+    );
+    let json = fixture
+        .agent_delegate()
+        .args(["status", "--json", &handle])
+        .output()
+        .unwrap();
+    let json: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(
+        json["signals"]["shared_helpers"][0]["unit"],
+        unit.as_str(),
+        "{json}"
     );
 }
 

@@ -152,6 +152,27 @@ fn probe(command: &mut Command, deadline: Instant) -> std::result::Result<Output
     finished.map(|()| output)
 }
 
+/// A helper that outlives its caller yet shares the caller's control group,
+/// because its own scope could not be started.
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct SharedHelper {
+    /// What the helper does, such as `wait guardian`.
+    pub helper: String,
+    /// The scope it would have run in.
+    pub unit: String,
+    pub reason: String,
+}
+
+impl SharedHelper {
+    /// One line naming the helper, its intended scope and the reason.
+    pub fn render(&self) -> String {
+        format!(
+            "{} shares the caller's cgroup instead of {}: {}",
+            self.helper, self.unit, self.reason
+        )
+    }
+}
+
 /// The scope unit for `name`, within systemd's unit-name limit. A name too
 /// long for it keeps its leading part and ends in a digest of the whole name,
 /// so distinct names keep distinct units.

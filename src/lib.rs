@@ -61,7 +61,7 @@ pub use process::{
     host_cleanup_pending, kill_child, own_image, reconcile_lost_executor,
     reconcile_orphaned_computer_use_run, record_supervisor_failure, run_queued_follow_up,
     run_scope_exec, run_supervisor, spawn_completion_watcher, spawn_detached,
-    spawn_detached_with_supervisor, spawn_queue_keeper, CancelOutcome,
+    spawn_detached_with_supervisor, spawn_helper, spawn_queue_keeper, CancelOutcome,
 };
 pub use route::{
     resolve_route, resolve_route_from, route_command_args, validate_command_args,
