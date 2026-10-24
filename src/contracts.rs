@@ -984,7 +984,8 @@ run lifecycle
   inside it or in its memory scope. Queue and follow-up keepers, completion
   watchers and --cancel-on-hangup guardians start in scopes of their own.
   A unit name past systemd's 255-character limit keeps its leading part and
-  ends in a digest of the whole name.
+  ends in a digest of the whole name. Helper arguments reach the helper
+  verbatim: systemd-run is given --expand-environment=no where it has it.
   meta.json supervisor_unit and status name the unit and the cgroup the
   supervisor read from inside it. Without a user systemd manager that answers
   within the 10-second launch deadline the supervisor shares the caller's

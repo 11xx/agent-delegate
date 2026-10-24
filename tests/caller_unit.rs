@@ -303,6 +303,28 @@ fn a_run_outlives_the_service_unit_that_dispatched_it() {
     );
 }
 
+/// A run whose run directory holds a literal `${VARIABLE}` dispatches in its
+/// own unit and finishes. The rejected behaviour is systemd-run expanding the
+/// run-directory argument, so the supervisor opens another directory and the
+/// launch fails.
+#[test]
+fn a_run_directory_with_a_literal_dollar_expression_dispatches() {
+    if let Some(reason) = user_manager_unavailable() {
+        eprintln!("skipping caller-unit test: no reachable user systemd manager: {reason}");
+        return;
+    }
+    let fixture = Fixture::new("dollar-${AGENT_DELEGATE_TEST_UNSET}");
+    let (handle, stderr) = fixture.run();
+    assert!(!stderr.contains("shares the caller's cgroup"), "{stderr}");
+    let placement = fixture.meta(&handle)["supervisor_unit"].clone();
+    assert_eq!(
+        placement["unit"],
+        scope_unit(&format!("agent-delegate-supervisor-{handle}")).as_str(),
+        "{placement}"
+    );
+    assert_eq!(fixture.wait_exit(&handle)["status"], 0);
+}
+
 /// Without a reachable user manager a run still dispatches and finishes, and
 /// `run` says once, in one plain line, that the run shares the caller's cgroup.
 /// The rejected behaviours are a failed dispatch and a silent fallback that

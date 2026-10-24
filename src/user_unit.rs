@@ -8,6 +8,10 @@
 //! caller's control group. Without a reachable user manager the helper runs
 //! where its caller does, and the caller's unit decides its lifetime.
 //!
+//! The helper's arguments reach it verbatim. A systemd-run that can expand
+//! `${VARIABLE}` in them, by default since systemd 258 and switchable since
+//! 254, is told not to; an older one never expands a scope's command line.
+//!
 //! A unit name stays within systemd's 255-character limit: a longer one keeps
 //! its leading part and ends in a digest of the whole name.
 
@@ -18,6 +22,7 @@ use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -95,6 +100,24 @@ fn manager_answers(deadline: Instant) -> std::result::Result<(), String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ))
     }
+}
+
+/// The systemd-run option that keeps a scope's command line verbatim, when
+/// this systemd-run has one. Learned from its help once per process.
+fn verbatim_switch(deadline: Instant) -> std::result::Result<Option<&'static str>, String> {
+    static SWITCH: OnceLock<Option<&'static str>> = OnceLock::new();
+    if let Some(switch) = SWITCH.get() {
+        return Ok(*switch);
+    }
+    let output = probe(Command::new("systemd-run").arg("--help"), deadline)
+        .map_err(|error| format!("systemd-run --help: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("systemd-run --help: {}", output.status));
+    }
+    let switch = String::from_utf8_lossy(&output.stdout)
+        .contains("--expand-environment")
+        .then_some("--expand-environment=no");
+    Ok(*SWITCH.get_or_init(|| switch))
 }
 
 /// Run a short query to completion by `deadline`. Its process group is killed
@@ -185,9 +208,14 @@ pub fn spawn(
     if let Err(reason) = manager_answers(deadline) {
         return shared(reason);
     }
+    let verbatim = match verbatim_switch(deadline) {
+        Ok(verbatim) => verbatim,
+        Err(reason) => return shared(reason),
+    };
     let mut command = Command::new("systemd-run");
     command
         .args(["--user", "--scope", "--quiet", "--collect"])
+        .args(verbatim)
         .arg(format!("--unit={unit}"))
         .arg("--")
         .arg(program);
@@ -410,6 +438,27 @@ mod tests {
                 "{unit}"
             );
         }
+    }
+
+    /// A helper argument holding a literal `${VARIABLE}` reaches the helper
+    /// unchanged. The rejected behaviour is systemd-run expanding it, here to
+    /// an empty string, before it executes the helper.
+    #[test]
+    fn helper_arguments_reach_the_helper_verbatim() {
+        if let Err(reason) = manager_available() {
+            eprintln!("skipping user-unit test: {reason}");
+            return;
+        }
+        let literal = "literal-${AGENT_DELEGATE_TEST_UNSET}-$AGENT_DELEGATE_TEST_UNSET-$$";
+        let name = format!("agent-delegate-test-verbatim-{}", std::process::id());
+        let (child, placement) = spawn(&name, Path::new("/usr/bin/printf"), |command| {
+            command.args(["%s", literal]).stdout(Stdio::piped());
+            Ok(())
+        })
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(placement.unit.is_some(), "{placement:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), literal);
     }
 
     /// A systemd-run that cannot create the scope, here because a live unit

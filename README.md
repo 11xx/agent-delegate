@@ -21,8 +21,10 @@ damaged run directory cannot occupy the shared validation worker indefinitely.
 A dispatched run belongs to its own user unit and outlives the process and
 the systemd unit that dispatched it. Before `run` returns, the supervisor is
 running in the transient scope `agent-delegate-supervisor-<handle>.scope`,
-started through `systemd-run --user --scope`; the backend runs inside it or in
-its own memory scope. Helpers that outlive their caller start in scopes of
+started through `systemd-run --user --scope`, with `--expand-environment=no`
+where systemd-run has it so a `$` in the run directory or another argument
+reaches the supervisor unchanged; the backend runs inside it or in its own
+memory scope. Helpers that outlive their caller start in scopes of
 their own: the queued follow-up keeper (`agent-delegate-queue-<handle>`), the
 `follow-up` keeper (`agent-delegate-follow-up-<handle>-<index>`), each
 completion watcher (`agent-delegate-watch-<handle>-<attempt>`) and the
