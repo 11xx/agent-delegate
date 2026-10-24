@@ -886,7 +886,8 @@ Mechanics: tapes workset freezes the session and its relatives into lanes,
 once per bundle. Each lane gets a read-only brief and runs as an explore run,
 at most --lanes (default 16) at once: read-only on Claude and Pi, and
 workspace-write on Codex, whose OS sandbox confines a Codex scout to the
-bundle; opencode is refused. A failed lane, or one with more than half its
+bundle; opencode is refused. Each lane asks for --memory-max 1G; a lane the
+memory budget refuses while another runs waits for one to finish. A failed lane, or one with more than half its
 facts unresolved, runs once more, fresh; the first usage-limit refusal stops
 launching. Scouts write pickup-fact/1 lines ending in a pickup-coverage/1
 record, and tapes locate verifies every cited ref in batches.

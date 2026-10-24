@@ -1295,7 +1295,10 @@ lane skipped as covered keeps the runs behind its facts. A pickup holds
 bundle whose `workset.json` froze another session, or the same id under
 another harness, is refused before any work, naming both. At most
 `--lanes` (default 16, at least 1) run at once, so a pickup with 16 lanes or
-fewer runs them all together. Each lane is an `agent-delegate
+fewer runs them all together while the memory budget admits them. Each lane
+asks for `--memory-max 1G`, where scout lanes usually peak below half a GiB,
+and a lane the budget refuses while another lane runs waits for one to finish
+instead of failing. Each lane is an `agent-delegate
 run --profile explore` on `--backend` with `--sandbox read-only`, or
 `workspace-write` on Codex, whose read-only OS sandbox would block the lane's
 one write: a Codex scout's OS sandbox confines its writes to the bundle. Each

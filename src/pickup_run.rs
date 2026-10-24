@@ -53,6 +53,9 @@ pub const MAX_ATTEMPTS: u32 = 2;
 /// Most lanes running at once unless `--lanes` says otherwise. Scouts are
 /// cheap and read-only, so a pickup with fewer lanes runs them all at once.
 pub const DEFAULT_LANES: usize = 16;
+/// Each lane's `--memory-max`. Scout lanes usually peak below half a GiB,
+/// and sixteen at this limit ask for 16 GiB of the slice budget.
+pub const LANE_MEMORY_MAX: &str = "1G";
 /// Exit status of a partial pickup: a lane not covered, a quota stop, a
 /// failed verification or a stale, changed or unreadable source.
 pub const PARTIAL_EXIT: i32 = 2;
@@ -282,7 +285,8 @@ impl Lanes<'_> {
     }
 
     /// Launch queued lanes up to the cap and collect them until none is
-    /// live, retrying a failed lane once.
+    /// live, retrying a failed lane once. A lane the memory budget refuses
+    /// while another lane runs waits, unattempted, for one to finish.
     fn run(&mut self) -> Result<()> {
         loop {
             while self.stop.is_none() && self.live.len() < self.options.lanes {
@@ -308,6 +312,16 @@ impl Lanes<'_> {
                         ));
                         run.history.handles.push(handle.clone());
                         self.live.push((handle, index));
+                    }
+                    Err(error) if error.is::<NoMemory>() && !self.live.is_empty() => {
+                        run.fresh -= 1;
+                        run.history.attempts -= 1;
+                        progress(format_args!(
+                            "lane {} waits for a running lane: {error:#}",
+                            lane.id
+                        ));
+                        self.queue.push_front(index);
+                        break;
                     }
                     Err(error) => {
                         progress(format_args!(
@@ -511,6 +525,8 @@ fn lane_run_args(plan: &Plan, id: &str, brief: &Path, options: &LaunchOptions) -
         lane_sandbox(&options.backend),
         "--label",
         &format!("pickup-{id}"),
+        "--memory-max",
+        LANE_MEMORY_MAX,
     ]
     .into_iter()
     .map(OsString::from)
@@ -546,6 +562,10 @@ fn start_lane(
     command.args(lane_run_args(plan, id, brief, options));
     let output = command.output().context("start agent-delegate run")?;
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && stderr.contains(crate::memory::ADMISSION_REFUSED) {
+        return Err(NoMemory(stderr.trim().to_owned()).into());
+    }
     if !output.status.success() {
         bail!(
             "agent-delegate run exited {}: {}",
@@ -559,6 +579,18 @@ fn start_lane(
         .map(|handle| handle.trim().to_owned())
         .context("agent-delegate run printed no handle")
 }
+
+/// A lane launch the memory budget refused while other runs hold it.
+#[derive(Debug)]
+struct NoMemory(String);
+
+impl std::fmt::Display for NoMemory {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoMemory {}
 
 fn remove_if_present(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
@@ -1450,6 +1482,8 @@ mod tests {
                     sandbox,
                     "--label",
                     "pickup-s0-0",
+                    "--memory-max",
+                    "1G",
                     "--brief",
                     "/bundle/pickup/briefs/s0-0.md",
                     "--repo",

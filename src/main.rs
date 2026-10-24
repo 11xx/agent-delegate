@@ -206,8 +206,10 @@ enum Command {
     ///
     /// Otherwise every lane whose output is not covered runs as an explore
     /// run on --backend (read-only; on Codex workspace-write, an OS sandbox
-    /// confining the scout to the bundle), at most --lanes at a time, collected as
-    /// wait-any does; a lane that fails is run once more, fresh. The first
+    /// confining the scout to the bundle), at most --lanes at a time with
+    /// --memory-max 1G each, collected as wait-any does; a lane the memory
+    /// budget refuses waits for a running lane, and a lane that fails is run
+    /// once more, fresh. The first
     /// usage-limit refusal stops launching. Each cited ref is checked with
     /// tapes locate, and results land in BUNDLE/pickup/ (facts.verified.jsonl,
     /// facts.unresolved.jsonl, contradictions.jsonl, coverage.json as

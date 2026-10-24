@@ -22,6 +22,8 @@ pub const SLICE: &str = "agent-delegate.slice";
 /// Names the slice that memory-scoped runs share in place of [`SLICE`]. Each
 /// run's scope and probe unit names begin with the slice's name.
 pub const SLICE_VARIABLE: &str = "AGENT_DELEGATE_SLICE";
+/// The words that open a refusal from [`admit`].
+pub const ADMISSION_REFUSED: &str = "memory admission refused";
 const PROBE_LIMIT_BYTES: u64 = 16 * MIB;
 
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
@@ -421,7 +423,7 @@ pub fn admit(
         )));
     }
     bail!(
-        "memory admission refused: {account}. Pass a smaller --memory-max, wait for a run to finish, or pass --memory-overcommit to start it anyway under the shared MemoryMax"
+        "{ADMISSION_REFUSED}: {account}. Pass a smaller --memory-max, wait for a run to finish, or pass --memory-overcommit to start it anyway under the shared MemoryMax"
     )
 }
 

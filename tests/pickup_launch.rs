@@ -200,7 +200,20 @@ impl Fixture {
         write_executable(&root.join("tapes"), STUB_TAPES);
         write_executable(&root.join("bin/pi"), FAKE_PI);
         write_executable(&root.join("bin/agent-routing"), ROUTE);
-        Fixture { root }
+        let fixture = Fixture { root };
+        fixture.memory_total("16G");
+        fixture
+    }
+
+    /// Set the slice budget the fixture's runs are admitted against.
+    fn memory_total(&self, total: &str) {
+        let config = self.root.join("config/agent-delegate");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("config.json"),
+            format!(r#"{{"memory_total":"{total}"}}"#),
+        )
+        .unwrap();
     }
 
     /// Make the stub workset hold this many lanes, all in source `s0`.
@@ -228,6 +241,7 @@ impl Fixture {
             .env("AGENT_DELEGATE_TAPES", self.root.join("tapes"))
             .env("PATH", path)
             .env("XDG_STATE_HOME", &state)
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("PI_CODING_AGENT_DIR", state.join("pi"))
             .env("PI_CODING_AGENT_SESSION_DIR", state.join("pi/sessions"))
             .output()
@@ -341,6 +355,36 @@ fn by_default_up_to_sixteen_lanes_run_at_once() {
         "pickup first collected from {collected:?} lanes"
     );
     assert_eq!(fixture.peak(), 16, "{} lanes ran at once", fixture.peak());
+}
+
+/// A lane the memory budget cannot admit while other lanes run waits for one
+/// to finish and then launches, unattempted until then. The rejected
+/// behaviour is a pickup that stops at the first lane the budget refuses,
+/// leaving the remaining lanes uncovered.
+#[test]
+fn lanes_past_the_memory_budget_wait_for_a_running_lane() {
+    let fixture = Fixture::new();
+    fixture.memory_total("3G");
+    fixture.lane_count(5);
+    for lane in 0..5 {
+        fixture.behave(&format!("s0-{lane}"), "hold");
+    }
+    let output = fixture.pickup(&[]);
+    assert_eq!(output.status.code(), Some(0), "{}", report(&output));
+    assert_eq!(fixture.launched().len(), 5);
+    assert_eq!(fixture.peak(), 3, "{} lanes ran at once", fixture.peak());
+    for lane in 0..5 {
+        assert_eq!(
+            fixture.lane(&format!("s0-{lane}"))["attempts"],
+            1,
+            "s0-{lane}"
+        );
+    }
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("waits for a running lane"),
+        "{}",
+        report(&output)
+    );
 }
 
 #[test]
