@@ -571,7 +571,10 @@ fn only_the_exact_wake_line_of_the_thread_can_be_rejected() {
     let fixture = Fixture::new();
     let reported = fixture.finished_run("T1");
     fixture.hook_stdout("T1");
+    fixture.finished_run("T2");
+    fixture.hook_stdout("T2");
     assert!(rejection(&fixture.wake("T1").stdout).is_some());
+    assert!(rejection(&fixture.wake("T2").stdout).is_some());
     let wake = completion_notification_message("T1");
     let notice = render_follow_up_notice(
         &fixture.paths(&reported),
@@ -585,7 +588,7 @@ fn only_the_exact_wake_line_of_the_thread_can_be_rejected() {
             superseded_by: None,
         }],
     );
-    let submit = |fields: serde_json::Value| {
+    let payload_with = |fields: serde_json::Value| {
         let mut payload = serde_json::json!({
             "hook_event_name": "UserPromptSubmit",
             "session_id": "T1",
@@ -613,14 +616,14 @@ fn only_the_exact_wake_line_of_the_thread_can_be_rejected() {
     ];
     let mut payloads: Vec<_> = prompts
         .iter()
-        .map(|prompt| submit(serde_json::json!({ "prompt": prompt })))
+        .map(|prompt| payload_with(serde_json::json!({ "prompt": prompt })))
         .collect();
     payloads.extend([
-        submit(serde_json::json!({})),
-        submit(serde_json::json!({ "prompt": 7 })),
-        submit(serde_json::json!({ "prompt": wake, "hook_event_name": null })),
-        submit(serde_json::json!({ "prompt": wake, "hook_event_name": "Stop" })),
-        submit(serde_json::json!({ "prompt": wake, "session_id": "T2" })),
+        payload_with(serde_json::json!({})),
+        payload_with(serde_json::json!({ "prompt": 7 })),
+        payload_with(serde_json::json!({ "prompt": wake, "hook_event_name": null })),
+        payload_with(serde_json::json!({ "prompt": wake, "hook_event_name": "Stop" })),
+        payload_with(serde_json::json!({ "prompt": wake, "session_id": "T2" })),
     ]);
     for payload in payloads {
         let output = fixture.hook(&payload.to_string());
@@ -631,7 +634,7 @@ fn only_the_exact_wake_line_of_the_thread_can_be_rejected() {
         );
     }
     let output = fixture
-        .hook(&submit(serde_json::json!({ "prompt": wake, "session_id": null })).to_string());
+        .hook(&payload_with(serde_json::json!({ "prompt": wake, "session_id": null })).to_string());
     assert!(output.stdout.is_empty());
     assert!(!output.stderr.is_empty());
 
