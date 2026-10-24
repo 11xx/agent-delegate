@@ -52,7 +52,7 @@ struct Cli {
     command: Option<Command>,
 }
 
-const MEMORY_HELP: &str = "Memory: each backend runs in a user systemd scope (default 6G per run) under agent-delegate.slice (default 16G total), with swap disabled. The scope helper is the supervisor's own executable, so a reinstall or another agent-delegate on PATH never rewrites the run record. Backend processes start with oom_score_adj=1000, so the kernel kills them before that helper, which lowers a positive score it inherits to 0. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a user systemd memory controller, the run records an unavailable per-run limit; inherited caps may still apply.";
+const MEMORY_HELP: &str = "Memory: each backend runs in a user systemd scope (default 6G per run) under agent-delegate.slice, with swap disabled. The slice's MemoryMax is the budget (default MemTotal less the larger of a quarter of it and 6 GiB) and its MemoryHigh (default 90% of the budget) throttles before the kernel kills. A run whose --memory-max plus the live runs' requests passes the budget refuses unless --memory-overcommit is given; bare status prints the budget. The scope helper is the supervisor's own executable, so a reinstall or another agent-delegate on PATH never rewrites the run record. Backend processes start with oom_score_adj=1000, so the kernel kills them before that helper, which lowers a positive score it inherits to 0. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a user systemd memory controller, the run records an unavailable per-run limit; inherited caps may still apply.";
 
 const PROMPT_HELP: &str = "Claude, Pi and OpenCode prompts use plain-text stdin with no prompt argument at every size, including ordered follow-up batches and computer-use runtime context. Steerable runs use their stream protocol. A run whose dispatch records a caller hands its backend a prompt whose first line is `tapes-parent: <harness>:<session-id>`, naming that caller, with the brief after it; a run with no caller the marker can name hands over the brief as written.";
 
@@ -373,6 +373,10 @@ struct LaunchOptions {
     /// Limit this run's memory (bytes, K, M, or G; default 6G).
     #[arg(long, value_name = "SIZE")]
     memory_max: Option<String>,
+    /// Start the run even when the live runs' requested --memory-max total
+    /// would pass the shared slice budget; the slice's MemoryMax still binds.
+    #[arg(long)]
+    memory_overcommit: bool,
     /// Enable live input: Codex app-server, Claude stream-json, or Pi RPC.
     #[arg(long)]
     steerable: bool,
@@ -460,6 +464,10 @@ struct FollowOptions {
     /// Limit this run's memory (bytes, K, M, or G; default 6G).
     #[arg(long, value_name = "SIZE")]
     memory_max: Option<String>,
+    /// Start the run even when the live runs' requested --memory-max total
+    /// would pass the shared slice budget; the slice's MemoryMax still binds.
+    #[arg(long)]
+    memory_overcommit: bool,
     /// Enable live input: Codex app-server, Claude stream-json, or Pi RPC.
     #[arg(long)]
     steerable: bool,
@@ -707,6 +715,10 @@ struct RerunArgs {
     /// Limit this run's memory (bytes, K, M, or G; default 6G).
     #[arg(long, value_name = "SIZE")]
     memory_max: Option<String>,
+    /// Start the run even when the live runs' requested --memory-max total
+    /// would pass the shared slice budget; the slice's MemoryMax still binds.
+    #[arg(long)]
+    memory_overcommit: bool,
     /// Harness of the session dispatching this run, overriding the harness
     /// session variables.
     #[arg(long, requires = "caller_session")]
@@ -1162,6 +1174,8 @@ struct LaunchPlan {
     attachments: Vec<PathBuf>,
     codex_daemon: bool,
     memory: MemoryLimit,
+    /// Start despite the live runs' requests passing the slice budget.
+    memory_overcommit: bool,
     caller: Option<agent_delegate::events::Caller>,
     caller_candidates: Vec<agent_delegate::events::Caller>,
     route: Route,
@@ -1499,9 +1513,10 @@ fn command_run(args: RunArgs) -> Result<Option<i32>> {
         && (args.backend != Backend::Codex
             || split_profile(&args.profile).0 == "computer-use"
             || args.options.memory_max.is_some()
+            || args.options.memory_overcommit
             || !args.options.attachments.is_empty())
     {
-        bail!("--codex-daemon requires a fresh Codex run without computer-use, --memory-max or --attach; the shared executor has no per-run memory scope and its turns carry text only");
+        bail!("--codex-daemon requires a fresh Codex run without computer-use, --memory-max, --memory-overcommit or --attach; the shared executor has no per-run memory scope and its turns carry text only");
     }
     let route = requested_route(&args)?;
     let round_timeout_secs = selected_round_timeout(&route, args.options.round_timeout, None)?;
@@ -1527,6 +1542,7 @@ fn command_run(args: RunArgs) -> Result<Option<i32>> {
         attachments: args.options.attachments.clone(),
         codex_daemon: args.options.codex_daemon,
         memory: memory::selected(args.options.memory_max.as_deref())?,
+        memory_overcommit: args.options.memory_overcommit,
         caller,
         caller_candidates,
         route,
@@ -1577,6 +1593,7 @@ fn refuse_local_options(options: &LaunchOptions) -> Result<()> {
         ("--attach", !options.attachments.is_empty()),
         ("--codex-daemon", options.codex_daemon),
         ("--memory-max", options.memory_max.is_some()),
+        ("--memory-overcommit", options.memory_overcommit),
         ("--steerable", options.steerable),
         ("--sandbox", options.sandbox.is_some()),
         ("--clean-room", options.clean_room),
@@ -1812,6 +1829,7 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
         attachments,
         codex_daemon: false,
         memory: memory::selected(args.memory_max.as_deref())?,
+        memory_overcommit: args.memory_overcommit,
         caller,
         caller_candidates,
         route,
@@ -2027,6 +2045,7 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         attachments: args.options.attachments.clone(),
         codex_daemon: false,
         memory: memory::selected(args.options.memory_max.as_deref())?,
+        memory_overcommit: args.options.memory_overcommit,
         caller,
         caller_candidates,
         route,
@@ -2129,6 +2148,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         attachments: args.options.attachments.clone(),
         codex_daemon: false,
         memory: memory::selected(args.options.memory_max.as_deref())?,
+        memory_overcommit: args.options.memory_overcommit,
         caller,
         caller_candidates,
         route,
@@ -2178,6 +2198,12 @@ fn start_plan(
     }
     plan.attachments =
         agent_delegate::resolve_codex_images(plan.backend, plan.steerable, &plan.attachments)?;
+    if !plan.codex_daemon && plan.queue_parent.is_none() {
+        let in_flight = memory::in_flight(store)?;
+        if let Some(warning) = memory::admit(&plan.memory, &in_flight, plan.memory_overcommit)? {
+            eprintln!("agent-delegate: {warning}");
+        }
+    }
     let paths = store.create_run(Some(&plan.label), plan.backend.as_str())?;
     let brief = match plan.context.as_ref() {
         Some(context) => with_computer_use_context(&brief, context)?,
@@ -2824,6 +2850,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
     let paths = if let Some(handle) = args.handle {
         vec![store.paths(&handle)?]
     } else {
+        outln!("{}", render_memory_budget(&store));
         store
             .list_paths()?
             .into_iter()
@@ -2879,6 +2906,22 @@ fn command_status(args: StatusArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The slice budget and throttle in effect for the next run, and what the
+/// store's live runs request from it.
+fn render_memory_budget(store: &RunStore) -> String {
+    let rendered = memory::budget().and_then(|budget| {
+        let in_flight = memory::in_flight(store)?;
+        Ok(format!(
+            "memory: {}; {} live run{} request {}",
+            budget.render(),
+            in_flight.runs,
+            if in_flight.runs == 1 { "" } else { "s" },
+            memory::gib(in_flight.requested_bytes)
+        ))
+    });
+    rendered.unwrap_or_else(|error| format!("memory: unavailable ({error:#})"))
 }
 
 /// The run record of a hosted run, or none for any other run.

@@ -24,6 +24,8 @@ const EVENT_WAIT: Duration = Duration::from_secs(60);
 /// descendant's output, not an answer.
 const QUERY_PIPE_LIMIT: usize = 64 * 1024;
 
+const GIB: u64 = 1024 * 1024 * 1024;
+
 fn wait_until(deadline: Instant, awaited: &str, mut arrived: impl FnMut() -> bool) {
     while !arrived() {
         assert!(Instant::now() < deadline, "{awaited} within {EVENT_WAIT:?}");
@@ -300,6 +302,12 @@ impl Fixture {
         command
     }
 
+    fn write_config(&self, config: &str) {
+        let dir = self.root.join("config/agent-delegate");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), config).unwrap();
+    }
+
     /// `run` with `args` after the fixture's own, without judging the result.
     fn launch(&self, mode: &str, args: &[&str]) -> std::process::Output {
         let mut command = self.command(mode);
@@ -372,6 +380,118 @@ impl Fixture {
         );
         child_pid.unwrap()
     }
+}
+
+/// The start time, in clock ticks since boot, of process `pid`.
+fn start_ticks(pid: u32) -> u64 {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let fields: Vec<&str> = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .collect();
+    fields[19].parse().unwrap()
+}
+
+/// A run record in the fixture's store holding a memory request of
+/// `requested` bytes, supervised by `supervisor`.
+fn recorded_run(
+    fixture: &Fixture,
+    label: &str,
+    requested: u64,
+    supervisor: (u32, u64),
+    exited: bool,
+) -> String {
+    let paths = RunStore::new(fixture.state.join("agent-delegate"))
+        .create_run(Some(label), "pi")
+        .unwrap();
+    let memory = serde_json::json!({
+        "requested_bytes": requested, "total_bytes": 16 * GIB, "applied": true, "oom_kill": 0
+    });
+    fs::write(&paths.meta, serde_json::json!({
+        "route":{"backend":"pi","provider":"fixture","model":"fixture-model","effort":"low","profile":"extract","route_version":"fixture","stability":"stable"},
+        "backend":"pi","mode":"run","program":"pi","argv":[],"cwd":fixture.repo,
+        "brief_path":paths.brief,"brief_source":"fixture","label":label,
+        "start_timestamp":chrono::Utc::now(),"first_output_deadline":chrono::Utc::now(),
+        "supervisor_pid":supervisor.0,"supervisor_start_time_ticks":supervisor.1,
+        "memory":memory
+    }).to_string()).unwrap();
+    if exited {
+        paths
+            .write_exit(&agent_delegate::ExitRecord {
+                kind: None,
+                signal: None,
+                status: 0,
+                end_timestamp: chrono::Utc::now(),
+                reason: None,
+            })
+            .unwrap();
+    }
+    paths.handle
+}
+
+fn run_count(fixture: &Fixture) -> usize {
+    RunStore::new(fixture.state.join("agent-delegate"))
+        .list_paths()
+        .unwrap()
+        .len()
+}
+
+/// A run whose --memory-max plus the requests of the live runs passes the
+/// slice budget refuses before it records anything, naming the
+/// in-flight total, the budget and the remedies; one that fits starts, and
+/// --memory-overcommit starts an excess run with a warning. Runs that have
+/// exited or whose supervisor is gone do not count. The rejected behaviour is admitting every run whose own limit fits
+/// the slice, however many runs already share it.
+#[test]
+fn admission_refuses_a_run_the_live_runs_leave_no_budget_for() {
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(true);
+    fixture.write_config(r#"{"memory_total":"16G"}"#);
+    let me = (std::process::id(), start_ticks(std::process::id()));
+    let mut gone = Command::new("sleep").arg("30").spawn().unwrap();
+    let gone_supervisor = (gone.id(), start_ticks(gone.id()));
+    gone.kill().unwrap();
+    gone.wait().unwrap();
+    recorded_run(&fixture, "live", 12 * GIB, me, false);
+    recorded_run(&fixture, "exited", 12 * GIB, me, true);
+    recorded_run(&fixture, "lost", 12 * GIB, gone_supervisor, false);
+    let recorded = run_count(&fixture);
+
+    let refused = fixture.launch("fast", &["--memory-max", "8G"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "run was admitted: {stderr}");
+    for expected in [
+        "memory admission refused",
+        "1 live run request 12.0 GiB",
+        "16.0 GiB agent-delegate.slice budget",
+        "20.0 GiB",
+        "--memory-max",
+        "wait for a run to finish",
+        "--memory-overcommit",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+    assert_eq!(run_count(&fixture), recorded, "a refused run left a record");
+
+    let (fits, stderr) = fixture.run("fast", Some("4G"));
+    assert!(!stderr.contains("memory overcommitted"), "{stderr}");
+    fixture.wait_exit(&fits, deadline);
+
+    let (excess, stderr) = fixture.run_with("fast", &["--memory-max", "8G", "--memory-overcommit"]);
+    assert!(stderr.contains("memory overcommitted"), "{stderr}");
+    assert_eq!(
+        fixture
+            .paths(&excess)
+            .read_meta()
+            .unwrap()
+            .memory
+            .unwrap()
+            .requested_bytes,
+        8 * GIB
+    );
+    fixture.wait_exit(&excess, deadline);
 }
 
 /// A user manager that never answers costs a memory-scoped launch its

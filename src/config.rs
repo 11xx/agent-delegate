@@ -14,6 +14,9 @@ pub(crate) struct Config {
     pub memory_max: Option<String>,
     #[serde(default)]
     pub memory_total: Option<String>,
+    /// The shared slice's MemoryHigh: a size, or a percentage of the total.
+    #[serde(default)]
+    pub memory_high: Option<String>,
     /// The provider adapter a hosted run invokes. It must be absolute.
     #[serde(default)]
     pub hosted_adapter: Option<PathBuf>,

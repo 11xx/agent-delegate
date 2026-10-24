@@ -22,20 +22,38 @@ with these budgets. meta.json and status expose claude_bash_timeouts
 least the maximum Bash timeout, including for follow-ups.
 
 run, resume, fork and rerun accept --memory-max SIZE (bytes, K, M or G).
-Each backend runs in a user systemd scope with MemoryMax (default 6G),
-MemorySwapMax=0 and OOMPolicy=continue. agent-delegate.slice bounds all runs
-together (default 16G). Memory scopes and their start probes are
-agent-delegate-<handle> and agent-delegate-probe-<handle>, bounded like helper
-units, with the helper's arguments verbatim; systemd collects them once they
-end, failed or not. The manager query, slice update and probe share the
-10-second launch deadline. The scope's helper is the supervisor's own executable,
+Each backend runs in a user systemd scope with MemoryMax (default 6G, or the
+slice budget when that is smaller), MemorySwapMax=0 and OOMPolicy=continue.
+agent-delegate.slice bounds all runs together. Its MemoryMax is the budget:
+memory_total, or by default MemTotal less a reserve for the desktop and the
+lead, the larger of a quarter of MemTotal and 6 GiB (at most three quarters).
+Its MemoryHigh, memory_high as a size or a percentage of the budget (default
+90%), throttles the runs under pressure before the kernel kills one. A
+memory_high at or above the budget gives way to the default share: MemoryMax
+wins. Every scoped launch sets both at runtime, replacing values set on the
+slice by hand. Bare status prints the effective budget, throttle and the live
+runs' requests.
+Admission: a run starts only while its --memory-max plus those of the store's
+live runs, each with no exit record and a live supervisor, fit
+the budget. Otherwise it refuses before recording anything, naming the
+in-flight total and the budget: pass a smaller --memory-max, wait for a run
+to finish, or pass --memory-overcommit to start it with a warning, still
+under the slice's MemoryMax. Nothing queues, and concurrent dispatches are
+not serialized. Codex daemon runs and queued computer-use follow-ups skip
+admission. Supervisor scopes sit outside the slice, as does a backend whose
+memory scope could not start.
+Memory scopes and their start probes are agent-delegate-<handle> and
+agent-delegate-probe-<handle>, bounded like helper units, with the helper's
+arguments verbatim; systemd collects them once they end, failed or not. The
+manager query, slice update and probe share the 10-second launch deadline.
+The scope's helper is the supervisor's own executable,
 so another agent-delegate on PATH never rewrites the run record. Backend
 processes start with oom_score_adj=1000, so the kernel kills them, here or in
 a host-wide OOM, before the helper that records the kill. The helper lowers a
 positive score it inherits to 0, so a run launched from inside another run's
 backend keeps that order.
 Defaults come from ${XDG_CONFIG_HOME:-$HOME/.config}/agent-delegate/config.json:
-  {"memory_max":"6G","memory_total":"16G"}
+  {"memory_max":"6G","memory_total":"16G","memory_high":"90%"}
 On a host without a user systemd manager or delegated memory controller,
 the backend has no verified per-run limit; inherited caps may still apply.
 The run record names the reason, and launch or

@@ -74,12 +74,37 @@ while the run is alive, the helper terminates the backend's process group:
 the run ends with exit status 137, a `memory-limit` terminal reason and the
 `oom_kill` count, whether the kernel killed the backend itself or a
 descendant that outlived the kill.
-The per-run `MemoryMax` defaults to 6 GiB, and the shared
-`agent-delegate.slice` has a 16 GiB `MemoryMax`. On a 31 GB workstation this
-leaves about half the memory outside delegated runs while allowing several
-smaller runs or two default-size runs at once. `run`, `resume`, `fork`, and
-`rerun` accept `--memory-max SIZE` (bytes, `K`, `M`, or `G`). The selected
-per-run limit cannot exceed the shared budget.
+The per-run `MemoryMax` defaults to 6 GiB, or to the slice budget when that
+is smaller. `run`, `resume`, `fork`, and `rerun` accept `--memory-max SIZE`
+(bytes, `K`, `M`, or `G`). The selected per-run limit cannot exceed the
+shared budget.
+
+The shared `agent-delegate.slice` bounds every run together. Its `MemoryMax`
+is the budget: `memory_total`, or by default `MemTotal` less a reserve for
+the desktop, browsers and the lead harness, the larger of a quarter of
+`MemTotal` and 6 GiB, and at most three quarters of it. A 32 GiB machine
+gets a 24 GiB budget, a 16 GiB machine 10 GiB. Its `MemoryHigh` throttles
+the runs under memory pressure before the kernel kills any of them:
+`memory_high`, a size or a percentage of the budget, by default 90%. A
+`memory_high` at or above the budget would never throttle, so it gives way
+to the default share; `MemoryMax` wins. Every scoped launch sets both on the
+slice at runtime, so a value set on it by hand lasts only until the next run.
+`status` with no handle prints the effective budget, its source, the
+throttle and what the live runs request.
+
+Before it records a run, `run` admits it against the budget: the requested
+`MemoryMax` of the store's live runs, each with no exit
+record and a live supervisor, plus the new run's, must fit. Otherwise `run`
+refuses with the in-flight total and the budget, and the remedies: a smaller
+`--memory-max`, waiting for a run to finish, or `--memory-overcommit`, which
+starts the run with a warning since the slice's `MemoryMax` still binds.
+Admission never queues, and two dispatches at the same moment can both be
+admitted. Codex daemon runs and queued computer-use follow-ups skip
+admission. Requests are what admission counts, not use: a run's resident
+memory may be far below its `--memory-max`, and memory outside the slice,
+the dispatching harness and its shells included, is never counted.
+Supervisor scopes live outside the slice, under the user manager's default
+slice, and so does a backend whose memory scope could not start.
 
 Each memory scope is `agent-delegate-<handle>.scope`, after a start probe
 `agent-delegate-probe-<handle>.scope`. Both names are bounded like helper
@@ -93,7 +118,7 @@ Optional defaults live in
 `${XDG_CONFIG_HOME:-$HOME/.config}/agent-delegate/config.json`:
 
 ```json
-{"memory_max":"6G","memory_total":"16G"}
+{"memory_max":"6G","memory_total":"16G","memory_high":"90%"}
 ```
 
 The run record and dispatch event carry the selected cap. Cancellation still
@@ -396,7 +421,7 @@ The adapter is an absolute path: `--hosted-adapter PATH`, else
 `hosted_adapter` in `config.json` beside the memory keys:
 
 ```json
-{"memory_max":"6G","memory_total":"16G","hosted_adapter":"/abs/path/to/hosted-provider"}
+{"memory_max":"6G","memory_total":"16G","memory_high":"90%","hosted_adapter":"/abs/path/to/hosted-provider"}
 ```
 
 No adapter, or a relative path from either source, refuses the launch.

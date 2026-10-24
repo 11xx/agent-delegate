@@ -4048,6 +4048,7 @@ mod tests {
         meta.memory = Some(memory::MemoryLimit {
             requested_bytes: 1024,
             total_bytes: 2048,
+            high_bytes: None,
             applied: false,
             unavailable_reason: None,
             unit: None,
