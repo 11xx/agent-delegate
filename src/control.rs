@@ -244,13 +244,16 @@ fn reconcile_follow_ups(
                     }
                 }
                 // A bounded reader leaves repairing the event log to its own
-                // bounded read, so the exit record is read as stored.
-                let exit = match deadline {
-                    None => paths.read_exit()?,
-                    Some(_) => paths.read_exit_stored()?,
-                };
-                if !known && exit.is_none() {
-                    continue;
+                // bounded read, so the exit record is read as stored. A known
+                // keeper settles the command without the exit record.
+                if !known {
+                    let exit = match deadline {
+                        None => paths.read_exit()?,
+                        Some(_) => paths.read_exit_stored()?,
+                    };
+                    if exit.is_none() {
+                        continue;
+                    }
                 }
                 live
             }
