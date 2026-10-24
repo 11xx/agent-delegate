@@ -2,7 +2,7 @@
 name: opencode
 description: Proxy that runs the exact centrally resolved OpenCode v2 CLI command supplied by the lead and relays the result. The prompt must contain the full `opencode2 run` command. Label spawns with `oc-`.
 tools: Bash, Read
-model: sonnet
+model: opus
 effort: low
 ---
 

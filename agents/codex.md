@@ -2,7 +2,7 @@
 name: codex
 description: Proxy that runs the exact centrally resolved codex CLI command supplied by the lead and relays the result. The prompt must contain the full `codex exec` command. Label spawns with `cx-`.
 tools: Bash, Read
-model: sonnet
+model: opus
 effort: low
 ---
 

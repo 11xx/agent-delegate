@@ -2,7 +2,7 @@
 name: pi
 description: Proxy that runs the exact centrally resolved pi CLI command supplied by the lead and relays the result. The prompt must contain the full `pi -p` command. Label spawns with `pi-`.
 tools: Bash, Read
-model: sonnet
+model: opus
 effort: low
 ---
 
