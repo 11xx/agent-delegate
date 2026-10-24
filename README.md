@@ -179,18 +179,26 @@ and names the `wait --json` command for full retained diagnostics.
 Notification does not confirm that the resumed worker acted on a brief.
 
 The queue is the only unsolicited wake Codex offers. The run details reach the
-thread through [`hook codex`](#hook-codex), installed in the
-`UserPromptSubmit` array of `~/.codex/hooks.json`:
+thread through [`hook codex`](#hook-codex), installed in both the
+`UserPromptSubmit` and the `PostToolUse` arrays of `~/.codex/hooks.json`:
 
 ```json
-{"hooks":[{"command":"agent-delegate hook codex","timeout":5,"type":"command"}]}
+{"hooks":{
+  "UserPromptSubmit":[{"hooks":[{"command":"agent-delegate hook codex","timeout":5,"type":"command"}]}],
+  "PostToolUse":[{"hooks":[{"command":"agent-delegate hook codex","timeout":5,"type":"command"}]}]
+}}
 ```
+
+The `UserPromptSubmit` entry attaches finished runs when the thread's next
+prompt is submitted, typed or queued. The `PostToolUse` entry names no
+matcher, so it runs after every successful tool call, and carries finished
+runs into a turn still busy with its own tools, at no request of its own.
 
 The wake line hands collection to that hook. Each dispatched run has its own
 watch, every run's watcher queues the same line, and the first hook
 invocation attaches every finished run, so
-later wakes in the wave, or a wake for a result already taken with `wait`,
-find nothing to attach. The hook rejects such a bare wake when its scan proves
+later wakes in the wave, a wake for a result a tool call already carried, or
+a wake for a result already taken with `wait`, find nothing to attach. The hook rejects such a bare wake when its scan proves
 it stale, and Codex consumes it before normal sampling. A wake carrying
 follow-up outcomes, or one the scan cannot prove stale, reaches the thread
 and keeps the recovery command the line names.
@@ -735,8 +743,9 @@ terminal pending command without a keeper identity is rejected as unavailable.
 Keeper identities also reside in `follow-up-keepers.json`, so control writers
 that omit the inline field cannot erase ownership. A batch with omitted inline
 identities remains pending while any of its recorded keepers is live.
-The Codex prompt hook defers completion acknowledgement while launch outcomes
-are pending or unreadable, and reports finalized outcomes on a later prompt.
+The Codex hook defers completion acknowledgement while launch outcomes
+are pending or unreadable, and reports finalized outcomes on a later prompt
+or tool call.
 It records an exited keeper's rejection only once the rejection's
 `follow-up` event is appended within its lock budget; until then the launch
 stays accepted for another reader to reject.
@@ -1043,18 +1052,27 @@ the transcript turn its admitted prompt opened
 
 ### `hook codex`
 
-Codex `UserPromptSubmit` hook: attach finished runs to the thread as context.
+Codex `UserPromptSubmit` and `PostToolUse` hook: attach finished runs to the
+thread as context.
 
 ```sh
 agent-delegate hook codex < payload.json
 ```
 
 It reads the Codex hook payload from stdin and uses its `session_id` as the
-thread. It selects runs whose caller session is that thread and that are
+thread. Its `hook_event_name` decides when results arrive. A
+`UserPromptSubmit` attaches them when the thread's next prompt is submitted,
+typed or the watcher's queued wake. A `PostToolUse` carries them into a busy
+turn after the tool call Codex just ran; Codex records the context as a
+developer message after the tool's output, so the result costs no request of
+its own and the wake queued for it is later rejected as stale. A payload
+naming any other event, or none, is answered as a `UserPromptSubmit`.
+
+It selects runs whose caller session is that thread and that are
 pending for both consumer `codex-hook` and `collect`, so a run already
 collected with `wait` is not reported. For each, oldest terminal `ts` first, it
-emits one JSON object with `hookSpecificOutput.hookEventName` set to
-`UserPromptSubmit` and `hookSpecificOutput.additionalContext` containing a
+emits one JSON object with `hookSpecificOutput.hookEventName` set to the
+event it answers and `hookSpecificOutput.additionalContext` containing a
 block naming the handle, terminal kind, status, the first 300 characters of
 the reason, the report path, the first 1500 characters of the report, and the
 `wait` command that collects the full result. Follow-up notices use the same
@@ -1065,18 +1083,22 @@ then records `context-emitted` on each.
 The hook stays well inside Codex's five-second timeout however busy the
 store is. Its scan waits at most 1.5 seconds in all for run locks another
 process holds, such as a stage writer syncing to disk, and reads a run still
-locked then as unreadable for this prompt: it is neither reported nor
+locked then as unreadable for this invocation: it is neither reported nor
 rejected and stays pending. The same 1.5 seconds bound reconciling the
 runs' follow-up launches: a launch whose keeper ended is rejected only once
 its `follow-up` event is appended within them, and one that is not stays
 accepted, leaving its run deferred for `status`, `wait`, the keeper or a
-later prompt to settle. Its acknowledgements wait at most one second in
+later invocation to settle. Its acknowledgements wait at most one second in
 all; a run whose acknowledgement is not appended by then stays pending and
-is reported again on the next prompt.
+is reported again by the next invocation.
 The included run blocks together fit within 8000 UTF-8 bytes; an
 `N more finished runs` line names the command that lists any
-remainder. Unprinted runs stay pending for the next invocation. With
-nothing pending, and no stale wake to reject, it writes nothing to stdout. It
+remainder. That keeps the context inside Codex's default 2500-token hook
+context limit, which Codex enforces on both events by saving larger context
+to a file and keeping a preview. Unprinted runs stay pending for the next
+invocation, a prompt or a tool call. With nothing pending, and no stale wake
+to reject, it writes nothing to stdout. A `PostToolUse` never writes a
+`decision` and never blocks the tool call. It
 always exits 0: malformed stdin, a missing `session_id`, or an unreadable store
 prints nothing on stdout and one diagnostic line on stderr.
 

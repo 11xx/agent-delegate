@@ -675,11 +675,22 @@ outcomes, and name wait --json for full diagnostics retained in controls.json.
 Results arrive as `hookSpecificOutput.additionalContext` developer context
 from `agent-delegate hook codex`,
 which defers completion acknowledgement while launch outcomes are pending or
-unreadable and reports finalized outcomes on a later prompt,
-installed as a UserPromptSubmit hook in ~/.codex/hooks.json:
-  {"hooks":[{"command":"agent-delegate hook codex","timeout":5,"type":"command"}]}
+unreadable and reports finalized outcomes on a later prompt or tool call,
+installed as both a UserPromptSubmit and a PostToolUse hook in
+~/.codex/hooks.json:
+  {"hooks":{
+    "UserPromptSubmit":[{"hooks":[{"command":"agent-delegate hook codex","timeout":5,"type":"command"}]}],
+    "PostToolUse":[{"hooks":[{"command":"agent-delegate hook codex","timeout":5,"type":"command"}]}]}}
+The UserPromptSubmit entry attaches finished runs when the thread's next
+prompt is submitted, typed or queued. The PostToolUse entry, with no matcher,
+runs after every successful tool call and carries them into a turn still busy
+with its own tools, labelled PostToolUse, at no request of its own; it never
+writes a decision or blocks the tool. A payload naming another event, or
+none, is answered as a UserPromptSubmit.
 Hook run blocks fit within 6000 UTF-8 bytes with explicit context elision and
-their full-result collection command.
+their full-result collection command, and all blocks within 8000 bytes, inside
+Codex's default 2500-token hook context limit; an N more finished runs line
+names the command listing the rest, which later prompts or tool calls carry.
 A prompt that is exactly the thread's wake line is answered with decision
 block when a complete, readable scan of the store finds the thread's runs and
 shows each of them reported or collected with its launches settled, or still
@@ -691,9 +702,9 @@ and reads a run still locked then as unreadable: neither reported nor
 rejected, it stays pending. Those 1.5 s also bound reconciling follow-up
 launches: one whose keeper ended is rejected only once its follow-up event is
 appended in time, else it stays accepted and its run deferred for status,
-wait, the keeper or a later prompt to settle. Its acknowledgements wait at most 1 s in all; a
-run not acknowledged by then stays pending and is reported again on the next
-prompt. A decorated wake, any other
+wait, the keeper or a later invocation to settle. Its acknowledgements wait at most 1 s in all; a
+run not acknowledged by then stays pending and is reported again by the next
+invocation. A decorated wake, any other
 prompt, and a scan with no run of the thread, an unreadable or deferred run,
 or an exit record whose terminal event is not visible, keep the wake and its
 recovery path.

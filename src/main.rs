@@ -940,12 +940,13 @@ struct EventsArgs {
 
 #[derive(Debug, Subcommand)]
 enum HookCommand {
-    /// Codex `UserPromptSubmit` hook: emit finished, unreported runs of the
-    /// payload's `session_id` thread as JSON additionalContext, with retained
-    /// automatic follow-up outcomes and rejection reasons, and mark them
-    /// reported with a context-emitted stage. A prompt that is exactly the
-    /// thread's completion wake line is rejected with decision block, and a
-    /// suppressed stage, while a complete scan shows no result owed.
+    /// Codex `UserPromptSubmit` and `PostToolUse` hook: emit finished,
+    /// unreported runs of the payload's `session_id` thread as JSON
+    /// additionalContext for the payload's event, with retained automatic
+    /// follow-up outcomes and rejection reasons, and mark them reported with a
+    /// context-emitted stage. A prompt that is exactly the thread's completion
+    /// wake line is rejected with decision block, and a suppressed stage,
+    /// while a complete scan shows no result owed; a tool call never is.
     Codex,
 }
 
@@ -3838,7 +3839,7 @@ const CODEX_HOOK_STALE_WAKE_REASON: &str =
     "[agent-delegate] no delegated result is owed to this thread";
 /// How long the hook's scan waits, in all, on run locks another process
 /// holds, reconciling the runs' follow-up launches included. A run still
-/// locked then reads as unreadable for this prompt.
+/// locked then reads as unreadable for this invocation.
 const CODEX_HOOK_SCAN_WAIT: Duration = Duration::from_millis(1500);
 /// How long the hook's acknowledgements wait, in all, on the same locks.
 /// Together with the scan they stay well inside Codex's five-second timeout.
@@ -3852,6 +3853,7 @@ fn command_hook_codex() -> Result<()> {
         .get("session_id")
         .and_then(serde_json::Value::as_str)
         .context("hook payload has no session_id")?;
+    let event = codex_hook_event(&payload);
     let store = RunStore::from_env()?;
     let (runs, unattributed) = thread_event_runs(&store, thread)?;
     // A bare wake is rejected only while every run in the store reads as
@@ -3930,7 +3932,7 @@ fn command_hook_codex() -> Result<()> {
     if !output.is_empty() {
         write_codex_hook_output(&serde_json::json!({
             "hookSpecificOutput": {
-                "hookEventName": "UserPromptSubmit",
+                "hookEventName": event,
                 "additionalContext": output,
             }
         }))?;
@@ -3980,6 +3982,20 @@ fn write_codex_hook_output(payload: &serde_json::Value) -> Result<()> {
     writeln!(stdout)?;
     stdout.flush()?;
     Ok(())
+}
+
+/// The event the hook's context is attached for: `PostToolUse` carries
+/// results into the turn after a tool call, and every other payload, a
+/// `UserPromptSubmit` or one naming another event or none, is answered as a
+/// `UserPromptSubmit`.
+fn codex_hook_event(payload: &serde_json::Value) -> &'static str {
+    match payload
+        .get("hook_event_name")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("PostToolUse") => "PostToolUse",
+        _ => "UserPromptSubmit",
+    }
 }
 
 /// Whether the payload is a `UserPromptSubmit` whose entire prompt is the

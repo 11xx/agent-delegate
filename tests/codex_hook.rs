@@ -195,6 +195,55 @@ impl Fixture {
     fn wake(&self, thread: &str) -> Output {
         self.submit(thread, &completion_notification_message(thread))
     }
+
+    /// Report a finished tool call to the hook as Codex does for a
+    /// `PostToolUse`, with every field its input schema requires.
+    fn tool_use(&self, thread: &str) -> Output {
+        self.hook(&tool_use_payload(thread).to_string())
+    }
+
+    /// The context a `PostToolUse` carried for `thread`, empty when it
+    /// printed nothing.
+    fn carried(&self, thread: &str) -> String {
+        carried_context(&self.tool_use(thread).stdout)
+    }
+}
+
+fn tool_use_payload(thread: &str) -> serde_json::Value {
+    serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": thread,
+        "turn_id": "turn-1",
+        "transcript_path": null,
+        "cwd": "/",
+        "model": "fixture-model",
+        "permission_mode": "default",
+        "tool_name": "Bash",
+        "tool_use_id": "call-1",
+        "tool_input": {"command": "true"},
+        "tool_response": "",
+    })
+}
+
+/// The `additionalContext` of a `PostToolUse` answer, which names its own
+/// event and never decides on the tool call.
+fn carried_context(stdout: &[u8]) -> String {
+    if stdout.is_empty() {
+        return String::new();
+    }
+    let payload: serde_json::Value = serde_json::from_slice(stdout).unwrap();
+    assert!(
+        payload.get("decision").is_none(),
+        "a tool call was decided: {payload}"
+    );
+    assert_eq!(
+        payload["hookSpecificOutput"]["hookEventName"], "PostToolUse",
+        "{payload}"
+    );
+    payload["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }
 
 impl Drop for Fixture {
@@ -814,4 +863,179 @@ fn a_store_without_the_threads_runs_keeps_the_wake() {
         "{}",
         String::from_utf8_lossy(&output.stdout)
     );
+}
+
+/// Claim: a `PostToolUse` carries a finished, unacknowledged result into the
+/// busy turn as `PostToolUse` context, acknowledges it for `codex-hook` and
+/// records its `context-emitted` stage from the `codex-hook` adapter, exactly
+/// as a prompt does. Rejects context labelled for another event, which the
+/// hook schema of the tool call does not describe, and a carry that leaves
+/// the result pending or unrecorded.
+#[test]
+fn post_tool_use_carries_a_finished_result_into_the_turn() {
+    let fixture = Fixture::new();
+    let handle = fixture.finished_run("T1");
+    let paths = fixture.paths(&handle);
+    fs::write(&paths.report, "Carried while the lead was busy.\n").unwrap();
+    let before = events::read(&paths).unwrap();
+    let context = fixture.carried("T1");
+    assert_eq!(block_handles(&context), vec![handle.clone()]);
+    assert!(context.contains("Carried while the lead was busy."));
+    assert!(context.contains(&format!(
+        "collect the full result with: agent-delegate wait {handle}"
+    )));
+    assert!(events::pending(&paths, "codex-hook").unwrap().is_none());
+    let after = events::read(&paths).unwrap();
+    let added: Vec<_> = after[before.len()..]
+        .iter()
+        .map(|event| {
+            (
+                event.kind.as_str(),
+                event.data["consumer"].as_str(),
+                event.data["stage"].as_str(),
+                event.data["adapter"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        added,
+        [
+            ("acknowledged", Some("codex-hook"), None, None),
+            (
+                "notified",
+                Some("codex-hook"),
+                Some("context-emitted"),
+                Some("codex-hook")
+            ),
+        ]
+    );
+    assert_eq!(fixture.carried("T1"), "");
+    assert_eq!(fixture.hook_stdout("T1"), "");
+}
+
+/// Claim: once a tool call carried the thread's only result, the bare wake
+/// its watcher queued is rejected as stale, so the carry costs the thread no
+/// separate request. Rejects a carry the stale-wake guard does not count as
+/// a report.
+#[test]
+fn bare_wake_after_a_post_tool_use_carry_is_rejected() {
+    let fixture = Fixture::new();
+    let handle = fixture.finished_run("T1");
+    assert_eq!(block_handles(&fixture.carried("T1")), vec![handle.clone()]);
+    let reason = rejection(&fixture.wake("T1").stdout).expect("the stale wake was not rejected");
+    assert!(!reason.trim().is_empty());
+    assert_eq!(
+        stage_names(&fixture.paths(&handle)),
+        ["context-emitted", "suppressed"]
+    );
+}
+
+/// Claim: a `PostToolUse` with nothing to carry prints nothing and exits 0,
+/// and no `PostToolUse` ever decides on the tool call, not even one whose
+/// payload repeats the thread's wake line while the scan shows nothing owed.
+/// Rejects a tool call answered with a block or with an empty context.
+#[test]
+fn post_tool_use_with_nothing_to_carry_prints_nothing() {
+    let fixture = Fixture::new();
+    assert!(fixture.tool_use("T1").stdout.is_empty());
+    let live = fixture.held_run("T1");
+    assert!(fixture.tool_use("T1").stdout.is_empty());
+    fixture.release();
+    fixture.await_finished(&live);
+    fixture.hook_stdout("T1");
+    fixture.finished_run("T2");
+    assert!(rejection(&fixture.wake("T1").stdout).is_some());
+    let mut wake_shaped = tool_use_payload("T1");
+    wake_shaped["prompt"] = completion_notification_message("T1").into();
+    for payload in [tool_use_payload("T1"), wake_shaped] {
+        let output = fixture.hook(&payload.to_string());
+        assert!(
+            output.stdout.is_empty(),
+            "{payload}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+/// Claim: a `PostToolUse` bounds its context and names the overflow command
+/// as a prompt does, and the runs it leaves out are carried by later tool
+/// calls, oldest first, each once. Rejects an unbounded carry and one that
+/// acknowledges runs it did not print.
+#[test]
+fn post_tool_use_bounds_its_context_and_leaves_the_rest_pending() {
+    let fixture = Fixture::new();
+    let mut handles = Vec::new();
+    for _ in 0..12 {
+        let handle = fixture.finished_run("T1");
+        fs::write(fixture.paths(&handle).report, "x".repeat(2048)).unwrap();
+        handles.push(handle);
+    }
+    let first = fixture.carried("T1");
+    assert!(first.len() <= 8000 + 200);
+    let printed = block_handles(&first);
+    assert!(!printed.is_empty() && printed.len() < 12);
+    let remaining = 12 - printed.len();
+    assert!(first.contains(&format!(
+        "[agent-delegate] {remaining} more finished runs: agent-delegate events --pending --consumer codex-hook --caller-session T1"
+    )));
+    for handle in &handles[printed.len()..] {
+        assert!(events::pending(&fixture.paths(handle), "codex-hook")
+            .unwrap()
+            .is_some());
+    }
+    let mut seen = printed;
+    while seen.len() < 12 {
+        let next = block_handles(&fixture.carried("T1"));
+        assert!(!next.is_empty());
+        seen.extend(next);
+    }
+    assert_eq!(seen, handles);
+    assert_eq!(fixture.carried("T1"), "");
+}
+
+/// Claim: a payload naming any event other than `PostToolUse`, or none, is
+/// answered as a `UserPromptSubmit`: its context names that event, it is
+/// acknowledged, and only a `UserPromptSubmit` wake line can be rejected.
+/// Rejects a dispatch that treats every event but `UserPromptSubmit` as a
+/// tool call.
+#[test]
+fn other_events_are_answered_as_a_prompt() {
+    let fixture = Fixture::new();
+    for event in [
+        Some("Stop"),
+        Some("SessionStart"),
+        Some("FutureEvent"),
+        None,
+    ] {
+        let handle = fixture.finished_run("T1");
+        let mut payload = serde_json::json!({
+            "session_id": "T1",
+            "prompt": completion_notification_message("T1"),
+        });
+        if let Some(event) = event {
+            payload["hook_event_name"] = event.into();
+        }
+        let output = fixture.hook(&payload.to_string());
+        assert_eq!(rejection(&output.stdout), None, "{event:?}");
+        assert_eq!(
+            block_handles(&hook_context(&output.stdout)),
+            vec![handle.clone()],
+            "{event:?}"
+        );
+        assert!(events::pending(&fixture.paths(&handle), "codex-hook")
+            .unwrap()
+            .is_none());
+        let output = fixture.hook(&payload.to_string());
+        assert!(output.stdout.is_empty(), "{event:?}");
+    }
+}
+
+/// The run's `codex-hook` stages, as `stage` names.
+fn stage_names(paths: &RunPaths) -> Vec<String> {
+    events::read(paths)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "notified" && event.data["adapter"] == "codex-hook")
+        .map(|event| event.data["stage"].as_str().unwrap().to_owned())
+        .collect()
 }
