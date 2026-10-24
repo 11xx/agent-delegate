@@ -128,7 +128,9 @@ writes a pending reservation, so two dispatches at the same moment see each
 other. The reservation charges the run's whole floor from admission until
 the run's scope exists or its launch fails. Retiring it takes the same
 lock, so a reading launch sees every starting run either as its reservation
-or as a live run, never as neither. A reservation whose launching process is
+or as a live run, never as neither. A started launch waits at most two
+seconds for that lock; a reservation it cannot retire then stays behind,
+counted once beside its live run. A reservation whose launching process is
 gone is stale and charges nothing. Codex daemon runs and queued computer-use
 follow-ups skip admission. Supervisor scopes live outside the slice, under
 the user manager's default slice, and so does a backend whose memory scope
@@ -148,12 +150,13 @@ plain slice name; a name such as `agent-delegate-test.slice` nests inside
 `.cargo/config.toml` forces that test slice on every process cargo starts,
 whatever the invoking environment names, and sets `AGENT_DELEGATE_TESTING`,
 under which agent-delegate refuses to touch `agent-delegate.slice` and runs
-without a memory scope instead. Every test executable also carries a guard
-that runs before its tests, cargo or not: it sets the test slice when
-`AGENT_DELEGATE_SLICE` is unset, keeps a slice nested in it, and exits
-before any test on an empty value or any other slice. It also
-sets `AGENT_DELEGATE_MEMINFO` to a fixture with ample `MemAvailable`, so
-whether a test run is admitted never depends on the machine's load.
+without a memory scope instead. It also sets `AGENT_DELEGATE_MEMINFO` to a
+fixture with ample `MemAvailable`, so whether a cargo-run test is admitted
+never depends on the machine's load; a test executable run directly reads
+the host's. Every test executable also carries a guard that runs before its
+tests, cargo or not: it sets the test slice when `AGENT_DELEGATE_SLICE` is
+unset, keeps a slice nested in it, and exits before any test on an empty
+value or any other slice.
 
 Optional defaults live in
 `${XDG_CONFIG_HOME:-$HOME/.config}/agent-delegate/config.json`:

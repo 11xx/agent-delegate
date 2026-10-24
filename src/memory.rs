@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
@@ -586,16 +586,48 @@ impl AdmissionLock {
 
 /// A written reservation; dropping it removes it under the admission lock,
 /// so a scan in progress sees either the reservation or the live run it
-/// became. Its holder must hold no run-store lock when it drops.
+/// became. The drop waits at most [`RETIRE_WAIT`] for that lock, so a stalled
+/// scan never holds a started launch; a reservation it cannot retire stays
+/// behind, where scans count it once beside its live run and reap it once
+/// its launcher is gone. Its holder must hold no run-store lock when it drops.
 pub struct Reservation {
     path: PathBuf,
     lock: PathBuf,
 }
 
+/// How long retiring a reservation waits for the admission lock.
+pub const RETIRE_WAIT: Duration = Duration::from_secs(2);
+
 impl Drop for Reservation {
     fn drop(&mut self) {
-        let _lock = lock_file(&self.lock);
-        let _ = fs::remove_file(&self.path);
+        if let Ok(Some(_lock)) = try_lock_file(&self.lock, RETIRE_WAIT) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// [`lock_file`], giving up after `wait`.
+fn try_lock_file(path: &Path, wait: Duration) -> Result<Option<fs::File>> {
+    use std::os::fd::AsRawFd;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let deadline = Instant::now() + wait;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(file));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
+            return Err(error).context("lock memory admission");
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -847,6 +879,42 @@ mod tests {
             memory_high: high.map(str::to_owned),
             ..Default::default()
         }
+    }
+
+    /// Retiring a reservation while another process holds the admission lock
+    /// returns within its bound and leaves the reservation for later scans.
+    /// The rejected behaviour is a started launch held for as long as a
+    /// stalled scan keeps the lock.
+    #[test]
+    fn a_held_admission_lock_bounds_reservation_retirement() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("retire-bound-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join(ADMISSION_LOCK);
+        let path = dir.join("reservation.json");
+        fs::write(&path, b"{}").unwrap();
+        let held = lock_file(&lock).unwrap();
+        let started = Instant::now();
+        drop(Reservation {
+            path: path.clone(),
+            lock: lock.clone(),
+        });
+        let waited = started.elapsed();
+        assert!(waited >= RETIRE_WAIT, "{waited:?}");
+        assert!(waited < RETIRE_WAIT + Duration::from_secs(2), "{waited:?}");
+        assert!(
+            path.exists(),
+            "an unretired reservation stays for later scans"
+        );
+        drop(held);
+        drop(Reservation {
+            path: path.clone(),
+            lock,
+        });
+        assert!(!path.exists(), "a free lock retires the reservation");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The slice's MemoryHigh sits below its MemoryMax: the default share, a
