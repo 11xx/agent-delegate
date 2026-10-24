@@ -74,17 +74,25 @@ pub fn emit_best_effort_until(paths: &RunPaths, kind: &str, data: Value, deadlin
     if !paths.events.exists() {
         return;
     }
-    best_effort(paths, || {
-        let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), Some(deadline))?;
-        transition(
-            paths,
-            Some((kind, data)),
-            false,
-            Some(deadline),
-            Fold::Resumed,
-        )
-        .map(|_| ())
-    })
+    best_effort(paths, || emit_until(paths, kind, data, deadline))
+}
+
+/// Append one event, waiting for the run's locks no later than `deadline`,
+/// and report why it was not appended. A run without an event log records
+/// nothing.
+pub fn emit_until(paths: &RunPaths, kind: &str, data: Value, deadline: Instant) -> Result<()> {
+    if !paths.events.exists() {
+        return Ok(());
+    }
+    let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), Some(deadline))?;
+    transition(
+        paths,
+        Some((kind, data)),
+        false,
+        Some(deadline),
+        Fold::Resumed,
+    )
+    .map(|_| ())
 }
 
 pub(crate) fn terminal_best_effort(paths: &RunPaths, kind: &str, exit: &ExitRecord) {

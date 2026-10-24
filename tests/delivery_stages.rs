@@ -526,6 +526,211 @@ fn a_stage_append_holding_the_run_lock_delays_no_hook_answer() {
     assert!(String::from_utf8_lossy(&output.stdout).contains(&handle));
 }
 
+/// Controls holding one automatic follow-up launch whose keeper is gone, so
+/// the next reader of the run's outcomes rejects it.
+fn orphaned_launch_controls() -> Value {
+    json!({"follow_up": [{"command_id": "orphaned-launch", "requester": null,
+        "digest": "fixture", "outcome": "accepted", "detail": null,
+        "keeper": {"pid": 1_073_741_823_u32, "start_time_ticks": 1,
+            "boot_id": fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim()}}]})
+}
+
+/// Whether process `pid` holds a descriptor open on `path`.
+fn holds_open(pid: u32, path: &Path) -> bool {
+    fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == path))
+}
+
+fn flock(file: &fs::File, operation: i32) -> bool {
+    use std::os::fd::AsRawFd;
+    unsafe { libc::flock(file.as_raw_fd(), operation) == 0 }
+}
+
+#[track_caller]
+fn wait_for(label: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "{label}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Submit the bare wake for a run holding an orphaned follow-up launch and,
+/// once the hook's scan has read the run, let a stage writer take the run's
+/// locks and hold them through a slow fsync before the hook reconciles the
+/// launch. Returns the hook's output, which must arrive within Codex's
+/// five-second timeout, and how long the hook took, once the writer is done.
+fn wake_racing_a_stage_writer(fixture: &Fixture, paths: &RunPaths) -> (Output, Duration) {
+    fs::write(
+        paths.dir.join("controls.json"),
+        orphaned_launch_controls().to_string(),
+    )
+    .unwrap();
+    // The hook opens the cancellation lock only to reconcile launches, after
+    // its scan has read the run, so holding it parks the hook just there.
+    let cancel_path = paths.dir.join(".cancel.lock");
+    let cancel = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&cancel_path)
+        .unwrap();
+    assert!(flock(&cancel, libc::LOCK_EX));
+    let began = Instant::now();
+    let mut hook = fixture
+        .command()
+        .args(["hook", "codex"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let wake = json!({"hook_event_name": "UserPromptSubmit", "session_id": THREAD,
+        "prompt": completion_notification_message(THREAD)});
+    hook.stdin
+        .take()
+        .unwrap()
+        .write_all(wake.to_string().as_bytes())
+        .unwrap();
+    wait_for("the hook never reached reconciliation", || {
+        holds_open(hook.id(), &cancel_path)
+    });
+
+    let stage = json!([{"consumer": "codex-hook", "stage": "released", "adapter": "codex-watch",
+        "caller": codex_caller(), "detail": null, "at": Utc::now()}]);
+    let mut writer = fixture
+        .command()
+        .env("AGENT_DELEGATE_STAGE_SYNC_DELAY_MS", "7000")
+        .arg("__record-stages")
+        .arg("--run-dir")
+        .arg(&paths.dir)
+        .arg("--stages")
+        .arg(stage.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("the stage writer appended nothing", || {
+        fs::read_to_string(&paths.events)
+            .unwrap()
+            .contains("\"stage\":\"released\"")
+    });
+    let lifecycle = fs::File::open(paths.dir.join(".lifecycle.lock")).unwrap();
+    assert!(
+        !flock(&lifecycle, libc::LOCK_EX | libc::LOCK_NB),
+        "the stage writer released the run's lifecycle lock before the hook reconciled"
+    );
+    drop(lifecycle);
+    assert!(flock(&cancel, libc::LOCK_UN));
+
+    while hook.try_wait().unwrap().is_none() {
+        if began.elapsed() >= Duration::from_secs(5) {
+            let _ = hook.kill();
+            let _ = hook.wait();
+            let _ = writer.kill();
+            let _ = writer.wait();
+            panic!("the hook outlasted Codex's five-second timeout");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let elapsed = began.elapsed();
+    let output = hook.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    writer.wait().unwrap();
+    (output, elapsed)
+}
+
+/// The outcome the run's controls retain for the orphaned launch.
+fn orphaned_launch_outcome(paths: &RunPaths) -> String {
+    let controls: Value =
+        serde_json::from_slice(&fs::read(paths.dir.join("controls.json")).unwrap()).unwrap();
+    controls["follow_up"][0]["outcome"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Claim: a hook that reconciles a pending run's orphaned follow-up launch
+/// while a stage writer holds the run's locks through a slow fsync answers
+/// with a second to spare inside Codex's five-second timeout, leaves the
+/// launch unrejected and the result pending, and the next prompt delivers
+/// the result with the launch's rejection. Rejects a hook whose
+/// reconciliation waits on those locks past its scan's budget, which times
+/// the hook out on the wake and loses its answer.
+#[test]
+fn a_stage_append_holding_the_run_lock_delays_no_pending_reconciliation() {
+    let fixture = Fixture::new();
+    let handle = fixture.dispatch(THREAD, false);
+    fixture.release();
+    fixture.await_finished(&handle);
+    let paths = fixture.paths(&handle);
+    stage_writers::settle(&paths.dir);
+
+    let (output, elapsed) = wake_racing_a_stage_writer(&fixture, &paths);
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(&format!("defer {handle}")),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(orphaned_launch_outcome(&paths), "accepted");
+    assert!(events::pending(&paths, "codex-hook").unwrap().is_some());
+
+    let output = fixture.hook(THREAD, "continue");
+    let context = String::from_utf8_lossy(&output.stdout);
+    assert!(context.contains(&handle), "{context}");
+    assert!(
+        context.contains("follow-up orphaned-launch rejected"),
+        "{context}"
+    );
+}
+
+/// Claim: a bare wake for a collected run whose orphaned follow-up launch
+/// the hook reconciles while a stage writer holds the run's locks through a
+/// slow fsync is answered with a second to spare inside Codex's five-second
+/// timeout, kept rather than blocked, and the next wake is blocked as stale.
+/// Rejects a hook whose stale-wake check waits on those locks past its
+/// scan's budget, which times the hook out and lets the wake through
+/// without its block.
+#[test]
+fn a_stage_append_holding_the_run_lock_delays_no_collected_reconciliation() {
+    let fixture = Fixture::new();
+    let handle = fixture.dispatch(THREAD, false);
+    fixture.release();
+    fixture.await_finished(&handle);
+    let collected = fixture.command().args(["wait", &handle]).output().unwrap();
+    assert!(collected.status.success());
+    let paths = fixture.paths(&handle);
+    stage_writers::settle(&paths.dir);
+
+    let (output, elapsed) = wake_racing_a_stage_writer(&fixture, &paths);
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(orphaned_launch_outcome(&paths), "accepted");
+
+    let output = fixture.hook(THREAD, &completion_notification_message(THREAD));
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["decision"], "block", "{answer}");
+}
+
 /// Claim: `wait` returns its result, acknowledged, while its `collected`
 /// append stalls past Codex's hook timeout. Rejects a collector whose exit
 /// waits on the stage that describes the collection.

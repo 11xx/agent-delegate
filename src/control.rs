@@ -168,13 +168,35 @@ fn read_controls(paths: &RunPaths) -> Result<Controls> {
 
 /// Retained automatic follow-up outcomes, in submission order.
 pub fn follow_up_outcomes(paths: &RunPaths) -> Result<Vec<ControlOutcome>> {
+    outcomes(paths, None)
+}
+
+/// [`follow_up_outcomes`], waiting for the run's locks no later than
+/// `deadline`. A launch whose keeper ended is rejected only once its event is
+/// appended by then; a rejection that is not stays accepted for a later
+/// reader, and the call reports why.
+pub fn follow_up_outcomes_until(
+    paths: &RunPaths,
+    deadline: Instant,
+) -> Result<Vec<ControlOutcome>> {
+    outcomes(paths, Some(deadline))
+}
+
+fn outcomes(paths: &RunPaths, deadline: Option<Instant>) -> Result<Vec<ControlOutcome>> {
     let mut controls = read_controls(paths)?;
     if controls.follow_up.iter().any(follow_up_pending) {
-        controls = paths.with_cancel_lock(|| {
+        let reconcile = || {
             let mut controls = read_controls(paths)?;
-            reconcile_follow_ups(paths, &mut controls)?;
+            reconcile_follow_ups(paths, &mut controls, deadline)?;
             Ok(controls)
-        })?;
+        };
+        controls = match deadline {
+            None => paths.with_cancel_lock(reconcile)?,
+            Some(deadline) => paths.with_cancel_lock_bounded(
+                deadline.saturating_duration_since(Instant::now()),
+                reconcile,
+            )?,
+        };
     }
     Ok(controls
         .follow_up
@@ -195,14 +217,21 @@ fn read_keepers(paths: &RunPaths) -> Result<BTreeMap<String, FollowUpKeeper>> {
     }
 }
 
-fn reconcile_follow_ups(paths: &RunPaths, controls: &mut Controls) -> Result<()> {
+/// Reject every pending launch whose keeper has ended. Without a deadline the
+/// rejections are recorded, then their events appended best effort. With one,
+/// each rejection is recorded only after its event is appended in time, and
+/// the first that is not leaves it and every later one pending.
+fn reconcile_follow_ups(
+    paths: &RunPaths,
+    controls: &mut Controls,
+    deadline: Option<Instant>,
+) -> Result<()> {
     let keepers = read_keepers(paths)?;
     let mut rejected = Vec::new();
-    for command in controls
-        .follow_up
-        .iter_mut()
-        .filter(|command| follow_up_pending(command))
-    {
+    for (index, command) in controls.follow_up.iter().enumerate() {
+        if !follow_up_pending(command) {
+            continue;
+        }
         let live = match &command.keeper {
             Some(keeper) => keeper.is_live()?,
             None => {
@@ -214,7 +243,13 @@ fn reconcile_follow_ups(paths: &RunPaths, controls: &mut Controls) -> Result<()>
                         live |= keeper.is_live()?;
                     }
                 }
-                if !known && paths.read_exit()?.is_none() {
+                // A bounded reader leaves repairing the event log to its own
+                // bounded read, so the exit record is read as stored.
+                let exit = match deadline {
+                    None => paths.read_exit()?,
+                    Some(_) => paths.read_exit_stored()?,
+                };
+                if !known && exit.is_none() {
                     continue;
                 }
                 live
@@ -226,18 +261,42 @@ fn reconcile_follow_ups(paths: &RunPaths, controls: &mut Controls) -> Result<()>
             } else {
                 "follow-up keeper unavailable before dispatch"
             };
+            let mut command = command.clone();
             command.outcome = "rejected".into();
             command.detail = Some(detail.into());
-            rejected.push(command.clone());
+            rejected.push((index, command));
         }
     }
-    if !rejected.is_empty() {
+    let Some(deadline) = deadline else {
+        if !rejected.is_empty() {
+            for (index, command) in &rejected {
+                controls.follow_up[*index] = command.clone();
+            }
+            write_controls(paths, controls)?;
+            for (_, command) in rejected {
+                event(paths, "follow-up", &command);
+            }
+        }
+        return Ok(());
+    };
+    let mut recorded = false;
+    let mut unappended = None;
+    for (index, command) in rejected {
+        let (kind, data) = event_data("follow-up", &command);
+        if let Err(error) = crate::events::emit_until(paths, kind, data, deadline) {
+            unappended = Some(error);
+            break;
+        }
+        controls.follow_up[index] = command;
+        recorded = true;
+    }
+    if recorded {
         write_controls(paths, controls)?;
-        for command in rejected {
-            event(paths, "follow-up", &command);
-        }
     }
-    Ok(())
+    match unappended {
+        Some(error) => Err(error.context("reject a follow-up whose keeper ended")),
+        None => Ok(()),
+    }
 }
 
 /// Wait for queued launch attempts while the caller still authorizes observation.
@@ -418,6 +477,11 @@ fn result(paths: &RunPaths, command: &ControlCommand) -> ControlOutcome {
 }
 
 fn event(paths: &RunPaths, kind: &str, command: &ControlCommand) {
+    let (kind, data) = event_data(kind, command);
+    emit_best_effort(paths, kind, data);
+}
+
+fn event_data<'a>(kind: &'a str, command: &ControlCommand) -> (&'a str, serde_json::Value) {
     let key = if kind == "steer" {
         "text_digest"
     } else {
@@ -443,7 +507,7 @@ fn event(paths: &RunPaths, kind: &str, command: &ControlCommand) {
     if let Some(id) = &command.superseded_by {
         data["superseded_by"] = json!(id);
     }
-    emit_best_effort(paths, kind, data);
+    (kind, data)
 }
 
 pub fn steer_support(meta: &RunMeta) -> Option<&'static str> {
@@ -945,7 +1009,7 @@ pub fn request_follow_up_with_images(
     let (requester, _) = capture_caller(None, None);
     let selected = paths.with_cancel_lock(|| {
         let mut controls = read_controls(paths)?;
-        reconcile_follow_ups(paths, &mut controls)?;
+        reconcile_follow_ups(paths, &mut controls, None)?;
         if controls
             .follow_up
             .iter()

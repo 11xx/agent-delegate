@@ -734,6 +734,9 @@ that omit the inline field cannot erase ownership. A batch with omitted inline
 identities remains pending while any of its recorded keepers is live.
 The Codex prompt hook defers completion acknowledgement while launch outcomes
 are pending or unreadable, and reports finalized outcomes on a later prompt.
+It records an exited keeper's rejection only once the rejection's
+`follow-up` event is appended within its lock budget; until then the launch
+stays accepted for another reader to reject.
 After the run exits and host cleanup finishes, one
 resumed child receives an ordered batch, with each brief labeled by its command
 ID. A terminal run dispatches immediately,
@@ -1057,7 +1060,11 @@ The hook stays well inside Codex's five-second timeout however busy the
 store is. Its scan waits at most 1.5 seconds in all for run locks another
 process holds, such as a stage writer syncing to disk, and reads a run still
 locked then as unreadable for this prompt: it is neither reported nor
-rejected and stays pending. Its acknowledgements wait at most one second in
+rejected and stays pending. The same 1.5 seconds bound reconciling the
+runs' follow-up launches: a launch whose keeper ended is rejected only once
+its `follow-up` event is appended within them, and one that is not stays
+accepted, leaving its run deferred for `status`, `wait`, the keeper or a
+later prompt to settle. Its acknowledgements wait at most one second in
 all; a run whose acknowledgement is not appended by then stays pending and
 is reported again on the next prompt.
 The included run blocks together fit within 8000 UTF-8 bytes; an

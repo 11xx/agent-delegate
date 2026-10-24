@@ -3837,7 +3837,8 @@ const CODEX_HOOK_BLOCK_OUTPUT_LIMIT: usize = 6000;
 const CODEX_HOOK_STALE_WAKE_REASON: &str =
     "[agent-delegate] no delegated result is owed to this thread";
 /// How long the hook's scan waits, in all, on run locks another process
-/// holds. A run still locked then reads as unreadable for this prompt.
+/// holds, reconciling the runs' follow-up launches included. A run still
+/// locked then reads as unreadable for this prompt.
 const CODEX_HOOK_SCAN_WAIT: Duration = Duration::from_millis(1500);
 /// How long the hook's acknowledgements wait, in all, on the same locks.
 /// Together with the scan they stay well inside Codex's five-second timeout.
@@ -3874,7 +3875,7 @@ fn command_hook_codex() -> Result<()> {
             }
             CodexHookRun::Taken(finished_at) => {
                 stale_wake = stale_wake
-                    && agent_delegate::control::follow_up_outcomes(&paths)
+                    && agent_delegate::control::follow_up_outcomes_until(&paths, scan_deadline)
                         .is_ok_and(|outcomes| launches_settled(&outcomes));
                 taken.push((paths, finished_at));
             }
@@ -4006,8 +4007,8 @@ enum CodexHookRun {
     Unsettled,
 }
 
-/// Read one of the thread's runs, waiting for its locks no later than
-/// `deadline`.
+/// Read one of the thread's runs, and reconcile its follow-up launches,
+/// waiting for its locks no later than `deadline`.
 fn codex_hook_run(paths: &RunPaths, deadline: Instant) -> CodexHookRun {
     if !paths.events.exists() {
         return CodexHookRun::Unfinished;
@@ -4027,19 +4028,21 @@ fn codex_hook_run(paths: &RunPaths, deadline: Instant) -> CodexHookRun {
         pending(CODEX_HOOK_CONSUMER),
         pending(agent_delegate::events::COLLECT_CONSUMER),
     ) {
-        (Some(terminal), Some(_)) => match agent_delegate::control::follow_up_outcomes(paths) {
-            Ok(outcomes) if launches_settled(&outcomes) => {
-                CodexHookRun::Finished(Box::new(terminal), outcomes)
+        (Some(terminal), Some(_)) => {
+            match agent_delegate::control::follow_up_outcomes_until(paths, deadline) {
+                Ok(outcomes) if launches_settled(&outcomes) => {
+                    CodexHookRun::Finished(Box::new(terminal), outcomes)
+                }
+                Ok(_) => CodexHookRun::Unsettled,
+                Err(error) => {
+                    eprintln!(
+                        "agent-delegate hook codex: defer {}: {error:#}",
+                        paths.handle
+                    );
+                    CodexHookRun::Unsettled
+                }
             }
-            Ok(_) => CodexHookRun::Unsettled,
-            Err(error) => {
-                eprintln!(
-                    "agent-delegate hook codex: defer {}: {error:#}",
-                    paths.handle
-                );
-                CodexHookRun::Unsettled
-            }
-        },
+        }
         _ => match events
             .iter()
             .find(|event| agent_delegate::events::is_terminal(&event.kind))

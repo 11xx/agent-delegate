@@ -687,7 +687,10 @@ event log. Codex consumes that stale wake before normal sampling; the block
 carries no results and acknowledges nothing. The hook's scan waits at most
 1.5 s in all for run locks held elsewhere, such as by a stage writer syncing,
 and reads a run still locked then as unreadable: neither reported nor
-rejected, it stays pending. Its acknowledgements wait at most 1 s in all; a
+rejected, it stays pending. Those 1.5 s also bound reconciling follow-up
+launches: one whose keeper ended is rejected only once its follow-up event is
+appended in time, else it stays accepted and its run deferred for status,
+wait, the keeper or a later prompt to settle. Its acknowledgements wait at most 1 s in all; a
 run not acknowledged by then stays pending and is reported again on the next
 prompt. A decorated wake, any other
 prompt, and a scan with no run of the thread, an unreadable or deferred run,
