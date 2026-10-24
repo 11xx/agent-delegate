@@ -89,7 +89,8 @@ pub use terminal::{
     detect_backend_terminal_error, detect_terminal_error, log_excerpt, TerminalError,
 };
 pub use watch::{
-    arm_completion_watch, classify_watcher_identity, completion_notification_message,
-    inspect_completion_watch, render_completion_watch, revoke_completion_watch_attempt,
-    run_completion_watcher, CompletionWatchEvidence, WatchArmResult, WatcherLiveness,
+    arm_completion_watch, arm_completion_watch_for, classify_watcher_identity,
+    completion_notification_message, inspect_completion_watch, render_completion_watch,
+    resolve_codex_caller, revoke_completion_watch_attempt, run_completion_watcher,
+    CompletionWatchEvidence, WatchArmResult, WatcherLiveness,
 };

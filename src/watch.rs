@@ -14,7 +14,7 @@ use crate::store::{
     CompletionWatch, CompletionWatchState, ExitRecord, NotificationTarget, RunPaths,
     COMPLETION_WATCH_VERSION,
 };
-use agent_tapes_discovery::Discovery;
+use agent_tapes_discovery::{Discovery, Harness};
 
 #[cfg(target_os = "linux")]
 const WATCH_RECONNECT_DELAY: Duration = Duration::from_millis(50);
@@ -74,9 +74,7 @@ pub enum WatchArmResult {
     Existing(CompletionWatch),
 }
 
-/// Resolve one native session query, validate its delivery adapter, and
-/// detach a filesystem watcher. The lock covers both the durable arm and
-/// child creation so two concurrent callers cannot create duplicate watchers.
+/// Resolve one native session query and arm its completion watch.
 pub fn arm_completion_watch(
     paths: &RunPaths,
     session_query: &str,
@@ -89,6 +87,38 @@ pub fn arm_completion_watch(
         session_id: session.id().to_owned(),
         harness: session.harness().as_str().to_owned(),
     };
+    arm_completion_watch_for(paths, target, rearm)
+}
+
+/// Resolve the Codex thread a dispatch recorded as its caller. Only the
+/// native Codex store answers, and only for the exact ID, so a caller is
+/// never matched to another harness's session or to a longer ID it prefixes.
+pub fn resolve_codex_caller(thread: &str) -> Result<NotificationTarget> {
+    let discovery = Discovery::new(
+        Discovery::from_env()
+            .stores()
+            .iter()
+            .filter(|store| store.harness() == Harness::Codex)
+            .cloned(),
+    );
+    let session = discovery.resolve(thread)?;
+    if session.id() != thread {
+        bail!("only a longer Codex session {} matches", session.id());
+    }
+    Ok(NotificationTarget {
+        session_id: thread.to_owned(),
+        harness: Harness::Codex.as_str().to_owned(),
+    })
+}
+
+/// Validate a resolved target's delivery adapter and detach a filesystem
+/// watcher. The lock covers both the durable arm and child creation so two
+/// concurrent callers cannot create duplicate watchers.
+pub fn arm_completion_watch_for(
+    paths: &RunPaths,
+    target: NotificationTarget,
+    rearm: bool,
+) -> Result<WatchArmResult> {
     ensure_codex_target(&target)?;
 
     if let Some(existing) = paths.read_completion_watch()? {
