@@ -285,7 +285,7 @@ impl Lanes<'_> {
     }
 
     /// Launch queued lanes up to the cap and collect them until none is
-    /// live, retrying a failed lane once. A lane the memory budget refuses
+    /// live, retrying a failed lane once. A lane memory admission refuses
     /// while another lane runs waits, unattempted, for one to finish.
     fn run(&mut self) -> Result<()> {
         loop {
@@ -580,7 +580,7 @@ fn start_lane(
         .context("agent-delegate run printed no handle")
 }
 
-/// A lane launch the memory budget refused while other runs hold it.
+/// A lane launch memory admission refused, by slice budget or host headroom.
 #[derive(Debug)]
 struct NoMemory(String);
 

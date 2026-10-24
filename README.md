@@ -90,7 +90,7 @@ stalls. A `memory_high` at or above the budget would never throttle, so it
 gives way to the default share; `MemoryMax` wins. Every scoped launch sets both on the
 slice at runtime, so a value set on it by hand lasts only until the next run.
 `status` with no handle prints the effective budget, its source, the
-throttle and what admission charges against it.
+throttle, what admission charges against it and the host's headroom.
 
 Before it records a run, `run` admits it against the budget by actual use:
 
@@ -108,16 +108,27 @@ counts as empty. A run that does not fit refuses with the slice's use, the
 floors, the request and the budget, and the remedies: a smaller
 `--memory-max`, waiting for a run to finish, or `--memory-overcommit`,
 which starts the run with a warning since the slice's `MemoryMax` still
-binds. Admission never queues, and it is serialized per run store: a launch
+binds.
+
+A run is also refused while the host's `MemAvailable`, from
+`/proc/meminfo`, is below `memory_host_reserve`, by default 6 GiB. Slice
+accounting cannot see pressure outside the slice, from the desktop,
+browsers and lead harnesses, and that pressure is what stalls the desktop.
+The refusal names `MemAvailable` and the reserve, and the remedies: free
+memory outside the slice, wait for a run to finish, lower
+`memory_host_reserve`, or pass `--memory-overcommit`, which overrides both
+checks. An unreadable `MemAvailable` refuses nothing.
+
+Admission never queues, and it is serialized per run store: a launch
 holds the store's admission lock while it reads what admission charges and
 writes a pending reservation, so two dispatches at the same moment see each
 other. The reservation charges the run's whole floor from admission until
 the run's scope exists or its launch fails; one whose launching process is
 gone is stale and charges nothing. Codex daemon runs and queued computer-use
-follow-ups skip admission. Memory outside the slice, the dispatching harness and its shells
-included, is never counted.
-Supervisor scopes live outside the slice, under the user manager's default
-slice, and so does a backend whose memory scope could not start.
+follow-ups skip admission. Supervisor scopes live outside the slice, under
+the user manager's default slice, and so does a backend whose memory scope
+could not start; only the host-headroom check sees their memory, as it sees
+the dispatching harness and its shells.
 
 Each memory scope is `agent-delegate-<handle>.scope`, after a start probe
 `agent-delegate-probe-<handle>.scope`. Both names are bounded like helper
@@ -130,13 +141,15 @@ plain slice name; a name such as `agent-delegate-test.slice` nests inside
 `agent-delegate.slice`, and its scopes are then
 `agent-delegate-test-<handle>.scope`. The repository's
 `.cargo/config.toml` sets that test slice for every process cargo starts, so
-test suites and `cargo run` never change the operator's slice limits.
+test suites and `cargo run` never change the operator's slice limits. It also
+sets `AGENT_DELEGATE_MEMINFO` to a fixture with ample `MemAvailable`, so
+whether a test run is admitted never depends on the machine's load.
 
 Optional defaults live in
 `${XDG_CONFIG_HOME:-$HOME/.config}/agent-delegate/config.json`:
 
 ```json
-{"memory_max":"6G","memory_total":"16G","memory_high":"90%"}
+{"memory_max":"6G","memory_total":"16G","memory_high":"90%","memory_host_reserve":"6G"}
 ```
 
 The run record and dispatch event carry the selected cap. Cancellation still
@@ -439,7 +452,7 @@ The adapter is an absolute path: `--hosted-adapter PATH`, else
 `hosted_adapter` in `config.json` beside the memory keys:
 
 ```json
-{"memory_max":"6G","memory_total":"16G","memory_high":"90%","hosted_adapter":"/abs/path/to/hosted-provider"}
+{"memory_max":"6G","memory_total":"16G","memory_high":"90%","memory_host_reserve":"6G","hosted_adapter":"/abs/path/to/hosted-provider"}
 ```
 
 No adapter, or a relative path from either source, refuses the launch.
@@ -1310,7 +1323,7 @@ another harness, is refused before any work, naming both. At most
 `--lanes` (default 16, at least 1) run at once, so a pickup with 16 lanes or
 fewer runs them all together while the memory budget admits them. Each lane
 asks for `--memory-max 1G`, where scout lanes usually peak below half a GiB,
-and a lane the budget refuses while another lane runs waits for one to finish
+and a lane memory admission refuses while another lane runs waits for one to finish
 instead of failing. Each lane is an `agent-delegate
 run --profile explore` on `--backend` with `--sandbox read-only`, or
 `workspace-write` on Codex, whose read-only OS sandbox would block the lane's

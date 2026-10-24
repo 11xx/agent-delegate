@@ -31,8 +31,8 @@ memory under pressure before it kills one; reclaim throttles, and guarantees
 neither that no run is OOM-killed nor that the desktop never stalls. A
 memory_high at or above the budget gives way to the default share: MemoryMax
 wins. Every scoped launch sets both at runtime, replacing values set on the
-slice by hand. Bare status prints the effective budget, throttle and what
-admission charges against it.
+slice by hand. Bare status prints the effective budget, throttle, what
+admission charges against it and the host's headroom.
 Admission counts use, not requests: a run starts only while the slice's
 memory.current, plus each live run's floor beyond its scope's
 memory.current, plus the new run's --memory-max fit the budget. A live run is
@@ -43,7 +43,13 @@ empty. The floor allows for runs that have not grown yet; it does not
 reserve memory against later simultaneous growth. A refused run records
 nothing and the refusal names the figures: pass a smaller --memory-max, wait
 for a run to finish, or pass --memory-overcommit to start it with a warning,
-still under the slice's MemoryMax. Nothing queues. Admission is serialized
+still under the slice's MemoryMax. A run is also refused while the host's
+MemAvailable (from /proc/meminfo) is below memory_host_reserve, by default
+6 GiB: pressure outside the slice, from the desktop, browsers and lead
+harnesses, is what slice accounting cannot see. That refusal names
+MemAvailable and the reserve; free memory, wait for a run, lower the reserve
+or pass --memory-overcommit, which overrides both checks. An unreadable
+MemAvailable refuses nothing. Nothing queues. Admission is serialized
 per store: a launch holds the store's lock while it reads the slice and
 writes a reservation, which charges its floor until the run's scope exists or
 the launch fails. A reservation whose launching process is gone is stale and
@@ -57,7 +63,8 @@ manager query, slice update and probe share the 10-second launch deadline.
 AGENT_DELEGATE_SLICE names another slice, such as agent-delegate-test.slice,
 which systemd nests inside agent-delegate.slice; its scopes are then named
 after it (agent-delegate-test-<handle>). The repository's cargo
-configuration sets it for every process cargo starts, tests included.
+configuration sets it for every process cargo starts, tests included, and
+points AGENT_DELEGATE_MEMINFO at a fixture with ample MemAvailable.
 The scope's helper is the supervisor's own executable,
 so another agent-delegate on PATH never rewrites the run record. Backend
 processes start with oom_score_adj=1000, so the kernel kills them, here or in
@@ -65,7 +72,7 @@ a host-wide OOM, before the helper that records the kill. The helper lowers a
 positive score it inherits to 0, so a run launched from inside another run's
 backend keeps that order.
 Defaults come from ${XDG_CONFIG_HOME:-$HOME/.config}/agent-delegate/config.json:
-  {"memory_max":"6G","memory_total":"16G","memory_high":"90%"}
+  {"memory_max":"6G","memory_total":"16G","memory_high":"90%","memory_host_reserve":"6G"}
 On a host without a user systemd manager or delegated memory controller,
 the backend has no verified per-run limit; inherited caps may still apply.
 The run record names the reason, and launch or
@@ -894,8 +901,8 @@ Mechanics: tapes workset freezes the session and its relatives into lanes,
 once per bundle. Each lane gets a read-only brief and runs as an explore run,
 at most --lanes (default 16) at once: read-only on Claude and Pi, and
 workspace-write on Codex, whose OS sandbox confines a Codex scout to the
-bundle; opencode is refused. Each lane asks for --memory-max 1G; a lane the
-memory budget refuses while another runs waits for one to finish. A failed lane, or one with more than half its
+bundle; opencode is refused. Each lane asks for --memory-max 1G; a lane
+memory admission refuses while another runs waits for one to finish. A failed lane, or one with more than half its
 facts unresolved, runs once more, fresh; the first usage-limit refusal stops
 launching. Scouts write pickup-fact/1 lines ending in a pickup-coverage/1
 record, and tapes locate verifies every cited ref in batches.

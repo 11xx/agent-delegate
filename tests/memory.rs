@@ -280,6 +280,7 @@ impl Fixture {
 
         let cgroups = root.join("cgroups");
         fs::create_dir_all(&cgroups).unwrap();
+        fs::write(root.join("meminfo"), meminfo(64 * GIB, 48 * GIB)).unwrap();
         Self {
             root,
             bin,
@@ -311,8 +312,14 @@ impl Fixture {
             .env("MEMORY_FIXTURE_MODE", mode)
             .env("MEMORY_FIXTURE_CHILD", self.root.join("child.pid"))
             .env("AGENT_DELEGATE_SLICE", &self.slice)
-            .env("AGENT_DELEGATE_CGROUP_ROOT", &self.cgroups);
+            .env("AGENT_DELEGATE_CGROUP_ROOT", &self.cgroups)
+            .env("AGENT_DELEGATE_MEMINFO", self.root.join("meminfo"));
         command
+    }
+
+    /// Make the host's meminfo report `total` and `available` bytes.
+    fn host_memory(&self, total: u64, available: u64) {
+        fs::write(self.root.join("meminfo"), meminfo(total, available)).unwrap();
     }
 
     /// Write `bytes` as the `memory.current` of `cgroup` in the fixture's
@@ -413,6 +420,17 @@ fn start_ticks(pid: u32) -> u64 {
         .split_whitespace()
         .collect();
     fields[19].parse().unwrap()
+}
+
+/// /proc/meminfo text for a host with `total` bytes, `available` of them
+/// available.
+fn meminfo(total: u64, available: u64) -> String {
+    format!(
+        "MemTotal:       {} kB\nMemFree:        {} kB\nMemAvailable:   {} kB\n",
+        total / 1024,
+        available / 2048,
+        available / 1024
+    )
 }
 
 /// The test slice's cgroup beneath the user manager, as systemd nests it.
@@ -676,6 +694,48 @@ fn a_stale_reservation_is_ignored() {
     fixture.wait_exit(&admitted, deadline);
 }
 
+/// A run is refused while the host's MemAvailable is below
+/// memory_host_reserve, however much room the slice has, and the refusal
+/// names the figures and the remedies. --memory-overcommit starts it with a
+/// warning, and a configured reserve below MemAvailable admits it. The
+/// rejected behaviour is admitting on slice accounting alone, which cannot
+/// see the desktop, browsers and lead harnesses pressing the host.
+#[test]
+fn admission_refuses_while_the_host_is_below_its_reserve() {
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(true);
+    fixture.host_memory(32 * GIB, 4 * GIB);
+    let recorded = run_count(&fixture);
+
+    let refused = fixture.launch("fast", &["--memory-max", "64M"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "run was admitted: {stderr}");
+    for expected in [
+        "memory admission refused: host MemAvailable is 4.0 GiB, below the 6.0 GiB memory_host_reserve.",
+        "Free memory outside the slice",
+        "wait for a run to finish",
+        "lower memory_host_reserve in config.json",
+        "--memory-overcommit",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+    assert!(!stderr.contains("budget"), "the slice had room: {stderr}");
+    assert_eq!(run_count(&fixture), recorded, "a refused run left a record");
+
+    let (excess, stderr) =
+        fixture.run_with("fast", &["--memory-max", "64M", "--memory-overcommit"]);
+    assert!(
+        stderr.contains("memory overcommitted: host MemAvailable is 4.0 GiB"),
+        "{stderr}"
+    );
+    fixture.wait_exit(&excess, deadline);
+
+    fixture.write_config(r#"{"memory_host_reserve":"2G"}"#);
+    let (admitted, stderr) = fixture.run("fast", Some("64M"));
+    assert!(!stderr.contains("memory overcommitted"), "{stderr}");
+    fixture.wait_exit(&admitted, deadline);
+}
+
 /// The slice budget a run records is 16 GiB unless memory_total configures
 /// another, whatever the host's MemTotal. The rejected behaviour is a budget
 /// derived from MemTotal, which says nothing about what the desktop needs.
@@ -687,9 +747,12 @@ fn the_default_budget_is_sixteen_gib_whatever_the_host_memory() {
         let memory = fixture.paths(handle).read_meta().unwrap().memory.unwrap();
         (memory.total_bytes, memory.requested_bytes)
     };
-    let (default, _) = fixture.run("fast", None);
-    assert_eq!(total(&default), (16 * GIB, 6 * GIB));
-    fixture.wait_exit(&default, deadline);
+    for (host, available) in [(64 * GIB, 48 * GIB), (8 * GIB, 7 * GIB)] {
+        fixture.host_memory(host, available);
+        let (default, _) = fixture.run("fast", None);
+        assert_eq!(total(&default), (16 * GIB, 6 * GIB), "MemTotal {host}");
+        fixture.wait_exit(&default, deadline);
+    }
 
     fixture.write_config(r#"{"memory_total":"12G"}"#);
     let (configured, _) = fixture.run("fast", None);

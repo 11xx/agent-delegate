@@ -11,6 +11,9 @@ const GIB: u64 = 1024 * MIB;
 pub const DEFAULT_RUN_BYTES: u64 = 6 * GIB;
 /// The slice budget unless `memory_total` names another.
 pub const DEFAULT_TOTAL_BYTES: u64 = 16 * GIB;
+/// The host `MemAvailable` below which a run is refused, unless
+/// `memory_host_reserve` names another.
+pub const DEFAULT_HOST_RESERVE_BYTES: u64 = 6 * GIB;
 /// The slice's MemoryHigh as a percentage of its MemoryMax, unless
 /// `memory_high` names a lower one.
 pub const DEFAULT_HIGH_PERCENT: u64 = 90;
@@ -24,6 +27,9 @@ pub const FLOOR_BYTES: u64 = GIB;
 /// Test seam: names the cgroup filesystem root admission reads the slice's
 /// and the runs' `memory.current` beneath, in place of `/sys/fs/cgroup`.
 pub const CGROUP_ROOT_VARIABLE: &str = "AGENT_DELEGATE_CGROUP_ROOT";
+/// Test seam: names the file read in place of `/proc/meminfo` for the host's
+/// `MemAvailable`.
+pub const MEMINFO_VARIABLE: &str = "AGENT_DELEGATE_MEMINFO";
 /// The words that open a refusal from [`admit`].
 pub const ADMISSION_REFUSED: &str = "memory admission refused";
 const PROBE_LIMIT_BYTES: u64 = 16 * MIB;
@@ -38,6 +44,10 @@ pub struct MemoryLimit {
     /// The slice the run's scope joins; absent means [`SLICE`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice: Option<String>,
+    /// The host `MemAvailable` below which admission refuses the run;
+    /// absent means [`DEFAULT_HOST_RESERVE_BYTES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_reserve_bytes: Option<u64>,
     #[serde(default)]
     pub applied: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,6 +202,8 @@ pub struct Budget {
     /// way to the default share.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub high_corrected_from: Option<u64>,
+    /// The host `MemAvailable` below which a run is refused.
+    pub host_reserve_bytes: u64,
 }
 
 impl Budget {
@@ -282,12 +294,20 @@ fn budget_from(config: &crate::config::Config) -> Result<Budget> {
     let configured_total = config.memory_total.as_deref().map(parse_size).transpose()?;
     let total_bytes = configured_total.unwrap_or(DEFAULT_TOTAL_BYTES);
     let (high_bytes, high_corrected_from) = high_bytes(total_bytes, config.memory_high.as_deref())?;
+    let host_reserve_bytes = config
+        .memory_host_reserve
+        .as_deref()
+        .map(parse_size)
+        .transpose()
+        .context("invalid memory_host_reserve")?
+        .unwrap_or(DEFAULT_HOST_RESERVE_BYTES);
     Ok(Budget {
         slice: slice_name()?,
         total_bytes,
         high_bytes,
         configured: configured_total.is_some(),
         high_corrected_from,
+        host_reserve_bytes,
     })
 }
 
@@ -314,6 +334,7 @@ pub fn selected(run: Option<&str>) -> Result<MemoryLimit> {
         total_bytes: budget.total_bytes,
         high_bytes: Some(budget.high_bytes),
         slice: Some(budget.slice),
+        host_reserve_bytes: Some(budget.host_reserve_bytes),
         applied: false,
         unavailable_reason: None,
         unit: None,
@@ -542,16 +563,108 @@ pub fn usage(store: &crate::RunStore, slice: &str) -> Result<Usage> {
     usage_in(store, slice, &cgroup_root())
 }
 
-/// Admit a run requesting `limit` beside `usage`. A run whose request would
-/// take the slice's use plus the live runs' floors past the slice budget
-/// refuses, or with `overcommit` returns the warning to print, since the
-/// slice's MemoryMax still bounds them all.
-pub fn admit(limit: &MemoryLimit, usage: &Usage, overcommit: bool) -> Result<Option<String>> {
+/// The host's memory headroom: pressure outside the slice, from the
+/// desktop, browsers and lead harnesses, that slice accounting cannot see.
+#[derive(Debug, Clone, Serialize, Eq, PartialEq)]
+pub struct Host {
+    /// `MemAvailable`, or none when it cannot be read.
+    pub available_bytes: Option<u64>,
+    pub reserve_bytes: u64,
+}
+
+impl Host {
+    /// One line naming the headroom and the reserve it is held to.
+    pub fn render(&self) -> String {
+        let available = self
+            .available_bytes
+            .map_or_else(|| "unreadable".to_owned(), gib);
+        format!(
+            "host MemAvailable {available} against a {} memory_host_reserve",
+            gib(self.reserve_bytes)
+        )
+    }
+}
+
+/// `MemAvailable` from `/proc/meminfo` text, in bytes.
+fn mem_available(meminfo: &str) -> Option<u64> {
+    let line = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let kib = line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()?;
+    kib.checked_mul(1024)
+}
+
+/// This host's headroom against `reserve_bytes`, from [`MEMINFO_VARIABLE`]
+/// when set and `/proc/meminfo` otherwise.
+pub fn host(reserve_bytes: u64) -> Host {
+    let path = std::env::var_os(MEMINFO_VARIABLE)
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from("/proc/meminfo"), PathBuf::from);
+    Host {
+        available_bytes: fs::read_to_string(path)
+            .ok()
+            .as_deref()
+            .and_then(mem_available),
+        reserve_bytes,
+    }
+}
+
+/// Admit a run requesting `limit` beside `usage` on `host`. A run refuses
+/// when its request would take the slice's use plus the live runs' floors
+/// past the slice budget, or while the host's `MemAvailable` is below its
+/// reserve; an unreadable `MemAvailable` refuses nothing. With `overcommit`
+/// it returns the warning to print instead, since the slice's MemoryMax
+/// still bounds every run.
+pub fn admit(
+    limit: &MemoryLimit,
+    usage: &Usage,
+    host: &Host,
+    overcommit: bool,
+) -> Result<Option<String>> {
     let after = usage.charged_bytes() + limit.requested_bytes;
-    if after <= limit.total_bytes {
+    let over_budget = after > limit.total_bytes;
+    let short = host
+        .available_bytes
+        .filter(|available| *available < host.reserve_bytes);
+    if !over_budget && short.is_none() {
         return Ok(None);
     }
-    let account = format!(
+    let mut reasons = Vec::new();
+    let mut remedies = Vec::new();
+    if over_budget {
+        reasons.push(budget_account(limit, usage, after));
+        remedies.push("pass a smaller --memory-max");
+    }
+    if let Some(available) = short {
+        reasons.push(format!(
+            "host MemAvailable is {}, below the {} memory_host_reserve",
+            gib(available),
+            gib(host.reserve_bytes)
+        ));
+        remedies.push("free memory outside the slice");
+    }
+    remedies.push("wait for a run to finish");
+    if short.is_some() {
+        remedies.push("lower memory_host_reserve in config.json");
+    }
+    let reasons = reasons.join("; ");
+    if overcommit {
+        return Ok(Some(format!(
+            "memory overcommitted: {reasons}; the slice's MemoryMax still bounds every run together"
+        )));
+    }
+    let remedies = remedies.join(", ");
+    let mut remedies = remedies.chars();
+    let first = remedies.next().map(|c| c.to_ascii_uppercase());
+    bail!(
+        "{ADMISSION_REFUSED}: {reasons}. {}{}, or pass --memory-overcommit to start it anyway under the shared MemoryMax",
+        first.map(String::from).unwrap_or_default(),
+        remedies.as_str()
+    )
+}
+
+fn budget_account(limit: &MemoryLimit, usage: &Usage, after: u64) -> String {
+    format!(
         "{} uses {} and {} live or starting {} {} {} more of {}, so this run's {} would bring it to {}, past the {} budget",
         limit.slice(),
         gib(usage.slice_bytes),
@@ -563,14 +676,6 @@ pub fn admit(limit: &MemoryLimit, usage: &Usage, overcommit: bool) -> Result<Opt
         gib(limit.requested_bytes),
         gib(after),
         gib(limit.total_bytes),
-    );
-    if overcommit {
-        return Ok(Some(format!(
-            "memory overcommitted: {account}; the slice's MemoryMax still bounds every run together"
-        )));
-    }
-    bail!(
-        "{ADMISSION_REFUSED}: {account}. Pass a smaller --memory-max, wait for a run to finish, or pass --memory-overcommit to start it anyway under the shared MemoryMax"
     )
 }
 
@@ -723,6 +828,7 @@ mod tests {
             total_bytes: total,
             high_bytes: Some(20 * GIB),
             slice: None,
+            host_reserve_bytes: None,
             applied: false,
             unavailable_reason: None,
             unit: None,
@@ -760,6 +866,7 @@ mod tests {
             total_bytes: 2 * GIB,
             high_bytes: None,
             slice: None,
+            host_reserve_bytes: None,
             applied: false,
             unavailable_reason: None,
             unit: None,
@@ -809,12 +916,16 @@ mod tests {
             runs: 2,
             floor_bytes: 2 * GIB,
         };
-        assert_eq!(admit(&limit, &fits, false).unwrap(), None);
+        let roomy = Host {
+            available_bytes: Some(20 * GIB),
+            reserve_bytes: DEFAULT_HOST_RESERVE_BYTES,
+        };
+        assert_eq!(admit(&limit, &fits, &roomy, false).unwrap(), None);
         let full = Usage {
             slice_bytes: 7 * GIB,
             ..fits
         };
-        let refusal = admit(&limit, &full, false).unwrap_err().to_string();
+        let refusal = admit(&limit, &full, &roomy, false).unwrap_err().to_string();
         for expected in [
             "agent-delegate.slice uses 7.0 GiB",
             "2 live or starting runs hold 2.0 GiB more of their floors",
@@ -825,8 +936,54 @@ mod tests {
         ] {
             assert!(refusal.contains(expected), "{expected}: {refusal}");
         }
-        let warning = admit(&limit, &full, true).unwrap().unwrap();
+        assert!(!refusal.contains("memory_host_reserve"), "{refusal}");
+        let warning = admit(&limit, &full, &roomy, true).unwrap().unwrap();
         assert!(warning.contains("memory overcommitted"), "{warning}");
+
+        let pressed = Host {
+            available_bytes: Some(4 * GIB),
+            ..roomy
+        };
+        let refusal = admit(&limit, &full, &pressed, false)
+            .unwrap_err()
+            .to_string();
+        for expected in [
+            "past the 16.0 GiB budget; host MemAvailable is 4.0 GiB, below the 6.0 GiB memory_host_reserve",
+            "Pass a smaller --memory-max, free memory outside the slice, wait for a run to finish, lower memory_host_reserve in config.json, or pass --memory-overcommit",
+        ] {
+            assert!(refusal.contains(expected), "{expected}: {refusal}");
+        }
+        let unreadable = Host {
+            available_bytes: None,
+            ..roomy
+        };
+        assert_eq!(admit(&limit, &fits, &unreadable, false).unwrap(), None);
+    }
+
+    /// The host reserve is 6 GiB unless memory_host_reserve sizes another,
+    /// and a selected limit carries it to admission; MemAvailable is read
+    /// from its own meminfo field. The rejected behaviour is reading another
+    /// field, such as MemFree, which counts reclaimable cache as used.
+    #[test]
+    fn the_host_reserve_reads_mem_available() {
+        let meminfo = "MemTotal: 32771684 kB\nMemFree: 1024 kB\nMemAvailable: 14463312 kB\n";
+        assert_eq!(mem_available(meminfo), Some(14463312 * 1024));
+        assert_eq!(mem_available("MemTotal: 1 kB\n"), None);
+        let budget = budget_from(&config(None, None)).unwrap();
+        assert_eq!(budget.host_reserve_bytes, 6 * GIB);
+        let configured = crate::config::Config {
+            memory_host_reserve: Some("2G".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            budget_from(&configured).unwrap().host_reserve_bytes,
+            2 * GIB
+        );
+        let invalid = crate::config::Config {
+            memory_host_reserve: Some("lots".into()),
+            ..Default::default()
+        };
+        assert!(budget_from(&invalid).is_err());
     }
 
     #[test]

@@ -4,5 +4,10 @@
 # and setting the test slice's limits never changes the operator's budget.
 # systemd nests agent-delegate-test.slice inside agent-delegate.slice, so the
 # operator's MemoryMax still bounds them.
+#
+# They also read the host's MemAvailable from a fixture with ample headroom,
+# so whether a test run is admitted never depends on what else the machine is
+# running. Tests of the host-headroom check name their own fixture.
 [env]
 AGENT_DELEGATE_SLICE = "agent-delegate-test.slice"
+AGENT_DELEGATE_MEMINFO = { value = "tests/fixtures/meminfo-ample", relative = true }
