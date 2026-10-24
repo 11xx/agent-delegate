@@ -1,5 +1,7 @@
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/stage_writers.rs"]
+mod stage_writers;
 use agent_delegate::events::{self, RunEvent};
 use agent_delegate::RunStore;
 use serde_json::{json, Value};
@@ -126,6 +128,7 @@ impl Fixture {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        stage_writers::settle(&self.paths(handle).dir);
     }
 
     fn await_terminal(&self, handle: &str) {
