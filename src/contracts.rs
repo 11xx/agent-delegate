@@ -250,8 +250,10 @@ as cat does; a shell reports status 141. hook codex instead exits 0, reports
 the failed write on stderr and leaves the results pending.
 
 acknowledged {consumer, through_seq} records that a consumer took a run's
-terminal result; a run is pending for a consumer until then. wait records
-consumer collect when it returns a terminal result. Runs without an event log
+terminal result; a run is pending for a consumer until then. Checking pending
+and appending happen under one lock, so of concurrent acknowledgements for one
+consumer exactly one writes. wait records consumer collect when it returns a
+terminal result. Runs without an event log
 are never pending. events --pending --json --consumer NAME --run HANDLE...
 [--ack] prints one agent-delegate-pending/1 line per named run: {schema, run,
 consumer, state}, state pending with terminal (the terminal event),
@@ -279,8 +281,9 @@ stale wake records suppressed, detail stale-wake, on one run: of the runs
 already taken, the one whose watch queued to the thread last, else the one
 that finished last. A scan with no taken run records nothing. wait, wait-any,
 follow and events --pending --ack record collected (adapter wait, detail the
-command) when they acknowledge a pending result, with the session their
-environment names as caller; one that takes nothing records nothing.
+command) when their acknowledgement claims a pending result, with the session
+their environment names as caller; one that takes nothing records nothing, so
+concurrent commands taking one result record it once.
 Adapters outside agent-delegate record their stages with
   notified --run HANDLE --consumer NAME --stage STAGE --adapter ADAPTER
            [--caller-harness HARNESS --caller-session SESSION] [--detail TEXT]

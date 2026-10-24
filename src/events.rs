@@ -57,29 +57,21 @@ fn best_effort(paths: &RunPaths, operation: impl FnOnce() -> Result<()>) {
 }
 
 pub fn emit_best_effort(paths: &RunPaths, kind: &str, data: Value) {
-    emit_best_effort_event(paths, kind, data);
-}
-
-/// [`emit_best_effort`], returning the event it wrote.
-fn emit_best_effort_event(paths: &RunPaths, kind: &str, data: Value) -> Option<RunEvent> {
     if !paths.events.exists() {
-        return None;
+        return;
     }
-    let mut written = None;
     best_effort(paths, || {
         let deadline = Instant::now() + LOCK_WAIT;
         let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), Some(deadline))?;
-        written = transition(
+        transition(
             paths,
             Some((kind, data)),
             false,
             Some(deadline),
             Fold::Resumed,
-        )?
-        .1;
-        Ok(())
-    });
-    written
+        )
+        .map(|_| ())
+    })
 }
 
 pub(crate) fn terminal_best_effort(paths: &RunPaths, kind: &str, exit: &ExitRecord) {
@@ -1253,24 +1245,48 @@ pub fn pending_in(events: &[RunEvent], consumer: &str) -> Option<RunEvent> {
 }
 
 /// Record that `consumer` took the run's terminal result. Returns the
-/// acknowledged terminal event, or `None` when the run was not pending.
+/// acknowledged terminal event when this call claimed it, or `None` when the
+/// run was not pending, including when a concurrent call claimed it first.
 pub fn acknowledge(paths: &RunPaths, consumer: &str) -> Result<Option<RunEvent>> {
-    let Some(terminal) = pending(paths, consumer)? else {
+    let logged = paths
+        .events
+        .try_exists()
+        .with_context(|| format!("look up {}", paths.events.display()))?;
+    if !logged {
         return Ok(None);
-    };
-    append(
-        paths,
-        "acknowledged",
-        json!({"consumer": consumer, "through_seq": terminal.seq}),
-    )?;
-    if consumer == COLLECT_CONSUMER {
+    }
+    let claimed = claim(paths, consumer, None)?;
+    if claimed.is_some() && consumer == COLLECT_CONSUMER {
         crate::daemon::archive_collected(paths)?;
     }
+    Ok(claimed)
+}
+
+/// Check that `consumer` is pending and append its acknowledgement under one
+/// hold of the lifecycle lock, so of concurrent claims exactly one appends.
+fn claim(paths: &RunPaths, consumer: &str, deadline: Option<Instant>) -> Result<Option<RunEvent>> {
+    let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), deadline)?;
+    let events = transition(paths, None, false, deadline, Fold::Whole)?.0;
+    let Some(terminal) = pending_in(&events, consumer) else {
+        return Ok(None);
+    };
+    #[cfg(test)]
+    tests::pause_after_pending_check();
+    transition(
+        paths,
+        Some((
+            "acknowledged",
+            json!({"consumer": consumer, "through_seq": terminal.seq}),
+        )),
+        false,
+        deadline,
+        Fold::Resumed,
+    )?;
     Ok(Some(terminal))
 }
 
 /// `acknowledge` for callers whose output must not depend on the event log.
-/// Returns whether it recorded the acknowledgement.
+/// Returns whether this call claimed the acknowledgement.
 pub fn acknowledge_best_effort(paths: &RunPaths, consumer: &str) -> bool {
     if consumer == COLLECT_CONSUMER
         && paths
@@ -1280,13 +1296,164 @@ pub fn acknowledge_best_effort(paths: &RunPaths, consumer: &str) -> bool {
     {
         return matches!(acknowledge(paths, consumer), Ok(Some(_)));
     }
-    let Ok(Some(terminal)) = pending(paths, consumer) else {
+    if !paths.events.exists() {
         return false;
-    };
-    emit_best_effort_event(
-        paths,
-        "acknowledged",
-        json!({"consumer": consumer, "through_seq": terminal.seq}),
-    )
-    .is_some()
+    }
+    let mut claimed = false;
+    best_effort(paths, || {
+        claimed = claim(paths, consumer, Some(Instant::now() + LOCK_WAIT))?.is_some();
+        Ok(())
+    });
+    claimed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static AFTER_PENDING_CHECK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    /// Run this thread's armed hook, once, where a claim has found its
+    /// consumer pending and has not yet appended.
+    pub(super) fn pause_after_pending_check() {
+        if let Some(hook) = AFTER_PENDING_CHECK.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    fn finished_run(name: &str) -> RunPaths {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/events-unit-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = crate::RunStore::new(&root).paths("one-result").unwrap();
+        fs::create_dir_all(&paths.dir).unwrap();
+        let line = |seq: u64, kind: &str, data: Value| {
+            let mut line = serde_json::to_string(&json!({
+                "schema": EVENT_SCHEMA, "handle": "one-result", "seq": seq,
+                "id": format!("one-result#{seq}"), "ts": "2026-10-24T12:00:00Z",
+                "attempt": 1, "kind": kind, "caller": null, "data": data,
+                "synthesized": false,
+            }))
+            .unwrap();
+            line.push('\n');
+            line
+        };
+        fs::write(
+            &paths.events,
+            [
+                line(1, "dispatched", json!({})),
+                line(2, "exited", json!({"status": 0, "reason": null, "signal": null, "end_timestamp": "2026-10-24T12:00:00Z"})),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        paths
+    }
+
+    /// Run `test` on its own thread and fail if it outlasts its bound.
+    fn bounded(test: impl FnOnce() + Send + 'static) {
+        let (done, finished) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            test();
+            let _ = done.send(());
+        });
+        match finished.recv_timeout(Duration::from_secs(30)) {
+            Ok(()) => runner.join().unwrap(),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                std::panic::resume_unwind(runner.join().unwrap_err())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("the race did not finish within its bound")
+            }
+        }
+    }
+
+    fn acknowledgements(paths: &RunPaths) -> usize {
+        read_recorded(paths)
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == "acknowledged")
+            .count()
+    }
+
+    /// Run `first` with a competing `second` started at the moment `first`
+    /// has found the consumer pending: at once when the lifecycle lock is
+    /// free, otherwise on a thread that waits for it. No step depends on
+    /// timing.
+    fn race<T: Send + 'static>(
+        paths: &RunPaths,
+        first: impl FnOnce() -> T,
+        second: impl FnOnce() -> T + Send + 'static,
+    ) -> (T, T) {
+        let lock_path = paths.dir.join(".lifecycle.lock");
+        let outcome = std::rc::Rc::new(RefCell::new(None));
+        let slot = outcome.clone();
+        AFTER_PENDING_CHECK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let free = lock(&lock_path, Some(Instant::now())).is_ok();
+                let competitor = std::thread::spawn(second);
+                *slot.borrow_mut() = Some(if free {
+                    Ok(competitor.join().unwrap())
+                } else {
+                    Err(competitor)
+                });
+            }));
+        });
+        let first = first();
+        let second = match outcome
+            .borrow_mut()
+            .take()
+            .expect("the claim checked pending")
+        {
+            Ok(second) => second,
+            Err(competitor) => competitor.join().unwrap(),
+        };
+        (first, second)
+    }
+
+    /// Claim: of two acknowledgements of one pending result, both racing
+    /// past the pending check, exactly one claims it and one acknowledged
+    /// event is written. Rejects a check and an append under separate locks,
+    /// which lets both claim and duplicates the record.
+    #[test]
+    fn concurrent_acknowledgements_claim_a_result_once() {
+        bounded(concurrent_acknowledgements);
+    }
+
+    fn concurrent_acknowledgements() {
+        let paths = finished_run("strict");
+        let other = paths.clone();
+        let (first, second) = race(
+            &paths,
+            || acknowledge(&paths, "codex-hook").unwrap().is_some(),
+            move || acknowledge(&other, "codex-hook").unwrap().is_some(),
+        );
+        assert_eq!(acknowledgements(&paths), 1);
+        assert_eq!((first, second), (true, false));
+        let _ = fs::remove_dir_all(paths.dir.parent().unwrap().parent().unwrap());
+    }
+
+    /// Claim: the best-effort acknowledgement claims a result once under the
+    /// same race. Rejects a best-effort path that reports both callers as
+    /// the one that took the result.
+    #[test]
+    fn concurrent_best_effort_acknowledgements_claim_a_result_once() {
+        bounded(concurrent_best_effort_acknowledgements);
+    }
+
+    fn concurrent_best_effort_acknowledgements() {
+        let paths = finished_run("best-effort");
+        let other = paths.clone();
+        let (first, second) = race(
+            &paths,
+            || acknowledge_best_effort(&paths, "codex-hook"),
+            move || acknowledge_best_effort(&other, "codex-hook"),
+        );
+        assert_eq!(acknowledgements(&paths), 1);
+        assert_eq!((first, second), (true, false));
+        let _ = fs::remove_dir_all(paths.dir.parent().unwrap().parent().unwrap());
+    }
 }

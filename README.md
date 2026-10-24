@@ -808,7 +808,10 @@ control record even if best-effort event emission fails.
 its data is `{"consumer": NAME, "through_seq": N}`. A run is pending for a
 consumer when it has a terminal event and no `acknowledged` event from that
 consumer whose `through_seq` reaches the terminal event's `seq`. A run without
-an event log is never pending, and acknowledging it writes nothing. `wait`
+an event log is never pending, and acknowledging it writes nothing. An
+acknowledgement checks that the run is pending and appends under one hold of
+the run's lifecycle lock, so of concurrent acknowledgements for one consumer
+exactly one writes and claims the result. `wait`
 records consumer `collect` when it returns a terminal result, never on a
 timeout, stall or refusal; a failure to record it does not change what `wait`
 prints or returns.
@@ -843,8 +846,9 @@ delivery it describes.
   nothing.
 - `wait`, `wait-any`, `follow` and `events --pending --ack` record
   `collected` with adapter `wait` and the command as detail when they
-  acknowledge a pending result, with the session their environment names as
-  the caller. A command that takes nothing records nothing.
+  claim a pending result, with the session their environment names as the
+  caller. A command that takes nothing records nothing, so concurrent
+  commands taking one result record it once.
 - Adapters outside this crate record their stages with
   [`notified`](#notified).
 The supervisor records bounded `activity` from Claude stream-json stdout,
