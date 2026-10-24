@@ -80,8 +80,8 @@ impl Placement {
     }
 }
 
-/// Check within [`LAUNCH_TIMEOUT`] that a user manager answers, returning why
-/// it does not.
+/// Check within the 10-second launch deadline that a user manager answers,
+/// returning why it does not.
 pub fn manager_available() -> std::result::Result<(), String> {
     manager_answers(Instant::now() + LAUNCH_TIMEOUT)
 }
@@ -209,8 +209,10 @@ fn process_cgroup(process: &str) -> Option<String> {
 /// Spawn `program` in the transient scope [`scope_unit`] names for `name`.
 /// `configure` adds the helper's arguments, stdio and pre-exec hooks; it runs
 /// once for the scoped launch and again for a launch in the caller's control
-/// group when the scope cannot be created. The scoped child is returned only once it is running
-/// `program` inside the scope, so the caller may exit as soon as this returns.
+/// group when the scope cannot be created. The scoped child is returned only
+/// once it is running `program` inside the scope, so the caller may exit as
+/// soon as this returns. The whole launch, the manager and systemd-run queries
+/// included, takes at most 10 seconds before it falls back.
 pub fn spawn(
     name: &str,
     program: &Path,
