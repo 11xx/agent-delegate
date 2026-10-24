@@ -942,6 +942,10 @@ pub struct RunMeta {
     pub supervisor_pid: Option<u32>,
     #[serde(default)]
     pub supervisor_start_time_ticks: Option<u64>,
+    /// The transient user unit the supervisor runs in, or why it shares the
+    /// caller's control group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_unit: Option<crate::user_unit::Placement>,
     #[serde(default)]
     pub cancel_commands: Vec<CancelCommand>,
     #[serde(default)]
@@ -1017,6 +1021,8 @@ struct RunMetaJson {
     #[serde(default)]
     supervisor_start_time_ticks: Option<u64>,
     #[serde(default)]
+    supervisor_unit: Option<crate::user_unit::Placement>,
+    #[serde(default)]
     cancel_commands: Vec<CancelCommand>,
     #[serde(default)]
     cancel_signal_command_id: Option<String>,
@@ -1073,6 +1079,7 @@ impl From<RunMetaJson> for RunMeta {
             child_start_time_ticks: meta.child_start_time_ticks,
             supervisor_pid: meta.supervisor_pid,
             supervisor_start_time_ticks: meta.supervisor_start_time_ticks,
+            supervisor_unit: meta.supervisor_unit,
             cancel_commands: meta.cancel_commands,
             cancel_signal_command_id: meta.cancel_signal_command_id,
             cancel_signal_sent: meta.cancel_signal_sent,
@@ -2251,6 +2258,7 @@ mod tests {
             child_start_time_ticks: None,
             supervisor_pid: None,
             supervisor_start_time_ticks: None,
+            supervisor_unit: None,
             cancel_commands: Vec::new(),
             cancel_signal_command_id: None,
             cancel_signal_sent: None,
@@ -2303,6 +2311,7 @@ mod tests {
             child_start_time_ticks: None,
             supervisor_pid: None,
             supervisor_start_time_ticks: None,
+            supervisor_unit: None,
             cancel_commands: Vec::new(),
             cancel_signal_command_id: None,
             cancel_signal_sent: None,

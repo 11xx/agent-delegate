@@ -16,6 +16,23 @@ Run metadata, controls, event logs and state snapshots must be regular files.
 Dashboard action validation rejects FIFOs and devices before reading, so a
 damaged run directory cannot occupy the shared validation worker indefinitely.
 
+## Run lifetime
+
+A dispatched run belongs to its own user unit and outlives the process and
+the systemd unit that dispatched it. Before `run` returns, the supervisor is
+running in the transient scope `agent-delegate-supervisor-<handle>.scope`,
+started through `systemd-run --user --scope`; the backend runs inside it or in
+its own memory scope. The run record's
+`supervisor_unit` holds the unit and the cgroup the supervisor read from its
+own `/proc/self/cgroup`, and `status` reports both.
+
+Without a reachable user systemd manager, as in a container or a CI job, the
+supervisor shares the caller's cgroup. `run` still dispatches, prints one
+stderr line saying the run shares the caller's cgroup, and the record keeps
+the reason under `supervisor_unit.shared_reason`. A caller running under a
+unit with the default `KillMode=control-group` then needs `KillMode=process`,
+or the unit's stop kills the run with it.
+
 ## Memory limits
 
 Status reports effective memory enforcement under the optional
@@ -1420,7 +1437,9 @@ agent-delegate status implement-20260828T120000Z-01ab
 ```
 
 It prints process, log, first-artifact, `harness-status`, backend-session-file,
-and exit observations separately. Retained automatic follow-up outcomes include
+and exit observations separately, and a `supervisor unit` line naming the
+supervisor's transient unit and cgroup, or the reason it shares its caller's
+cgroup. Retained automatic follow-up outcomes include
 command IDs, rejection reasons and resumed child handles. A live unanswered
 tool call past its threshold adds a stall line with its tool and age; clearing
 the stall removes that line. A harness match says whether it matched by
@@ -1433,7 +1452,9 @@ the backend reports, does not report, or has an unknown reporting expectation.
 `status HANDLE --json` prints one object with schema
 `agent-delegate-status/3`, the same observations under `signals`, the
 backend session file under `backend_session_file`, retained follow-up outcomes
-under `signals.follow_up`, and the run's folded event state under `state`.
+under `signals.follow_up`, the supervisor's `unit`, `cgroup` or
+`shared_reason` under `signals.supervisor_unit`, and the run's folded event
+state under `state`.
 `backend_session_file.state` is `found` with `path` and
 `age_secs` (seconds since its last write, or null when unreadable), `missing`
 with the `expected` path, `unavailable` with a `detail`, or `not-applicable`.

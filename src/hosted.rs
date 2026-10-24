@@ -844,6 +844,7 @@ fn reserve(
         child_start_time_ticks: None,
         supervisor_pid: None,
         supervisor_start_time_ticks: None,
+        supervisor_unit: None,
         cancel_commands: Vec::new(),
         cancel_signal_command_id: None,
         cancel_signal_sent: None,

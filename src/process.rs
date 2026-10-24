@@ -360,26 +360,35 @@ pub fn own_image() -> PathBuf {
     PathBuf::from(format!("/proc/{}/exe", std::process::id()))
 }
 
-/// Spawn with an explicit supervisor executable.
+/// Spawn with an explicit supervisor executable. The supervisor runs in its own
+/// transient user unit, `agent-delegate-supervisor-<handle>.scope`, so it and
+/// the backend it starts outlive the caller and any unit the caller runs in.
 pub fn spawn_detached_with_supervisor(supervisor_program: &Path, paths: &RunPaths) -> Result<u32> {
-    let mut supervisor_command = Command::new(supervisor_program);
-    supervisor_command
-        .arg("__supervise")
-        .arg("--run-dir")
-        .arg(&paths.dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    install_new_session(&mut supervisor_command, false)?;
-    let mut supervisor = supervisor_command
-        .spawn()
-        .with_context(|| format!("spawn supervisor {}", supervisor_program.display()))?;
+    let (mut supervisor, placement) = crate::user_unit::spawn(
+        &format!("agent-delegate-supervisor-{}", paths.handle),
+        supervisor_program,
+        |command| {
+            command
+                .arg("__supervise")
+                .arg("--run-dir")
+                .arg(&paths.dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            install_new_session(command, false)
+        },
+    )
+    .with_context(|| format!("spawn supervisor {}", supervisor_program.display()))?;
 
     let supervisor_pid = supervisor.id();
     let supervisor_start_time_ticks = process_start_time_ticks(supervisor_pid);
     paths.modify_meta(|meta| {
         meta.supervisor_pid = Some(supervisor_pid);
         meta.supervisor_start_time_ticks = supervisor_start_time_ticks;
+        // The supervisor records the cgroup it observes; keep it.
+        let recorded = meta.supervisor_unit.get_or_insert_with(Default::default);
+        recorded.unit = placement.unit.clone();
+        recorded.shared_reason = placement.shared_reason.clone();
     })?;
     if paths
         .read_meta()
@@ -702,6 +711,14 @@ fn prepare_queued_context(predecessor: &RunPaths, child_paths: &RunPaths) -> Res
 /// explicitly requested foreground playground.
 pub fn run_supervisor(run_dir: &Path) -> Result<()> {
     let paths = paths_for_directory(run_dir)?;
+    // Recorded before the child pid is announced, so the caller that sees the
+    // announcement can read where the supervisor actually runs.
+    let cgroup = crate::user_unit::own_cgroup();
+    paths.modify_meta(|meta| {
+        meta.supervisor_unit
+            .get_or_insert_with(Default::default)
+            .cgroup = cgroup;
+    })?;
     let initial_meta = paths.read_meta()?;
     if initial_meta.codex_daemon.is_some() {
         return crate::daemon::supervise(&paths);
@@ -3958,6 +3975,7 @@ mod tests {
             child_start_time_ticks: None,
             supervisor_pid: None,
             supervisor_start_time_ticks: None,
+            supervisor_unit: None,
             cancel_commands: Vec::new(),
             cancel_signal_command_id: None,
             cancel_signal_sent: None,
@@ -4146,6 +4164,7 @@ mod tests {
                 child_start_time_ticks: None,
                 supervisor_pid: None,
                 supervisor_start_time_ticks: None,
+                supervisor_unit: None,
                 cancel_commands: Vec::new(),
                 cancel_signal_command_id: None,
                 cancel_signal_sent: None,
@@ -4237,6 +4256,7 @@ mod tests {
                 child_start_time_ticks: None,
                 supervisor_pid: None,
                 supervisor_start_time_ticks: None,
+                supervisor_unit: None,
                 cancel_commands: Vec::new(),
                 cancel_signal_command_id: None,
                 cancel_signal_sent: None,

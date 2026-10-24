@@ -125,6 +125,10 @@ pub struct StatusSignals {
     #[serde(skip)]
     pub backend_session: SessionFileObservation,
     pub exit: String,
+    /// The transient user unit the supervisor runs in, or why it shares the
+    /// dispatching caller's control group.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supervisor_unit: Option<crate::user_unit::Placement>,
     pub stall: Option<String>,
     pub completion_watch: Option<String>,
     pub follow_up: Vec<crate::control::ControlOutcome>,
@@ -218,6 +222,9 @@ pub fn render_status(signals: &StatusSignals) -> String {
         signals.backend_session_file,
         signals.exit,
     );
+    if let Some(placement) = &signals.supervisor_unit {
+        report.push_str(&format!("supervisor unit: {}\n", placement.render()));
+    }
     if let Some(memory) = &signals.memory {
         report.push_str(&format!(
             "memory: effective MemoryMax={} bytes; oom_kill={}\n",
@@ -360,6 +367,7 @@ fn build_status_signals(
         backend_session_file: session_file.to_string(),
         backend_session: session_file,
         exit,
+        supervisor_unit: meta.supervisor_unit.clone(),
         stall: crate::activity::active_stall(paths).map(|(tool, age)| {
             format!(
                 "last event: unanswered `{tool}` call, {} ago",
@@ -1201,6 +1209,7 @@ mod tests {
                 child_start_time_ticks: None,
                 supervisor_pid: None,
                 supervisor_start_time_ticks: None,
+                supervisor_unit: None,
                 cancel_commands: Vec::new(),
                 cancel_signal_command_id: None,
                 cancel_signal_sent: None,

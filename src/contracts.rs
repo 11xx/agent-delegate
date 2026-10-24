@@ -978,6 +978,15 @@ run lifecycle
   reinstall or another agent-delegate on PATH never rewrites the run record.
   A Rust supervisor owns the backend child; the child starts a new Unix session,
   inherits the recorded cwd, and has merged stdout/stderr appended to `log`.
+  A dispatched run belongs to its own user unit and outlives the process and
+  unit that dispatched it: before `run` returns, the supervisor runs in the
+  transient agent-delegate-supervisor-<handle>.scope, and the backend runs
+  inside it or in its memory scope.
+  meta.json supervisor_unit and status name the unit and the cgroup the
+  supervisor read from inside it. Without a reachable user systemd manager
+  the supervisor shares the caller's cgroup; `run` says so in one stderr line
+  and the record keeps the reason. A caller under a unit with
+  KillMode=control-group then needs KillMode=process.
   The first-artifact deadline defaults to 90 seconds for each supported backend
   and can be overridden with `--first-output-timeout`. `status` reports process,
   log, first-artifact, harness-status, backend-session, stall, and exit signals

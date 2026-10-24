@@ -2200,6 +2200,7 @@ fn start_plan(
         child_start_time_ticks: None,
         supervisor_pid: None,
         supervisor_start_time_ticks: None,
+        supervisor_unit: None,
         cancel_commands: Vec::new(),
         cancel_signal_command_id: None,
         cancel_signal_sent: None,
@@ -2305,6 +2306,13 @@ fn start_plan(
         Some(child_pid)
     };
     let mut recorded_meta = paths.read_meta()?;
+    if let Some(reason) = recorded_meta
+        .supervisor_unit
+        .as_ref()
+        .and_then(|placement| placement.shared_reason.as_deref())
+    {
+        eprintln!("agent-delegate: run shares the caller's cgroup and ends with the caller's unit: {reason}");
+    }
     warn_unverified_memory_once(&paths);
     if plan.arc.is_some() {
         // Known session IDs bind after startup; fresh IDs bind when observed.
@@ -6076,6 +6084,7 @@ mod tests {
             child_start_time_ticks: None,
             supervisor_pid: None,
             supervisor_start_time_ticks: None,
+            supervisor_unit: None,
             cancel_commands: Vec::new(),
             cancel_signal_command_id: None,
             cancel_signal_sent: None,
@@ -6343,6 +6352,7 @@ mod tests {
             child_start_time_ticks: None,
             supervisor_pid: None,
             supervisor_start_time_ticks: None,
+            supervisor_unit: None,
             cancel_commands: Vec::new(),
             cancel_signal_command_id: None,
             cancel_signal_sent: None,

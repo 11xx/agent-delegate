@@ -35,6 +35,7 @@ mod status;
 mod store;
 mod terminal;
 pub mod usage;
+pub mod user_unit;
 mod watch;
 
 pub use arc::{

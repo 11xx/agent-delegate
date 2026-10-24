@@ -1,0 +1,359 @@
+//! A dispatched run belongs to its own user unit, so it outlives the process
+//! and the systemd unit that dispatched it.
+
+#[path = "common/executable.rs"]
+mod executable;
+use agent_delegate::RunStore;
+use serde_json::Value;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// One bound for every wait; each wait polls its own event.
+const EVENT_WAIT: Duration = Duration::from_secs(60);
+
+/// How long the fake backend works before it exits 0. It must outlast the
+/// dispatching unit by enough that a supervisor killed with that unit cannot
+/// have recorded the exit first.
+const BACKEND_SECONDS: u32 = 3;
+
+struct Fixture {
+    root: PathBuf,
+    bin: PathBuf,
+    state: PathBuf,
+    repo: PathBuf,
+    brief: PathBuf,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/caller-unit-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let bin = root.join("bin");
+        let state = root.join("state");
+        let repo = root.join("repo");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        std::os::unix::fs::symlink(
+            env!("CARGO_BIN_EXE_agent-delegate"),
+            bin.join("agent-delegate"),
+        )
+        .unwrap();
+        let brief = root.join("brief.md");
+        fs::write(&brief, "caller unit fixture").unwrap();
+        executable::write_executable(&bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"pi\",\"effort\":\"low\",\"model\":\"fixture\",\"profile\":\"extract\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n");
+        executable::write_executable(
+            &bin.join("pi"),
+            format!("#!/bin/sh\nsleep {BACKEND_SECONDS}\necho complete\n"),
+        );
+        Self {
+            root,
+            bin,
+            state,
+            repo,
+            brief,
+        }
+    }
+
+    /// Replace the user manager tools with ones that cannot reach a manager.
+    fn without_user_manager(&self) {
+        for tool in ["systemctl", "systemd-run"] {
+            executable::write_executable(
+                &self.bin.join(tool),
+                "#!/bin/sh\necho 'Failed to connect to user scope bus via local transport: No medium found' >&2\nexit 1\n",
+            );
+        }
+    }
+
+    fn environment(&self) -> Vec<(&'static str, OsString)> {
+        let mut path = OsString::from(&self.bin);
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap());
+        vec![
+            ("PATH", path),
+            ("HOME", self.root.clone().into()),
+            ("XDG_STATE_HOME", self.state.clone().into()),
+            ("XDG_CONFIG_HOME", self.root.join("config").into()),
+            ("CLAUDE_CONFIG_DIR", self.state.join("claude").into()),
+            ("CODEX_HOME", self.state.join("codex").into()),
+            ("PI_CODING_AGENT_DIR", self.state.join("pi").into()),
+            (
+                "PI_CODING_AGENT_SESSION_DIR",
+                self.state.join("pi/sessions").into(),
+            ),
+        ]
+    }
+
+    /// The fixture environment as `systemd-run --setenv` arguments, since a
+    /// service starts from the manager's environment rather than the caller's.
+    fn unit_environment(&self) -> Vec<OsString> {
+        self.environment()
+            .into_iter()
+            .map(|(name, value)| {
+                let mut assignment = OsString::from(format!("--setenv={name}="));
+                assignment.push(value);
+                assignment
+            })
+            .collect()
+    }
+
+    fn run_arguments(&self) -> Vec<OsString> {
+        vec![
+            "run".into(),
+            "--profile".into(),
+            "extract".into(),
+            "--backend".into(),
+            "pi".into(),
+            "--repo".into(),
+            self.repo.clone().into(),
+            "--brief".into(),
+            self.brief.clone().into(),
+        ]
+    }
+
+    fn agent_delegate(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-delegate"));
+        command.envs(self.environment());
+        command
+    }
+
+    fn run(&self) -> (String, String) {
+        let output = self
+            .agent_delegate()
+            .args(self.run_arguments())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let handle = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("handle: "))
+            .unwrap_or_else(|| panic!("run printed no handle: {stdout}"))
+            .to_owned();
+        (handle, String::from_utf8(output.stderr).unwrap())
+    }
+
+    fn store(&self) -> RunStore {
+        RunStore::new(self.state.join("agent-delegate"))
+    }
+
+    fn only_handle(&self) -> String {
+        let runs = self.store().list_paths().unwrap();
+        assert_eq!(runs.len(), 1, "expected exactly one dispatched run");
+        runs[0].handle.clone()
+    }
+
+    /// Poll for the run's exit record the way `status` does, reconciling a
+    /// run whose supervisor and child are both gone as `executor-lost`.
+    fn wait_exit(&self, handle: &str) -> Value {
+        let paths = self.store().paths(handle).unwrap();
+        let deadline = Instant::now() + EVENT_WAIT;
+        loop {
+            let _ = agent_delegate::reconcile_lost_executor(&paths);
+            if let Some(exit) = paths.read_exit().unwrap() {
+                return serde_json::to_value(exit).unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "run {handle} wrote no exit record within {EVENT_WAIT:?}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn meta(&self, handle: &str) -> Value {
+        serde_json::to_value(self.store().paths(handle).unwrap().read_meta().unwrap()).unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Ok(runs) = self.store().list_paths() {
+            for run in runs {
+                stop_unit(&format!("agent-delegate-supervisor-{}.scope", run.handle));
+                stop_unit(&format!("agent-delegate-{}.scope", run.handle));
+            }
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn stop_unit(unit: &str) {
+    let _ = Command::new("systemctl")
+        .args(["--user", "stop", unit])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Why a user manager cannot host the test's transient units, or nothing when
+/// it can.
+fn user_manager_unavailable() -> Option<String> {
+    match Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
+        .output()
+    {
+        Ok(output) if output.status.success() => None,
+        Ok(output) => Some(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+        Err(error) => Some(error.to_string()),
+    }
+}
+
+/// Run `command` to completion within `bound`, killing it when the bound
+/// passes.
+fn bounded(mut command: Command, bound: Duration) -> Output {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + bound;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "command did not finish within {bound:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// A run dispatched from a transient service that exits right after `run`
+/// returns must still record its own exit. The rejected behaviour is the
+/// supervisor dying with the service's control group, which leaves the run
+/// to be reconciled as `executor-lost`.
+#[test]
+fn a_run_outlives_the_service_unit_that_dispatched_it() {
+    if let Some(reason) = user_manager_unavailable() {
+        eprintln!("skipping caller-unit test: no reachable user systemd manager: {reason}");
+        return;
+    }
+    let fixture = Fixture::new("service");
+    let unit = format!(
+        "agent-delegate-test-caller-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut command = Command::new("systemd-run");
+    command.args(["--user", "--wait", "--collect", "--quiet"]);
+    command.arg(format!("--unit={unit}"));
+    command.args(fixture.unit_environment());
+    command
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"agent-delegate "$@"; exit 0"#,
+            "sh",
+        ])
+        .args(fixture.run_arguments());
+    let dispatched = bounded(command, EVENT_WAIT);
+    stop_unit(&format!("{unit}.service"));
+    assert!(
+        dispatched.status.success(),
+        "dispatching unit failed: {}",
+        String::from_utf8_lossy(&dispatched.stderr)
+    );
+
+    let handle = fixture.only_handle();
+    let exit = fixture.wait_exit(&handle);
+    assert_eq!(exit["status"], 0, "{exit}");
+    assert!(
+        !exit["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("executor-lost"),
+        "{exit}"
+    );
+}
+
+/// Without a reachable user manager a run still dispatches and finishes, and
+/// `run` says once, in one plain line, that the run shares the caller's cgroup.
+/// The rejected behaviours are a failed dispatch and a silent fallback that
+/// leaves a caller under a unit unaware its run dies with that unit.
+#[test]
+fn without_a_user_manager_a_run_dispatches_in_the_callers_cgroup_and_says_so() {
+    let fixture = Fixture::new("no-manager");
+    fixture.without_user_manager();
+    let (handle, stderr) = fixture.run();
+    let notices: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.contains("shares the caller's cgroup"))
+        .collect();
+    assert_eq!(notices.len(), 1, "{stderr}");
+    assert!(
+        notices[0].contains("user systemd manager unavailable"),
+        "{stderr}"
+    );
+    let exit = fixture.wait_exit(&handle);
+    assert_eq!(exit["status"], 0, "{exit}");
+    let placement = &fixture.meta(&handle)["supervisor_unit"];
+    assert!(placement.get("unit").is_none(), "{placement}");
+    assert!(
+        placement["shared_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("user systemd manager unavailable")),
+        "{placement}"
+    );
+}
+
+/// The supervisor's own unit is recorded in the run's metadata, with the
+/// cgroup the supervisor read from inside it, and `status` reports both. The
+/// rejected behaviour is a run whose unit can only be guessed from its handle.
+#[test]
+fn the_supervisor_unit_is_recorded_and_reported_by_status() {
+    if let Some(reason) = user_manager_unavailable() {
+        eprintln!("skipping caller-unit test: no reachable user systemd manager: {reason}");
+        return;
+    }
+    let fixture = Fixture::new("recorded");
+    let (handle, stderr) = fixture.run();
+    assert!(!stderr.contains("shares the caller's cgroup"), "{stderr}");
+    let unit = format!("agent-delegate-supervisor-{handle}.scope");
+    let placement = fixture.meta(&handle)["supervisor_unit"].clone();
+    assert_eq!(placement["unit"], unit.as_str(), "{placement}");
+    let cgroup = placement["cgroup"].as_str().unwrap_or_default().to_owned();
+    assert!(cgroup.ends_with(&format!("/{unit}")), "{placement}");
+
+    let status = fixture
+        .agent_delegate()
+        .args(["status", &handle])
+        .output()
+        .unwrap();
+    let status = String::from_utf8(status.stdout).unwrap();
+    assert!(
+        status.contains(&format!("supervisor unit: {unit}; cgroup {cgroup}\n")),
+        "{status}"
+    );
+    let json = fixture
+        .agent_delegate()
+        .args(["status", "--json", &handle])
+        .output()
+        .unwrap();
+    let json: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(
+        json["signals"]["supervisor_unit"]["unit"],
+        unit.as_str(),
+        "{json}"
+    );
+    assert_eq!(fixture.wait_exit(&handle)["status"], 0);
+}
