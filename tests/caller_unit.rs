@@ -8,6 +8,7 @@ use agent_delegate::RunStore;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -221,6 +222,50 @@ impl Drop for Fixture {
     }
 }
 
+/// A transient service a test starts processes in. It is stopped when the
+/// guard drops, so a test that returns, fails an assertion or panics never
+/// leaves it running past its fixture.
+struct Service {
+    unit: String,
+}
+
+impl Service {
+    fn new(role: &str) -> Self {
+        Self {
+            unit: format!(
+                "agent-delegate-test-{role}-{}-{}.service",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ),
+        }
+    }
+
+    /// A `systemd-run` command that starts this service with the fixture's
+    /// environment; the caller adds any further options and the command line.
+    fn systemd_run(&self, fixture: &Fixture) -> Command {
+        let mut command = Command::new("systemd-run");
+        command
+            .args(["--user", "--collect", "--quiet"])
+            .arg(format!("--unit={}", self.unit))
+            .args(fixture.unit_environment());
+        command
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        stop_unit(&self.unit);
+    }
+}
+
+fn active_state(unit: &str) -> String {
+    let output = Command::new("systemctl")
+        .args(["--user", "show", "--property=ActiveState", "--value", unit])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
 fn stop_unit(unit: &str) {
     let _ = Command::new("systemctl")
         .args(["--user", "stop", unit])
@@ -277,17 +322,11 @@ fn a_run_outlives_the_service_unit_that_dispatched_it() {
         return;
     }
     let fixture = Fixture::new("service");
-    let unit = format!(
-        "agent-delegate-test-caller-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    );
-    let mut command = Command::new("systemd-run");
-    command.args(["--user", "--wait", "--collect", "--quiet"]);
-    command.arg(format!("--unit={unit}"));
-    command.args(fixture.unit_environment());
+    let service = Service::new("caller");
+    let mut command = service.systemd_run(&fixture);
     command
         .args([
+            "--wait",
             "--",
             "/bin/sh",
             "-c",
@@ -296,7 +335,7 @@ fn a_run_outlives_the_service_unit_that_dispatched_it() {
         ])
         .args(fixture.run_arguments());
     let dispatched = bounded(command, EVENT_WAIT);
-    stop_unit(&format!("{unit}.service"));
+    drop(service);
     assert!(
         dispatched.status.success(),
         "dispatching unit failed: {}",
@@ -499,23 +538,15 @@ fn hangup_guardian_cancels_its_run(run_options: &[&str]) {
     let fixture = Fixture::with_backend("hangup", LONG_BACKEND_SECONDS);
     let (handle, stderr) = fixture.run_with(run_options);
     assert!(!stderr.contains("shares the caller's cgroup"), "{stderr}");
-    let unit = format!(
-        "agent-delegate-test-waiter-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    );
-    let mut command = Command::new("systemd-run");
-    command
-        .args(["--user", "--collect", "--quiet"])
-        .arg(format!("--unit={unit}"))
-        .args(fixture.unit_environment())
-        .args([
-            "--",
-            env!("CARGO_BIN_EXE_agent-delegate"),
-            "wait",
-            &handle,
-            "--cancel-on-hangup",
-        ]);
+    let waiter = Service::new("waiter");
+    let mut command = waiter.systemd_run(&fixture);
+    command.args([
+        "--",
+        env!("CARGO_BIN_EXE_agent-delegate"),
+        "wait",
+        &handle,
+        "--cancel-on-hangup",
+    ]);
     let started = bounded(command, EVENT_WAIT);
     assert!(
         started.status.success(),
@@ -526,16 +557,48 @@ fn hangup_guardian_cancels_its_run(run_options: &[&str]) {
     let run_dir = fixture.store().paths(&handle).unwrap().dir;
     let deadline = Instant::now() + EVENT_WAIT;
     while !guardian_running(&run_dir) {
-        if Instant::now() >= deadline {
-            stop_unit(&format!("{unit}.service"));
-            panic!("no wait guardian for {handle} started within {EVENT_WAIT:?}");
-        }
+        assert!(
+            Instant::now() < deadline,
+            "no wait guardian for {handle} started within {EVENT_WAIT:?}"
+        );
         thread::sleep(Duration::from_millis(50));
     }
-    stop_unit(&format!("{unit}.service"));
+    drop(waiter);
 
     let exit = fixture.wait_exit(&handle);
     assert_eq!(exit["kind"], "cancelled", "{exit}");
+}
+
+/// A test's service is stopped when the test panics while the service still
+/// runs. The rejected behaviour is a service left running after its test
+/// failed, free to act on a fixture that has been removed.
+#[test]
+fn a_service_is_stopped_when_its_test_panics() {
+    if let Some(reason) = user_manager_unavailable() {
+        eprintln!("skipping caller-unit test: no reachable user systemd manager: {reason}");
+        return;
+    }
+    let fixture = Fixture::new("guard");
+    let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let service = Service::new("guard");
+        let mut command = service.systemd_run(&fixture);
+        command.args(["--", "/bin/sleep", "120"]);
+        let started = bounded(command, EVENT_WAIT);
+        assert!(started.status.success(), "service failed to start");
+        let deadline = Instant::now() + EVENT_WAIT;
+        while active_state(&service.unit) != "active" {
+            assert!(Instant::now() < deadline, "service never became active");
+            thread::sleep(Duration::from_millis(50));
+        }
+        std::panic::panic_any(service.unit.clone());
+    }));
+    let unit = unwound.unwrap_err().downcast::<String>().unwrap();
+    let state = active_state(&unit);
+    stop_unit(&unit);
+    assert!(
+        matches!(state.as_str(), "inactive" | "failed"),
+        "{unit} is {state} after its test panicked"
+    );
 }
 
 /// Whether a `__wait_guardian` process is running for `run_dir`. Only the
