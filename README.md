@@ -1064,8 +1064,9 @@ thread. Its `hook_event_name` decides when results arrive. A
 `UserPromptSubmit` attaches them when the thread's next prompt is submitted,
 typed or the watcher's queued wake. A `PostToolUse` carries them into a busy
 turn after the tool call Codex just ran; Codex records the context as a
-developer message after the tool's output, so the result costs no request of
-its own and the wake queued for it is later rejected as stale. A payload
+separate developer message while it completes the tool call, before the
+next model request, so the result costs no request of its own and the wake
+queued for it is later rejected as stale. A payload
 naming any other event, or none, is answered as a `UserPromptSubmit`.
 
 A prompt scans every run in the store. A tool call, which runs the hook far
@@ -1088,8 +1089,10 @@ the reason, the report path, the first 1500 characters of the report, and the
 bytes, marks elided context and retains its full-result collection command.
 After writing the object, it acknowledges those runs for `codex-hook` and
 then records `context-emitted` on each.
-The hook stays well inside Codex's five-second timeout however busy the
-store is. Its scan waits at most 1.5 seconds in all for run locks another
+Its waits on run locks are bounded so the hook stays inside Codex's
+five-second timeout; reading and parsing the runs it scans is not, and a
+`PostToolUse` scans every run indexed for its thread, finished ones
+included. Its scan waits at most 1.5 seconds in all for run locks another
 process holds, such as a stage writer syncing to disk, and reads a run still
 locked then as unreadable for this invocation: it is neither reported nor
 rejected and stays pending. The same 1.5 seconds bound reconciling the
