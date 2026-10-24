@@ -80,14 +80,14 @@ is smaller. `run`, `resume`, `fork`, and `rerun` accept `--memory-max SIZE`
 shared budget.
 
 The shared `agent-delegate.slice` bounds every run together. Its `MemoryMax`
-is the budget: `memory_total`, or by default `MemTotal` less a reserve for
-the desktop, browsers and the lead harness, the larger of a quarter of
-`MemTotal` and 6 GiB, and at most three quarters of it. A 32 GiB machine
-gets a 24 GiB budget, a 16 GiB machine 10 GiB. Its `MemoryHigh` throttles
-the runs under memory pressure before the kernel kills any of them:
-`memory_high`, a size or a percentage of the budget, by default 90%. A
-`memory_high` at or above the budget would never throttle, so it gives way
-to the default share; `MemoryMax` wins. Every scoped launch sets both on the
+is the budget: `memory_total`, by default 16 GiB on any machine, since the
+machine's size says nothing about what its desktop, browsers and lead
+harnesses need. Its `MemoryHigh`, `memory_high` as a size or a percentage of
+the budget and by default 90%, makes the kernel reclaim the runs' memory
+under pressure before it kills any of them. Reclaim throttles the runs; it
+guarantees neither that no run is OOM-killed nor that the desktop never
+stalls. A `memory_high` at or above the budget would never throttle, so it
+gives way to the default share; `MemoryMax` wins. Every scoped launch sets both on the
 slice at runtime, so a value set on it by hand lasts only until the next run.
 `status` with no handle prints the effective budget, its source, the
 throttle and what the live runs request.

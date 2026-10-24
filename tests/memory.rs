@@ -514,6 +514,27 @@ fn admission_refuses_a_run_the_live_runs_leave_no_budget_for() {
     fixture.wait_exit(&excess, deadline);
 }
 
+/// The slice budget a run records is 16 GiB unless memory_total configures
+/// another, whatever the host's MemTotal. The rejected behaviour is a budget
+/// derived from MemTotal, which says nothing about what the desktop needs.
+#[test]
+fn the_default_budget_is_sixteen_gib_whatever_the_host_memory() {
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(true);
+    let total = |handle: &str| {
+        let memory = fixture.paths(handle).read_meta().unwrap().memory.unwrap();
+        (memory.total_bytes, memory.requested_bytes)
+    };
+    let (default, _) = fixture.run("fast", None);
+    assert_eq!(total(&default), (16 * GIB, 6 * GIB));
+    fixture.wait_exit(&default, deadline);
+
+    fixture.write_config(r#"{"memory_total":"12G"}"#);
+    let (configured, _) = fixture.run("fast", None);
+    assert_eq!(total(&configured), (12 * GIB, 6 * GIB));
+    fixture.wait_exit(&configured, deadline);
+}
+
 /// A user manager that never answers costs a memory-scoped launch its
 /// bounded deadlines, then the run starts without a verified limit and says
 /// why. The rejected behaviour is the supervisor blocking on the stalled

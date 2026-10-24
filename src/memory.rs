@@ -9,12 +9,8 @@ const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 
 pub const DEFAULT_RUN_BYTES: u64 = 6 * GIB;
-/// The slice budget when `MemTotal` cannot be read.
-pub const FALLBACK_TOTAL_BYTES: u64 = 16 * GIB;
-/// The least memory a derived budget leaves outside the slice, for the
-/// desktop, browsers and the lead harness. The reserve is the larger of this
-/// and a quarter of `MemTotal`, and never more than three quarters of it.
-pub const RESERVE_MIN_BYTES: u64 = 6 * GIB;
+/// The slice budget unless `memory_total` names another.
+pub const DEFAULT_TOTAL_BYTES: u64 = 16 * GIB;
 /// The slice's MemoryHigh as a percentage of its MemoryMax, unless
 /// `memory_high` names a lower one.
 pub const DEFAULT_HIGH_PERCENT: u64 = 90;
@@ -184,9 +180,6 @@ pub struct Budget {
     pub slice: String,
     pub total_bytes: u64,
     pub high_bytes: u64,
-    /// The `MemTotal` a default budget was derived from.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mem_total_bytes: Option<u64>,
     /// Whether `memory_total` configured the budget.
     pub configured: bool,
     /// The configured `memory_high` that sat at or above the budget and gave
@@ -198,14 +191,10 @@ pub struct Budget {
 impl Budget {
     /// One line naming the budget, its source and its throttle.
     pub fn render(&self) -> String {
-        let source = match (self.configured, self.mem_total_bytes) {
-            (true, _) => "configured memory_total".to_owned(),
-            (false, Some(mem_total)) => format!(
-                "MemTotal {} less a {} reserve",
-                gib(mem_total),
-                gib(mem_total - self.total_bytes)
-            ),
-            (false, None) => "MemTotal unreadable; fallback".to_owned(),
+        let source = if self.configured {
+            "configured memory_total"
+        } else {
+            "default"
         };
         let corrected = self.high_corrected_from.map_or_else(String::new, |high| {
             format!(
@@ -225,25 +214,6 @@ impl Budget {
 /// A byte count in GiB with one decimal.
 pub fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / GIB as f64)
-}
-
-/// `MemTotal` from `/proc/meminfo` text, in bytes.
-pub fn mem_total(meminfo: &str) -> Option<u64> {
-    let line = meminfo
-        .lines()
-        .find_map(|line| line.strip_prefix("MemTotal:"))?;
-    let kib = line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()?;
-    kib.checked_mul(1024)
-}
-
-/// The default budget for a machine with `mem_total` bytes: what remains
-/// after the reserve, rounded down to a whole MiB so the kernel reports the
-/// limit back unchanged.
-pub fn derived_total(mem_total: u64) -> u64 {
-    let reserve = (mem_total / 4)
-        .max(RESERVE_MIN_BYTES)
-        .min(mem_total - mem_total / 4);
-    (mem_total - reserve) / MIB * MIB
 }
 
 fn share(total: u64, percent: u64) -> u64 {
@@ -302,36 +272,27 @@ pub fn slice_name() -> Result<String> {
     Ok(slice)
 }
 
-fn budget_from(config: &crate::config::Config, meminfo: Option<&str>) -> Result<Budget> {
+fn budget_from(config: &crate::config::Config) -> Result<Budget> {
     let configured_total = config.memory_total.as_deref().map(parse_size).transpose()?;
-    let mem_total_bytes = meminfo.and_then(mem_total);
-    let total_bytes = configured_total
-        .or(mem_total_bytes.map(derived_total))
-        .unwrap_or(FALLBACK_TOTAL_BYTES);
+    let total_bytes = configured_total.unwrap_or(DEFAULT_TOTAL_BYTES);
     let (high_bytes, high_corrected_from) = high_bytes(total_bytes, config.memory_high.as_deref())?;
     Ok(Budget {
         slice: slice_name()?,
         total_bytes,
         high_bytes,
-        mem_total_bytes: configured_total
-            .is_none()
-            .then_some(mem_total_bytes)
-            .flatten(),
         configured: configured_total.is_some(),
         high_corrected_from,
     })
 }
 
-/// This machine's slice budget under the operator's configuration.
+/// The slice budget under the operator's configuration.
 pub fn budget() -> Result<Budget> {
-    let meminfo = fs::read_to_string("/proc/meminfo").ok();
-    budget_from(&crate::config::load()?, meminfo.as_deref())
+    budget_from(&crate::config::load()?)
 }
 
 pub fn selected(run: Option<&str>) -> Result<MemoryLimit> {
     let config = crate::config::load()?;
-    let meminfo = fs::read_to_string("/proc/meminfo").ok();
-    let budget = budget_from(&config, meminfo.as_deref())?;
+    let budget = budget_from(&config)?;
     let requested = run
         .or(config.memory_max.as_deref())
         .map(parse_size)
@@ -541,35 +502,6 @@ mod tests {
         }
     }
 
-    /// The default budget is `MemTotal` less the larger of a quarter of it
-    /// and 6 GiB, never less than a quarter of `MemTotal`, and a whole number
-    /// of MiB. The rejected behaviours are a fixed default that ignores the
-    /// machine, a reserve below 6 GiB on a small machine, and a budget the
-    /// kernel would round when it reports the slice's memory.max back.
-    #[test]
-    fn the_default_budget_leaves_a_reserve_of_the_machine_memory() {
-        let meminfo = "MemTotal:       32771684 kB\nMemFree:         1000 kB\n";
-        let mem = mem_total(meminfo).unwrap();
-        assert_eq!(mem, 32771684 * 1024);
-        let budget = budget_from(&config(None, None), Some(meminfo)).unwrap();
-        assert_eq!(budget.total_bytes, (mem - mem / 4) / MIB * MIB);
-        assert_eq!(budget.total_bytes % MIB, 0);
-        assert_eq!(budget.mem_total_bytes, Some(mem));
-        assert!(!budget.configured);
-        assert_eq!(derived_total(64 * GIB), 48 * GIB);
-        assert_eq!(derived_total(16 * GIB), 10 * GIB);
-        assert_eq!(derived_total(8 * GIB), 2 * GIB);
-        assert_eq!(derived_total(4 * GIB), GIB);
-
-        let configured = budget_from(&config(Some("12G"), None), Some(meminfo)).unwrap();
-        assert_eq!(configured.total_bytes, 12 * GIB);
-        assert!(configured.configured);
-        assert_eq!(configured.mem_total_bytes, None);
-        let unreadable = budget_from(&config(None, None), Some("MemFree: 1 kB\n")).unwrap();
-        assert_eq!(unreadable.total_bytes, FALLBACK_TOTAL_BYTES);
-        assert_eq!(unreadable.mem_total_bytes, None);
-    }
-
     /// The slice's MemoryHigh sits below its MemoryMax: the default share, a
     /// configured size or percentage below the total, and otherwise the
     /// default share again with the configured value reported. The rejected
@@ -595,7 +527,7 @@ mod tests {
         for invalid in ["0%", "101%", "x%", "0"] {
             assert!(high_bytes(total, Some(invalid)).is_err(), "{invalid}");
         }
-        let budget = budget_from(&config(Some("16G"), Some("20G")), None).unwrap();
+        let budget = budget_from(&config(Some("16G"), Some("20G"))).unwrap();
         assert_eq!(budget.high_bytes, default);
         assert_eq!(budget.high_corrected_from, Some(20 * GIB));
         assert!(budget.high_bytes < budget.total_bytes);

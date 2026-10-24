@@ -25,10 +25,10 @@ run, resume, fork and rerun accept --memory-max SIZE (bytes, K, M or G).
 Each backend runs in a user systemd scope with MemoryMax (default 6G, or the
 slice budget when that is smaller), MemorySwapMax=0 and OOMPolicy=continue.
 agent-delegate.slice bounds all runs together. Its MemoryMax is the budget:
-memory_total, or by default MemTotal less a reserve for the desktop and the
-lead, the larger of a quarter of MemTotal and 6 GiB (at most three quarters).
-Its MemoryHigh, memory_high as a size or a percentage of the budget (default
-90%), throttles the runs under pressure before the kernel kills one. A
+memory_total, by default 16 GiB. Its MemoryHigh, memory_high as a size or a
+percentage of the budget (default 90%), makes the kernel reclaim the runs'
+memory under pressure before it kills one; reclaim throttles, and guarantees
+neither that no run is OOM-killed nor that the desktop never stalls. A
 memory_high at or above the budget gives way to the default share: MemoryMax
 wins. Every scoped launch sets both at runtime, replacing values set on the
 slice by hand. Bare status prints the effective budget, throttle and the live
