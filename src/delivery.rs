@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -514,6 +514,9 @@ pub enum Unattributed {
     OutsideRecordingWindow,
     /// No turn of the recording was opened by this wake.
     WakeTurnNotFound,
+    /// The wake's queue submission overlapped another run's, and no
+    /// recorded identity says which of their turns is whose.
+    Ambiguous,
 }
 
 impl Unattributed {
@@ -526,6 +529,7 @@ impl Unattributed {
             Self::HarnessUnsupported => "harness-unsupported",
             Self::OutsideRecordingWindow => "outside-recording-window",
             Self::WakeTurnNotFound => "wake-turn-not-found",
+            Self::Ambiguous => "ambiguous",
         }
     }
 }
@@ -552,12 +556,15 @@ impl WakeOutcome {
     }
 }
 
-/// A turn of the caller that one run's wake opened.
+/// A turn of the caller that a run's wake opened: `run`'s, or, when it is
+/// `None`, one of the overlapping `ambiguous_among`.
 #[derive(Clone, Debug, Serialize)]
 pub struct WakeTurn {
     pub turn: String,
     pub started: DateTime<Utc>,
-    pub run: String,
+    pub run: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ambiguous_among: Vec<String>,
     pub requests: usize,
     pub outcome: WakeOutcome,
 }
@@ -770,18 +777,19 @@ fn attribute(caller: Option<Target>, runs: BTreeMap<String, Vec<StageEntry>>) ->
     attribute_codex(target, runs, &recording)
 }
 
-/// A wake is a run's `transport-accepted` Codex queue. Taken in release
-/// order, each claims the first unclaimed queue-triggered turn that started
-/// after its release and is not another sender's queued message. A wake turn's
-/// outcome is the `hook codex` stage recorded between its start and the next
-/// turn's.
-fn attribute_codex(
-    target: Target,
-    runs: BTreeMap<String, Vec<StageEntry>>,
-    recording: &Recording,
-) -> CallerDelivery {
-    let mut wakes: Vec<(DateTime<Utc>, String)> = Vec::new();
-    for (run, stages) in &runs {
+/// One `transport-accepted` Codex queue of a run: its submission ran from
+/// the watcher's `released` to its `transport-accepted`.
+struct Wake {
+    released: DateTime<Utc>,
+    accepted: DateTime<Utc>,
+    run: String,
+}
+
+/// The wakes of `runs`, in release order, grouped where their submissions
+/// overlap.
+fn submission_groups(runs: &BTreeMap<String, Vec<StageEntry>>) -> Vec<Vec<Wake>> {
+    let mut wakes = Vec::new();
+    for (run, stages) in runs {
         let watch: Vec<_> = stages
             .iter()
             .filter(|entry| entry.adapter == Adapter::CodexWatch)
@@ -796,10 +804,41 @@ fn attribute_codex(
                 .map(|entry| entry.ts)
                 .max()
                 .unwrap_or(accepted.ts);
-            wakes.push((released, run.clone()));
+            wakes.push(Wake {
+                released,
+                accepted: accepted.ts,
+                run: run.clone(),
+            });
         }
     }
-    wakes.sort();
+    wakes.sort_by(|a, b| (a.released, a.accepted, &a.run).cmp(&(b.released, b.accepted, &b.run)));
+    let mut groups: Vec<(DateTime<Utc>, Vec<Wake>)> = Vec::new();
+    for wake in wakes {
+        match groups.last_mut() {
+            Some((until, group)) if wake.released <= *until => {
+                *until = (*until).max(wake.accepted);
+                group.push(wake);
+            }
+            _ => groups.push((wake.accepted, vec![wake])),
+        }
+    }
+    groups.into_iter().map(|(_, group)| group).collect()
+}
+
+/// Wakes claim queue-triggered turns that are not another sender's queued
+/// message, in release order: each group of overlapping submissions claims,
+/// for its wakes inside the read window, that many of the first unclaimed
+/// such turns started after its first release. A group of one run's wakes
+/// owns its turns; a group of several runs' wakes has its turns counted for
+/// the caller and owned by none, since a later release may queue first and
+/// no recorded identity ties a turn to its wake. A wake released before the
+/// window may own a turn left unread. A wake turn's outcome is the
+/// `hook codex` stage recorded between its start and the next turn's.
+fn attribute_codex(
+    target: Target,
+    runs: BTreeMap<String, Vec<StageEntry>>,
+    recording: &Recording,
+) -> CallerDelivery {
     let hook: Vec<&StageEntry> = runs
         .values()
         .flatten()
@@ -808,55 +847,75 @@ fn attribute_codex(
     let mut claimed = vec![false; recording.turns.len()];
     let mut wake_turns = Vec::new();
     let mut reasons: BTreeMap<String, Unattributed> = BTreeMap::new();
-    for (released, run) in wakes {
-        if recording
-            .window_start
-            .is_some_and(|window| released < window)
-        {
-            reasons.insert(run, Unattributed::OutsideRecordingWindow);
-            continue;
+    for group in submission_groups(&runs) {
+        let members: BTreeSet<&str> = group.iter().map(|wake| wake.run.as_str()).collect();
+        let (inside, outside): (Vec<&Wake>, Vec<&Wake>) = group.iter().partition(|wake| {
+            recording
+                .window_start
+                .is_none_or(|window| wake.released >= window)
+        });
+        for wake in outside {
+            reasons.insert(wake.run.clone(), Unattributed::OutsideRecordingWindow);
         }
-        let found = recording
+        let Some(first) = inside.first() else {
+            continue;
+        };
+        let found: Vec<usize> = recording
             .turns
             .iter()
             .enumerate()
-            .position(|(index, turn)| {
-                !claimed[index]
+            .filter(|(index, turn)| {
+                !claimed[*index]
                     && turn.trigger.as_deref() == Some("queue")
                     && !turn.foreign
-                    && turn.started >= released
+                    && turn.started >= first.released
+            })
+            .map(|(index, _)| index)
+            .take(inside.len())
+            .collect();
+        let owner = (members.len() == 1).then(|| first.run.clone());
+        for wake in &inside {
+            if owner.is_none() {
+                reasons.insert(wake.run.clone(), Unattributed::Ambiguous);
+            } else if found.len() < inside.len() {
+                reasons.insert(wake.run.clone(), Unattributed::WakeTurnNotFound);
+            }
+        }
+        for index in found {
+            claimed[index] = true;
+            let turn = &recording.turns[index];
+            let end = recording.turns.get(index + 1).map(|next| next.started);
+            let within = |entry: &&&StageEntry| {
+                entry.ts >= turn.started && end.is_none_or(|end| entry.ts < end)
+            };
+            let outcome = if hook
+                .iter()
+                .filter(within)
+                .any(|entry| entry.stage == Stage::ContextEmitted)
+            {
+                WakeOutcome::ContextEmitted
+            } else if hook
+                .iter()
+                .filter(within)
+                .any(|entry| entry.stage == Stage::Suppressed)
+            {
+                WakeOutcome::Suppressed
+            } else {
+                WakeOutcome::Nothing
+            };
+            wake_turns.push(WakeTurn {
+                turn: turn.id.clone(),
+                started: turn.started,
+                run: owner.clone(),
+                ambiguous_among: if owner.is_some() {
+                    Vec::new()
+                } else {
+                    members.iter().map(|run| (*run).to_owned()).collect()
+                },
+                requests: turn.requests,
+                outcome,
             });
-        let Some(index) = found else {
-            reasons.insert(run, Unattributed::WakeTurnNotFound);
-            continue;
-        };
-        claimed[index] = true;
-        let turn = &recording.turns[index];
-        let end = recording.turns.get(index + 1).map(|next| next.started);
-        let within =
-            |entry: &&&StageEntry| entry.ts >= turn.started && end.is_none_or(|end| entry.ts < end);
-        let outcome = if hook
-            .iter()
-            .filter(within)
-            .any(|entry| entry.stage == Stage::ContextEmitted)
-        {
-            WakeOutcome::ContextEmitted
-        } else if hook
-            .iter()
-            .filter(within)
-            .any(|entry| entry.stage == Stage::Suppressed)
-        {
-            WakeOutcome::Suppressed
-        } else {
-            WakeOutcome::Nothing
-        };
-        wake_turns.push(WakeTurn {
-            turn: turn.id.clone(),
-            started: turn.started,
-            run,
-            requests: turn.requests,
-            outcome,
-        });
+        }
     }
     wake_turns.sort_by_key(|wake| wake.started);
     let requests = wake_turns.iter().map(|wake| wake.requests).sum();
@@ -873,7 +932,7 @@ fn attribute_codex(
                 requests: reason.is_none().then(|| {
                     wake_turns
                         .iter()
-                        .filter(|wake| wake.run == run)
+                        .filter(|wake| wake.run.as_deref() == Some(run.as_str()))
                         .map(|wake| wake.requests)
                         .sum()
                 }),
@@ -915,12 +974,15 @@ pub fn render_report(report: &Report) -> String {
             )),
         }
         for wake in &caller.wakes {
+            let run = match &wake.run {
+                Some(run) => format!("run {run}"),
+                None => format!("runs {} (ambiguous)", wake.ambiguous_among.join(", ")),
+            };
             text.push_str(&format!(
-                "  wake turn {} {} run {}: {} requests, {}\n",
+                "  wake turn {} {} {run}: {} requests, {}\n",
                 wake.turn,
                 wake.started
                     .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                wake.run,
                 wake.requests,
                 wake.outcome.as_str()
             ));

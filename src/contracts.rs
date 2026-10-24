@@ -299,14 +299,19 @@ recorded caller, and a run without an event log refuses with status 1.
 
 delivery [--caller-session SESSION] [--since DURATION] [--json] reports, per
 caller and run, the recorded stages and when each was observed, and the lead
-provider requests
-delegated delivery cost; --json prints one agent-delegate-delivery/1
-document. It only reads. Requests are counted, not turns. For a Codex caller
-each transport-accepted wake, taken in release order, claims the first
-unclaimed turn of the caller's rollout with turn_attribution.turn_trigger
-queue that started after the wake's released stage and is not another
-sender's queued message (a turn recording user messages, none of them the
-wake line). A turn's requests are the distinct response ids of its
+provider requests delegated delivery cost; --json prints one
+agent-delegate-delivery/1 document. It only reads. Requests are counted, not
+turns. For a Codex caller each transport-accepted wake claims a turn of the
+caller's rollout with turn_attribution.turn_trigger queue that started after
+the wake's released stage and is not another sender's queued message (a turn
+recording user messages, none of them the wake line). A wake's submission
+runs from its released to its transport-accepted; in release order, wakes
+whose submissions overlap form a group claiming that many of the first
+unclaimed such turns. One run's group owns its turns. Several runs' group
+cannot, since a later release may queue first and the rollout carries no
+identity for the queue item: its turns count toward the caller with run null
+and ambiguous_among naming the runs, each of which reads ambiguous. A turn's
+requests are the distinct response ids of its
 token_usage_records, a remote compaction's included, and the token_count
 events mirroring them add none; a rollout without usage records counts each
 token_count that moved the cumulative total, which a compaction never does.

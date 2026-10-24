@@ -411,3 +411,100 @@ fn an_earlier_wake_keeps_its_turn_in_the_earlier_rollout() {
         ]
     );
 }
+
+/// Claim: wakes whose queue submissions overlap in time, with no recorded
+/// identity tying a wake to its turn, have their turns counted for the
+/// caller but owned by neither run: each run reads `ambiguous`. Rejects
+/// assigning turns in release order, which swaps the requests of a watcher
+/// that released first and queued last.
+#[test]
+fn overlapping_submissions_read_as_ambiguous() {
+    let fixture = Fixture::new();
+    fixture.run(
+        "run-a",
+        &[
+            (1.0, "released", "codex-watch"),
+            (5.0, "transport-accepted", "codex-watch"),
+        ],
+    );
+    fixture.run(
+        "run-b",
+        &[
+            (2.0, "released", "codex-watch"),
+            (3.0, "transport-accepted", "codex-watch"),
+        ],
+    );
+    fixture.rollout(
+        &rollout_name("12-00-00", None),
+        &[
+            queue_turn(4.0, "b-first"),
+            tokens(4.1, 10),
+            complete(4.2, "b-first"),
+            queue_turn(6.0, "a-second"),
+            tokens(6.1, 20),
+            tokens(6.2, 30),
+            complete(6.3, "a-second"),
+        ],
+        1000,
+    );
+
+    let caller = fixture.report();
+    assert_eq!(caller["requests"], 3, "{caller:#}");
+    assert_eq!(
+        runs(&caller),
+        [
+            ("run-a".to_owned(), Value::Null, json!("ambiguous")),
+            ("run-b".to_owned(), Value::Null, json!("ambiguous")),
+        ],
+        "{caller:#}"
+    );
+    for wake in caller["wakes"].as_array().unwrap() {
+        assert_eq!(wake["run"], Value::Null, "{caller:#}");
+        assert_eq!(wake["ambiguous_among"], json!(["run-a", "run-b"]));
+    }
+}
+
+/// Claim: wakes whose submissions do not overlap keep their own turns, in
+/// order. Rejects an ambiguity rule that withholds attribution from every
+/// pair of wakes.
+#[test]
+fn sequential_submissions_keep_their_own_turns() {
+    let fixture = Fixture::new();
+    fixture.run(
+        "run-a",
+        &[
+            (1.0, "released", "codex-watch"),
+            (2.0, "transport-accepted", "codex-watch"),
+        ],
+    );
+    fixture.run(
+        "run-b",
+        &[
+            (3.0, "released", "codex-watch"),
+            (4.0, "transport-accepted", "codex-watch"),
+        ],
+    );
+    fixture.rollout(
+        &rollout_name("12-00-00", None),
+        &[
+            queue_turn(2.5, "a-turn"),
+            tokens(2.6, 10),
+            complete(2.7, "a-turn"),
+            queue_turn(5.0, "b-turn"),
+            tokens(5.1, 20),
+            tokens(5.2, 30),
+            complete(5.3, "b-turn"),
+        ],
+        1000,
+    );
+
+    let caller = fixture.report();
+    assert_eq!(
+        runs(&caller),
+        [
+            ("run-a".to_owned(), json!(1), Value::Null),
+            ("run-b".to_owned(), json!(2), Value::Null),
+        ],
+        "{caller:#}"
+    );
+}

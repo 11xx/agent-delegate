@@ -984,11 +984,18 @@ document. `--caller-session` keeps the stages concerning that session and
 repairs, backfills or acknowledges a run.
 
 Requests are counted, not turns. For a Codex caller, each
-`transport-accepted` wake, taken in release order, claims the first unclaimed
-turn of the caller's rollout whose `turn_attribution.turn_trigger` is
-`queue`, that started after the wake's `released` stage, and that is not
-another sender's queued message: a turn recording user messages, none of
-which is the wake line. A turn's requests are the distinct response ids of
+`transport-accepted` wake claims a turn of the caller's rollout whose
+`turn_attribution.turn_trigger` is `queue`, that started after the wake's
+`released` stage, and that is not another sender's queued message: a turn
+recording user messages, none of which is the wake line. A wake's queue
+submission runs from its `released` to its `transport-accepted`. Taken in
+release order, wakes whose submissions overlap form one group, which claims
+that many of the first unclaimed such turns. A group of one run's wakes owns
+its turns. A group of several runs' wakes cannot: a later release may queue
+first, and the rollout carries no identity tying a turn to the queue item
+`codex queue` reported. Its turns count toward the caller with `run` null
+and `ambiguous_among` naming the runs, and each of those runs reads
+`ambiguous`. A turn's requests are the distinct response ids of
 its `token_usage_record`s, a remote compaction's included; the `token_count`
 events mirroring them add none. A rollout without usage records counts
 instead each `token_count` that moved the cumulative total, which a
