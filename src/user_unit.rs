@@ -83,10 +83,15 @@ impl Placement {
 /// Check within the 10-second launch deadline that a user manager answers,
 /// returning why it does not.
 pub fn manager_available() -> std::result::Result<(), String> {
-    manager_answers(Instant::now() + LAUNCH_TIMEOUT)
+    manager_answers(launch_deadline())
 }
 
-fn manager_answers(deadline: Instant) -> std::result::Result<(), String> {
+/// The deadline for a launch that starts now.
+pub(crate) fn launch_deadline() -> Instant {
+    Instant::now() + LAUNCH_TIMEOUT
+}
+
+pub(crate) fn manager_answers(deadline: Instant) -> std::result::Result<(), String> {
     let output = probe(
         Command::new("systemctl").args(["--user", "show", "--property=ControlGroup"]),
         deadline,
@@ -104,7 +109,9 @@ fn manager_answers(deadline: Instant) -> std::result::Result<(), String> {
 
 /// The systemd-run option that keeps a scope's command line verbatim, when
 /// this systemd-run has one. Learned from its help once per process.
-fn verbatim_switch(deadline: Instant) -> std::result::Result<Option<&'static str>, String> {
+pub(crate) fn verbatim_switch(
+    deadline: Instant,
+) -> std::result::Result<Option<&'static str>, String> {
     static SWITCH: OnceLock<Option<&'static str>> = OnceLock::new();
     if let Some(switch) = SWITCH.get() {
         return Ok(*switch);
@@ -123,7 +130,10 @@ fn verbatim_switch(deadline: Instant) -> std::result::Result<Option<&'static str
 /// Run a short query to completion by `deadline`. Its process group is killed
 /// once it exits or the deadline passes, so neither the query nor anything it
 /// left behind holds the output pipes open.
-fn probe(command: &mut Command, deadline: Instant) -> std::result::Result<Output, String> {
+pub(crate) fn probe(
+    command: &mut Command,
+    deadline: Instant,
+) -> std::result::Result<Output, String> {
     let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -227,7 +237,7 @@ pub fn spawn(
             .with_context(|| format!("spawn {}", program.display()))?;
         Ok((child, Placement::shared(reason)))
     };
-    let deadline = Instant::now() + LAUNCH_TIMEOUT;
+    let deadline = launch_deadline();
     if let Err(reason) = manager_answers(deadline) {
         return shared(reason);
     }

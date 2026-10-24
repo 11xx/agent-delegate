@@ -237,8 +237,13 @@ struct Fixture {
 
 impl Fixture {
     fn new(fake_manager: bool) -> Self {
+        Self::named("", fake_manager)
+    }
+
+    /// A fixture whose root directory name ends in `suffix`.
+    fn named(suffix: &str, fake_manager: bool) -> Self {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "target/memory-tests-{}-{}",
+            "target/memory-tests-{}-{}{suffix}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -295,17 +300,29 @@ impl Fixture {
         command
     }
 
-    fn run(&self, mode: &str, cap: Option<&str>) -> (String, String) {
+    /// `run` with `args` after the fixture's own, without judging the result.
+    fn launch(&self, mode: &str, args: &[&str]) -> std::process::Output {
         let mut command = self.command(mode);
         command
             .args(["run", "--profile", "extract", "--backend", "pi", "--repo"])
             .arg(&self.repo)
             .arg("--brief")
-            .arg(&self.brief);
-        if let Some(cap) = cap {
-            command.args(["--memory-max", cap]);
-        }
-        let output = command.output().unwrap();
+            .arg(&self.brief)
+            .args(args);
+        command.output().unwrap()
+    }
+
+    fn run(&self, mode: &str, cap: Option<&str>) -> (String, String) {
+        self.run_with(
+            mode,
+            cap.map(|cap| vec!["--memory-max", cap])
+                .unwrap_or_default()
+                .as_slice(),
+        )
+    }
+
+    fn run_with(&self, mode: &str, args: &[&str]) -> (String, String) {
+        let output = self.launch(mode, args);
         assert!(
             output.status.success(),
             "{}",
@@ -355,6 +372,36 @@ impl Fixture {
         );
         child_pid.unwrap()
     }
+}
+
+/// A user manager that never answers costs a memory-scoped launch its
+/// bounded deadlines, then the run starts without a verified limit and says
+/// why. The rejected behaviour is the supervisor blocking on the stalled
+/// query before it announces its child, so `run` blocks for as long as the
+/// manager stalls.
+#[test]
+fn a_stalled_user_manager_bounds_the_memory_scope_preparation() {
+    let fixture = Fixture::new(false);
+    executable::write_executable(
+        &fixture.bin.join("systemctl"),
+        "#!/bin/sh\nexec sleep 120\n",
+    );
+    let started = Instant::now();
+    let (handle, _) = fixture.run("fast", Some("64M"));
+    // One deadline for the supervisor's own scope, one for the memory scope,
+    // and slack for a loaded machine.
+    let bound = Duration::from_secs(10) * 2 + Duration::from_secs(15);
+    assert!(
+        started.elapsed() < bound,
+        "run took {:?}",
+        started.elapsed()
+    );
+    let exit = fixture.wait_exit(&handle, Instant::now() + EVENT_WAIT);
+    assert_eq!(exit["status"], 0, "{exit}");
+    let memory = fixture.paths(&handle).read_meta().unwrap().memory.unwrap();
+    assert!(!memory.applied);
+    let reason = memory.unavailable_reason.unwrap();
+    assert!(reason.contains("did not answer"), "{reason}");
 }
 
 fn scope_available() -> bool {
@@ -628,4 +675,44 @@ fn unavailable_manager_records_unknown_inherited_enforcement() {
         events[0].data["memory"]["requested_bytes"],
         48 * 1024 * 1024
     );
+}
+
+/// A run directory holding a literal `${VARIABLE}` still gets its memory
+/// scope. The rejected behaviour is systemd-run expanding the helper's
+/// `--run-dir` argument, so the helper cannot find the run and the backend
+/// runs without its limit.
+#[test]
+fn a_dollar_in_the_run_directory_keeps_the_memory_scope() {
+    if !scope_available() {
+        eprintln!("skipping scope test: systemd-run --user with MemoryMax is unavailable");
+        return;
+    }
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::named("-${AGENT_DELEGATE_TEST_UNSET}", false);
+    let (handle, _) = fixture.run("fast", Some("64M"));
+    assert_eq!(fixture.wait_exit(&handle, deadline)["status"], 0);
+    let memory = fixture.paths(&handle).read_meta().unwrap().memory.unwrap();
+    assert!(memory.applied, "{:?}", memory.unavailable_reason);
+    wait_scope_stopped(deadline, &memory.unit.unwrap());
+}
+
+/// A label long enough to put the memory unit names past systemd's limit
+/// still gets its memory scope. The rejected behaviour is a probe or scope
+/// unit name systemd refuses, which leaves the run without its limit.
+#[test]
+fn a_long_label_keeps_the_memory_scope() {
+    if !scope_available() {
+        eprintln!("skipping scope test: systemd-run --user with MemoryMax is unavailable");
+        return;
+    }
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(false);
+    let label = "l".repeat(230);
+    let (handle, _) = fixture.run_with("fast", &["--memory-max", "64M", "--label", &label]);
+    assert_eq!(fixture.wait_exit(&handle, deadline)["status"], 0);
+    let memory = fixture.paths(&handle).read_meta().unwrap().memory.unwrap();
+    assert!(memory.applied, "{:?}", memory.unavailable_reason);
+    let unit = memory.unit.unwrap();
+    assert!(unit.len() + ".scope".len() <= 255, "{unit}");
+    wait_scope_stopped(deadline, &unit);
 }

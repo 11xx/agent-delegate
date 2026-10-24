@@ -24,7 +24,11 @@ least the maximum Bash timeout, including for follow-ups.
 run, resume, fork and rerun accept --memory-max SIZE (bytes, K, M or G).
 Each backend runs in a user systemd scope with MemoryMax (default 6G),
 MemorySwapMax=0 and OOMPolicy=continue. agent-delegate.slice bounds all runs
-together (default 16G). The scope's helper is the supervisor's own executable,
+together (default 16G). Memory scopes and their start probes are
+agent-delegate-<handle> and agent-delegate-probe-<handle>, bounded like helper
+units, with the helper's arguments verbatim; systemd collects them once they
+end, failed or not. The manager query, slice update and probe share the
+10-second launch deadline. The scope's helper is the supervisor's own executable,
 so another agent-delegate on PATH never rewrites the run record. Backend
 processes start with oom_score_adj=1000, so the kernel kills them, here or in
 a host-wide OOM, before the helper that records the kill. The helper lowers a

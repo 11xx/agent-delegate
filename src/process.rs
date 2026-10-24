@@ -895,9 +895,9 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
         None
     };
 
-    let scope_unit = initial_meta.memory.as_ref().and_then(|limit| {
+    let scope = initial_meta.memory.as_ref().and_then(|limit| {
         match memory::prepare(limit, &paths.handle) {
-            Ok(unit) => Some(unit),
+            Ok(scope) => Some(scope),
             Err(reason) => {
                 let _ = paths.modify_meta(|meta| {
                     if let Some(memory) = meta.memory.as_mut() {
@@ -908,12 +908,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             }
         }
     });
-    let mut command = backend_command(
-        paths,
-        &initial_meta,
-        prompt.is_some(),
-        scope_unit.as_deref(),
-    )?;
+    let mut command = backend_command(paths, &initial_meta, prompt.is_some(), scope.as_ref())?;
 
     let dispatch_started = Instant::now();
     let dispatched_at = Utc::now();
@@ -960,7 +955,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
     };
 
     let mut monitor = None;
-    let child_pid = if let Some(unit) = scope_unit.as_deref() {
+    let child_pid = if let Some(unit) = scope.as_ref().map(|scope| scope.unit.as_str()) {
         let announcement = paths.dir.join("scope-child.json");
         let deadline = Instant::now() + Duration::from_secs(5);
         let cgroup = loop {
@@ -1234,21 +1229,21 @@ pub(crate) fn backend_command(
     paths: &RunPaths,
     meta: &RunMeta,
     piped_stdin: bool,
-    scope: Option<&str>,
+    scope: Option<&memory::Scope>,
 ) -> Result<Command> {
     let log = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&paths.log)?;
     let log_stderr = log.try_clone()?;
-    let mut command = if let Some(unit) = scope {
+    let mut command = if let Some(scope) = scope {
         let mut command = Command::new("systemd-run");
         memory::scope_command(
             &mut command,
             meta.memory
                 .as_ref()
                 .context("scope needs memory settings")?,
-            unit,
+            scope,
             &own_image(),
             &paths.dir,
         );
@@ -4061,7 +4056,11 @@ mod tests {
             oom_kill_observed: false,
             effective_bytes: None,
         });
-        let command = backend_command(&paths, &meta, false, Some("fixture-scope")).unwrap();
+        let scope = memory::Scope {
+            unit: "fixture-scope".into(),
+            verbatim: None,
+        };
+        let command = backend_command(&paths, &meta, false, Some(&scope)).unwrap();
         let args: Vec<_> = command.get_args().collect();
         let helper = args.iter().position(|arg| *arg == "__scope_exec").unwrap();
         assert_eq!(

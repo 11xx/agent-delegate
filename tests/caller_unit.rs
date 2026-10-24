@@ -215,7 +215,9 @@ impl Drop for Fixture {
                     "agent-delegate-supervisor-{}",
                     run.handle
                 )));
-                stop_unit(&format!("agent-delegate-{}.scope", run.handle));
+                if let Some(unit) = run.read_meta().ok().and_then(|meta| meta.memory?.unit) {
+                    stop_unit(&format!("{unit}.scope"));
+                }
             }
         }
         let _ = fs::remove_dir_all(&self.root);

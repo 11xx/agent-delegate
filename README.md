@@ -81,6 +81,14 @@ smaller runs or two default-size runs at once. `run`, `resume`, `fork`, and
 `rerun` accept `--memory-max SIZE` (bytes, `K`, `M`, or `G`). The selected
 per-run limit cannot exceed the shared budget.
 
+Each memory scope is `agent-delegate-<handle>.scope`, after a start probe
+`agent-delegate-probe-<handle>.scope`. Both names are bounded like helper
+units, the helper's arguments reach it verbatim, and systemd collects each
+scope when it ends, whether or not the kernel killed in it. The manager
+query, the slice update and the probe share the 10-second launch deadline,
+so a stalled manager leaves the run without a verified limit rather than
+blocking `run`.
+
 Optional defaults live in
 `${XDG_CONFIG_HOME:-$HOME/.config}/agent-delegate/config.json`:
 
