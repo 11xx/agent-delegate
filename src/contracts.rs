@@ -562,7 +562,19 @@ extension mechanism. The task lifecycle belongs to the harness; follow owns
 the event stream, consumer acknowledgement and liveness claim. Native task
 registration does not launch another backend.
 
-An optional Codex queue notification uses:
+A run dispatched from a Codex thread notifies that thread through the Codex
+queue. run, resume, fork and rerun arm the recorded Codex caller's completion
+watch once the run is launched and print `watch:   armed for codex:<thread>`
+in place of the wait hint; the caller resolves only as an exact ID in the
+native Codex store. --no-watch skips the arm, for a caller that will collect
+synchronously with wait. A dispatch with no recorded caller, ambiguous session
+variables, or a Codex thread that does not resolve states that no completion
+notification is armed. A caller of another harness gets no watch line: its
+adapter collects results its own way, and the queue delivers to Codex only. A
+failed arm keeps the dispatch successful and the run running, and prints the
+error beside its recovery command:
+  agent-delegate watch <HANDLE> --notify <SESSION-ID> --rearm
+watch arms the same notification by hand for any run:
   agent-delegate watch <HANDLE> --notify <SESSION-ID>
 The full ID or unambiguous prefix resolves through agent-tapes-discovery at
 arm time. The watcher pins the canonical ID and harness without storing a
@@ -607,7 +619,8 @@ has harness `codex` and its canonical session ID matches the current
 CODEX_THREAD_ID. End the
 supervising turn and await the notification. Deliberate blocking or recovery
 uses `wait <HANDLE> --allow-watched-wait --reason TEXT`; the reason is a
-diagnostic, not authorization. A missing, failed, stopped, dead, mismatched,
+diagnostic, not authorization. A run dispatched with --no-watch has no watch
+for the guard to find. A missing, failed, stopped, dead, mismatched,
 or otherwise uncertain watch permits ordinary wait and names the evidence;
 a missing watch needs no warning. Terminal collection, timeout, and startup
 stall outcomes keep precedence, and --follow does not override the guard.
@@ -1034,6 +1047,10 @@ cancel and waiter lifetime
   the local run store and a provable child identity to complete cancellation.
 
 completion watch
+  run, resume, fork and rerun arm it for a recorded Codex caller unless
+  --no-watch is given, resolving the caller as an exact ID in the native Codex
+  store. Each run has its own watch. An arm failure is reported beside the
+  successful dispatch with the watch --rearm command and never ends the run.
   watch <HANDLE> --notify <SESSION-ID> resolves a native session ID or
   unambiguous prefix through agent-tapes-discovery at arm time, then pins the
   canonical ID and harness in one typed target. Discovery uses native Claude,

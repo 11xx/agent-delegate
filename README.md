@@ -68,7 +68,30 @@ point-of-use contract for this workflow.
 
 ## Completion watch
 
-Arm a detached completion notification for a native session:
+A run dispatched from a Codex thread notifies that thread when it ends.
+`run`, `resume`, `fork` and `rerun` arm the completion watch of the recorded
+Codex caller once the run is launched, and print
+
+    watch:   armed for codex:THREAD
+
+in place of the `wait:` hint, because the wait guard below refuses an
+ordinary `wait` from the watched thread. The caller is the
+`--caller-harness`/`--caller-session` pair or the harness session variables,
+and it resolves only as an exact ID in the native Codex store. `--no-watch`
+skips the arm, for a caller that will collect synchronously with `wait`.
+
+A dispatch with no recorded caller, session variables naming more than one
+caller, or a Codex thread that does not resolve still launches, and its
+`watch:` line states that no completion notification is armed and why. A
+caller of another harness gets no `watch:` line: its adapter collects results
+its own way, and the queue delivers to Codex only. An arm that fails keeps the
+dispatch's success status and leaves the run running; the `watch:` line names
+the error, and a `rearm:` line names the recovery:
+
+    agent-delegate watch HANDLE --notify THREAD --rearm
+
+`watch` arms the same detached notification by hand, for any run and native
+session:
 
     agent-delegate watch HANDLE --notify SESSION-ID
 
@@ -115,8 +138,9 @@ thread through [`hook codex`](#hook-codex), installed in the
 {"hooks":[{"command":"agent-delegate hook codex","timeout":5,"type":"command"}]}
 ```
 
-The wake line hands collection to that hook. Every run's watcher queues the
-same line, and the first hook invocation attaches every finished run, so
+The wake line hands collection to that hook. Each dispatched run has its own
+watch, every run's watcher queues the same line, and the first hook
+invocation attaches every finished run, so
 later wakes in the wave, or a wake for a result already taken with `wait`,
 find nothing to attach. The hook rejects such a bare wake when its scan proves
 it stale, and Codex consumes it before normal sampling. A wake carrying
@@ -151,7 +175,8 @@ when a positively verified live watch targets the current `CODEX_THREAD_ID`:
     agent-delegate wait HANDLE --allow-watched-wait --reason TEXT
 
 Use that explicit override for deliberate blocking or recovery. The reason is
-diagnostic context, not authorization. A missing, failed, stopped, dead,
+diagnostic context, not authorization. A run dispatched with `--no-watch` has
+no watch for the guard to find. A missing, failed, stopped, dead,
 mismatched, or otherwise uncertain watch permits ordinary wait and reports the
 uncertain evidence; a missing watch needs no warning. Terminal collection,
 `--timeout`, and the ordinary first-artifact stall result keep precedence, and

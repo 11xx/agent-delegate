@@ -129,7 +129,8 @@ enum Command {
     /// expires; both leave the run as it was.
     Wait(WaitArgs),
     /// Queue completion for a resolved native session (Codex delivery only).
-    /// Notices wait for queued automatic follow-up launch attempts and include
+    /// Dispatch arms it for a recorded Codex caller; this arms or rearms it
+    /// by hand. Notices wait for queued automatic follow-up launch attempts and include
     /// their retained outcomes and rejection reasons.
     Watch(WatchArgs),
     /// List delegated tasks.
