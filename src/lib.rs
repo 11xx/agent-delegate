@@ -1,6 +1,8 @@
 pub mod activity;
 mod arc;
 mod background;
+#[cfg(test)]
+mod build_version;
 mod codex;
 mod config;
 mod contracts;

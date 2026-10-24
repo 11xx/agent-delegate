@@ -550,12 +550,23 @@ caching as best effort and do not commit to a cache duration.
 
 A release is named by its date, `YYYY.M.D` with no leading zeros, and its
 head is tagged `v<version>`. Cargo accepts no fourth field, so a second
-release waits for the next date. Between releases the manifest keeps the
-latest release's version, and the build line says what a binary was built
-from. `agent-delegate --version` prints the release, then
-`build: <commit> (clean|dirty)` for a build from a checkout of this
-repository, where `dirty` means tracked files differed from that commit, or
-`build: unknown` for any other build. `-V` prints the release line alone.
+release waits for the next date. The manifest keeps the latest release's
+version. The version a binary reports is derived when it is built
+(`src/build_version.rs`):
+
+- A clean checkout of a release-tagged commit reports that release.
+- Any other checkout reports a PEP 440 development release of the next
+  release: `<release>a0.dev<N>+g<short commit>`, with `.dirty` when the
+  worktree, untracked files included, differs from the commit.
+  - The next release is the commit's UTC date, or the day after the newest
+    reachable release when that release falls on or after that date.
+  - `N` counts the commits since that release, or since the date began.
+- A build outside a checkout of this repository reports the manifest's
+  release.
+
+`agent-delegate --version` prints that version, then
+`build: <commit> (clean|dirty)`, or `build: unknown` outside a checkout.
+`-V` prints the version line alone.
 
 ## Commands
 

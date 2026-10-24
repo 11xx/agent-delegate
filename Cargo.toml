@@ -6,6 +6,9 @@ description = "Construct bounded coding-agent backend invocations"
 license = "Unlicense"
 publish = false
 
+[build-dependencies]
+chrono = { version = "0.4", default-features = false }
+
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
