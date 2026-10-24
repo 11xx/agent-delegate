@@ -49,6 +49,9 @@ if [ "$1" = queue ] && [ "${2:-}" = --help ]; then
     exit 0
   fi
   printf '%s\n' 'Usage: codex queue [OPTIONS] --thread <THREAD> --message <TEXT>'
+  if [ -n "${WATCH_PIPE_HOLD:-}" ]; then
+    (while [ -e "$WATCH_PIPE_HOLD" ]; do sleep 0.1; done) &
+  fi
   exit 0
 fi
 if [ "$1" = queue ]; then
@@ -494,6 +497,58 @@ fn an_arming_failure_is_reported_beside_a_successful_dispatch() {
     );
     assert_eq!(notified(&paths).state, CompletionWatchState::Queued);
     assert_eq!(fixture.queue_calls().len(), 1);
+}
+
+/// Claim: a capability check whose `codex` exits but leaves a descendant
+/// holding its output pipe cannot hold dispatch past the arming deadline;
+/// dispatch returns with the arming failure and its rearm command. Rejects
+/// output collection that waits for every pipe holder to exit.
+#[test]
+fn a_pipe_held_past_the_capability_check_bounds_dispatch() {
+    let fixture = Fixture::new();
+    fixture.codex_session(THREAD);
+    let pipe_hold = fixture.root.join("pipe-hold");
+    fs::write(&pipe_hold, "").unwrap();
+
+    let mut command = fixture.run(fixture.codex_caller(THREAD));
+    let mut child = command
+        .env("WATCH_PIPE_HOLD", &pipe_hold)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = fs::remove_file(&pipe_hold);
+            panic!("dispatch was still blocked after 30s by a held capability pipe");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    fs::remove_file(&pipe_hold).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let handle = handle(&stdout);
+    let lines = watch_lines(&stdout);
+    assert_eq!(lines.len(), 2, "{stdout}");
+    assert!(
+        lines[0].starts_with(&format!(
+            "watch:   no completion notification is armed: arming for codex:{THREAD} failed: "
+        )) && lines[0].contains("output stayed open past"),
+        "{stdout}"
+    );
+    assert_eq!(
+        lines[1],
+        format!("rearm:   agent-delegate watch {handle} --notify {THREAD} --rearm")
+    );
+    fixture.await_finished(&handle);
 }
 
 /// Claim: `resume`, `fork` and `rerun` each arm their own run's watch for a

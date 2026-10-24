@@ -3,9 +3,11 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::ffi::CString;
 use std::fs;
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -866,25 +868,56 @@ fn enqueue_codex(target: &NotificationTarget, message: &str) -> Result<()> {
 }
 
 /// Run one external command to completion under a deadline, so a hung CLI
-/// becomes a reported outcome instead of an unbounded wait.
+/// becomes a reported outcome instead of an unbounded wait. The deadline
+/// covers collecting output as well as exit: a descendant that inherits a
+/// pipe and outlives the command cannot hold the caller past it.
 fn bounded_output(mut command: Command, timeout: Duration) -> Result<Output> {
-    let started = Instant::now();
+    let deadline = Instant::now() + timeout;
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .context("start command")?;
-    loop {
+    let stdout = drain_pipe(child.stdout.take());
+    let stderr = drain_pipe(child.stderr.take());
+    let status = loop {
         match child.try_wait().context("read command status")? {
-            Some(_) => return child.wait_with_output().context("collect command output"),
-            None if started.elapsed() >= timeout => {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
                 terminate(&mut child);
                 bail!("command did not finish within {timeout:?}")
             }
             None => thread::sleep(WATCHER_POLL_INTERVAL),
         }
-    }
+    };
+    let collect = |pipe: mpsc::Receiver<Vec<u8>>| {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        pipe.recv_timeout(remaining).map_err(|_| {
+            anyhow::anyhow!(
+                "command exited but its output stayed open past {timeout:?}; a descendant holds the pipe"
+            )
+        })
+    };
+    Ok(Output {
+        status,
+        stdout: collect(stdout)?,
+        stderr: collect(stderr)?,
+    })
+}
+
+/// Read a pipe to its end on a detached thread. The thread outlives an
+/// abandoned collection and ends when the last writer closes the pipe.
+fn drain_pipe(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        let _ = sender.send(bytes);
+    });
+    receiver
 }
 
 fn terminate(child: &mut Child) {
