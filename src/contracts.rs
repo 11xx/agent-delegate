@@ -52,7 +52,9 @@ or pass --memory-overcommit, which overrides both checks. An unreadable
 MemAvailable refuses nothing. Nothing queues. Admission is serialized
 per store: a launch holds the store's lock while it reads the slice and
 writes a reservation, which charges its floor until the run's scope exists or
-the launch fails. A reservation whose launching process is gone is stale and
+the launch fails. Retiring a reservation takes the same lock, so a launch
+reading the store sees each starting run as a reservation or a live run. A
+reservation whose launching process is gone is stale and
 charges nothing. Codex daemon runs and queued computer-use follow-ups skip
 admission. Supervisor scopes sit outside the slice, as does a backend whose
 memory scope could not start.

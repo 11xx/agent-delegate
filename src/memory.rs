@@ -446,6 +446,8 @@ fn usage_in(store: &crate::RunStore, slice: &str, root: &Path) -> Result<Usage> 
         usage.floor_bytes += floor(memory.requested_bytes).saturating_sub(current);
         live.insert(paths.handle);
     }
+    #[cfg(test)]
+    tests::between_scans(store);
     let entries = match fs::read_dir(reservations_dir(store)) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(usage),
@@ -500,23 +502,28 @@ pub struct AdmissionLock {
 
 /// Wait for the store's admission lock.
 pub fn lock_admission(store: &crate::RunStore) -> Result<AdmissionLock> {
-    use std::os::fd::AsRawFd;
     fs::create_dir_all(store.root())
         .with_context(|| format!("create run store {}", store.root().display()))?;
-    let path = store.root().join("memory-admission.lock");
+    Ok(AdmissionLock {
+        _file: lock_file(&store.root().join(ADMISSION_LOCK))?,
+        dir: reservations_dir(store),
+    })
+}
+
+const ADMISSION_LOCK: &str = "memory-admission.lock";
+
+fn lock_file(path: &Path) -> Result<fs::File> {
+    use std::os::fd::AsRawFd;
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(&path)
+        .open(path)
         .with_context(|| format!("open {}", path.display()))?;
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == -1 {
         return Err(std::io::Error::last_os_error()).context("lock memory admission");
     }
-    Ok(AdmissionLock {
-        _file: file,
-        dir: reservations_dir(store),
-    })
+    Ok(file)
 }
 
 impl AdmissionLock {
@@ -543,17 +550,24 @@ impl AdmissionLock {
         fs::write(&staging, serde_json::to_vec(&pending)?)
             .with_context(|| format!("write {}", staging.display()))?;
         fs::rename(&staging, &path).with_context(|| format!("publish {}", path.display()))?;
-        Ok(Reservation { path })
+        Ok(Reservation {
+            path,
+            lock: self.dir.with_file_name(ADMISSION_LOCK),
+        })
     }
 }
 
-/// A written reservation; dropping it removes it.
+/// A written reservation; dropping it removes it under the admission lock,
+/// so a scan in progress sees either the reservation or the live run it
+/// became. Its holder must hold no run-store lock when it drops.
 pub struct Reservation {
     path: PathBuf,
+    lock: PathBuf,
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
+        let _lock = lock_file(&self.lock);
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -984,6 +998,116 @@ mod tests {
             ..Default::default()
         };
         assert!(budget_from(&invalid).is_err());
+    }
+
+    type Pause = Box<dyn FnOnce() + Send>;
+
+    /// Pauses for [`usage_in`] between its scan of run records and its scan
+    /// of reservations, each for the store at its root.
+    static PAUSES: std::sync::Mutex<Vec<(PathBuf, Pause)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn between_scans(store: &crate::RunStore) {
+        let pause = {
+            let mut pauses = PAUSES.lock().unwrap();
+            let index = pauses.iter().position(|(root, _)| root == store.root());
+            index.map(|index| pauses.remove(index).1)
+        };
+        if let Some(pause) = pause {
+            pause();
+        }
+    }
+
+    fn write_run_meta(paths: &crate::RunPaths, supervisor: Option<u32>) {
+        let mut meta = serde_json::json!({
+            "route":{"backend":"pi","provider":"fixture","model":"fixture-model","effort":"low","profile":"extract","route_version":"fixture","stability":"stable"},
+            "backend":"pi","mode":"run","program":"pi","argv":[],"cwd":"/fixtures/project",
+            "brief_path":paths.brief,"brief_source":"fixture","label":"handoff",
+            "start_timestamp":chrono::Utc::now(),"first_output_deadline":chrono::Utc::now(),
+            "memory":{"requested_bytes":GIB,"total_bytes":3 * GIB / 2,"slice":"agent-delegate-test.slice","applied":false,"oom_kill":0}
+        });
+        if let Some(pid) = supervisor {
+            meta["supervisor_pid"] = pid.into();
+            meta["supervisor_start_time_ticks"] = crate::process::process_start_time_ticks(pid)
+                .unwrap()
+                .into();
+        }
+        fs::write(&paths.meta, meta.to_string()).unwrap();
+    }
+
+    /// Whether a thread of this process waits for the flock on `path`.
+    fn lock_waited_on(path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let inode = format!(":{} ", fs::metadata(path).unwrap().ino());
+        let pid = format!(" {} ", std::process::id());
+        fs::read_to_string("/proc/locks")
+            .unwrap()
+            .lines()
+            .any(|line| {
+                line.contains("->")
+                    && line.contains("FLOCK")
+                    && line.contains(&pid)
+                    && line.contains(&inode)
+            })
+    }
+
+    /// A launch that hands its reservation over to its live run while
+    /// another launch scans under the admission lock stays charged: the scan
+    /// sees the reservation or the live run. The rejected behaviour is a
+    /// scan that reads the run before it is live and the reservations after
+    /// it is retired, which admits the next run without the launch's floor.
+    #[test]
+    fn a_reservation_handed_to_its_run_mid_scan_stays_charged() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/memory-handoff-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = crate::RunStore::new(&root);
+        let limit = MemoryLimit {
+            requested_bytes: GIB,
+            total_bytes: 3 * GIB / 2,
+            slice: Some("agent-delegate-test.slice".into()),
+            ..selected_fixture()
+        };
+        let launch = store.create_run(Some("handoff"), "pi").unwrap();
+        write_run_meta(&launch, None);
+        let reservation = lock_admission(&store)
+            .unwrap()
+            .reserve(&launch.handle, &limit)
+            .unwrap();
+
+        let (paused, pause_reached) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel::<()>();
+        PAUSES.lock().unwrap().push((
+            root.clone(),
+            Box::new(move || {
+                paused.send(()).unwrap();
+                resumed.recv().unwrap();
+            }),
+        ));
+        let scanning = store.clone();
+        let cgroups = root.join("cgroups");
+        let scan = std::thread::spawn(move || {
+            let _lock = lock_admission(&scanning).unwrap();
+            usage_in(&scanning, "agent-delegate-test.slice", &cgroups).unwrap()
+        });
+        pause_reached.recv().unwrap();
+        write_run_meta(&launch, Some(std::process::id()));
+        let retire = std::thread::spawn(move || drop(reservation));
+        let lock = root.join(ADMISSION_LOCK);
+        while !retire.is_finished() && !lock_waited_on(&lock) {
+            std::thread::yield_now();
+        }
+        resume.send(()).unwrap();
+        let usage = scan.join().unwrap();
+        retire.join().unwrap();
+        assert_eq!(
+            usage,
+            Usage {
+                slice_bytes: 0,
+                runs: 1,
+                floor_bytes: GIB
+            }
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

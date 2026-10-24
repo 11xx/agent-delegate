@@ -123,7 +123,9 @@ Admission never queues, and it is serialized per run store: a launch
 holds the store's admission lock while it reads what admission charges and
 writes a pending reservation, so two dispatches at the same moment see each
 other. The reservation charges the run's whole floor from admission until
-the run's scope exists or its launch fails; one whose launching process is
+the run's scope exists or its launch fails. Retiring it takes the same
+lock, so a reading launch sees every starting run either as its reservation
+or as a live run, never as neither. A reservation whose launching process is
 gone is stale and charges nothing. Codex daemon runs and queued computer-use
 follow-ups skip admission. Supervisor scopes live outside the slice, under
 the user manager's default slice, and so does a backend whose memory scope
