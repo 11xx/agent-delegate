@@ -110,6 +110,14 @@ impl Fixture {
                 "PI_CODING_AGENT_SESSION_DIR",
                 self.state.join("pi/sessions").into(),
             ),
+            (
+                "AGENT_DELEGATE_SLICE",
+                test_variable("AGENT_DELEGATE_SLICE"),
+            ),
+            (
+                "AGENT_DELEGATE_MEMINFO",
+                test_variable("AGENT_DELEGATE_MEMINFO"),
+            ),
         ]
     }
 
@@ -314,9 +322,11 @@ fn bounded(mut command: Command, bound: Duration) -> Output {
 }
 
 /// A run dispatched from a transient service that exits right after `run`
-/// returns must still record its own exit. The rejected behaviour is the
+/// returns must still record its own exit, and its memory scope joins the
+/// test slice the service was given. The rejected behaviours are the
 /// supervisor dying with the service's control group, which leaves the run
-/// to be reconciled as `executor-lost`.
+/// to be reconciled as `executor-lost`, and a service started without the
+/// test slice, whose run sets the operator's agent-delegate.slice limits.
 #[test]
 fn a_run_outlives_the_service_unit_that_dispatched_it() {
     if let Some(reason) = user_manager_unavailable() {
@@ -354,6 +364,15 @@ fn a_run_outlives_the_service_unit_that_dispatched_it() {
             .contains("executor-lost"),
         "{exit}"
     );
+    let memory = fixture
+        .store()
+        .paths(&handle)
+        .unwrap()
+        .read_meta()
+        .unwrap()
+        .memory
+        .unwrap();
+    assert_eq!(memory.slice(), "agent-delegate-test.slice");
 }
 
 /// A run whose run directory holds a literal `${VARIABLE}` dispatches in its
@@ -617,4 +636,20 @@ fn guardian_running(run_dir: &Path) -> bool {
             arguments.get(1..=wanted.len()) == Some(wanted.as_slice())
         })
     })
+}
+
+/// A variable the repository's cargo configuration sets for test processes,
+/// which a service never inherits. Without the test slice, a run started in
+/// the service would set the limits of the operator's agent-delegate.slice.
+fn test_variable(name: &str) -> OsString {
+    let value = std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| panic!("{name} is unset; run the tests through cargo"));
+    if name == "AGENT_DELEGATE_SLICE" {
+        assert_ne!(
+            value, "agent-delegate.slice",
+            "tests must not use the operator's slice"
+        );
+    }
+    value
 }
