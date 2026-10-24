@@ -108,8 +108,8 @@ slice, and so does a backend whose memory scope could not start.
 
 Each memory scope is `agent-delegate-<handle>.scope`, after a start probe
 `agent-delegate-probe-<handle>.scope`. Both names are bounded like helper
-units, the helper's arguments reach it verbatim, and systemd collects each
-scope when it ends, whether or not the kernel killed in it. The manager
+units, the helper's arguments reach it verbatim, and systemd unloads each
+scope once it ends, even one that failed. The manager
 query, the slice update and the probe share the 10-second launch deadline,
 so a stalled manager leaves the run without a verified limit rather than
 blocking `run`. `AGENT_DELEGATE_SLICE` names another slice, which must be a

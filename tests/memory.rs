@@ -872,14 +872,13 @@ impl Drop for RevertSlice {
 }
 
 /// Test runs share agent-delegate-test.slice, nested in the operator's
-/// slice: their memory scopes are named agent-delegate-test-*, systemd
-/// collects one the kernel OOM-killed in, and the slice a run joins
-/// throttles below its MemoryMax. A slice of this test's own, nested in the
-/// test slice, starts with no MemoryHigh, so only the run's own preparation
-/// can set it. The rejected behaviours are test scopes indistinguishable
-/// from the operator's runs, failed scopes left loaded after their run, test
-/// runs resetting the operator's slice limits, and a MemoryHigh that never
-/// throttles.
+/// slice: their memory scopes are named agent-delegate-test-*, one the
+/// kernel OOM-killed in is gone from the manager once its run ends, and the
+/// slice a run joins throttles below its MemoryMax. A slice of this test's
+/// own, nested in the test slice, starts with no MemoryHigh, so only the
+/// run's own preparation can set it. The rejected behaviours are test
+/// scopes indistinguishable from the operator's runs, test runs resetting
+/// the operator's slice limits, and a MemoryHigh that never throttles.
 #[test]
 fn test_runs_use_a_collected_and_throttled_test_slice() {
     assert_eq!(
