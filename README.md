@@ -845,6 +845,8 @@ delivery it describes.
   `collected` with adapter `wait` and the command as detail when they
   acknowledge a pending result, with the session their environment names as
   the caller. A command that takes nothing records nothing.
+- Adapters outside this crate record their stages with
+  [`notified`](#notified).
 The supervisor records bounded `activity` from Claude stream-json stdout,
 Codex rollout records, and Pi session records. Until a Codex or Pi session
 file appears, the tailer looks for it with a backoff that grows to five
@@ -939,6 +941,22 @@ Every selected run pending for the consumer gains one `acknowledged` event
 through its terminal `seq`; a run that is not pending is left unchanged.
 `--json` prints the acknowledged handles as an array, and the plain output is
 one `acknowledged: HANDLE` line each. Event log errors are reported.
+
+### `notified`
+
+Record one delivery stage for an adapter outside this crate, such as the
+Claude plugin or the pi extension:
+
+```sh
+agent-delegate notified --run HANDLE --consumer NAME --stage STAGE --adapter ADAPTER \
+  [--caller-harness HARNESS --caller-session SESSION] [--detail TEXT]
+```
+
+It appends one [`notified`](#events) event and prints it as a JSON line.
+`--stage` and `--adapter` take the vocabulary the event defines; an unknown
+value refuses with status 2 and records nothing. The caller defaults to the
+run's recorded caller, and `--detail` keeps at most 200 characters. A run
+without an event log refuses with status 1.
 
 ### `hook codex`
 

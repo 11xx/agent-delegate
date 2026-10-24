@@ -4,7 +4,7 @@
 //! caller session. A stage is evidence about a transport or a context
 //! boundary, never that a model read or understood the result.
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -100,7 +100,18 @@ fn bounded(detail: &str) -> String {
     detail.chars().take(DETAIL_LIMIT).collect()
 }
 
-/// Record a stage on a run whose delivery must not depend on the record.
+/// Record a stage on a run that has an event log.
+pub fn record(paths: &RunPaths, stage: &StageRecord) -> Result<RunEvent> {
+    if !paths.events.exists() {
+        bail!("run {} has no event log", paths.handle);
+    }
+    match events::append(paths, NOTIFIED, stage.data())? {
+        Some(event) => Ok(event),
+        None => bail!("run {} recorded no notified event", paths.handle),
+    }
+}
+
+/// [`record`] for an adapter whose delivery must not depend on the record.
 pub fn record_best_effort(paths: &RunPaths, stage: &StageRecord) {
     events::emit_best_effort(paths, NOTIFIED, stage.data());
 }

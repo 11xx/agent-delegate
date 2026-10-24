@@ -281,6 +281,12 @@ that finished last. A scan with no taken run records nothing. wait, wait-any,
 follow and events --pending --ack record collected (adapter wait, detail the
 command) when they acknowledge a pending result, with the session their
 environment names as caller; one that takes nothing records nothing.
+Adapters outside agent-delegate record their stages with
+  notified --run HANDLE --consumer NAME --stage STAGE --adapter ADAPTER
+           [--caller-harness HARNESS --caller-session SESSION] [--detail TEXT]
+which prints the recorded event as one JSON line. An unknown stage or adapter
+refuses with status 2 and records nothing, the caller defaults to the run's
+recorded caller, and a run without an event log refuses with status 1.
 
 Harness adapters read JSON: status HANDLE --json, wait --json, watch --json,
 list --caller-session SESSION, and list --summary [--consumer NAME] --json for

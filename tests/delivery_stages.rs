@@ -11,7 +11,7 @@ mod executable;
 #[path = "common/run_wait.rs"]
 mod run_wait;
 
-use agent_delegate::events::{self, COLLECT_CONSUMER};
+use agent_delegate::events::{self, RunState, COLLECT_CONSUMER};
 use agent_delegate::{completion_notification_message, CompletionWatchState, RunPaths, RunStore};
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 const THREAD: &str = "019f0000-0000-7000-8000-0000000000d1";
+const CLAUDE_SESSION: &str = "00000000-0000-4000-8000-0000000000d3";
 
 const CALLER_VARIABLES: [&str; 6] = [
     "CLAUDE_CODE_SESSION_ID",
@@ -436,4 +437,160 @@ fn pending_ack_records_collected_for_the_named_consumer() {
     assert_eq!(recorded[0].data["stage"], "collected");
     assert_eq!(recorded[0].data["consumer"], "codex-hook");
     assert_eq!(recorded[0].data["detail"], "events --pending --ack");
+}
+
+/// Claim: `notified` records a stage of the known vocabulary for an adapter
+/// outside this crate, defaulting the caller to the run's, and refuses an
+/// unknown stage or adapter with status 2, recording nothing. Rejects an
+/// external record whose vocabulary drifts from the one the report reads.
+#[test]
+fn notified_records_a_known_stage_and_refuses_an_unknown_one() {
+    let fixture = Fixture::new();
+    let handle = fixture.dispatch(THREAD, false);
+    fixture.release();
+    fixture.await_finished(&handle);
+    let paths = fixture.paths(&handle);
+
+    let output = fixture
+        .command()
+        .args([
+            "notified",
+            "--run",
+            &handle,
+            "--consumer",
+            "lead",
+            "--stage",
+            "context-emitted",
+            "--adapter",
+            "claude-plugin",
+            "--caller-harness",
+            "claude",
+            "--caller-session",
+            CLAUDE_SESSION,
+            "--detail",
+            "admitted",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(printed["kind"], "notified");
+    assert_eq!(
+        printed["data"],
+        json!({"consumer": "lead", "stage": "context-emitted", "adapter": "claude-plugin",
+            "caller": {"harness": "claude", "session": CLAUDE_SESSION}, "detail": "admitted"})
+    );
+
+    let output = fixture
+        .command()
+        .args([
+            "notified",
+            "--run",
+            &handle,
+            "--consumer",
+            "lead",
+            "--stage",
+            "released",
+            "--adapter",
+            "pi-extension",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(stages(&paths).pop().unwrap().data["caller"], codex_caller());
+
+    for (stage, adapter) in [("read", "claude-plugin"), ("released", "mcp")] {
+        let output = fixture
+            .command()
+            .args([
+                "notified",
+                "--run",
+                &handle,
+                "--consumer",
+                "lead",
+                "--stage",
+                stage,
+                "--adapter",
+                adapter,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{stage} {adapter}");
+    }
+    assert_eq!(stages(&paths).len(), 2);
+}
+
+/// Claim: `notified` events after the terminal one leave every existing
+/// reader as it was: the log folds, `events --run` prints each event, the
+/// pending answer still names the terminal, and `wait` returns the child's
+/// status. Rejects a stage record that breaks readers that do not know it.
+#[test]
+fn readers_are_unaffected_by_stages_after_the_terminal() {
+    let fixture = Fixture::new();
+    let handle = fixture.dispatch(THREAD, false);
+    fixture.release();
+    fixture.await_finished(&handle);
+    let paths = fixture.paths(&handle);
+    for stage in ["released", "transport-accepted", "suppressed"] {
+        let output = fixture
+            .command()
+            .args([
+                "notified",
+                "--run",
+                &handle,
+                "--consumer",
+                "lead",
+                "--stage",
+                stage,
+                "--adapter",
+                "pi-extension",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    }
+
+    let recorded = events::read(&paths).unwrap();
+    let state = RunState::fold(&handle, &recorded).unwrap();
+    assert_eq!(state.terminal.as_deref(), Some("exited"));
+    assert_eq!(recorded.last().unwrap().kind, "notified");
+
+    let output = fixture
+        .command()
+        .args(["events", "--run", &handle])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let lines = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(lines.lines().count(), recorded.len());
+
+    let output = fixture
+        .command()
+        .args([
+            "events",
+            "--pending",
+            "--consumer",
+            COLLECT_CONSUMER,
+            "--run",
+            &handle,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["state"], "pending");
+    assert_eq!(answer["terminal"]["kind"], "exited");
+
+    let output = fixture
+        .command()
+        .args(["wait", &handle, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let waited: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(waited["handle"], handle);
 }

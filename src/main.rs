@@ -165,6 +165,14 @@ enum Command {
     Events(EventsArgs),
     /// Acknowledge finished runs for a named consumer.
     Ack(AckArgs),
+    /// Record one delivery stage of a run's result, for an adapter outside
+    /// agent-delegate.
+    ///
+    /// Appends a `notified` event and prints it as one JSON line. The stage
+    /// and adapter must be known values; an unknown one refuses with status 2
+    /// and records nothing. The caller defaults to the run's recorded caller.
+    /// A run without an event log refuses with status 1.
+    Notified(NotifiedArgs),
     /// Wait for whichever selected run finishes next and collect it.
     ///
     /// The exit status is the child's status for terminal kind exited
@@ -944,6 +952,30 @@ struct AckArgs {
 }
 
 #[derive(Debug, Args)]
+struct NotifiedArgs {
+    /// The run whose result the stage concerns.
+    #[arg(long = "run", value_name = "HANDLE")]
+    run: String,
+    /// The consumer whose delivery the stage belongs to.
+    #[arg(long, value_name = "NAME")]
+    consumer: String,
+    #[arg(long, value_enum)]
+    stage: agent_delegate::delivery::Stage,
+    #[arg(long, value_enum)]
+    adapter: agent_delegate::delivery::Adapter,
+    /// The harness of the session the stage concerns.
+    #[arg(long, value_name = "HARNESS", requires = "caller_session")]
+    caller_harness: Option<String>,
+    /// The session the stage concerns.
+    #[arg(long, value_name = "SESSION", requires = "caller_harness")]
+    caller_session: Option<String>,
+    /// A short reason, such as why a wake was suppressed; at most 200
+    /// characters are kept.
+    #[arg(long, value_name = "TEXT")]
+    detail: Option<String>,
+}
+
+#[derive(Debug, Args)]
 #[command(group(ArgGroup::new("selection").required(true).args(["runs", "caller_session"])))]
 struct WaitAnyArgs {
     #[arg(long = "run", value_name = "HANDLE")]
@@ -1269,6 +1301,10 @@ fn run_cli() -> Result<Option<i32>> {
         Command::Events(args) => command_events(args),
         Command::Ack(args) => {
             command_ack(args)?;
+            Ok(None)
+        }
+        Command::Notified(args) => {
+            command_notified(args)?;
             Ok(None)
         }
         Command::WaitAny(args) => command_wait_any(args),
@@ -3705,6 +3741,35 @@ fn command_ack(args: AckArgs) -> Result<()> {
             outln!("acknowledged: {handle}");
         }
     }
+    Ok(())
+}
+
+fn command_notified(args: NotifiedArgs) -> Result<()> {
+    use agent_delegate::delivery::{self, StageRecord, Target};
+    let store = RunStore::from_env()?;
+    let paths = named_runs(&store, std::slice::from_ref(&args.run), None)?.remove(0);
+    let caller = match (args.caller_harness, args.caller_session) {
+        (Some(harness), Some(session)) => Some(Target { harness, session }),
+        _ => paths
+            .read_meta()
+            .ok()
+            .and_then(|meta| meta.caller)
+            .map(|caller| Target {
+                harness: caller.harness,
+                session: caller.session,
+            }),
+    };
+    let event = delivery::record(
+        &paths,
+        &StageRecord {
+            consumer: args.consumer,
+            stage: args.stage,
+            adapter: args.adapter,
+            caller,
+            detail: args.detail,
+        },
+    )?;
+    outln!("{}", serde_json::to_string(&event)?);
     Ok(())
 }
 
