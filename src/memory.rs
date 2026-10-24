@@ -363,7 +363,8 @@ pub struct Usage {
     /// The slice's `memory.current`; a slice that cannot be read, such as
     /// one no scope has started in, counts as empty.
     pub slice_bytes: u64,
-    /// The store's live runs in the slice.
+    /// The store's live runs in the slice and its launches that hold a
+    /// reservation for one.
     pub runs: usize,
     /// What their floors add beyond their scopes' current use.
     pub floor_bytes: u64,
@@ -385,12 +386,15 @@ fn floor(requested: u64) -> u64 {
 /// The use of `slice` and the floors of `store`'s live runs in it, with
 /// cgroups read beneath `root`. A live run has no exit record and a live
 /// supervisor. It adds `max(0, floor - scope use)`, and its whole floor when
-/// its scope cgroup is unrecorded or cannot be read.
+/// its scope cgroup is unrecorded or cannot be read. A reservation whose
+/// launcher is alive adds its whole floor until its run is live; one whose
+/// launcher is gone is stale, adds nothing and is removed.
 fn usage_in(store: &crate::RunStore, slice: &str, root: &Path) -> Result<Usage> {
     let mut usage = Usage {
         slice_bytes: memory_current(&root.join(slice_cgroup(slice))).unwrap_or(0),
         ..Usage::default()
     };
+    let mut live = std::collections::HashSet::new();
     for paths in store.list_paths()? {
         if !matches!(paths.read_exit(), Ok(None)) {
             continue;
@@ -419,8 +423,118 @@ fn usage_in(store: &crate::RunStore, slice: &str, root: &Path) -> Result<Usage> 
             .unwrap_or(0);
         usage.runs += 1;
         usage.floor_bytes += floor(memory.requested_bytes).saturating_sub(current);
+        live.insert(paths.handle);
+    }
+    let entries = match fs::read_dir(reservations_dir(store)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(usage),
+        Err(error) => return Err(error).context("read memory reservations"),
+    };
+    for entry in entries {
+        let path = entry.context("read memory reservation entry")?.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let Some(pending) = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Pending>(&bytes).ok())
+        else {
+            continue;
+        };
+        if !crate::process::recorded_process_alive(pending.pid, pending.start_time_ticks) {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        if pending.slice != slice || live.contains(&pending.handle) {
+            continue;
+        }
+        usage.runs += 1;
+        usage.floor_bytes += floor(pending.requested_bytes);
     }
     Ok(usage)
+}
+
+/// A launch's claim on its slice from admission until its run is live.
+#[derive(Debug, Deserialize, Serialize)]
+struct Pending {
+    handle: String,
+    slice: String,
+    requested_bytes: u64,
+    /// The launching process, whose exit makes the reservation stale.
+    pid: u32,
+    start_time_ticks: u64,
+}
+
+fn reservations_dir(store: &crate::RunStore) -> PathBuf {
+    store.root().join("memory-reservations")
+}
+
+/// The store's admission lock. One launch at a time holds it from reading
+/// what admission charges until its reservation is written, so concurrent
+/// launches cannot each find the room only one of them fits in.
+pub struct AdmissionLock {
+    _file: fs::File,
+    dir: PathBuf,
+}
+
+/// Wait for the store's admission lock.
+pub fn lock_admission(store: &crate::RunStore) -> Result<AdmissionLock> {
+    use std::os::fd::AsRawFd;
+    fs::create_dir_all(store.root())
+        .with_context(|| format!("create run store {}", store.root().display()))?;
+    let path = store.root().join("memory-admission.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == -1 {
+        return Err(std::io::Error::last_os_error()).context("lock memory admission");
+    }
+    Ok(AdmissionLock {
+        _file: file,
+        dir: reservations_dir(store),
+    })
+}
+
+impl AdmissionLock {
+    /// Reserve `limit`'s floor for run `handle` and release the lock.
+    pub fn reserve(self, handle: &str, limit: &MemoryLimit) -> Result<Reservation> {
+        let pid = std::process::id();
+        let pending = Pending {
+            handle: handle.to_owned(),
+            slice: limit.slice().to_owned(),
+            requested_bytes: limit.requested_bytes,
+            pid,
+            start_time_ticks: crate::process::process_start_time_ticks(pid)
+                .context("read this launch's start time")?,
+        };
+        fs::create_dir_all(&self.dir).with_context(|| format!("create {}", self.dir.display()))?;
+        // Named for the launch, since a handle can fill a file name alone.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let name = format!(
+            "{pid}-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let path = self.dir.join(format!("{name}.json"));
+        let staging = self.dir.join(format!(".{name}.tmp"));
+        fs::write(&staging, serde_json::to_vec(&pending)?)
+            .with_context(|| format!("write {}", staging.display()))?;
+        fs::rename(&staging, &path).with_context(|| format!("publish {}", path.display()))?;
+        Ok(Reservation { path })
+    }
+}
+
+/// A written reservation; dropping it removes it.
+pub struct Reservation {
+    path: PathBuf,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 /// What admission charges `slice` in `store`.
@@ -438,14 +552,14 @@ pub fn admit(limit: &MemoryLimit, usage: &Usage, overcommit: bool) -> Result<Opt
         return Ok(None);
     }
     let account = format!(
-        "{} uses {} and {} live run{} hold {} more of {} floor{}, so this run's {} would bring it to {}, past the {} budget",
+        "{} uses {} and {} live or starting {} {} {} more of {}, so this run's {} would bring it to {}, past the {} budget",
         limit.slice(),
         gib(usage.slice_bytes),
         usage.runs,
-        if usage.runs == 1 { "" } else { "s" },
+        if usage.runs == 1 { "run" } else { "runs" },
+        if usage.runs == 1 { "holds" } else { "hold" },
         gib(usage.floor_bytes),
-        if usage.runs == 1 { "its" } else { "their" },
-        if usage.runs == 1 { "" } else { "s" },
+        if usage.runs == 1 { "its floor" } else { "their floors" },
         gib(limit.requested_bytes),
         gib(after),
         gib(limit.total_bytes),
@@ -703,7 +817,7 @@ mod tests {
         let refusal = admit(&limit, &full, false).unwrap_err().to_string();
         for expected in [
             "agent-delegate.slice uses 7.0 GiB",
-            "2 live runs hold 2.0 GiB more of their floors",
+            "2 live or starting runs hold 2.0 GiB more of their floors",
             "this run's 8.0 GiB would bring it to 17.0 GiB, past the 16.0 GiB budget",
             "--memory-max",
             "wait for a run to finish",

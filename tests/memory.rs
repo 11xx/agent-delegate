@@ -527,7 +527,7 @@ fn admission_refuses_a_run_past_the_slice_use_and_the_live_floors() {
     for expected in [
         "memory admission refused",
         "agent-delegate-test.slice uses 10.0 GiB",
-        "1 live run hold 0.5 GiB more of its floor",
+        "1 live or starting run holds 0.5 GiB more of its floor",
         "this run's 6.0 GiB would bring it to 16.5 GiB, past the 16.0 GiB budget",
         "--memory-max",
         "wait for a run to finish",
@@ -581,9 +581,99 @@ fn a_run_past_its_floor_adds_nothing_beyond_its_use() {
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(!refused.status.success(), "run was admitted: {stderr}");
     assert!(
-        stderr.contains("1 live run hold 0.0 GiB more of its floor"),
+        stderr.contains("1 live or starting run holds 0.0 GiB more of its floor"),
         "{stderr}"
     );
+}
+
+/// A user manager whose first query, from the launch that holds a
+/// reservation, waits until the test releases it. The launch is then past
+/// admission, with its run recorded but no supervisor started.
+fn hold_launch_in_spawn(fixture: &Fixture) -> (PathBuf, PathBuf) {
+    let reached = fixture.root.join("manager-reached");
+    let release = fixture.root.join("manager-release");
+    executable::write_executable(
+        &fixture.bin.join("systemctl"),
+        format!(
+            "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.02; done\necho 'manager unavailable' >&2\nexit 1\n",
+            reached.display(),
+            release.display()
+        ),
+    );
+    (reached, release)
+}
+
+fn spawn_launch(fixture: &Fixture, cap: &str) -> std::process::Child {
+    let mut command = fixture.command("fast");
+    command
+        .args(["run", "--profile", "extract", "--backend", "pi", "--repo"])
+        .arg(&fixture.repo)
+        .arg("--brief")
+        .arg(&fixture.brief)
+        .args(["--memory-max", cap])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.spawn().unwrap()
+}
+
+/// Two launches that race for room only one of them fits see each other:
+/// the first holds a reservation from admission until its run is live, so
+/// the second, admitted while the first is still starting, is refused. The
+/// rejected behaviour is the second launch finding the slice empty because
+/// the first run has no live supervisor yet.
+#[test]
+fn racing_launches_see_each_others_reservation() {
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(true);
+    fixture.write_config(r#"{"memory_total":"1536M"}"#);
+    let (reached, release) = hold_launch_in_spawn(&fixture);
+    let first = spawn_launch(&fixture, "1G");
+    wait_until(deadline, "the first launch reached its spawn", || {
+        reached.exists()
+    });
+
+    let second = fixture.launch("fast", &["--memory-max", "1G"]);
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    fs::write(&release, "").unwrap();
+    let first = first.wait_with_output().unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(
+        !second.status.success(),
+        "second launch was admitted: {stderr}"
+    );
+    for expected in [
+        "memory admission refused",
+        "1 live or starting run holds 1.0 GiB more of its floor",
+        "this run's 1.0 GiB would bring it to 2.0 GiB, past the 1.5 GiB budget",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+}
+
+/// A reservation whose launcher died before its run started is stale and
+/// charges nothing. The rejected behaviour is a killed launch holding its
+/// room until someone clears the store by hand.
+#[test]
+fn a_stale_reservation_is_ignored() {
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(true);
+    fixture.write_config(r#"{"memory_total":"1536M"}"#);
+    let (reached, release) = hold_launch_in_spawn(&fixture);
+    let mut killed = spawn_launch(&fixture, "1G");
+    wait_until(deadline, "the killed launch reached its spawn", || {
+        reached.exists()
+    });
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    fs::write(&release, "").unwrap();
+
+    let (admitted, stderr) = fixture.run("fast", Some("1G"));
+    assert!(!stderr.contains("memory overcommitted"), "{stderr}");
+    fixture.wait_exit(&admitted, deadline);
 }
 
 /// The slice budget a run records is 16 GiB unless memory_total configures

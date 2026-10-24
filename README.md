@@ -108,9 +108,13 @@ counts as empty. A run that does not fit refuses with the slice's use, the
 floors, the request and the budget, and the remedies: a smaller
 `--memory-max`, waiting for a run to finish, or `--memory-overcommit`,
 which starts the run with a warning since the slice's `MemoryMax` still
-binds. Admission never queues, and two dispatches at the same moment can
-both be admitted. Codex daemon runs and queued computer-use follow-ups skip
-admission. Memory outside the slice, the dispatching harness and its shells
+binds. Admission never queues, and it is serialized per run store: a launch
+holds the store's admission lock while it reads what admission charges and
+writes a pending reservation, so two dispatches at the same moment see each
+other. The reservation charges the run's whole floor from admission until
+the run's scope exists or its launch fails; one whose launching process is
+gone is stale and charges nothing. Codex daemon runs and queued computer-use
+follow-ups skip admission. Memory outside the slice, the dispatching harness and its shells
 included, is never counted.
 Supervisor scopes live outside the slice, under the user manager's default
 slice, and so does a backend whose memory scope could not start.

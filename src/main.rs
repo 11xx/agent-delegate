@@ -2200,13 +2200,22 @@ fn start_plan(
     }
     plan.attachments =
         agent_delegate::resolve_codex_images(plan.backend, plan.steerable, &plan.attachments)?;
-    if !plan.codex_daemon && plan.queue_parent.is_none() {
+    let admission = if !plan.codex_daemon && plan.queue_parent.is_none() {
+        let lock = memory::lock_admission(store)?;
         let usage = memory::usage(store, plan.memory.slice())?;
         if let Some(warning) = memory::admit(&plan.memory, &usage, plan.memory_overcommit)? {
             eprintln!("agent-delegate: {warning}");
         }
-    }
+        Some(lock)
+    } else {
+        None
+    };
     let paths = store.create_run(Some(&plan.label), plan.backend.as_str())?;
+    // Held until the run's scope exists or its launch fails, when the run
+    // itself is what admission charges.
+    let reservation = admission
+        .map(|lock| lock.reserve(&paths.handle, &plan.memory))
+        .transpose()?;
     let brief = match plan.context.as_ref() {
         Some(context) => with_computer_use_context(&brief, context)?,
         None => brief,
@@ -2421,6 +2430,7 @@ fn start_plan(
         let _ = recorded;
         Some(child_pid)
     };
+    drop(reservation);
     let mut recorded_meta = paths.read_meta()?;
     if let Some(reason) = recorded_meta
         .supervisor_unit
@@ -2916,7 +2926,7 @@ fn render_memory_budget(store: &RunStore) -> String {
     let rendered = memory::budget().and_then(|budget| {
         let usage = memory::usage(store, &budget.slice)?;
         Ok(format!(
-            "memory: {}; the slice uses {} and {} live run{} hold {} more of floors",
+            "memory: {}; the slice uses {} and {} live or starting run{} hold {} more of floors",
             budget.render(),
             memory::gib(usage.slice_bytes),
             usage.runs,

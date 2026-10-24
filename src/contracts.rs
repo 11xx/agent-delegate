@@ -43,8 +43,11 @@ empty. The floor allows for runs that have not grown yet; it does not
 reserve memory against later simultaneous growth. A refused run records
 nothing and the refusal names the figures: pass a smaller --memory-max, wait
 for a run to finish, or pass --memory-overcommit to start it with a warning,
-still under the slice's MemoryMax. Nothing queues, and concurrent dispatches
-are not serialized. Codex daemon runs and queued computer-use follow-ups skip
+still under the slice's MemoryMax. Nothing queues. Admission is serialized
+per store: a launch holds the store's lock while it reads the slice and
+writes a reservation, which charges its floor until the run's scope exists or
+the launch fails. A reservation whose launching process is gone is stale and
+charges nothing. Codex daemon runs and queued computer-use follow-ups skip
 admission. Supervisor scopes sit outside the slice, as does a backend whose
 memory scope could not start.
 Memory scopes and their start probes are agent-delegate-<handle> and
