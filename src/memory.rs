@@ -378,12 +378,31 @@ fn memory_current(cgroup: &Path) -> Option<u64> {
         .ok()
 }
 
+/// The slice's `memory.current` at `cgroup`: zero for a slice no scope has
+/// created yet, an error naming the failure for one that exists but cannot
+/// be read.
+fn slice_current(cgroup: &Path) -> std::result::Result<u64, String> {
+    let path = cgroup.join("memory.current");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    text.trim()
+        .parse()
+        .map_err(|_| format!("cannot parse {} {:?}", path.display(), text.trim()))
+}
+
 /// What admission charges the runs of one slice.
 #[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
 pub struct Usage {
-    /// The slice's `memory.current`; a slice that cannot be read, such as
-    /// one no scope has started in, counts as empty.
+    /// The slice's `memory.current`; zero for a slice no scope has created
+    /// yet, and for one that cannot be read.
     pub slice_bytes: u64,
+    /// Why an existing slice's `memory.current` could not be read. Admission
+    /// refuses while it is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slice_unreadable: Option<String>,
     /// The store's live runs in the slice and its launches that hold a
     /// reservation for one.
     pub runs: usize,
@@ -411,8 +430,13 @@ fn floor(requested: u64) -> u64 {
 /// launcher is alive adds its whole floor until its run is live; one whose
 /// launcher is gone is stale, adds nothing and is removed.
 fn usage_in(store: &crate::RunStore, slice: &str, root: &Path) -> Result<Usage> {
+    let (slice_bytes, slice_unreadable) = match slice_current(&root.join(slice_cgroup(slice))) {
+        Ok(bytes) => (bytes, None),
+        Err(reason) => (0, Some(reason)),
+    };
     let mut usage = Usage {
-        slice_bytes: memory_current(&root.join(slice_cgroup(slice))).unwrap_or(0),
+        slice_bytes,
+        slice_unreadable,
         ..Usage::default()
     };
     let mut live = std::collections::HashSet::new();
@@ -625,8 +649,9 @@ pub fn host(reserve_bytes: u64) -> Host {
 
 /// Admit a run requesting `limit` beside `usage` on `host`. A run refuses
 /// when its request would take the slice's use plus the live runs' floors
-/// past the slice budget, or while the host's `MemAvailable` is below its
-/// reserve; an unreadable `MemAvailable` refuses nothing. With `overcommit`
+/// past the slice budget, while an existing slice's use cannot be read, or
+/// while the host's `MemAvailable` is below its reserve; an unreadable
+/// `MemAvailable` refuses nothing. With `overcommit`
 /// it returns the warning to print instead, since the slice's MemoryMax
 /// still bounds every run.
 pub fn admit(
@@ -640,11 +665,14 @@ pub fn admit(
     let short = host
         .available_bytes
         .filter(|available| *available < host.reserve_bytes);
-    if !over_budget && short.is_none() {
+    if !over_budget && short.is_none() && usage.slice_unreadable.is_none() {
         return Ok(None);
     }
     let mut reasons = Vec::new();
     let mut remedies = Vec::new();
+    if let Some(reason) = &usage.slice_unreadable {
+        reasons.push(format!("{} use is unknown: {reason}", limit.slice()));
+    }
     if over_budget {
         reasons.push(budget_account(limit, usage, after));
         remedies.push("pass a smaller --memory-max");
@@ -929,6 +957,7 @@ mod tests {
             slice_bytes: 6 * GIB,
             runs: 2,
             floor_bytes: 2 * GIB,
+            slice_unreadable: None,
         };
         let roomy = Host {
             available_bytes: Some(20 * GIB),
@@ -937,7 +966,7 @@ mod tests {
         assert_eq!(admit(&limit, &fits, &roomy, false).unwrap(), None);
         let full = Usage {
             slice_bytes: 7 * GIB,
-            ..fits
+            ..fits.clone()
         };
         let refusal = admit(&limit, &full, &roomy, false).unwrap_err().to_string();
         for expected in [
@@ -1104,7 +1133,8 @@ mod tests {
             Usage {
                 slice_bytes: 0,
                 runs: 1,
-                floor_bytes: GIB
+                floor_bytes: GIB,
+                slice_unreadable: None,
             }
         );
         fs::remove_dir_all(root).unwrap();

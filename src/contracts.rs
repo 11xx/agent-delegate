@@ -38,8 +38,10 @@ memory.current, plus each live run's floor beyond its scope's
 memory.current, plus the new run's --memory-max fit the budget. A live run is
 one of the store's runs in the slice with no exit record and a live
 supervisor; its floor is min(request, 1 GiB), all of it charged while its
-scope is unrecorded or unreadable. A slice that cannot be read counts as
-empty. The floor allows for runs that have not grown yet; it does not
+scope is unrecorded or unreadable. A slice no scope has created yet counts
+as empty; an existing slice whose memory.current cannot be read or parsed
+refuses the run, naming the failure, unless --memory-overcommit is given. The
+floor allows for runs that have not grown yet; it does not
 reserve memory against later simultaneous growth. A refused run records
 nothing and the refusal names the figures: pass a smaller --memory-max, wait
 for a run to finish, or pass --memory-overcommit to start it with a warning,

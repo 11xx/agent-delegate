@@ -736,6 +736,53 @@ fn admission_refuses_while_the_host_is_below_its_reserve() {
     fixture.wait_exit(&admitted, deadline);
 }
 
+/// A slice no scope has created yet counts as empty, while an existing slice
+/// whose memory.current cannot be read or parsed refuses the run with the
+/// failure named, unless --memory-overcommit starts it with a warning. The
+/// rejected behaviour is charging an existing, unreadable slice as empty,
+/// which admits runs into a slice that may already be full.
+#[test]
+fn an_unreadable_slice_refuses_and_an_absent_one_is_empty() {
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(true);
+    let (absent, stderr) = fixture.run("fast", Some("64M"));
+    assert!(!stderr.contains("memory overcommitted"), "{stderr}");
+    fixture.wait_exit(&absent, deadline);
+
+    let counter = fixture
+        .cgroups
+        .join(test_slice_cgroup().trim_start_matches('/'))
+        .join("memory.current");
+    fs::create_dir_all(&counter).unwrap();
+    let recorded = run_count(&fixture);
+    let refused = fixture.launch("fast", &["--memory-max", "64M"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "run was admitted: {stderr}");
+    for expected in [
+        "memory admission refused: agent-delegate-test.slice use is unknown: cannot read",
+        "memory.current",
+        "--memory-overcommit",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+    assert_eq!(run_count(&fixture), recorded, "a refused run left a record");
+
+    let (excess, stderr) =
+        fixture.run_with("fast", &["--memory-max", "64M", "--memory-overcommit"]);
+    assert!(
+        stderr.contains("memory overcommitted: agent-delegate-test.slice use is unknown"),
+        "{stderr}"
+    );
+    fixture.wait_exit(&excess, deadline);
+
+    fs::remove_dir(&counter).unwrap();
+    fs::write(&counter, "not a number\n").unwrap();
+    let refused = fixture.launch("fast", &["--memory-max", "64M"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "run was admitted: {stderr}");
+    assert!(stderr.contains("use is unknown: cannot parse"), "{stderr}");
+}
+
 /// The slice budget a run records is 16 GiB unless memory_total configures
 /// another, whatever the host's MemTotal. The rejected behaviour is a budget
 /// derived from MemTotal, which says nothing about what the desktop needs.

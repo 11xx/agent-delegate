@@ -103,8 +103,11 @@ exit record and a live supervisor. A run's floor, `min(request, 1 GiB)`,
 allows for a run that has not grown yet; it is not a reservation against
 later simultaneous growth, and a run whose scope already uses more than its
 floor adds nothing beyond that use. A scope cgroup that is unrecorded or
-cannot be read is charged its whole floor, and a slice that cannot be read
-counts as empty. A run that does not fit refuses with the slice's use, the
+cannot be read is charged its whole floor. A slice no scope has created
+yet counts as empty; an existing slice whose `memory.current` cannot be
+read or parsed refuses the run, naming the failure, unless
+`--memory-overcommit` is given, and status reports its use as unknown. A
+run that does not fit refuses with the slice's use, the
 floors, the request and the budget, and the remedies: a smaller
 `--memory-max`, waiting for a run to finish, or `--memory-overcommit`,
 which starts the run with a warning since the slice's `MemoryMax` still

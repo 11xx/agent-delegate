@@ -2930,10 +2930,14 @@ fn command_status(args: StatusArgs) -> Result<()> {
 fn render_memory_budget(store: &RunStore) -> String {
     let rendered = memory::budget().and_then(|budget| {
         let usage = memory::usage(store, &budget.slice)?;
+        let slice_use = usage.slice_unreadable.as_ref().map_or_else(
+            || memory::gib(usage.slice_bytes),
+            |reason| format!("an unknown amount ({reason})"),
+        );
         Ok(format!(
             "memory: {}; the slice uses {} and {} live or starting run{} hold {} more of floors; {}",
             budget.render(),
-            memory::gib(usage.slice_bytes),
+            slice_use,
             usage.runs,
             if usage.runs == 1 { "" } else { "s" },
             memory::gib(usage.floor_bytes),
