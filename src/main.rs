@@ -15,19 +15,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_delegate::memory::{self, MemoryLimit};
 use agent_delegate::{
-    arm_completion_watch, backend_contracts, bind_identified_executor,
+    arm_completion_watch, arm_completion_watch_for, backend_contracts, bind_identified_executor,
     build_claude_invocation_with_steering, build_codex_invocation,
     build_codex_steerable_invocation, build_opencode_invocation, build_pi_invocation_with_steering,
     close_computer_use_playground, completion_notification_message, computer_use_contract,
     deadline_from, default_first_output_timeout, hand_off_playground, host_cleanup_pending,
     inspect_completion_watch, inspect_status, is_process_alive, kill_child, observe_first_artifact,
     profile_is_write_shaped, reconcile_orphaned_computer_use_run, record_arc_end, record_dispatch,
-    record_supervisor_failure, render_completion_watch, render_status, resolve_route,
-    run_completion_watcher, run_queued_follow_up, run_supervisor, sandbox_for_profile,
-    sanitize_label, settle_first_artifact, spawn_detached, spawn_queue_keeper, validate_selection,
-    with_computer_use_context, ArcMeta, ArcOptions, Backend, ClaudeMode, CodexMode, CodexSandbox,
-    CodexSession, CompletionWatchEvidence, ComputerUseContext, ComputerUseFollowUp,
-    ComputerUseLifecycle, ComputerUseQueueEntry, DirectedRequest, ExitRecord,
+    record_supervisor_failure, render_completion_watch, render_status, resolve_codex_caller,
+    resolve_route, run_completion_watcher, run_queued_follow_up, run_supervisor,
+    sandbox_for_profile, sanitize_label, settle_first_artifact, spawn_detached, spawn_queue_keeper,
+    validate_selection, with_computer_use_context, ArcMeta, ArcOptions, Backend, ClaudeMode,
+    CodexMode, CodexSandbox, CodexSession, CompletionWatchEvidence, ComputerUseContext,
+    ComputerUseFollowUp, ComputerUseLifecycle, ComputerUseQueueEntry, DirectedRequest, ExitRecord,
     FirstArtifactObservation, Invocation, NotificationTarget, OpenCodeMode, OptIn, PiContext,
     PiMode, PiOperation, PiOperationOptions, PlaygroundResource, PlaygroundRetention,
     PlaygroundState, Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource,
@@ -363,6 +363,10 @@ struct LaunchOptions {
     /// names it as tapes' launch parent.
     #[arg(long, requires = "caller_harness")]
     caller_session: Option<String>,
+    /// Arm no completion watch for a Codex caller. For a caller that will
+    /// collect the result synchronously with wait.
+    #[arg(long)]
+    no_watch: bool,
     #[arg(long)]
     repo: Option<PathBuf>,
     /// Override the profile's access. Codex runs inside this OS sandbox; on
@@ -446,6 +450,10 @@ struct FollowOptions {
     /// names it as tapes' launch parent.
     #[arg(long, requires = "caller_harness")]
     caller_session: Option<String>,
+    /// Arm no completion watch for a Codex caller. For a caller that will
+    /// collect the result synchronously with wait.
+    #[arg(long)]
+    no_watch: bool,
     #[command(flatten)]
     directed: DirectedArgs,
     #[arg(long)]
@@ -686,6 +694,10 @@ struct RerunArgs {
     /// names it as tapes' launch parent.
     #[arg(long, requires = "caller_harness")]
     caller_session: Option<String>,
+    /// Arm no completion watch for a Codex caller. For a caller that will
+    /// collect the result synchronously with wait.
+    #[arg(long)]
+    no_watch: bool,
     #[arg(value_name = "HANDLE")]
     handle: String,
     #[arg(long)]
@@ -1102,6 +1114,8 @@ struct LaunchPlan {
     queue_parent: Option<String>,
     supersedes: Option<String>,
     steerable: bool,
+    /// Arm a completion watch for a Codex caller once the run is launched.
+    arm_watch: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1465,6 +1479,7 @@ fn command_run(args: RunArgs) -> Result<Option<i32>> {
         queue_parent: None,
         supersedes: None,
         steerable: args.options.steerable || args.options.codex_daemon,
+        arm_watch: !args.options.no_watch,
     };
     start_plan(
         &store,
@@ -1738,6 +1753,7 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
         queue_parent: None,
         supersedes: None,
         steerable: false,
+        arm_watch: !args.no_watch,
     };
 
     let stalled_exit = kill_stalled_run(&original_paths, &original_meta)?;
@@ -1958,6 +1974,7 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         queue_parent,
         supersedes: args.options.supersedes.clone(),
         steerable: args.options.steerable,
+        arm_watch: !args.options.no_watch,
     };
     start_plan(
         store,
@@ -2056,6 +2073,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         queue_parent: None,
         supersedes: None,
         steerable: args.options.steerable,
+        arm_watch: !args.options.no_watch,
     };
     start_plan(
         store,
@@ -2294,8 +2312,81 @@ fn start_plan(
             recorded_meta = meta;
         }
     }
-    print_started(&paths, &recorded_meta, &invocation, printed_child_pid)?;
+    let watch = arm_dispatch_watch(
+        &paths,
+        plan.arm_watch,
+        plan.caller.as_ref(),
+        &plan.caller_candidates,
+    );
+    print_started(
+        &paths,
+        &recorded_meta,
+        &invocation,
+        printed_child_pid,
+        &watch,
+    )?;
     Ok(paths)
+}
+
+/// What a launched run's dispatch did about its caller's completion
+/// notification.
+enum DispatchWatch {
+    /// `--no-watch`, or a caller whose harness collects results through its
+    /// own adapter rather than a queued wake.
+    Quiet,
+    Armed {
+        thread: String,
+    },
+    NoCaller {
+        ambiguous: bool,
+    },
+    Unresolved {
+        thread: String,
+        error: String,
+    },
+    Failed {
+        thread: String,
+        error: String,
+    },
+}
+
+/// Arm the completion watch of a Codex caller. The run is already launched,
+/// so every failure is an outcome to report beside it, never a reason to
+/// fail or cancel the dispatch.
+fn arm_dispatch_watch(
+    paths: &RunPaths,
+    arm_watch: bool,
+    caller: Option<&agent_delegate::events::Caller>,
+    caller_candidates: &[agent_delegate::events::Caller],
+) -> DispatchWatch {
+    if !arm_watch {
+        return DispatchWatch::Quiet;
+    }
+    let Some(caller) = caller else {
+        return DispatchWatch::NoCaller {
+            ambiguous: !caller_candidates.is_empty(),
+        };
+    };
+    if caller.harness != "codex" {
+        return DispatchWatch::Quiet;
+    }
+    let thread = caller.session.clone();
+    let target = match resolve_codex_caller(&thread) {
+        Ok(target) => target,
+        Err(error) => {
+            return DispatchWatch::Unresolved {
+                thread,
+                error: format!("{error:#}"),
+            }
+        }
+    };
+    match arm_completion_watch_for(paths, target, false) {
+        Ok(_) => DispatchWatch::Armed { thread },
+        Err(error) => DispatchWatch::Failed {
+            thread,
+            error: format!("{error:#}"),
+        },
+    }
 }
 
 fn build_invocation(
@@ -2417,6 +2508,7 @@ fn print_started(
     meta: &RunMeta,
     invocation: &Invocation,
     child_pid: Option<u32>,
+    watch: &DispatchWatch,
 ) -> Result<()> {
     outln!("handle: {}", paths.handle);
     outln!(
@@ -2487,10 +2579,36 @@ fn print_started(
     // A dispatch that names no way to follow it invites a hand-rolled poll
     // loop, which is what callers write when the affordance is not in front
     // of them: a fixed sleep, no stall deadline, and no idea what a healthy
-    // first artifact looks like. `wait` already carries all three.
+    // first artifact looks like. `wait` already carries all three. An armed
+    // watch replaces it: the notification collects the result, and the wait
+    // guard refuses an ordinary wait from the watched thread.
     outln!();
     outln!("follow:  agent-delegate log {} --follow", paths.handle);
-    outln!("wait:    agent-delegate wait {}", paths.handle);
+    match watch {
+        DispatchWatch::Armed { thread } => outln!("watch:   armed for codex:{thread}"),
+        _ => outln!("wait:    agent-delegate wait {}", paths.handle),
+    }
+    match watch {
+        DispatchWatch::Quiet | DispatchWatch::Armed { .. } => {}
+        DispatchWatch::NoCaller { ambiguous: false } => {
+            outln!("watch:   no completion notification is armed: no caller session is recorded")
+        }
+        DispatchWatch::NoCaller { ambiguous: true } => outln!(
+            "watch:   no completion notification is armed: the session variables name more than one caller"
+        ),
+        DispatchWatch::Unresolved { thread, error } => outln!(
+            "watch:   no completion notification is armed: codex session {thread} does not resolve: {error}"
+        ),
+        DispatchWatch::Failed { thread, error } => {
+            outln!(
+                "watch:   no completion notification is armed: arming for codex:{thread} failed: {error}"
+            );
+            outln!(
+                "rearm:   agent-delegate watch {} --notify {thread} --rearm",
+                paths.handle
+            );
+        }
+    }
     outln!("check:   agent-delegate status {}", paths.handle);
     outln!("cancel:  agent-delegate cancel {}", paths.handle);
     if codex_workspace_write(meta) {
