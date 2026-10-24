@@ -56,6 +56,9 @@ if [ "$1" = queue ] && [ "${2:-}" = --help ]; then
 fi
 if [ "$1" = queue ]; then
   printf '%s\n' 'queued message id=fixture'
+  if [ -n "${WATCH_QUEUE_PIPE_HOLD:-}" ]; then
+    (while [ -e "$WATCH_QUEUE_PIPE_HOLD" ]; do sleep 0.1; done) &
+  fi
   exit 0
 fi
 exit 2
@@ -283,7 +286,13 @@ fn wait_line(stdout: &str, handle: &str) -> bool {
 
 /// Wait until the run's watcher has recorded a terminal notification state.
 fn notified(paths: &RunPaths) -> agent_delegate::CompletionWatch {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    notified_within(paths, Duration::from_secs(30))
+}
+
+/// [`notified`] with a caller-chosen bound, for a watcher whose own deadline
+/// is the one under test.
+fn notified_within(paths: &RunPaths, bound: Duration) -> agent_delegate::CompletionWatch {
+    let deadline = Instant::now() + bound;
     loop {
         if let Some(watch) = paths.read_completion_watch().unwrap() {
             if matches!(
@@ -549,6 +558,32 @@ fn a_pipe_held_past_the_capability_check_bounds_dispatch() {
         format!("rearm:   agent-delegate watch {handle} --notify {THREAD} --rearm")
     );
     fixture.await_finished(&handle);
+}
+
+/// Claim: a `codex queue` that accepts the wake and exits 0 records the watch
+/// `queued` even while a descendant it started keeps its output open. Rejects
+/// a known successful exit recorded as a failed, uncertain delivery, which
+/// invites a rearm that duplicates the accepted wake.
+#[test]
+fn a_successful_queue_with_held_output_is_recorded_queued() {
+    let fixture = Fixture::new();
+    fixture.codex_session(THREAD);
+    fixture.hold();
+    let pipe_hold = fixture.root.join("queue-pipe-hold");
+    fs::write(&pipe_hold, "").unwrap();
+
+    let mut command = fixture.run(fixture.codex_caller(THREAD));
+    command.env("WATCH_QUEUE_PIPE_HOLD", &pipe_hold);
+    let handle = handle(&dispatched(command));
+    assert_live_watch(&fixture, &handle);
+    fixture.release();
+    // Past the 30s queue deadline, so a status lost to held output shows as
+    // the recorded failure rather than as this wait timing out.
+    let watch = notified_within(&fixture.paths(&handle), Duration::from_secs(45));
+    fs::remove_file(&pipe_hold).unwrap();
+    assert_eq!(watch.state, CompletionWatchState::Queued, "{watch:?}");
+    assert!(!watch.delivery_uncertain);
+    assert_eq!(fixture.queue_calls().len(), 1);
 }
 
 /// Claim: `resume`, `fork` and `rerun` each arm their own run's watch for a

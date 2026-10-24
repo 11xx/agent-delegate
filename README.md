@@ -122,6 +122,9 @@ It does not query backend process state, agent-status, cwd
 fallbacks, logs, or prompts. The arm and the wait guard do inspect the
 detached watcher itself through its versioned readiness identity. Both Codex
 calls run under a deadline, so a hung CLI is reported rather than waited on.
+The queue call's exit status is its whole answer: its output is discarded, so
+a queue that exits 0 is recorded `queued` even while a descendant it started
+still runs.
 
 The notification starts with a fixed wake line per thread:
 

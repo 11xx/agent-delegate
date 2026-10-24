@@ -7,7 +7,7 @@ use std::io::Read;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -859,12 +859,35 @@ fn enqueue_codex(target: &NotificationTarget, message: &str) -> Result<()> {
         "--message",
         message,
     ]);
-    let output =
-        bounded_output(command, CODEX_QUEUE_TIMEOUT).context("run Codex completion queue")?;
-    if output.status.success() {
+    let status =
+        bounded_status(command, CODEX_QUEUE_TIMEOUT).context("run Codex completion queue")?;
+    if status.success() {
         return Ok(());
     }
-    bail!("codex queue exited with {}", output.status)
+    bail!("codex queue exited with {status}")
+}
+
+/// Run one external command whose exit status is its whole answer under a
+/// deadline. Its output goes to null, so a descendant that outlives it holds
+/// no pipe the caller waits on.
+fn bounded_status(mut command: Command, timeout: Duration) -> Result<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start command")?;
+    loop {
+        if let Some(status) = child.try_wait().context("read command status")? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            terminate(&mut child);
+            bail!("command did not finish within {timeout:?}");
+        }
+        thread::sleep(WATCHER_POLL_INTERVAL);
+    }
 }
 
 /// Run one external command to completion under a deadline, so a hung CLI
