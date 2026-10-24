@@ -23,6 +23,10 @@ const EVENT_WAIT: Duration = Duration::from_secs(60);
 /// have recorded the exit first.
 const BACKEND_SECONDS: u32 = 3;
 
+/// A backend that outlasts every wait in its test, so only a cancellation can
+/// end it in time.
+const LONG_BACKEND_SECONDS: u32 = 120;
+
 struct Fixture {
     root: PathBuf,
     bin: PathBuf,
@@ -33,6 +37,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str) -> Self {
+        Self::with_backend(name, BACKEND_SECONDS)
+    }
+
+    fn with_backend(name: &str, backend_seconds: u32) -> Self {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
             "target/caller-unit-{name}-{}-{}",
             std::process::id(),
@@ -54,7 +62,7 @@ impl Fixture {
         executable::write_executable(&bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"pi\",\"effort\":\"low\",\"model\":\"fixture\",\"profile\":\"extract\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n");
         executable::write_executable(
             &bin.join("pi"),
-            format!("#!/bin/sh\nsleep {BACKEND_SECONDS}\necho complete\n"),
+            format!("#!/bin/sh\nsleep {backend_seconds}\necho complete\n"),
         );
         Self {
             root,
@@ -356,4 +364,71 @@ fn the_supervisor_unit_is_recorded_and_reported_by_status() {
         "{json}"
     );
     assert_eq!(fixture.wait_exit(&handle)["status"], 0);
+}
+
+/// A `wait --cancel-on-hangup` waiter killed together with its service unit
+/// still has its hangup observed, so its run is cancelled. The rejected
+/// behaviour is a guardian that dies with the waiter's unit and leaves the run
+/// working for a caller that is gone.
+#[test]
+fn a_hangup_guardian_cancels_its_run_when_the_waiters_unit_stops() {
+    if let Some(reason) = user_manager_unavailable() {
+        eprintln!("skipping caller-unit test: no reachable user systemd manager: {reason}");
+        return;
+    }
+    let fixture = Fixture::with_backend("hangup", LONG_BACKEND_SECONDS);
+    let (handle, _) = fixture.run();
+    let unit = format!(
+        "agent-delegate-test-waiter-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut command = Command::new("systemd-run");
+    command
+        .args(["--user", "--collect", "--quiet"])
+        .arg(format!("--unit={unit}"))
+        .args(fixture.unit_environment())
+        .args([
+            "--",
+            env!("CARGO_BIN_EXE_agent-delegate"),
+            "wait",
+            &handle,
+            "--cancel-on-hangup",
+        ]);
+    let started = bounded(command, EVENT_WAIT);
+    assert!(
+        started.status.success(),
+        "waiter unit failed to start: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+
+    let run_dir = fixture.store().paths(&handle).unwrap().dir;
+    let deadline = Instant::now() + EVENT_WAIT;
+    while !guardian_running(&run_dir) {
+        if Instant::now() >= deadline {
+            stop_unit(&format!("{unit}.service"));
+            panic!("no wait guardian for {handle} started within {EVENT_WAIT:?}");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    stop_unit(&format!("{unit}.service"));
+
+    let exit = fixture.wait_exit(&handle);
+    assert_eq!(exit["kind"], "cancelled", "{exit}");
+}
+
+/// Whether a `__wait_guardian` process is running for `run_dir`. Only the
+/// guardian's own command line counts, not a launcher that names it.
+fn guardian_running(run_dir: &Path) -> bool {
+    let wanted = [
+        b"__wait_guardian".as_slice(),
+        b"--run-dir",
+        run_dir.as_os_str().as_encoded_bytes(),
+    ];
+    fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+        fs::read(entry.path().join("cmdline")).is_ok_and(|cmdline| {
+            let arguments: Vec<_> = cmdline.split(|byte| *byte == 0).collect();
+            arguments.get(1..=wanted.len()) == Some(wanted.as_slice())
+        })
+    })
 }

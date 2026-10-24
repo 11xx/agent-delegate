@@ -454,39 +454,47 @@ pub fn spawn_detached_with_supervisor(supervisor_program: &Path, paths: &RunPath
 
 /// Spawn the small ordered-follow-up keeper. It does not acquire CU access or
 /// start a backend; it waits until the parent queue says this handle is next.
+/// Like the supervisor, it runs in its own transient user unit.
 pub fn spawn_queue_keeper(paths: &RunPaths) -> Result<u32> {
-    let mut command = Command::new(own_image());
-    command
-        .arg("__queue")
-        .arg("--run-dir")
-        .arg(&paths.dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    install_new_session(&mut command, false)?;
-    let child = command
-        .spawn()
-        .with_context(|| format!("spawn queue keeper for {}", paths.handle))?;
+    let (child, _) = crate::user_unit::spawn(
+        &format!("agent-delegate-queue-{}", paths.handle),
+        &own_image(),
+        |command| {
+            command
+                .arg("__queue")
+                .arg("--run-dir")
+                .arg(&paths.dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            install_new_session(command, false)
+        },
+    )
+    .with_context(|| format!("spawn queue keeper for {}", paths.handle))?;
     Ok(child.id())
 }
 
 /// Spawn the detached completion watcher. The watcher owns only notification
-/// state; the backend supervisor remains the sole owner of run execution.
+/// state; the backend supervisor remains the sole owner of run execution. It
+/// runs in its own transient user unit so it outlives the arming caller.
 pub fn spawn_completion_watcher(paths: &RunPaths, attempt: u32) -> Result<u32> {
-    let mut command = Command::new(own_image());
-    command
-        .arg("__watch")
-        .arg("--run-dir")
-        .arg(&paths.dir)
-        .arg("--attempt")
-        .arg(attempt.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    install_new_session(&mut command, false)?;
-    let child = command
-        .spawn()
-        .with_context(|| format!("spawn completion watcher for {}", paths.handle))?;
+    let (child, _) = crate::user_unit::spawn(
+        &format!("agent-delegate-watch-{}-{attempt}", paths.handle),
+        &own_image(),
+        |command| {
+            command
+                .arg("__watch")
+                .arg("--run-dir")
+                .arg(&paths.dir)
+                .arg("--attempt")
+                .arg(attempt.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            install_new_session(command, false)
+        },
+    )
+    .with_context(|| format!("spawn completion watcher for {}", paths.handle))?;
     Ok(child.id())
 }
 

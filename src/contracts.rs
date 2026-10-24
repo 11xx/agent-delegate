@@ -981,7 +981,8 @@ run lifecycle
   A dispatched run belongs to its own user unit and outlives the process and
   unit that dispatched it: before `run` returns, the supervisor runs in the
   transient agent-delegate-supervisor-<handle>.scope, and the backend runs
-  inside it or in its memory scope.
+  inside it or in its memory scope. Queue and follow-up keepers, completion
+  watchers and --cancel-on-hangup guardians start in scopes of their own.
   meta.json supervisor_unit and status name the unit and the cgroup the
   supervisor read from inside it. Without a reachable user systemd manager
   the supervisor shares the caller's cgroup; `run` says so in one stderr line
@@ -1055,7 +1056,8 @@ cancel and waiter lifetime
   records cancelled after the child exits, regardless of its exit status;
   the exit retains the actual status and signal. A group still alive after
   TERM receives SIGKILL only after its identity is verified again.
-  wait <HANDLE> --cancel-on-hangup gives the waiter a separate-session guardian.
+  wait <HANDLE> --cancel-on-hangup gives the waiter a separate-session guardian
+  in its own user unit.
   The guardian requests cancellation when the waiter dies, including SIGKILL,
   and exits when the waiter returns normally or the run is terminal, even
   while the waiter is stopped. It needs

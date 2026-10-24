@@ -1004,15 +1004,22 @@ pub fn request_follow_up_with_images(
         };
         if !terminal && rejection.is_none() {
             let started = (|| -> Result<FollowUpKeeper> {
-                let mut child = Command::new(crate::own_image())
-                    .arg("__follow_up_keeper")
-                    .arg("--run-dir")
-                    .arg(&paths.dir)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .context("start follow-up keeper")?;
+                // Its own user unit lets the keeper outlive the requesting caller.
+                let (mut child, _) = crate::user_unit::spawn(
+                    &format!("agent-delegate-follow-up-{}-{index}", paths.handle),
+                    &crate::own_image(),
+                    |command| {
+                        command
+                            .arg("__follow_up_keeper")
+                            .arg("--run-dir")
+                            .arg(&paths.dir)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        Ok(())
+                    },
+                )
+                .context("start follow-up keeper")?;
                 let keeper = FollowUpKeeper::capture(child.id());
                 thread::spawn(move || { let _ = child.wait(); });
                 keeper

@@ -22,7 +22,12 @@ A dispatched run belongs to its own user unit and outlives the process and
 the systemd unit that dispatched it. Before `run` returns, the supervisor is
 running in the transient scope `agent-delegate-supervisor-<handle>.scope`,
 started through `systemd-run --user --scope`; the backend runs inside it or in
-its own memory scope. The run record's
+its own memory scope. Helpers that outlive their caller start in scopes of
+their own: the queued follow-up keeper (`agent-delegate-queue-<handle>`), the
+`follow-up` keeper (`agent-delegate-follow-up-<handle>-<index>`), each
+completion watcher (`agent-delegate-watch-<handle>-<attempt>`) and the
+`wait --cancel-on-hangup` guardian (`agent-delegate-wait-<handle>-<pid>`), so
+a waiter killed together with its unit still cancels its run. The run record's
 `supervisor_unit` holds the unit and the cgroup the supervisor read from its
 own `/proc/self/cgroup`, and `status` reports both.
 

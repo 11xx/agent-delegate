@@ -3006,27 +3006,35 @@ struct WaitGuardian {
 }
 
 impl WaitGuardian {
+    /// The guardian runs in its own user unit, so a waiter killed together
+    /// with its unit still has its hangup observed and the run cancelled.
     fn spawn(paths: &RunPaths) -> Result<Self> {
         use std::os::unix::process::CommandExt;
-        let mut command = process::Command::new(std::env::current_exe()?);
-        command
-            .args(["__wait_guardian", "--run-dir"])
-            .arg(&paths.dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(
-                fs::OpenOptions::new().append(true).open(&paths.log)?,
-            ));
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
+        let (mut child, _) = agent_delegate::user_unit::spawn(
+            &format!("agent-delegate-wait-{}-{}", paths.handle, process::id()),
+            &std::env::current_exe()?,
+            |command| {
+                command
+                    .args(["__wait_guardian", "--run-dir"])
+                    .arg(&paths.dir)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::from(
+                        fs::OpenOptions::new().append(true).open(&paths.log)?,
+                    ));
+                unsafe {
+                    command.pre_exec(|| {
+                        if libc::setsid() < 0 {
+                            Err(io::Error::last_os_error())
+                        } else {
+                            Ok(())
+                        }
+                    });
                 }
-            });
-        }
-        let mut child = command.spawn().context("spawn wait guardian")?;
+                Ok(())
+            },
+        )
+        .context("spawn wait guardian")?;
         let stdin = child.stdin.take().context("open wait guardian pipe")?;
         Ok(Self {
             child,
