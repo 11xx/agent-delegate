@@ -3,6 +3,8 @@
 
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use agent_delegate::user_unit::scope_unit;
 use agent_delegate::RunStore;
 use serde_json::Value;
@@ -117,6 +119,10 @@ impl Fixture {
             (
                 "AGENT_DELEGATE_MEMINFO",
                 test_variable("AGENT_DELEGATE_MEMINFO"),
+            ),
+            (
+                "AGENT_DELEGATE_TESTING",
+                test_variable("AGENT_DELEGATE_TESTING"),
             ),
         ]
     }

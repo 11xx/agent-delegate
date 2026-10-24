@@ -2,6 +2,8 @@
 mod executable;
 #[path = "common/run_wait.rs"]
 mod run_wait;
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 #[path = "common/stage_writers.rs"]
 mod stage_writers;
 use agent_delegate::control::{render_follow_up_notice, ControlOutcome};

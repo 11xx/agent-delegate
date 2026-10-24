@@ -3,6 +3,8 @@
 //! stdout reader goes away ends quietly.
 
 mod common;
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 
 use agent_delegate::{
     deadline_from, spawn_detached_with_supervisor, FirstArtifact, FirstArtifactKind, RunMeta,

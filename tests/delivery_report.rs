@@ -5,6 +5,8 @@
 //! directly, at fixed times, and reads them back through
 //! `agent-delegate delivery --json`.
 
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::fs;

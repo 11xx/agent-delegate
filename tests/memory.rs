@@ -1,5 +1,7 @@
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use agent_delegate::RunStore;
 use serde_json::Value;
 use std::ffi::OsString;
@@ -315,6 +317,20 @@ impl Fixture {
             .env("AGENT_DELEGATE_CGROUP_ROOT", &self.cgroups)
             .env("AGENT_DELEGATE_MEMINFO", self.root.join("meminfo"));
         command
+    }
+
+    /// Replace the user manager with commands that record each invocation
+    /// in `manager.log`. systemctl answers, so `run` goes on to set the
+    /// slice's limits, and systemd-run fails, so no scope starts.
+    fn record_manager(&self) -> PathBuf {
+        let log = self.root.join("manager.log");
+        let record = format!(
+            "#!/bin/sh\nprintf '%s %s\\n' \"$(basename \"$0\")\" \"$*\" >> '{}'\n",
+            log.display()
+        );
+        executable::write_executable(&self.bin.join("systemctl"), format!("{record}exit 0\n"));
+        executable::write_executable(&self.bin.join("systemd-run"), format!("{record}exit 1\n"));
+        log
     }
 
     /// Make the host's meminfo report `total` and `available` bytes.
@@ -1225,4 +1241,129 @@ fn test_runs_use_a_collected_and_throttled_test_slice() {
             .output()
             .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "not-found")
     });
+}
+
+/// The slices the recorded manager was asked to change.
+fn slices_set(log: &Path) -> Vec<String> {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.strip_prefix("systemctl --user set-property --runtime "))
+        .map(|rest| rest.split(' ').next().unwrap().to_owned())
+        .collect()
+}
+
+/// Launched by [`every_test_process_is_held_to_the_test_slice`] in a fresh
+/// test process: one run under a recording manager with the slice the
+/// process holds, its recorded slices written to `MEMORY_SLICE_PROBE`.
+#[test]
+fn slice_guard_probe() {
+    let Some(report) = std::env::var_os("MEMORY_SLICE_PROBE") else {
+        return;
+    };
+    let deadline = Instant::now() + EVENT_WAIT;
+    let mut fixture = Fixture::new(false);
+    fixture.slice = std::env::var("AGENT_DELEGATE_SLICE").unwrap_or_default();
+    let log = fixture.record_manager();
+    let (handle, _) = fixture.run("fast", Some("64M"));
+    fixture.wait_exit(&handle, deadline);
+    fs::write(report, slices_set(&log).join("\n")).unwrap();
+}
+
+/// A test process holds every run it launches to the test slice whatever
+/// it inherits and whether or not cargo started it: a missing
+/// AGENT_DELEGATE_SLICE becomes the test slice, a slice nested in it is
+/// kept, and an empty value or the operator's slice stops the process
+/// before any test runs. The rejected behaviour is a test run that sets the
+/// limits of the operator's agent-delegate.slice. Every launch here goes to
+/// a recording manager.
+#[test]
+fn every_test_process_is_held_to_the_test_slice() {
+    let fixture = Fixture::new(true);
+    for (case, inherited, recorded) in [
+        ("missing", None, Some(TEST_SLICE)),
+        (
+            "nested",
+            Some("agent-delegate-test-external.slice"),
+            Some("agent-delegate-test-external.slice"),
+        ),
+        ("empty", Some(""), None),
+        ("operator", Some("agent-delegate.slice"), None),
+    ] {
+        let report = fixture.root.join(format!("probe-{case}"));
+        let mut probe = Command::new(std::env::current_exe().unwrap());
+        probe
+            .args(["--exact", "slice_guard_probe", "--test-threads=1"])
+            .env("MEMORY_SLICE_PROBE", &report)
+            .env("PATH", {
+                let mut path = OsString::from(&fixture.bin);
+                path.push(":");
+                path.push(std::env::var_os("PATH").unwrap());
+                path
+            })
+            .env_remove("AGENT_DELEGATE_TESTING");
+        match inherited {
+            Some(slice) => probe.env("AGENT_DELEGATE_SLICE", slice),
+            None => probe.env_remove("AGENT_DELEGATE_SLICE"),
+        };
+        let output = probe.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        match recorded {
+            Some(slice) => {
+                assert!(output.status.success(), "{case}: {stderr}");
+                assert_eq!(
+                    fs::read_to_string(&report).unwrap(),
+                    slice,
+                    "{case}: the slice the run set"
+                );
+            }
+            None => {
+                assert_eq!(output.status.code(), Some(101), "{case}: {stderr}");
+                assert!(stderr.contains("test slice guard"), "{case}: {stderr}");
+                assert!(!report.exists(), "{case}: a test ran");
+            }
+        }
+    }
+}
+
+/// With AGENT_DELEGATE_TESTING set, agent-delegate refuses to set the
+/// operator's slice limits however the slice was chosen, named or left
+/// empty, and the run starts without its scope and says why. The rejected
+/// behaviour is a test process outside the guard, such as a service that
+/// lost its environment, setting agent-delegate.slice. The manager here
+/// only records.
+#[test]
+fn under_test_the_operators_slice_is_refused() {
+    let deadline = Instant::now() + EVENT_WAIT;
+    for slice in ["agent-delegate.slice", ""] {
+        let mut fixture = Fixture::new(false);
+        fixture.slice = slice.to_owned();
+        let log = fixture.record_manager();
+        let mut command = fixture.command("fast");
+        command
+            .env("AGENT_DELEGATE_TESTING", "1")
+            .args(["run", "--profile", "extract", "--backend", "pi", "--repo"])
+            .arg(&fixture.repo)
+            .arg("--brief")
+            .arg(&fixture.brief)
+            .args(["--memory-max", "64M"]);
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{slice:?}: {stderr}");
+        let handle = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("handle: ").map(str::to_owned))
+            .unwrap();
+        fixture.wait_exit(&handle, deadline);
+        assert_eq!(slices_set(&log), Vec::<String>::new(), "{slice:?}");
+        let memory = fixture.paths(&handle).read_meta().unwrap().memory.unwrap();
+        assert!(
+            memory
+                .unavailable_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("AGENT_DELEGATE_TESTING")),
+            "{slice:?}: {memory:?}"
+        );
+    }
 }

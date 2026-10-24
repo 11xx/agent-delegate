@@ -1,5 +1,7 @@
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 #[path = "common/stage_writers.rs"]
 mod stage_writers;
 use agent_delegate::events::{self, RunEvent, RunState};

@@ -12,6 +12,8 @@
 
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 
 use std::ffi::OsString;
 use std::fs;

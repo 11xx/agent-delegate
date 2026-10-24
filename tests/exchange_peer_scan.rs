@@ -8,6 +8,8 @@
 //! costs its own recording plus each other run's metadata, and a wake after
 //! an append rereads no metadata that did not change. Both hold at two store
 //! sizes.
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use agent_delegate::RunStore;
 use chrono::{Duration as Span, Utc};
 use serde_json::json;

@@ -1,6 +1,8 @@
 //! Appending a run event costs the same at any log length, and the snapshot
 //! is repaired from the log exactly as a whole-log fold would repair it.
 
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use agent_delegate::events::{self, RunEvent, RunState, EVENT_SCHEMA};
 use agent_delegate::{RunPaths, RunStore};
 use chrono::Utc;

@@ -1,6 +1,8 @@
 //! Mechanical validation of the reconciliation lane's `pickup-join/1` lines
 //! against synthetic verified facts and machine facts.
 
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use agent_delegate::pickup_reconcile::{
     validate_reconcile_output, JoinTargets, ReconcileOutcome, ReconcilePaths,
 };

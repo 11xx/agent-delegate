@@ -11,6 +11,8 @@
 mod executable;
 #[path = "common/run_wait.rs"]
 mod run_wait;
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 #[path = "common/stage_writers.rs"]
 mod stage_writers;
 

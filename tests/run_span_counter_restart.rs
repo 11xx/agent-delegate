@@ -3,6 +3,8 @@
 //! the split's session figure.
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 
 use serde_json::{json, Value};
 use std::ffi::OsString;

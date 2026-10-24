@@ -2,6 +2,8 @@
 mod executable;
 #[path = "common/run_wait.rs"]
 mod run_wait;
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use agent_delegate::events;
 use agent_delegate::RunStore;
 use serde_json::Value;

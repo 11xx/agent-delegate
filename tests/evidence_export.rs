@@ -1,5 +1,7 @@
 //! `agent-delegate evidence`: the launches the run records hold, written as
 //! tapes-attribution-evidence/1 lineage records from a synthetic run store.
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use chrono::{DateTime, Duration as Span, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;

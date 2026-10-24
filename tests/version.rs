@@ -1,3 +1,5 @@
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use std::process::Command;
 
 fn version_output(flag: &str) -> String {

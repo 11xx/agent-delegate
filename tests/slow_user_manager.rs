@@ -2,6 +2,8 @@
 //! launch deadline. The only test in its binary, since it points `PATH` at a
 //! `systemctl` that stalls.
 
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use agent_delegate::user_unit;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

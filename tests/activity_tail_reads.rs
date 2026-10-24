@@ -6,6 +6,8 @@
 //! - A later run that started in the recording still bounds the tailed span
 //!   when its session or boundary key is missing or names an older version of
 //!   the file it was taken from.
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use agent_delegate::activity::Tailer;
 use agent_delegate::{events, RunPaths, RunStore};
 use chrono::{Duration as Span, Utc};

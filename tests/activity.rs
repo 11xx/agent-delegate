@@ -1,3 +1,5 @@
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use agent_delegate::activity::normalize;
 use serde_json::Value;
 

@@ -1,6 +1,8 @@
 //! What each delegated run consumed, read from synthetic native recordings.
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 
 use chrono::{Duration as Span, Utc};
 use serde_json::{json, Value};

@@ -1,6 +1,8 @@
 //! Syntactic validation of `pickup-fact/1` lines and the `pickup-coverage/1`
 //! record that ends every lane output.
 
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use agent_delegate::pickup_facts::{
     validate_lane_output, CountMismatch, FactKind, LaneOutcome, LaneSpec, RefRange,
 };

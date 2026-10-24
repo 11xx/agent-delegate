@@ -1,6 +1,7 @@
 # Processes cargo starts from this repository, its test suites and `cargo run`
 # included, share agent-delegate-test.slice instead of the operator's
-# agent-delegate.slice. Their memory scopes are named agent-delegate-test-*,
+# agent-delegate.slice, whatever the invoking environment names, and
+# AGENT_DELEGATE_TESTING makes agent-delegate refuse the operator's slice. Their memory scopes are named agent-delegate-test-*,
 # and setting the test slice's limits never changes the operator's budget.
 # systemd nests agent-delegate-test.slice inside agent-delegate.slice, so the
 # operator's MemoryMax still bounds them.
@@ -9,5 +10,6 @@
 # so whether a test run is admitted never depends on what else the machine is
 # running. Tests of the host-headroom check name their own fixture.
 [env]
-AGENT_DELEGATE_SLICE = "agent-delegate-test.slice"
+AGENT_DELEGATE_SLICE = { value = "agent-delegate-test.slice", force = true }
+AGENT_DELEGATE_TESTING = { value = "1", force = true }
 AGENT_DELEGATE_MEMINFO = { value = "tests/fixtures/meminfo-ample", relative = true }

@@ -21,6 +21,9 @@ pub const SLICE: &str = "agent-delegate.slice";
 /// Names the slice that memory-scoped runs share in place of [`SLICE`]. Each
 /// run's scope and probe unit names begin with the slice's name.
 pub const SLICE_VARIABLE: &str = "AGENT_DELEGATE_SLICE";
+/// Set non-empty, as in this repository's tests, it makes [`prepare`] refuse
+/// [`SLICE`], so no test process sets the operator's slice limits.
+pub const TESTING_VARIABLE: &str = "AGENT_DELEGATE_TESTING";
 /// The most of a run's request admission charges before the run's scope has
 /// grown into it.
 pub const FLOOR_BYTES: u64 = GIB;
@@ -739,8 +742,15 @@ fn query(command: &mut Command, deadline: Instant) -> std::result::Result<(), St
 }
 
 /// Set the slice's limits and check that a scope can start beneath it, all
-/// within the 10-second launch deadline.
+/// within the 10-second launch deadline. Under test, unit tests or
+/// [`TESTING_VARIABLE`], the operator's [`SLICE`] is refused before the
+/// manager is asked anything.
 pub fn prepare(limit: &MemoryLimit, handle: &str) -> std::result::Result<Scope, String> {
+    if limit.slice() == SLICE && testing() {
+        return Err(format!(
+            "{TESTING_VARIABLE} is set, so the operator's {SLICE} is refused; name a test slice in {SLICE_VARIABLE}"
+        ));
+    }
     let deadline = crate::user_unit::launch_deadline();
     crate::user_unit::manager_answers(deadline)?;
     query(
@@ -782,6 +792,10 @@ pub fn prepare(limit: &MemoryLimit, handle: &str) -> std::result::Result<Scope, 
         unit: limit.unit(handle),
         verbatim,
     })
+}
+
+fn testing() -> bool {
+    cfg!(test) || std::env::var_os(TESTING_VARIABLE).is_some_and(|value| !value.is_empty())
 }
 
 pub fn scope_command(

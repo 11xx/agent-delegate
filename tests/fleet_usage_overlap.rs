@@ -2,6 +2,8 @@
 //! synthetic native recordings that relate some sessions and not others.
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 
 use chrono::{Duration as Span, Utc};
 use serde_json::{json, Value};

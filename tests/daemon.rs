@@ -1,5 +1,7 @@
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use agent_delegate::{events, RunStore};
 use serde_json::Value;
 use std::ffi::OsString;

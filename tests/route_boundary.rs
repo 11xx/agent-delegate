@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 
 use std::fs;
 use std::path::{Path, PathBuf};

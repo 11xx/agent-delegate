@@ -1,4 +1,6 @@
 //! Executable fixture publication uses a process that owns every writer.
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 #[test]
 fn executable_fixtures_use_the_isolated_publisher() {
     for (name, source) in [
@@ -59,4 +61,23 @@ fn scanner_allows_event_log_permission_tests() {
     assert!(!publishes_directly(
         "fs::set_permissions(&paths.events, fs::Permissions::from_mode(0o444))"
     ));
+}
+
+/// Every test executable carries the slice guard, so none can launch a run
+/// with the operator's slice. The rejected behaviour is a suite added
+/// without it, whose launches inherit whatever slice the caller names.
+#[test]
+fn every_test_executable_carries_the_slice_guard() {
+    let tests = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    for entry in std::fs::read_dir(&tests).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|extension| extension == "rs") {
+            let source = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                source.contains("#[path = \"common/slice_guard.rs\"]\nmod slice_guard;"),
+                "{} lacks the slice guard",
+                path.display()
+            );
+        }
+    }
 }

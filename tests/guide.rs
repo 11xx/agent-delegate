@@ -1,5 +1,7 @@
 //! Contract tests for the no-argument workflow guide.
 
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use std::process::Command;
 
 fn guide() -> String {

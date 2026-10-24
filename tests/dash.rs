@@ -3,6 +3,8 @@ mod executable;
 #[allow(dead_code)]
 #[path = "common/run_wait.rs"]
 mod run_wait;
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use agent_delegate::dash::{
     self, Action, DashState, Detail, ExchangeView, Indicator, Key, Mode, Pane, Progress, Row,
     Scope, Scroll, SteerSupport, Theme,

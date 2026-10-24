@@ -9,6 +9,8 @@
 //!   key is missing or out of date.
 //! - An event writer resumes its fold only from a log that is byte for byte
 //!   the one its checkpoint was taken from.
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use agent_delegate::events::{self, RunEvent, RunState};
 use agent_delegate::{RunPaths, RunStore};
 use chrono::{Duration as Span, Utc};

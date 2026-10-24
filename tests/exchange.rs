@@ -1,4 +1,6 @@
 //! Caller-visible exchange contract with synthetic, isolated native recordings.
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use agent_delegate::RunStore;
 use serde_json::{json, Value};
 use std::cell::RefCell;

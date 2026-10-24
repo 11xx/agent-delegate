@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use common::executable;
 
 use agent_delegate::{

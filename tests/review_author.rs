@@ -1,5 +1,7 @@
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 
 use agent_delegate::{resolve_route_from, RouteRequest};
 use std::{fs, path::PathBuf};

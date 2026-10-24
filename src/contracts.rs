@@ -67,8 +67,10 @@ manager query, slice update and probe share the 10-second launch deadline.
 AGENT_DELEGATE_SLICE names another slice, such as agent-delegate-test.slice,
 which systemd nests inside agent-delegate.slice; its scopes are then named
 after it (agent-delegate-test-<handle>). The repository's cargo
-configuration sets it for every process cargo starts, tests included, and
-points AGENT_DELEGATE_MEMINFO at a fixture with ample MemAvailable.
+configuration forces it on every process cargo starts, tests included, sets
+AGENT_DELEGATE_TESTING, under which agent-delegate.slice is refused and the
+run starts without a memory scope, and points AGENT_DELEGATE_MEMINFO at a
+fixture with ample MemAvailable.
 The scope's helper is the supervisor's own executable,
 so another agent-delegate on PATH never rewrites the run record. Backend
 processes start with oom_score_adj=1000, so the kernel kills them, here or in

@@ -145,8 +145,13 @@ blocking `run`. `AGENT_DELEGATE_SLICE` names another slice, which must be a
 plain slice name; a name such as `agent-delegate-test.slice` nests inside
 `agent-delegate.slice`, and its scopes are then
 `agent-delegate-test-<handle>.scope`. The repository's
-`.cargo/config.toml` sets that test slice for every process cargo starts, so
-test suites and `cargo run` never change the operator's slice limits. It also
+`.cargo/config.toml` forces that test slice on every process cargo starts,
+whatever the invoking environment names, and sets `AGENT_DELEGATE_TESTING`,
+under which agent-delegate refuses to touch `agent-delegate.slice` and runs
+without a memory scope instead. Every test executable also carries a guard
+that runs before its tests, cargo or not: it sets the test slice when
+`AGENT_DELEGATE_SLICE` is unset, keeps a slice nested in it, and exits
+before any test on an empty value or any other slice. It also
 sets `AGENT_DELEGATE_MEMINFO` to a fixture with ample `MemAvailable`, so
 whether a test run is admitted never depends on the machine's load.
 

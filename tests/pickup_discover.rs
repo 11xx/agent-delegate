@@ -3,6 +3,8 @@
 
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 
 use executable::write_executable;
 use std::fs;

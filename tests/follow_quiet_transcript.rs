@@ -7,6 +7,8 @@
 //! backends. While the followed recording is unchanged, a wake reads neither
 //! it, the peers' recordings, nor the store's other runs; after an append, a
 //! wake reads the appended bytes and resolves no peer again.
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use agent_delegate::RunStore;
 use chrono::{Duration as Span, Utc};
 use serde_json::json;

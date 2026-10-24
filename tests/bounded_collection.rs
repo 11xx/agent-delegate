@@ -2,6 +2,8 @@
 //! binary holds a single test so that its thread count is the arming call's
 //! alone.
 
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use agent_delegate::{arm_completion_watch_for, NotificationTarget, RunStore};
 use std::ffi::OsString;
 use std::fs;
