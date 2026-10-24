@@ -34,7 +34,9 @@ leading part and ends in a digest of the whole name. The run record's
 own `/proc/self/cgroup`, and `status` reports both.
 
 Without a reachable user systemd manager, as in a container or a CI job, the
-supervisor shares the caller's cgroup. `run` still dispatches, prints one
+supervisor shares the caller's cgroup. The manager query and the scope start
+share one 10-second launch deadline; a manager that does not answer by then
+counts as unreachable. `run` still dispatches, prints one
 stderr line saying the run shares the caller's cgroup, and the record keeps
 the reason under `supervisor_unit.shared_reason`. A caller running under a
 unit with the default `KillMode=control-group` then needs `KillMode=process`,

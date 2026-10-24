@@ -15,12 +15,14 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// How long `systemd-run` may take to register a scope and start the helper.
+/// How long a launch may take to query the user manager, have `systemd-run`
+/// register a scope and start the helper.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
 const LAUNCH_POLL: Duration = Duration::from_millis(5);
 
@@ -73,12 +75,18 @@ impl Placement {
     }
 }
 
-/// Check that a user manager answers, returning why it does not.
+/// Check within [`LAUNCH_TIMEOUT`] that a user manager answers, returning why
+/// it does not.
 pub fn manager_available() -> std::result::Result<(), String> {
-    let output = Command::new("systemctl")
-        .args(["--user", "show", "--property=ControlGroup"])
-        .output()
-        .map_err(|error| format!("user systemd manager unavailable: systemctl: {error}"))?;
+    manager_answers(Instant::now() + LAUNCH_TIMEOUT)
+}
+
+fn manager_answers(deadline: Instant) -> std::result::Result<(), String> {
+    let output = probe(
+        Command::new("systemctl").args(["--user", "show", "--property=ControlGroup"]),
+        deadline,
+    )
+    .map_err(|error| format!("user systemd manager unavailable: systemctl: {error}"))?;
     if output.status.success() {
         Ok(())
     } else {
@@ -87,6 +95,38 @@ pub fn manager_available() -> std::result::Result<(), String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ))
     }
+}
+
+/// Run a short query to completion by `deadline`. Its process group is killed
+/// once it exits or the deadline passes, so neither the query nor anything it
+/// left behind holds the output pipes open.
+fn probe(command: &mut Command, deadline: Instant) -> std::result::Result<Output, String> {
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let group = child.id() as libc::pid_t;
+    let finished = loop {
+        match exited_unreaped(child.id()) {
+            Ok(true) => break Ok(()),
+            Ok(false) if Instant::now() >= deadline => {
+                break Err(format!(
+                    "did not answer by the {LAUNCH_TIMEOUT:?} launch deadline"
+                ))
+            }
+            Ok(false) => thread::sleep(LAUNCH_POLL),
+            Err(error) => break Err(error.to_string()),
+        }
+    };
+    // The unreaped leader keeps the group's id from being reused.
+    unsafe { libc::killpg(group, libc::SIGKILL) };
+    let output = child
+        .wait_with_output()
+        .map_err(|error| error.to_string())?;
+    finished.map(|()| output)
 }
 
 /// The scope unit for `name`, within systemd's unit-name limit. A name too
@@ -141,7 +181,8 @@ pub fn spawn(
             .with_context(|| format!("spawn {}", program.display()))?;
         Ok((child, Placement::shared(reason)))
     };
-    if let Err(reason) = manager_available() {
+    let deadline = Instant::now() + LAUNCH_TIMEOUT;
+    if let Err(reason) = manager_answers(deadline) {
         return shared(reason);
     }
     let mut command = Command::new("systemd-run");
@@ -179,7 +220,6 @@ pub fn spawn(
                 .ends_with(&format!("/{unit}"))
         })
     };
-    let started = Instant::now();
     loop {
         let pid = child.id().to_string();
         if exited_unreaped(child.id()).context("wait for systemd-run")? {
@@ -202,7 +242,7 @@ pub fn spawn(
         if running_helper && in_scope(&pid) {
             return Ok((child, Placement::scoped(unit)));
         }
-        if started.elapsed() >= LAUNCH_TIMEOUT {
+        if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             return shared(format!(

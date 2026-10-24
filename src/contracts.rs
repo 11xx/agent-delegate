@@ -986,10 +986,11 @@ run lifecycle
   A unit name past systemd's 255-character limit keeps its leading part and
   ends in a digest of the whole name.
   meta.json supervisor_unit and status name the unit and the cgroup the
-  supervisor read from inside it. Without a reachable user systemd manager
-  the supervisor shares the caller's cgroup; `run` says so in one stderr line
-  and the record keeps the reason. A caller under a unit with
-  KillMode=control-group then needs KillMode=process.
+  supervisor read from inside it. Without a user systemd manager that answers
+  within the 10-second launch deadline the supervisor shares the caller's
+  cgroup; `run` says so in one stderr line and the record keeps the reason.
+  A caller under a unit with KillMode=control-group then needs
+  KillMode=process.
   The first-artifact deadline defaults to 90 seconds for each supported backend
   and can be overridden with `--first-output-timeout`. `status` reports process,
   log, first-artifact, harness-status, backend-session, stall, and exit signals
