@@ -10,6 +10,7 @@ pub mod control;
 mod cu;
 pub mod daemon;
 pub mod dash;
+pub mod delivery;
 pub mod events;
 pub mod evidence;
 pub mod exchange;

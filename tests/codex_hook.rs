@@ -512,7 +512,7 @@ fn oversized_follow_up_outcomes_do_not_starve_later_completions() {
 
 /// A bare wake whose only result the hook already attached is consumed with a
 /// reason instead of reaching the model with nothing to deliver, and the
-/// rejection records nothing.
+/// rejection records only its `suppressed` stage: it acknowledges nothing.
 #[test]
 fn bare_wake_after_the_hook_reported_the_run_is_rejected() {
     let fixture = Fixture::new();
@@ -521,10 +521,17 @@ fn bare_wake_after_the_hook_reported_the_run_is_rejected() {
         block_handles(&fixture.hook_stdout("T1")),
         vec![handle.clone()]
     );
-    let log = fs::read(fixture.paths(&handle).events).unwrap();
+    let paths = fixture.paths(&handle);
+    let before = events::read(&paths).unwrap();
     let reason = rejection(&fixture.wake("T1").stdout).expect("the stale wake was not rejected");
     assert!(!reason.trim().is_empty());
-    assert_eq!(fs::read(fixture.paths(&handle).events).unwrap(), log);
+    let after = events::read(&paths).unwrap();
+    assert_eq!(after[..before.len()], before[..]);
+    let added: Vec<_> = after[before.len()..]
+        .iter()
+        .map(|event| (event.kind.as_str(), event.data["stage"].as_str()))
+        .collect();
+    assert_eq!(added, [("notified", Some("suppressed"))]);
 }
 
 /// A bare wake for a result the caller already collected with `wait` is

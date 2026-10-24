@@ -196,7 +196,8 @@ Without the hook, the command the wake line names prints and acknowledges the
 same runs. A successful
 queue call is recorded as queued; that proves acceptance by the Codex CLI, not
 delivery to the parent. There is no receipt channel, so delivery is never
-recorded. A failed watch requires an explicit rearm:
+recorded; the watcher's `released`, `transport-accepted` and `suppressed`
+[stages](#events) describe the transport only. A failed watch requires an explicit rearm:
 
     agent-delegate watch HANDLE --notify SESSION-ID --rearm
 
@@ -792,8 +793,8 @@ Lifecycle kinds are `dispatched`, `started`, `executor-identified`,
 `launch-failed`, and `executor-lost`. The terminal kinds are `exited`,
 `cancelled`, `launch-failed`, and `executor-lost`: each run has at most one,
 and only non-lifecycle events may follow it. The reserved kinds `activity`,
-`stall-cleared`, `needs-input`, `notified`, `steer`, and `follow-up` are
-valid for readers; unrecognized kinds remain readable.
+`stall-cleared`, `needs-input`, `steer`, and `follow-up` are valid for
+readers; unrecognized kinds remain readable.
 `first-output` and `activity` have no guaranteed relative order; `seq` records
 append order.
 `steer` and `follow-up` data contain `command_id`, `requester`,
@@ -811,6 +812,39 @@ an event log is never pending, and acknowledging it writes nothing. `wait`
 records consumer `collect` when it returns a terminal result, never on a
 timeout, stall or refusal; a failure to record it does not change what `wait`
 prints or returns.
+`notified` records one stage of a run's result on its way to a caller:
+
+```json
+{"consumer":"codex-hook","stage":"transport-accepted","adapter":"codex-watch","caller":{"harness":"codex","session":"THREAD"},"detail":null}
+```
+
+`caller` is the session the stage concerns, which need not be the run's
+dispatching caller, or `null` when unknown. `stage` is `released` (the
+adapter decided to deliver the result), `transport-accepted` (the transport
+took the wake), `context-emitted` (the result was placed in the caller's
+context), `suppressed` (a wake was withheld or could not be sent) or
+`collected` (a command printed the result for the consumer and acknowledged
+it). No stage says that a model read or understood a result. `adapter` is
+`codex-watch`, `codex-hook`, `claude-plugin`, `pi-extension` or `wait`, and
+`detail` is a reason of at most 200 characters, or `null`. `notified` is not
+a lifecycle kind: it may follow the terminal event, and recorded stages are
+never rewritten. Recording a stage is best effort and never fails the
+delivery it describes.
+
+- The Codex completion watcher records `released` once it decides to notify,
+  then `transport-accepted` when `codex queue` succeeds, or `suppressed` with
+  the queue or refusal error, all for consumer `codex-hook`.
+- `hook codex` records `context-emitted` on each run whose result it printed
+  as context. A rejected stale wake records `suppressed` with detail
+  `stale-wake` on one run: of the runs already taken, the one whose watch
+  queued to the thread last, else the one that finished last. One rejected
+  wake is then one stage however many runs the thread holds; a scan with no
+  taken run holds no run that could have queued the wake and records
+  nothing.
+- `wait`, `wait-any`, `follow` and `events --pending --ack` record
+  `collected` with adapter `wait` and the command as detail when they
+  acknowledge a pending result, with the session their environment names as
+  the caller. A command that takes nothing records nothing.
 The supervisor records bounded `activity` from Claude stream-json stdout,
 Codex rollout records, and Pi session records. Until a Codex or Pi session
 file appears, the tailer looks for it with a backoff that grows to five
@@ -925,7 +959,8 @@ the reason, the report path, the first 1500 characters of the report, and the
 `wait` command that collects the full result. Follow-up notices use the same
 2000-byte bound as watcher notifications. Each run block fits within 6000 UTF-8
 bytes, marks elided context and retains its full-result collection command.
-After writing the object, it acknowledges those runs for `codex-hook`.
+After writing the object, it records `context-emitted` and acknowledges
+those runs for `codex-hook`.
 The included run blocks together fit within 8000 UTF-8 bytes; an
 `N more finished runs` line names the command that lists any
 remainder. Unprinted runs stay pending for the next invocation. With
@@ -947,7 +982,9 @@ collected with no automatic follow-up launch still dispatching or in flight,
 or has neither an exit record nor a terminal event, and when no run without
 metadata has an exit record or an event log. A watcher on one of the thread's
 runs queued the wake, so a store holding none of them is not the history it
-came from. The rejection carries no context and acknowledges nothing.
+came from. The rejection carries no context and acknowledges nothing; it
+records a [`suppressed`](#events) stage on the taken run the wake most
+plausibly came from.
 
 A wake decorated with follow-up outcomes, a prompt that quotes, embeds, trims
 or extends the line, another thread's line and a payload missing either field

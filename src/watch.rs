@@ -11,6 +11,7 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::delivery::{Adapter, Stage, StageRecord, Target};
 use crate::process::spawn_completion_watcher;
 use crate::store::{
     CompletionWatch, CompletionWatchState, ExitRecord, NotificationTarget, RunPaths,
@@ -283,7 +284,9 @@ fn revoke_failed_startup_locked(paths: &RunPaths, attempt: u32, detail: &str) ->
 
 /// Run the detached watcher for one attempt. Only the exit record is a
 /// terminal input; process state, cwd and harness registry observations are
-/// intentionally outside this path.
+/// intentionally outside this path. Once it decides to notify it records the
+/// `released` stage, then `transport-accepted` when `codex queue` succeeds or
+/// `suppressed` with the reason it did not; none of them fails the attempt.
 pub fn run_completion_watcher(run_dir: &Path, attempt: u32) -> Result<()> {
     let paths = paths_for_directory(run_dir)?;
     let watch = paths
@@ -324,31 +327,44 @@ pub fn run_completion_watcher(run_dir: &Path, attempt: u32) -> Result<()> {
         Some(target) => target,
         None => return Ok(()),
     };
+    let stage = |stage, detail: Option<&str>| {
+        crate::delivery::record_best_effort(
+            &paths,
+            &StageRecord {
+                consumer: crate::delivery::CODEX_HOOK_CONSUMER.to_owned(),
+                stage,
+                adapter: Adapter::CodexWatch,
+                caller: Some(Target {
+                    harness: notify_target.harness.clone(),
+                    session: notify_target.session_id.clone(),
+                }),
+                detail: detail.map(str::to_owned),
+            },
+        )
+    };
+    stage(Stage::Released, None);
     let mut message = completion_notification_message(&notify_target.session_id);
     if !follow_up.is_empty() {
         message.push('\n');
         message.push_str(&crate::control::render_follow_up_notice(&paths, &follow_up));
     }
     if let Err(error) = ensure_codex_target(&notify_target) {
-        record_watch_failure(
-            &paths,
-            attempt,
-            &format!("completion notification refused: {error:#}"),
-            DeliveryOutcome::NothingSent,
-        )?;
+        let detail = format!("completion notification refused: {error:#}");
+        stage(Stage::Suppressed, Some(&detail));
+        record_watch_failure(&paths, attempt, &detail, DeliveryOutcome::NothingSent)?;
         return Err(error);
     }
     match enqueue_codex(&notify_target, &message) {
-        Ok(()) => record_queued(&paths, attempt, &exit),
+        Ok(()) => {
+            stage(Stage::TransportAccepted, None);
+            record_queued(&paths, attempt, &exit)
+        }
         Err(error) => {
             // A queue command that fails after it was invoked may still have
             // been accepted, so the attempt is retained as uncertain.
-            record_watch_failure(
-                &paths,
-                attempt,
-                &format!("Codex queue failed: {error:#}"),
-                DeliveryOutcome::Uncertain,
-            )?;
+            let detail = format!("Codex queue failed: {error:#}");
+            stage(Stage::Suppressed, Some(&detail));
+            record_watch_failure(&paths, attempt, &detail, DeliveryOutcome::Uncertain)?;
             Err(error)
         }
     }
@@ -413,9 +429,12 @@ pub fn render_completion_watch(watch: &CompletionWatch) -> String {
 /// keeps the recovery command the line names.
 pub fn completion_notification_message(thread: &str) -> String {
     format!(
-        "[agent-delegate] delegated work finished. Results for this thread are attached as context; if none are, run: agent-delegate events --pending --consumer codex-hook --caller-session {thread} --ack"
+        "{WAKE_PREFIX} Results for this thread are attached as context; if none are, run: agent-delegate events --pending --consumer codex-hook --caller-session {thread} --ack"
     )
 }
+
+/// The opening every thread's wake line shares.
+pub(crate) const WAKE_PREFIX: &str = "[agent-delegate] delegated work finished.";
 
 /// Classify the persisted watcher identity without treating PID presence as
 /// proof that the intended watcher is still alive.

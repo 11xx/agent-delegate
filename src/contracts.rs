@@ -224,8 +224,8 @@ messaging socket as inbox only when its environment session matches. Lifecycle k
 executor-identified, first-output, stalled, cancel-requested, exited,
 cancelled, launch-failed and executor-lost. Exactly one terminal kind (exited,
 cancelled, launch-failed or executor-lost) may occur; only non-lifecycle kinds
-follow it. activity, stall-cleared, needs-input, notified, steer and
-follow-up are reserved, and readers accept unknown future kinds.
+follow it. activity, stall-cleared, needs-input, steer and follow-up are
+reserved, and readers accept unknown future kinds.
 Terminal data includes warnings and pending_background_work [{tool_use_id,
 task_id}], with null for IDs the stream does not supply. Claude's structural
 background launch and task lifecycle records produce background-work-pending
@@ -258,6 +258,29 @@ consumer, state}, state pending with terminal (the terminal event),
 acknowledged with acknowledged {seq, ts} of the consumer's acknowledgement,
 no-terminal, or no-log. With --ack it reports the state the acknowledgement
 left. An unreadable event log exits 1 with no answer for that run.
+
+notified {consumer, stage, adapter, caller, detail} records one stage of a
+run's result on its way to caller {harness, session}, the session the stage
+concerns (null when unknown), which need not be the dispatching caller. stage
+is released (the adapter decided to deliver), transport-accepted (the
+transport took the wake), context-emitted (the result was placed in the
+caller's context), suppressed (a wake was withheld or could not be sent) or
+collected (a command printed the result for the consumer and acknowledged
+it). No stage says a model read or understood a result. adapter is
+codex-watch, codex-hook, claude-plugin, pi-extension or wait; detail is a
+reason of at most 200 characters, or null. notified is not a lifecycle kind:
+it may follow the terminal event and is never rewritten. Recording a stage is
+best effort and never fails the delivery it describes.
+The Codex completion watcher records released once it decides to notify,
+then transport-accepted when codex queue succeeds or suppressed with the
+queue or refusal error, for consumer codex-hook. hook codex records
+context-emitted on each run whose result it printed as context; a rejected
+stale wake records suppressed, detail stale-wake, on one run: of the runs
+already taken, the one whose watch queued to the thread last, else the one
+that finished last. A scan with no taken run records nothing. wait, wait-any,
+follow and events --pending --ack record collected (adapter wait, detail the
+command) when they acknowledge a pending result, with the session their
+environment names as caller; one that takes nothing records nothing.
 
 Harness adapters read JSON: status HANDLE --json, wait --json, watch --json,
 list --caller-session SESSION, and list --summary [--consumer NAME] --json for

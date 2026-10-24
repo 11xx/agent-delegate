@@ -923,8 +923,9 @@ enum HookCommand {
     /// Codex `UserPromptSubmit` hook: emit finished, unreported runs of the
     /// payload's `session_id` thread as JSON additionalContext, with retained
     /// automatic follow-up outcomes and rejection reasons, and mark them
-    /// reported. A prompt that is exactly the thread's completion wake line is
-    /// rejected with decision block while a complete scan shows no result owed.
+    /// reported with a context-emitted stage. A prompt that is exactly the
+    /// thread's completion wake line is rejected with decision block, and a
+    /// suppressed stage, while a complete scan shows no result owed.
     Codex,
 }
 
@@ -3506,9 +3507,10 @@ fn command_wait_hosted(paths: &RunPaths, args: &WaitArgs) -> Result<Option<i32>>
             agent_delegate::hosted::render_status(&paths.handle, &meta)
         );
     }
-    agent_delegate::events::acknowledge_best_effort(
+    agent_delegate::delivery::take_best_effort(
         paths,
         agent_delegate::events::COLLECT_CONSUMER,
+        "wait",
     );
     Ok(state.caller_status())
 }
@@ -3588,9 +3590,10 @@ fn collect_wait_result(
     } else {
         print_final_output(paths, exit, log_followed)?;
     }
-    agent_delegate::events::acknowledge_best_effort(
+    agent_delegate::delivery::take_best_effort(
         paths,
         agent_delegate::events::COLLECT_CONSUMER,
+        "wait",
     );
     Ok(())
 }
@@ -3705,7 +3708,7 @@ fn command_ack(args: AckArgs) -> Result<()> {
     Ok(())
 }
 
-const CODEX_HOOK_CONSUMER: &str = "codex-hook";
+use agent_delegate::delivery::CODEX_HOOK_CONSUMER;
 const CODEX_HOOK_OUTPUT_LIMIT: usize = 8000;
 const CODEX_HOOK_BLOCK_OUTPUT_LIMIT: usize = 6000;
 const CODEX_HOOK_STALE_WAKE_REASON: &str =
@@ -3732,22 +3735,46 @@ fn command_hook_codex() -> Result<()> {
             .iter()
             .all(|paths| !paths.events.exists() && holds_no_result(paths));
     let mut finished = Vec::new();
+    let mut taken = Vec::new();
     for paths in runs {
         match codex_hook_run(&paths) {
             CodexHookRun::Finished(terminal, outcomes) => {
                 stale_wake = false;
                 finished.push((paths, *terminal, outcomes));
             }
-            CodexHookRun::Taken => {
+            CodexHookRun::Taken(finished_at) => {
                 stale_wake = stale_wake
                     && agent_delegate::control::follow_up_outcomes(&paths)
                         .is_ok_and(|outcomes| launches_settled(&outcomes));
+                taken.push((paths, finished_at));
             }
             CodexHookRun::Unfinished => stale_wake = stale_wake && holds_no_result(&paths),
             CodexHookRun::Unsettled => stale_wake = false,
         }
     }
+    let stage = |paths: &RunPaths, stage, detail: Option<&str>| {
+        agent_delegate::delivery::record_best_effort(
+            paths,
+            &agent_delegate::delivery::StageRecord {
+                consumer: CODEX_HOOK_CONSUMER.to_owned(),
+                stage,
+                adapter: agent_delegate::delivery::Adapter::CodexHook,
+                caller: Some(agent_delegate::delivery::Target {
+                    harness: "codex".to_owned(),
+                    session: thread.to_owned(),
+                }),
+                detail: detail.map(str::to_owned),
+            },
+        )
+    };
     if stale_wake {
+        if let Some(source) = stale_wake_source(&taken, thread) {
+            stage(
+                source,
+                agent_delegate::delivery::Stage::Suppressed,
+                Some("stale-wake"),
+            );
+        }
         return write_codex_hook_output(&serde_json::json!({
             "decision": "block",
             "reason": CODEX_HOOK_STALE_WAKE_REASON,
@@ -3780,6 +3807,7 @@ fn command_hook_codex() -> Result<()> {
         }))?;
     }
     for (paths, seq) in delivered {
+        stage(paths, agent_delegate::delivery::Stage::ContextEmitted, None);
         agent_delegate::events::emit_best_effort(
             paths,
             "acknowledged",
@@ -3787,6 +3815,29 @@ fn command_hook_codex() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The run a rejected wake most plausibly came from: among the runs already
+/// taken, the one whose watch queued to the thread last, else the one that
+/// finished last. Only it records the suppression, so one rejected wake is
+/// one stage however many runs the thread holds. A scan that found no taken
+/// run holds no run that could have queued the wake, and records nothing.
+fn stale_wake_source<'a>(
+    taken: &'a [(RunPaths, chrono::DateTime<Utc>)],
+    thread: &str,
+) -> Option<&'a RunPaths> {
+    let queued = |paths: &RunPaths| {
+        paths
+            .read_completion_watch()
+            .ok()
+            .flatten()
+            .filter(|watch| watch.notify_target.session_id == thread)
+            .and_then(|watch| watch.queued_at)
+    };
+    taken
+        .iter()
+        .max_by_key(|(paths, finished_at)| (queued(paths), *finished_at))
+        .map(|(paths, _)| paths)
 }
 
 fn write_codex_hook_output(payload: &serde_json::Value) -> Result<()> {
@@ -3812,8 +3863,9 @@ enum CodexHookRun {
         Box<agent_delegate::events::RunEvent>,
         Vec<agent_delegate::control::ControlOutcome>,
     ),
-    /// Its terminal result was reported by the hook or collected.
-    Taken,
+    /// Its terminal result, recorded at this time, was reported by the hook
+    /// or collected.
+    Taken(chrono::DateTime<Utc>),
     /// No terminal event is visible: the run has none, or no event log.
     Unfinished,
     /// An unreadable log, or a finished run deferred on its launch outcomes.
@@ -3852,13 +3904,13 @@ fn codex_hook_run(paths: &RunPaths) -> CodexHookRun {
                 CodexHookRun::Unsettled
             }
         },
-        _ if events
+        _ => match events
             .iter()
-            .any(|event| agent_delegate::events::is_terminal(&event.kind)) =>
+            .find(|event| agent_delegate::events::is_terminal(&event.kind))
         {
-            CodexHookRun::Taken
-        }
-        _ => CodexHookRun::Unfinished,
+            Some(terminal) => CodexHookRun::Taken(terminal.ts),
+            None => CodexHookRun::Unfinished,
+        },
     }
 }
 
@@ -3966,7 +4018,7 @@ fn command_wait_any(args: WaitAnyArgs) -> Result<Option<i32>> {
             let follow_up =
                 agent_delegate::control::wait_for_follow_up_outcomes(&paths, || Ok(true))?
                     .unwrap_or_default();
-            agent_delegate::events::acknowledge(&paths, &args.consumer)?;
+            agent_delegate::delivery::take(&paths, &args.consumer, "wait-any")?;
             if args.json {
                 outln!("{}", serde_json::to_string(&wait_json(&paths, &exit)?)?);
             } else {
@@ -4056,7 +4108,7 @@ fn command_events(args: EventsArgs) -> Result<Option<i32>> {
                 use agent_delegate::events::{self, Delivery};
                 let mut delivery = events::delivery(&paths, consumer)?;
                 if args.ack && matches!(delivery, Delivery::Pending(_)) {
-                    events::acknowledge(&paths, consumer)?;
+                    agent_delegate::delivery::take(&paths, consumer, "events --pending --ack")?;
                     delivery = events::delivery(&paths, consumer)?;
                 }
                 outln!("{}", delivery.to_json(&paths.handle, consumer));
@@ -4067,7 +4119,7 @@ fn command_events(args: EventsArgs) -> Result<Option<i32>> {
                 outln!("{}", serde_json::to_string(&terminal)?);
                 CliStdout::lock().flush()?;
                 if args.ack {
-                    agent_delegate::events::acknowledge(&paths, consumer)?;
+                    agent_delegate::delivery::take(&paths, consumer, "events --pending --ack")?;
                 }
             }
         }

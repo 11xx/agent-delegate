@@ -57,21 +57,29 @@ fn best_effort(paths: &RunPaths, operation: impl FnOnce() -> Result<()>) {
 }
 
 pub fn emit_best_effort(paths: &RunPaths, kind: &str, data: Value) {
+    emit_best_effort_event(paths, kind, data);
+}
+
+/// [`emit_best_effort`], returning the event it wrote.
+fn emit_best_effort_event(paths: &RunPaths, kind: &str, data: Value) -> Option<RunEvent> {
     if !paths.events.exists() {
-        return;
+        return None;
     }
+    let mut written = None;
     best_effort(paths, || {
         let deadline = Instant::now() + LOCK_WAIT;
         let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), Some(deadline))?;
-        transition(
+        written = transition(
             paths,
             Some((kind, data)),
             false,
             Some(deadline),
             Fold::Resumed,
-        )
-        .map(|_| ())
-    })
+        )?
+        .1;
+        Ok(())
+    });
+    written
 }
 
 pub(crate) fn terminal_best_effort(paths: &RunPaths, kind: &str, exit: &ExitRecord) {
@@ -1262,21 +1270,23 @@ pub fn acknowledge(paths: &RunPaths, consumer: &str) -> Result<Option<RunEvent>>
 }
 
 /// `acknowledge` for callers whose output must not depend on the event log.
-pub fn acknowledge_best_effort(paths: &RunPaths, consumer: &str) {
+/// Returns whether it recorded the acknowledgement.
+pub fn acknowledge_best_effort(paths: &RunPaths, consumer: &str) -> bool {
     if consumer == COLLECT_CONSUMER
         && paths
             .read_meta()
             .ok()
             .is_some_and(|meta| meta.codex_daemon.is_some())
     {
-        let _ = acknowledge(paths, consumer);
-        return;
+        return matches!(acknowledge(paths, consumer), Ok(Some(_)));
     }
-    if let Ok(Some(terminal)) = pending(paths, consumer) {
-        emit_best_effort(
-            paths,
-            "acknowledged",
-            json!({"consumer": consumer, "through_seq": terminal.seq}),
-        );
-    }
+    let Ok(Some(terminal)) = pending(paths, consumer) else {
+        return false;
+    };
+    emit_best_effort_event(
+        paths,
+        "acknowledged",
+        json!({"consumer": consumer, "through_seq": terminal.seq}),
+    )
+    .is_some()
 }

@@ -468,7 +468,7 @@ fn follow_with_stores(
         .find(|event| events::is_terminal(&event.kind))
     {
         let status = summary(out, stores, &paths, &meta, terminal, &progress, json_output)?;
-        events::acknowledge(&paths, consumer)?;
+        crate::delivery::take(&paths, consumer, "follow")?;
         return Ok(status);
     }
     let arc = meta.arc.as_ref().and_then(|arc| arc.change.as_deref());
@@ -543,7 +543,7 @@ fn follow_with_stores(
                 }
                 progress.tools(out, json_output, handle)?;
                 let status = summary(out, stores, &paths, &meta, &event, &progress, json_output)?;
-                events::acknowledge(&paths, consumer)?;
+                crate::delivery::take(&paths, consumer, "follow")?;
                 return Ok(status);
             }
             progress.event(out, json_output, &event)?;
@@ -706,7 +706,7 @@ fn hosted_summary(
             "arc_change": null, "warnings": [], "pending_background_work": [], "follow_up": []}),
         &text,
     )?;
-    events::acknowledge(paths, consumer)?;
+    crate::delivery::take(paths, consumer, "follow")?;
     Ok(state.caller_status().unwrap_or(126))
 }
 

@@ -370,6 +370,7 @@ fn ordinary_run_has_ordered_events_and_a_folded_snapshot() {
             "executor-identified",
             "exited",
             "first-output",
+            "notified",
             "started"
         ]
     );
@@ -378,7 +379,13 @@ fn ordinary_run_has_ordered_events_and_a_folded_snapshot() {
             .into_iter()
             .filter(|kind| !matches!(*kind, "activity" | "first-output" | "executor-identified"))
             .collect::<Vec<_>>(),
-        ["dispatched", "started", "exited", "acknowledged"]
+        [
+            "dispatched",
+            "started",
+            "exited",
+            "acknowledged",
+            "notified"
+        ]
     );
     assert!(events
         .iter()
@@ -446,7 +453,9 @@ fn exit_without_terminal_backfills_once_with_concurrent_readers() {
     let retained: String = lines
         .lines()
         .filter(|line| {
-            !line.contains("\"kind\":\"exited\"") && !line.contains("\"kind\":\"acknowledged\"")
+            !["exited", "acknowledged", "notified"]
+                .iter()
+                .any(|kind| line.contains(&format!("\"kind\":\"{kind}\"")))
         })
         .map(|line| format!("{line}\n"))
         .collect();
@@ -953,7 +962,9 @@ fn a_writer_backfills_an_exit_before_its_next_event() {
         .unwrap()
         .lines()
         .filter(|line| {
-            !line.contains("\"kind\":\"exited\"") && !line.contains("\"kind\":\"acknowledged\"")
+            !["exited", "acknowledged", "notified"]
+                .iter()
+                .any(|kind| line.contains(&format!("\"kind\":\"{kind}\"")))
         })
         .map(|line| format!("{line}\n"))
         .collect();
