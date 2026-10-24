@@ -4,10 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::ffi::CString;
 use std::fs;
 use std::io::Read;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -870,7 +870,9 @@ fn enqueue_codex(target: &NotificationTarget, message: &str) -> Result<()> {
 /// Run one external command to completion under a deadline, so a hung CLI
 /// becomes a reported outcome instead of an unbounded wait. The deadline
 /// covers collecting output as well as exit: a descendant that inherits a
-/// pipe and outlives the command cannot hold the caller past it.
+/// pipe and outlives the command cannot hold the caller past it. Collection
+/// runs on the calling thread and closes both read ends before returning, so
+/// nothing it started outlives the call.
 fn bounded_output(mut command: Command, timeout: Duration) -> Result<Output> {
     let deadline = Instant::now() + timeout;
     let mut child = command
@@ -879,45 +881,117 @@ fn bounded_output(mut command: Command, timeout: Duration) -> Result<Output> {
         .stderr(Stdio::piped())
         .spawn()
         .context("start command")?;
-    let stdout = drain_pipe(child.stdout.take());
-    let stderr = drain_pipe(child.stderr.take());
-    let status = loop {
-        match child.try_wait().context("read command status")? {
-            Some(status) => break status,
-            None if Instant::now() >= deadline => {
-                terminate(&mut child);
-                bail!("command did not finish within {timeout:?}")
-            }
-            None => thread::sleep(WATCHER_POLL_INTERVAL),
-        }
-    };
-    let collect = |pipe: mpsc::Receiver<Vec<u8>>| {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        pipe.recv_timeout(remaining).map_err(|_| {
-            anyhow::anyhow!(
-                "command exited but its output stayed open past {timeout:?}; a descendant holds the pipe"
-            )
-        })
-    };
-    Ok(Output {
-        status,
-        stdout: collect(stdout)?,
-        stderr: collect(stderr)?,
-    })
+    let pipes = [
+        child
+            .stdout
+            .take()
+            .map(|pipe| fs::File::from(OwnedFd::from(pipe))),
+        child
+            .stderr
+            .take()
+            .map(|pipe| fs::File::from(OwnedFd::from(pipe))),
+    ];
+    // An exited child is already reaped, so terminating it again is a no-op.
+    collect_output(&mut child, pipes, deadline, timeout).inspect_err(|_| terminate(&mut child))
 }
 
-/// Read a pipe to its end on a detached thread. The thread outlives an
-/// abandoned collection and ends when the last writer closes the pipe.
-fn drain_pipe(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
+fn collect_output(
+    child: &mut Child,
+    mut pipes: [Option<fs::File>; 2],
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<Output> {
+    let mut bytes = [Vec::new(), Vec::new()];
+    let mut status = None;
+    for pipe in pipes.iter().flatten() {
+        set_nonblocking(pipe)?;
+    }
+    loop {
+        if status.is_none() {
+            status = child.try_wait().context("read command status")?;
         }
-        let _ = sender.send(bytes);
-    });
-    receiver
+        if let (Some(status), [None, None]) = (status, &pipes) {
+            let [stdout, stderr] = bytes;
+            return Ok(Output {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            if status.is_none() {
+                bail!("command did not finish within {timeout:?}");
+            }
+            bail!(
+                "command exited but its output stayed open past {timeout:?}; a descendant holds the pipe"
+            );
+        }
+        let wait = if status.is_none() {
+            remaining.min(WATCHER_POLL_INTERVAL)
+        } else {
+            remaining
+        };
+        wait_readable(&pipes, wait)?;
+        for (pipe, bytes) in pipes.iter_mut().zip(bytes.iter_mut()) {
+            if let Some(open) = pipe {
+                if drain_available(open, bytes)? {
+                    *pipe = None;
+                }
+            }
+        }
+    }
+}
+
+fn set_nonblocking(pipe: &fs::File) -> Result<()> {
+    let fd = pipe.as_raw_fd();
+    // SAFETY: `fd` is an open descriptor owned by `pipe` for this call.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: as above; only the status flags change.
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error()).context("make command output nonblocking");
+    }
+    Ok(())
+}
+
+/// Wait up to `wait` for any open pipe to become readable or reach its end.
+fn wait_readable(pipes: &[Option<fs::File>; 2], wait: Duration) -> Result<()> {
+    let mut fds: Vec<libc::pollfd> = pipes
+        .iter()
+        .flatten()
+        .map(|pipe| libc::pollfd {
+            fd: pipe.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let millis = wait
+        .as_micros()
+        .div_ceil(1000)
+        .min(libc::c_int::MAX as u128) as libc::c_int;
+    // SAFETY: `fds` is a live, correctly sized array of pollfd records.
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
+    if ready < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error).context("wait for command output");
+        }
+    }
+    Ok(())
+}
+
+/// Append whatever `pipe` holds now; true once it reaches its end.
+fn drain_available(mut pipe: &fs::File, bytes: &mut Vec<u8>) -> Result<bool> {
+    let mut chunk = [0; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => return Ok(true),
+            Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error).context("read command output"),
+        }
+    }
 }
 
 fn terminate(child: &mut Child) {
