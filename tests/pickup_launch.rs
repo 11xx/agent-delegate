@@ -194,7 +194,7 @@ impl Fixture {
                 COUNTER.fetch_add(1, Ordering::Relaxed)
             ));
         let _ = fs::remove_dir_all(&root);
-        for dir in ["bin", "live", "behave", "unresolved", "state"] {
+        for dir in ["bin", "live", "behave", "unresolved", "state", "cgroups"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         write_executable(&root.join("tapes"), STUB_TAPES);
@@ -242,6 +242,9 @@ impl Fixture {
             .env("PATH", path)
             .env("XDG_STATE_HOME", &state)
             .env("XDG_CONFIG_HOME", self.root.join("config"))
+            // An empty cgroup tree charges every live lane its whole floor,
+            // whatever the machine's other test runs use.
+            .env("AGENT_DELEGATE_CGROUP_ROOT", self.root.join("cgroups"))
             .env("PI_CODING_AGENT_DIR", state.join("pi"))
             .env("PI_CODING_AGENT_SESSION_DIR", state.join("pi/sessions"))
             .output()

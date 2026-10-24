@@ -240,6 +240,8 @@ struct Fixture {
     repo: PathBuf,
     brief: PathBuf,
     slice: String,
+    /// The cgroup tree admission reads in place of /sys/fs/cgroup.
+    cgroups: PathBuf,
 }
 
 impl Fixture {
@@ -276,6 +278,8 @@ impl Fixture {
             );
         }
 
+        let cgroups = root.join("cgroups");
+        fs::create_dir_all(&cgroups).unwrap();
         Self {
             root,
             bin,
@@ -283,6 +287,7 @@ impl Fixture {
             repo,
             brief,
             slice: TEST_SLICE.to_owned(),
+            cgroups,
         }
     }
 
@@ -305,8 +310,17 @@ impl Fixture {
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("MEMORY_FIXTURE_MODE", mode)
             .env("MEMORY_FIXTURE_CHILD", self.root.join("child.pid"))
-            .env("AGENT_DELEGATE_SLICE", &self.slice);
+            .env("AGENT_DELEGATE_SLICE", &self.slice)
+            .env("AGENT_DELEGATE_CGROUP_ROOT", &self.cgroups);
         command
+    }
+
+    /// Write `bytes` as the `memory.current` of `cgroup` in the fixture's
+    /// cgroup tree.
+    fn memory_current(&self, cgroup: &str, bytes: u64) {
+        let dir = self.cgroups.join(cgroup.trim_start_matches('/'));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("memory.current"), format!("{bytes}\n")).unwrap();
     }
 
     fn write_config(&self, config: &str) {
@@ -401,8 +415,15 @@ fn start_ticks(pid: u32) -> u64 {
     fields[19].parse().unwrap()
 }
 
+/// The test slice's cgroup beneath the user manager, as systemd nests it.
+fn test_slice_cgroup() -> String {
+    let uid = unsafe { libc::getuid() };
+    format!("/user.slice/user-{uid}.slice/user@{uid}.service/agent.slice/agent-delegate.slice/{TEST_SLICE}")
+}
+
 /// A run record in the fixture's store holding a memory request of
-/// `requested` bytes from `slice`, supervised by `supervisor`.
+/// `requested` bytes from `slice`, supervised by `supervisor`, whose scope
+/// is `cgroup` when it has one.
 fn recorded_run(
     fixture: &Fixture,
     label: &str,
@@ -410,6 +431,7 @@ fn recorded_run(
     slice: Option<&str>,
     supervisor: (u32, u64),
     exited: bool,
+    cgroup: Option<&str>,
 ) -> String {
     let paths = RunStore::new(fixture.state.join("agent-delegate"))
         .create_run(Some(label), "pi")
@@ -419,6 +441,9 @@ fn recorded_run(
     });
     if let Some(slice) = slice {
         memory["slice"] = slice.into();
+    }
+    if let Some(cgroup) = cgroup {
+        memory["cgroup"] = cgroup.into();
     }
     fs::write(&paths.meta, serde_json::json!({
         "route":{"backend":"pi","provider":"fixture","model":"fixture-model","effort":"low","profile":"extract","route_version":"fixture","stability":"stable"},
@@ -449,15 +474,26 @@ fn run_count(fixture: &Fixture) -> usize {
         .len()
 }
 
-/// A run whose --memory-max plus the requests of the live runs in its slice
-/// passes the slice budget refuses before it records anything, naming the
-/// in-flight total, the budget and the remedies; one that fits starts, and
-/// --memory-overcommit starts an excess run with a warning. Runs that have
-/// exited, whose supervisor is gone, or that share another slice do not
-/// count. The rejected behaviour is admitting every run whose own limit fits
-/// the slice, however many runs already share it.
+fn requested_bytes(fixture: &Fixture, handle: &str) -> u64 {
+    fixture
+        .paths(handle)
+        .read_meta()
+        .unwrap()
+        .memory
+        .unwrap()
+        .requested_bytes
+}
+
+/// A run is refused when the slice's current use, plus each live run's floor
+/// beyond its scope's use, plus its own --memory-max passes the budget, and
+/// admitted when they fit. The refusal comes before anything is recorded and
+/// names the figures and the remedies, and --memory-overcommit starts the run
+/// with a warning. Runs that have exited, whose supervisor is gone, or that
+/// share another slice add no floor. The rejected behaviours are admitting on
+/// requests alone, which ignores what the slice already uses, and charging
+/// runs that no longer hold memory.
 #[test]
-fn admission_refuses_a_run_the_live_runs_leave_no_budget_for() {
+fn admission_refuses_a_run_past_the_slice_use_and_the_live_floors() {
     let deadline = Instant::now() + EVENT_WAIT;
     let fixture = Fixture::new(true);
     fixture.write_config(r#"{"memory_total":"16G"}"#);
@@ -466,27 +502,33 @@ fn admission_refuses_a_run_the_live_runs_leave_no_budget_for() {
     let gone_supervisor = (gone.id(), start_ticks(gone.id()));
     gone.kill().unwrap();
     gone.wait().unwrap();
-    recorded_run(&fixture, "live", 12 * GIB, Some(TEST_SLICE), me, false);
-    recorded_run(&fixture, "exited", 12 * GIB, Some(TEST_SLICE), me, true);
+    let slice = test_slice_cgroup();
+    let scope = format!("{slice}/agent-delegate-test-live.scope");
+    fixture.memory_current(&slice, 10 * GIB);
+    fixture.memory_current(&scope, GIB / 2);
+    let live = Some(TEST_SLICE);
+    recorded_run(&fixture, "live", 6 * GIB, live, me, false, Some(&scope));
+    recorded_run(&fixture, "exited", 6 * GIB, live, me, true, None);
     recorded_run(
         &fixture,
         "lost",
-        12 * GIB,
-        Some(TEST_SLICE),
+        6 * GIB,
+        live,
         gone_supervisor,
         false,
+        None,
     );
-    recorded_run(&fixture, "elsewhere", 12 * GIB, None, me, false);
+    recorded_run(&fixture, "elsewhere", 6 * GIB, None, me, false, None);
     let recorded = run_count(&fixture);
 
-    let refused = fixture.launch("fast", &["--memory-max", "8G"]);
+    let refused = fixture.launch("fast", &["--memory-max", "6G"]);
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(!refused.status.success(), "run was admitted: {stderr}");
     for expected in [
         "memory admission refused",
-        "1 live run request 12.0 GiB",
-        "16.0 GiB agent-delegate-test.slice budget",
-        "20.0 GiB",
+        "agent-delegate-test.slice uses 10.0 GiB",
+        "1 live run hold 0.5 GiB more of its floor",
+        "this run's 6.0 GiB would bring it to 16.5 GiB, past the 16.0 GiB budget",
         "--memory-max",
         "wait for a run to finish",
         "--memory-overcommit",
@@ -495,23 +537,53 @@ fn admission_refuses_a_run_the_live_runs_leave_no_budget_for() {
     }
     assert_eq!(run_count(&fixture), recorded, "a refused run left a record");
 
-    let (fits, stderr) = fixture.run("fast", Some("4G"));
+    let (fits, stderr) = fixture.run("fast", Some("5G"));
     assert!(!stderr.contains("memory overcommitted"), "{stderr}");
     fixture.wait_exit(&fits, deadline);
 
-    let (excess, stderr) = fixture.run_with("fast", &["--memory-max", "8G", "--memory-overcommit"]);
+    let (excess, stderr) = fixture.run_with("fast", &["--memory-max", "6G", "--memory-overcommit"]);
     assert!(stderr.contains("memory overcommitted"), "{stderr}");
-    assert_eq!(
-        fixture
-            .paths(&excess)
-            .read_meta()
-            .unwrap()
-            .memory
-            .unwrap()
-            .requested_bytes,
-        8 * GIB
-    );
+    assert_eq!(requested_bytes(&fixture, &excess), 6 * GIB);
     fixture.wait_exit(&excess, deadline);
+}
+
+/// A live run whose scope already uses more than its floor is charged its
+/// actual use, which the slice's use already holds, and nothing beyond it.
+/// The rejected behaviours are charging its request, charging its floor on
+/// top of its use, and crediting the use above its floor back, which would
+/// admit a run the slice has no room for.
+#[test]
+fn a_run_past_its_floor_adds_nothing_beyond_its_use() {
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(true);
+    fixture.write_config(r#"{"memory_total":"16G"}"#);
+    let me = (std::process::id(), start_ticks(std::process::id()));
+    let slice = test_slice_cgroup();
+    let scope = format!("{slice}/agent-delegate-test-grown.scope");
+    fixture.memory_current(&slice, 3 * GIB);
+    fixture.memory_current(&scope, 3 * GIB);
+    recorded_run(
+        &fixture,
+        "grown",
+        6 * GIB,
+        Some(TEST_SLICE),
+        me,
+        false,
+        Some(&scope),
+    );
+
+    let (fits, stderr) = fixture.run("fast", Some("13G"));
+    assert!(!stderr.contains("memory overcommitted"), "{stderr}");
+    assert_eq!(requested_bytes(&fixture, &fits), 13 * GIB);
+    fixture.wait_exit(&fits, deadline);
+
+    let refused = fixture.launch("fast", &["--memory-max", "14G"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "run was admitted: {stderr}");
+    assert!(
+        stderr.contains("1 live run hold 0.0 GiB more of its floor"),
+        "{stderr}"
+    );
 }
 
 /// The slice budget a run records is 16 GiB unless memory_total configures

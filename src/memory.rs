@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
@@ -18,6 +18,12 @@ pub const SLICE: &str = "agent-delegate.slice";
 /// Names the slice that memory-scoped runs share in place of [`SLICE`]. Each
 /// run's scope and probe unit names begin with the slice's name.
 pub const SLICE_VARIABLE: &str = "AGENT_DELEGATE_SLICE";
+/// The most of a run's request admission charges before the run's scope has
+/// grown into it.
+pub const FLOOR_BYTES: u64 = GIB;
+/// Test seam: names the cgroup filesystem root admission reads the slice's
+/// and the runs' `memory.current` beneath, in place of `/sys/fs/cgroup`.
+pub const CGROUP_ROOT_VARIABLE: &str = "AGENT_DELEGATE_CGROUP_ROOT";
 /// The words that open a refusal from [`admit`].
 pub const ADMISSION_REFUSED: &str = "memory admission refused";
 const PROBE_LIMIT_BYTES: u64 = 16 * MIB;
@@ -318,17 +324,73 @@ pub fn selected(run: Option<&str>) -> Result<MemoryLimit> {
     })
 }
 
-/// What the runs in flight in a store have requested from one slice.
-#[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
-pub struct InFlight {
-    pub runs: usize,
-    pub requested_bytes: u64,
+/// The cgroup filesystem root admission reads: [`CGROUP_ROOT_VARIABLE`] when
+/// set, `/sys/fs/cgroup` otherwise.
+fn cgroup_root() -> PathBuf {
+    std::env::var_os(CGROUP_ROOT_VARIABLE)
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from("/sys/fs/cgroup"), PathBuf::from)
 }
 
-/// The requests of `store`'s runs that hold a memory scope in `slice`: each
-/// has no exit record and its recorded supervisor is alive.
-pub fn in_flight(store: &crate::RunStore, slice: &str) -> Result<InFlight> {
-    let mut total = InFlight::default();
+/// The cgroup of the user manager's `slice`, relative to the cgroup root.
+/// systemd nests a slice inside the slice of each dash-separated prefix of
+/// its name, so `agent-delegate-test.slice` sits in `agent-delegate.slice`,
+/// which sits in `agent.slice`.
+fn slice_cgroup(slice: &str) -> PathBuf {
+    let uid = unsafe { libc::getuid() };
+    let mut path = PathBuf::from(format!("user.slice/user-{uid}.slice/user@{uid}.service"));
+    let stem = slice.trim_end_matches(".slice");
+    for (end, _) in stem
+        .match_indices('-')
+        .chain(std::iter::once((stem.len(), "")))
+    {
+        path.push(format!("{}.slice", &stem[..end]));
+    }
+    path
+}
+
+fn memory_current(cgroup: &Path) -> Option<u64> {
+    fs::read_to_string(cgroup.join("memory.current"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// What admission charges the runs of one slice.
+#[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
+pub struct Usage {
+    /// The slice's `memory.current`; a slice that cannot be read, such as
+    /// one no scope has started in, counts as empty.
+    pub slice_bytes: u64,
+    /// The store's live runs in the slice.
+    pub runs: usize,
+    /// What their floors add beyond their scopes' current use.
+    pub floor_bytes: u64,
+}
+
+impl Usage {
+    /// The slice's use plus the runs' floors.
+    pub fn charged_bytes(&self) -> u64 {
+        self.slice_bytes + self.floor_bytes
+    }
+}
+
+/// A run's floor: the part of its request admission charges before the run
+/// has grown into it.
+fn floor(requested: u64) -> u64 {
+    requested.min(FLOOR_BYTES)
+}
+
+/// The use of `slice` and the floors of `store`'s live runs in it, with
+/// cgroups read beneath `root`. A live run has no exit record and a live
+/// supervisor. It adds `max(0, floor - scope use)`, and its whole floor when
+/// its scope cgroup is unrecorded or cannot be read.
+fn usage_in(store: &crate::RunStore, slice: &str, root: &Path) -> Result<Usage> {
+    let mut usage = Usage {
+        slice_bytes: memory_current(&root.join(slice_cgroup(slice))).unwrap_or(0),
+        ..Usage::default()
+    };
     for paths in store.list_paths()? {
         if !matches!(paths.read_exit(), Ok(None)) {
             continue;
@@ -350,33 +412,43 @@ pub fn in_flight(store: &crate::RunStore, slice: &str) -> Result<InFlight> {
         {
             continue;
         }
-        total.runs += 1;
-        total.requested_bytes += memory.requested_bytes;
+        let current = memory
+            .cgroup
+            .as_deref()
+            .and_then(|cgroup| memory_current(&root.join(cgroup.trim_start_matches('/'))))
+            .unwrap_or(0);
+        usage.runs += 1;
+        usage.floor_bytes += floor(memory.requested_bytes).saturating_sub(current);
     }
-    Ok(total)
+    Ok(usage)
 }
 
-/// Admit a run requesting `limit` beside `in_flight`. A run that would take
-/// the requests past the slice budget refuses, or with `overcommit` returns
-/// the warning to print, since the slice's MemoryMax still bounds them all.
-pub fn admit(
-    limit: &MemoryLimit,
-    in_flight: &InFlight,
-    overcommit: bool,
-) -> Result<Option<String>> {
-    let after = in_flight.requested_bytes + limit.requested_bytes;
+/// What admission charges `slice` in `store`.
+pub fn usage(store: &crate::RunStore, slice: &str) -> Result<Usage> {
+    usage_in(store, slice, &cgroup_root())
+}
+
+/// Admit a run requesting `limit` beside `usage`. A run whose request would
+/// take the slice's use plus the live runs' floors past the slice budget
+/// refuses, or with `overcommit` returns the warning to print, since the
+/// slice's MemoryMax still bounds them all.
+pub fn admit(limit: &MemoryLimit, usage: &Usage, overcommit: bool) -> Result<Option<String>> {
+    let after = usage.charged_bytes() + limit.requested_bytes;
     if after <= limit.total_bytes {
         return Ok(None);
     }
     let account = format!(
-        "{} live run{} request {} of the {} {} budget, and this run's {} would bring that to {}",
-        in_flight.runs,
-        if in_flight.runs == 1 { "" } else { "s" },
-        gib(in_flight.requested_bytes),
-        gib(limit.total_bytes),
+        "{} uses {} and {} live run{} hold {} more of {} floor{}, so this run's {} would bring it to {}, past the {} budget",
         limit.slice(),
+        gib(usage.slice_bytes),
+        usage.runs,
+        if usage.runs == 1 { "" } else { "s" },
+        gib(usage.floor_bytes),
+        if usage.runs == 1 { "its" } else { "their" },
+        if usage.runs == 1 { "" } else { "s" },
         gib(limit.requested_bytes),
-        gib(after)
+        gib(after),
+        gib(limit.total_bytes),
     );
     if overcommit {
         return Ok(Some(format!(
@@ -584,30 +656,55 @@ mod tests {
         }
     }
 
-    /// Admission compares the live runs' requests plus the new one with the
-    /// slice budget. The rejected behaviour is admitting any run whose own
-    /// limit fits the slice, however many runs already share it.
+    /// The cgroup of a slice nests inside the slice of each dash-separated
+    /// prefix of its name, beneath the user manager. The rejected behaviour
+    /// is reading a slice path systemd never creates, which counts a full
+    /// slice as empty.
     #[test]
-    fn admission_counts_the_live_requests_against_the_budget() {
+    fn slice_cgroups_nest_inside_their_prefixes() {
+        let uid = unsafe { libc::getuid() };
+        let manager = format!("user.slice/user-{uid}.slice/user@{uid}.service");
+        assert_eq!(
+            slice_cgroup("agent-delegate.slice"),
+            PathBuf::from(format!("{manager}/agent.slice/agent-delegate.slice"))
+        );
+        assert_eq!(
+            slice_cgroup("agent-delegate-test.slice"),
+            PathBuf::from(format!(
+                "{manager}/agent.slice/agent-delegate.slice/agent-delegate-test.slice"
+            ))
+        );
+        assert_eq!(
+            slice_cgroup("runs.slice"),
+            PathBuf::from(format!("{manager}/runs.slice"))
+        );
+    }
+
+    /// The refusal names the slice's use, the live runs' floors, the
+    /// request, the budget and the remedies; overcommit turns it into a
+    /// warning.
+    #[test]
+    fn admission_refusal_names_the_figures_and_the_remedies() {
         let limit = MemoryLimit {
             requested_bytes: 8 * GIB,
             total_bytes: 16 * GIB,
             ..selected_fixture()
         };
-        let fits = InFlight {
-            runs: 1,
-            requested_bytes: 8 * GIB,
+        let fits = Usage {
+            slice_bytes: 6 * GIB,
+            runs: 2,
+            floor_bytes: 2 * GIB,
         };
         assert_eq!(admit(&limit, &fits, false).unwrap(), None);
-        let full = InFlight {
-            runs: 2,
-            requested_bytes: 12 * GIB,
+        let full = Usage {
+            slice_bytes: 7 * GIB,
+            ..fits
         };
         let refusal = admit(&limit, &full, false).unwrap_err().to_string();
         for expected in [
-            "2 live runs request 12.0 GiB",
-            "16.0 GiB agent-delegate.slice budget",
-            "20.0 GiB",
+            "agent-delegate.slice uses 7.0 GiB",
+            "2 live runs hold 2.0 GiB more of their floors",
+            "this run's 8.0 GiB would bring it to 17.0 GiB, past the 16.0 GiB budget",
             "--memory-max",
             "wait for a run to finish",
             "--memory-overcommit",

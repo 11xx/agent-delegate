@@ -52,7 +52,7 @@ struct Cli {
     command: Option<Command>,
 }
 
-const MEMORY_HELP: &str = "Memory: each backend runs in a user systemd scope (default 6G per run) under agent-delegate.slice, with swap disabled. The slice's MemoryMax is the budget (default 16 GiB) and its MemoryHigh (default 90% of the budget) makes the kernel reclaim before it kills, which throttles but guarantees neither freedom from OOM kills nor from desktop stalls. A run whose --memory-max plus the live runs' requests passes the budget refuses unless --memory-overcommit is given; bare status prints the budget. The scope helper is the supervisor's own executable, so a reinstall or another agent-delegate on PATH never rewrites the run record. Backend processes start with oom_score_adj=1000, so the kernel kills them before that helper, which lowers a positive score it inherits to 0. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a user systemd memory controller, the run records an unavailable per-run limit; inherited caps may still apply.";
+const MEMORY_HELP: &str = "Memory: each backend runs in a user systemd scope (default 6G per run) under agent-delegate.slice, with swap disabled. The slice's MemoryMax is the budget (default 16 GiB) and its MemoryHigh (default 90% of the budget) makes the kernel reclaim before it kills, which throttles but guarantees neither freedom from OOM kills nor from desktop stalls. A run whose --memory-max plus the slice's current use and the live runs' floors (each the part of min(request, 1 GiB) its scope has not yet used) passes the budget refuses unless --memory-overcommit is given; bare status prints the budget and that use. The scope helper is the supervisor's own executable, so a reinstall or another agent-delegate on PATH never rewrites the run record. Backend processes start with oom_score_adj=1000, so the kernel kills them before that helper, which lowers a positive score it inherits to 0. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a user systemd memory controller, the run records an unavailable per-run limit; inherited caps may still apply.";
 
 const PROMPT_HELP: &str = "Claude, Pi and OpenCode prompts use plain-text stdin with no prompt argument at every size, including ordered follow-up batches and computer-use runtime context. Steerable runs use their stream protocol. A run whose dispatch records a caller hands its backend a prompt whose first line is `tapes-parent: <harness>:<session-id>`, naming that caller, with the brief after it; a run with no caller the marker can name hands over the brief as written.";
 
@@ -375,8 +375,8 @@ struct LaunchOptions {
     /// Limit this run's memory (bytes, K, M, or G; default 6G).
     #[arg(long, value_name = "SIZE")]
     memory_max: Option<String>,
-    /// Start the run even when the live runs' requested --memory-max total
-    /// would pass the shared slice budget; the slice's MemoryMax still binds.
+    /// Start the run even when memory admission would refuse it; the
+    /// slice's MemoryMax still binds.
     #[arg(long)]
     memory_overcommit: bool,
     /// Enable live input: Codex app-server, Claude stream-json, or Pi RPC.
@@ -466,8 +466,8 @@ struct FollowOptions {
     /// Limit this run's memory (bytes, K, M, or G; default 6G).
     #[arg(long, value_name = "SIZE")]
     memory_max: Option<String>,
-    /// Start the run even when the live runs' requested --memory-max total
-    /// would pass the shared slice budget; the slice's MemoryMax still binds.
+    /// Start the run even when memory admission would refuse it; the
+    /// slice's MemoryMax still binds.
     #[arg(long)]
     memory_overcommit: bool,
     /// Enable live input: Codex app-server, Claude stream-json, or Pi RPC.
@@ -717,8 +717,8 @@ struct RerunArgs {
     /// Limit this run's memory (bytes, K, M, or G; default 6G).
     #[arg(long, value_name = "SIZE")]
     memory_max: Option<String>,
-    /// Start the run even when the live runs' requested --memory-max total
-    /// would pass the shared slice budget; the slice's MemoryMax still binds.
+    /// Start the run even when memory admission would refuse it; the
+    /// slice's MemoryMax still binds.
     #[arg(long)]
     memory_overcommit: bool,
     /// Harness of the session dispatching this run, overriding the harness
@@ -1176,7 +1176,7 @@ struct LaunchPlan {
     attachments: Vec<PathBuf>,
     codex_daemon: bool,
     memory: MemoryLimit,
-    /// Start despite the live runs' requests passing the slice budget.
+    /// Start even when memory admission would refuse the run.
     memory_overcommit: bool,
     caller: Option<agent_delegate::events::Caller>,
     caller_candidates: Vec<agent_delegate::events::Caller>,
@@ -2201,8 +2201,8 @@ fn start_plan(
     plan.attachments =
         agent_delegate::resolve_codex_images(plan.backend, plan.steerable, &plan.attachments)?;
     if !plan.codex_daemon && plan.queue_parent.is_none() {
-        let in_flight = memory::in_flight(store, plan.memory.slice())?;
-        if let Some(warning) = memory::admit(&plan.memory, &in_flight, plan.memory_overcommit)? {
+        let usage = memory::usage(store, plan.memory.slice())?;
+        if let Some(warning) = memory::admit(&plan.memory, &usage, plan.memory_overcommit)? {
             eprintln!("agent-delegate: {warning}");
         }
     }
@@ -2910,17 +2910,18 @@ fn command_status(args: StatusArgs) -> Result<()> {
     Ok(())
 }
 
-/// The slice budget and throttle in effect for the next run, and what the
-/// store's live runs request from it.
+/// The slice budget and throttle in effect for the next run, and what
+/// admission charges against it.
 fn render_memory_budget(store: &RunStore) -> String {
     let rendered = memory::budget().and_then(|budget| {
-        let in_flight = memory::in_flight(store, &budget.slice)?;
+        let usage = memory::usage(store, &budget.slice)?;
         Ok(format!(
-            "memory: {}; {} live run{} request {}",
+            "memory: {}; the slice uses {} and {} live run{} hold {} more of floors",
             budget.render(),
-            in_flight.runs,
-            if in_flight.runs == 1 { "" } else { "s" },
-            memory::gib(in_flight.requested_bytes)
+            memory::gib(usage.slice_bytes),
+            usage.runs,
+            if usage.runs == 1 { "" } else { "s" },
+            memory::gib(usage.floor_bytes)
         ))
     });
     rendered.unwrap_or_else(|error| format!("memory: unavailable ({error:#})"))

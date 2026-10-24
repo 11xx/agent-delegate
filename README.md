@@ -90,19 +90,28 @@ stalls. A `memory_high` at or above the budget would never throttle, so it
 gives way to the default share; `MemoryMax` wins. Every scoped launch sets both on the
 slice at runtime, so a value set on it by hand lasts only until the next run.
 `status` with no handle prints the effective budget, its source, the
-throttle and what the live runs request.
+throttle and what admission charges against it.
 
-Before it records a run, `run` admits it against the budget: the requested
-`MemoryMax` of the store's live runs in the same slice, each with no exit
-record and a live supervisor, plus the new run's, must fit. Otherwise `run`
-refuses with the in-flight total and the budget, and the remedies: a smaller
-`--memory-max`, waiting for a run to finish, or `--memory-overcommit`, which
-starts the run with a warning since the slice's `MemoryMax` still binds.
-Admission never queues, and two dispatches at the same moment can both be
-admitted. Codex daemon runs and queued computer-use follow-ups skip
-admission. Requests are what admission counts, not use: a run's resident
-memory may be far below its `--memory-max`, and memory outside the slice,
-the dispatching harness and its shells included, is never counted.
+Before it records a run, `run` admits it against the budget by actual use:
+
+```
+slice memory.current + Σ max(0, min(request, 1 GiB) − scope memory.current) + new request ≤ budget
+```
+
+The sum runs over the store's live runs in the same slice, each with no
+exit record and a live supervisor. A run's floor, `min(request, 1 GiB)`,
+allows for a run that has not grown yet; it is not a reservation against
+later simultaneous growth, and a run whose scope already uses more than its
+floor adds nothing beyond that use. A scope cgroup that is unrecorded or
+cannot be read is charged its whole floor, and a slice that cannot be read
+counts as empty. A run that does not fit refuses with the slice's use, the
+floors, the request and the budget, and the remedies: a smaller
+`--memory-max`, waiting for a run to finish, or `--memory-overcommit`,
+which starts the run with a warning since the slice's `MemoryMax` still
+binds. Admission never queues, and two dispatches at the same moment can
+both be admitted. Codex daemon runs and queued computer-use follow-ups skip
+admission. Memory outside the slice, the dispatching harness and its shells
+included, is never counted.
 Supervisor scopes live outside the slice, under the user manager's default
 slice, and so does a backend whose memory scope could not start.
 

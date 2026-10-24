@@ -31,15 +31,20 @@ memory under pressure before it kills one; reclaim throttles, and guarantees
 neither that no run is OOM-killed nor that the desktop never stalls. A
 memory_high at or above the budget gives way to the default share: MemoryMax
 wins. Every scoped launch sets both at runtime, replacing values set on the
-slice by hand. Bare status prints the effective budget, throttle and the live
-runs' requests.
-Admission: a run starts only while its --memory-max plus those of the store's
-live runs in its slice, each with no exit record and a live supervisor, fit
-the budget. Otherwise it refuses before recording anything, naming the
-in-flight total and the budget: pass a smaller --memory-max, wait for a run
-to finish, or pass --memory-overcommit to start it with a warning, still
-under the slice's MemoryMax. Nothing queues, and concurrent dispatches are
-not serialized. Codex daemon runs and queued computer-use follow-ups skip
+slice by hand. Bare status prints the effective budget, throttle and what
+admission charges against it.
+Admission counts use, not requests: a run starts only while the slice's
+memory.current, plus each live run's floor beyond its scope's
+memory.current, plus the new run's --memory-max fit the budget. A live run is
+one of the store's runs in the slice with no exit record and a live
+supervisor; its floor is min(request, 1 GiB), all of it charged while its
+scope is unrecorded or unreadable. A slice that cannot be read counts as
+empty. The floor allows for runs that have not grown yet; it does not
+reserve memory against later simultaneous growth. A refused run records
+nothing and the refusal names the figures: pass a smaller --memory-max, wait
+for a run to finish, or pass --memory-overcommit to start it with a warning,
+still under the slice's MemoryMax. Nothing queues, and concurrent dispatches
+are not serialized. Codex daemon runs and queued computer-use follow-ups skip
 admission. Supervisor scopes sit outside the slice, as does a backend whose
 memory scope could not start.
 Memory scopes and their start probes are agent-delegate-<handle> and
