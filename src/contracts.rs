@@ -533,6 +533,8 @@ was delivered to a launched resume, with new_handle and the ordered command_ids
 of every brief that child received. It does not confirm the worker acted on them.
 notification and rearm carry that resume's own watch: and rearm: lines, so a
 child whose watch failed to arm stays applied and names its recovery command.
+Dispatch output escapes control characters in every printed value, so each
+field is one line; resume output that repeats a field is rejected.
 Each command has its own queue, dispatch and delivery events. A rejected command
 names the failure; an explicitly superseded command has outcome superseded and
 superseded_by. Pending launches retain the keeper's Linux process ID, boot ID

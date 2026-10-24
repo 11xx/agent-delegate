@@ -90,6 +90,9 @@ the error, and a `rearm:` line names the recovery:
 
     agent-delegate watch HANDLE --notify THREAD --rearm
 
+Each field of dispatch output is one `key: value` line: control characters in
+a printed path or value are escaped, so no value can start another field.
+
 `watch` arms the same detached notification by hand, for any local run and
 native session:
 

@@ -1124,17 +1124,22 @@ struct ResumeLaunch {
 }
 
 impl ResumeLaunch {
+    /// Dispatch output escapes control characters in every value, so each
+    /// field is one line and appears at most once; a repeated field means
+    /// the output is not a dispatch's, and nothing in it is trusted.
     fn parse(stdout: &str) -> Result<Self> {
-        let field = |key: &str| {
-            stdout
-                .lines()
-                .find_map(|line| line.strip_prefix(key))
-                .map(|value| value.trim().to_owned())
+        let field = |key: &str| -> Result<Option<String>> {
+            let mut values = stdout.lines().filter_map(|line| line.strip_prefix(key));
+            let value = values.next().map(|value| value.trim().to_owned());
+            if values.next().is_some() {
+                bail!("resume output repeats its {key} field");
+            }
+            Ok(value)
         };
         Ok(Self {
-            handle: field("handle:").context("resume returned no handle")?,
-            notification: field("watch:"),
-            rearm: field("rearm:"),
+            handle: field("handle:")?.context("resume returned no handle")?,
+            notification: field("watch:")?,
+            rearm: field("rearm:")?,
         })
     }
 }

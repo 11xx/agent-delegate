@@ -2504,6 +2504,24 @@ fn codex_workspace_write(meta: &RunMeta) -> bool {
         && agent_delegate::codex_sandbox(&meta.argv) == Some(CodexSandbox::WorkspaceWrite)
 }
 
+/// `text` with each control character escaped, so a value printed in one
+/// `key: value` line of the dispatch output can never start another.
+fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(char::is_control) {
+        return text.into();
+    }
+    text.chars()
+        .map(|character| {
+            if character.is_control() {
+                character.escape_default().to_string()
+            } else {
+                character.to_string()
+            }
+        })
+        .collect::<String>()
+        .into()
+}
+
 fn print_started(
     paths: &RunPaths,
     meta: &RunMeta,
@@ -2511,32 +2529,36 @@ fn print_started(
     child_pid: Option<u32>,
     watch: &DispatchWatch,
 ) -> Result<()> {
-    outln!("handle: {}", paths.handle);
+    outln!("handle: {}", one_line(&paths.handle));
     outln!(
         "route: model={} effort={} provider={} stability={} route_version={} backend={}",
-        meta.route.model,
-        meta.route.effort,
-        meta.route.provider,
-        meta.route.stability,
-        meta.route.route_version,
-        meta.backend
+        one_line(&meta.route.model),
+        one_line(&meta.route.effort),
+        one_line(&meta.route.provider),
+        one_line(&meta.route.stability),
+        one_line(&meta.route.route_version),
+        one_line(&meta.backend)
     );
-    outln!("log: {}", paths.log.display());
-    outln!("brief: {}", paths.brief.display());
+    outln!("log: {}", one_line(&paths.log.display().to_string()));
+    outln!("brief: {}", one_line(&paths.brief.display().to_string()));
     // A directed run's route line names the backend model; the roster identity
     // and the claimed instruction are the rest of what the caller selected.
     if meta.route.selection_kind.is_directed() {
         outln!(
             "selection: {} canonical_model={} base_profile={} reason={:?}",
             meta.route.selection_kind.as_str(),
-            meta.route
-                .canonical_model
-                .as_deref()
-                .unwrap_or(&meta.route.model),
-            meta.route
-                .base_profile
-                .as_deref()
-                .unwrap_or(&meta.route.profile),
+            one_line(
+                meta.route
+                    .canonical_model
+                    .as_deref()
+                    .unwrap_or(&meta.route.model)
+            ),
+            one_line(
+                meta.route
+                    .base_profile
+                    .as_deref()
+                    .unwrap_or(&meta.route.profile)
+            ),
             meta.route.reason.as_deref().unwrap_or("")
         );
         if meta.route.operator_named {
@@ -2558,15 +2580,15 @@ fn print_started(
             "queued: parent={} order={}",
             follow_up
                 .as_ref()
-                .map(|follow_up| follow_up.parent_handle.as_str())
-                .unwrap_or("unknown"),
+                .map(|follow_up| one_line(&follow_up.parent_handle))
+                .unwrap_or("unknown".into()),
             follow_up
                 .as_ref()
                 .map(|follow_up| follow_up.order)
                 .unwrap_or(0)
         );
     }
-    outln!("program: {}", invocation.program);
+    outln!("program: {}", one_line(&invocation.program));
     outln!(
         "argv: {}",
         serde_json::to_string(&invocation.args).context("format exact argv")?
@@ -2574,7 +2596,7 @@ fn print_started(
     if let Some(arc) = &meta.arc {
         outln!("arc: enabled");
         if let Some(event_id) = &arc.dispatch_event_id {
-            outln!("arc dispatch event: {event_id}");
+            outln!("arc dispatch event: {}", one_line(event_id));
         }
     }
     // A dispatch that names no way to follow it invites a hand-rolled poll
@@ -2584,10 +2606,15 @@ fn print_started(
     // watch replaces it: the notification collects the result, and the wait
     // guard refuses an ordinary wait from the watched thread.
     outln!();
-    outln!("follow:  agent-delegate log {} --follow", paths.handle);
+    outln!(
+        "follow:  agent-delegate log {} --follow",
+        one_line(&paths.handle)
+    );
     match watch {
-        DispatchWatch::Armed { thread } => outln!("watch:   armed for codex:{thread}"),
-        _ => outln!("wait:    agent-delegate wait {}", paths.handle),
+        DispatchWatch::Armed { thread } => {
+            outln!("watch:   armed for codex:{}", one_line(thread))
+        }
+        _ => outln!("wait:    agent-delegate wait {}", one_line(&paths.handle)),
     }
     match watch {
         DispatchWatch::Quiet | DispatchWatch::Armed { .. } => {}
@@ -2598,20 +2625,25 @@ fn print_started(
             "watch:   no completion notification is armed: the session variables name more than one caller"
         ),
         DispatchWatch::Unresolved { thread, error } => outln!(
-            "watch:   no completion notification is armed: codex session {thread} does not resolve: {error}"
+            "watch:   no completion notification is armed: codex session {} does not resolve: {}",
+            one_line(thread),
+            one_line(error)
         ),
         DispatchWatch::Failed { thread, error } => {
             outln!(
-                "watch:   no completion notification is armed: arming for codex:{thread} failed: {error}"
+                "watch:   no completion notification is armed: arming for codex:{} failed: {}",
+                one_line(thread),
+                one_line(error)
             );
             outln!(
-                "rearm:   agent-delegate watch {} --notify {thread} --rearm",
-                paths.handle
+                "rearm:   agent-delegate watch {} --notify {} --rearm",
+                one_line(&paths.handle),
+                one_line(thread)
             );
         }
     }
-    outln!("check:   agent-delegate status {}", paths.handle);
-    outln!("cancel:  agent-delegate cancel {}", paths.handle);
+    outln!("check:   agent-delegate status {}", one_line(&paths.handle));
+    outln!("cancel:  agent-delegate cancel {}", one_line(&paths.handle));
     if codex_workspace_write(meta) {
         outln!(
             "note:    Codex keeps git metadata read-only; the executor cannot stage or commit, so commit its changes yourself."
@@ -2623,16 +2655,16 @@ fn print_started(
             outln!(
                 "playground: {} id={} retention={}{}",
                 playground.state.as_str(),
-                playground.id,
+                one_line(&playground.id),
                 playground.retention.as_str(),
                 playground
                     .url
                     .as_deref()
-                    .map(|url| format!(" url={url}"))
+                    .map(|url| format!(" url={}", one_line(url)))
                     .unwrap_or_default()
             );
             if playground.state == PlaygroundState::Retained {
-                outln!("close:    agent-delegate close {}", paths.handle);
+                outln!("close:    agent-delegate close {}", one_line(&paths.handle));
             }
         }
     }
