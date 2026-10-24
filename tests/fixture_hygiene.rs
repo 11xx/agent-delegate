@@ -35,8 +35,10 @@ fn publishes_directly(source: &str) -> bool {
         || compact
             .match_indices("set_permissions(")
             .any(|(index, call)| {
-                // Event-log permission tests operate on data, not executable fixtures.
-                !compact[index + call.len()..].starts_with("&paths.events,")
+                // Event-log and run-directory permission tests operate on
+                // data, not executable fixtures.
+                let target = &compact[index + call.len()..];
+                !target.starts_with("&paths.events,") && !target.starts_with("&paths.dir,")
             })
 }
 

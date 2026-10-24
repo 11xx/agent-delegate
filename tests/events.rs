@@ -1739,6 +1739,33 @@ fn pending_json_names_each_local_runs_delivery_state() {
 
 /// Claim: an unreadable event log is an error with a non-zero exit under
 /// `events --pending --json`. Rejects reporting it as a delivery state.
+/// A log behind a run directory the caller cannot search is unreadable, not
+/// absent: `--json` must not answer `no-log` for a run that has a log.
+#[test]
+fn pending_json_refuses_a_log_behind_an_unsearchable_directory() {
+    let fixture = Fixture::new();
+    let handle = fixture.launch(&[], None);
+    fixture.finish(&handle);
+    let paths = fixture.paths(&handle);
+    fs::set_permissions(&paths.dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let output = fixture
+        .command()
+        .args([
+            "events",
+            "--pending",
+            "--json",
+            "--consumer",
+            "lead",
+            "--run",
+        ])
+        .arg(&handle)
+        .output()
+        .unwrap();
+    fs::set_permissions(&paths.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+}
+
 #[test]
 fn pending_json_refuses_an_unreadable_log() {
     let fixture = Fixture::new();

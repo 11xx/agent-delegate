@@ -1200,10 +1200,14 @@ impl Delivery {
     }
 }
 
-/// Read the run's recorded event log for `consumer`'s delivery state. An
-/// unreadable log is an error.
+/// Read the run's recorded event log for `consumer`'s delivery state. A log
+/// that cannot be read, or whose existence cannot be established, is an error.
 pub fn delivery(paths: &RunPaths, consumer: &str) -> Result<Delivery> {
-    if !paths.events.exists() {
+    let logged = paths
+        .events
+        .try_exists()
+        .with_context(|| format!("look up {}", paths.events.display()))?;
+    if !logged {
         return Ok(Delivery::NoLog);
     }
     Ok(delivery_in(&read(paths)?, consumer))
