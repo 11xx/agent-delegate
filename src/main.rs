@@ -173,6 +173,14 @@ enum Command {
     /// and records nothing. The caller defaults to the run's recorded caller.
     /// A run without an event log refuses with status 1.
     Notified(NotifiedArgs),
+    /// Report recorded delivery stages and the lead provider requests that
+    /// delegated delivery cost each caller.
+    ///
+    /// Read only. A Codex caller's requests are the `token_count` events of
+    /// the queue-triggered turns its runs' wakes opened, read from the last
+    /// 16 MiB of its rollout; a caller whose turns cannot be correlated reads
+    /// as not attributed. No stage says a model read or understood a result.
+    Delivery(DeliveryArgs),
     /// Wait for whichever selected run finishes next and collect it.
     ///
     /// The exit status is the child's status for terminal kind exited
@@ -976,6 +984,19 @@ struct NotifiedArgs {
 }
 
 #[derive(Debug, Args)]
+struct DeliveryArgs {
+    /// Only stages concerning this caller session.
+    #[arg(long, value_name = "SESSION")]
+    caller_session: Option<String>,
+    /// Only stages recorded within this duration (s, m, h or d).
+    #[arg(long, value_name = "DURATION")]
+    since: Option<String>,
+    /// Print one agent-delegate-delivery/1 document.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 #[command(group(ArgGroup::new("selection").required(true).args(["runs", "caller_session"])))]
 struct WaitAnyArgs {
     #[arg(long = "run", value_name = "HANDLE")]
@@ -1305,6 +1326,10 @@ fn run_cli() -> Result<Option<i32>> {
         }
         Command::Notified(args) => {
             command_notified(args)?;
+            Ok(None)
+        }
+        Command::Delivery(args) => {
+            command_delivery(args)?;
             Ok(None)
         }
         Command::WaitAny(args) => command_wait_any(args),
@@ -3770,6 +3795,23 @@ fn command_notified(args: NotifiedArgs) -> Result<()> {
         },
     )?;
     outln!("{}", serde_json::to_string(&event)?);
+    Ok(())
+}
+
+fn command_delivery(args: DeliveryArgs) -> Result<()> {
+    let store = RunStore::from_env()?;
+    let since = args
+        .since
+        .as_deref()
+        .map(parse_window)
+        .transpose()?
+        .map(|window| Utc::now() - window);
+    let report = agent_delegate::delivery::report(&store, args.caller_session.as_deref(), since)?;
+    if args.json {
+        outln!("{}", serde_json::to_string(&report)?);
+    } else {
+        out!("{}", agent_delegate::delivery::render_report(&report));
+    }
     Ok(())
 }
 

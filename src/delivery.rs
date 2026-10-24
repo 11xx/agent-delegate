@@ -1,21 +1,31 @@
-//! Delivery stage records.
+//! Delivery stage records and the lead provider requests they cost.
 //!
 //! A `notified` event records one stage of a run's result on its way to a
 //! caller session. A stage is evidence about a transport or a context
-//! boundary, never that a model read or understood the result.
+//! boundary, never that a model read or understood the result. The report
+//! reads those records beside the caller's own recording and counts the
+//! provider requests of the turns that delivery opened.
 
 use anyhow::{bail, Result};
+use chrono::{DateTime, Utc};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 use crate::events::{self, RunEvent};
-use crate::RunPaths;
+use crate::{RunPaths, RunStore};
 
 pub const NOTIFIED: &str = "notified";
+pub const REPORT_SCHEMA: &str = "agent-delegate-delivery/1";
 /// The consumer whose obligation the Codex wake and `hook codex` carry.
 pub const CODEX_HOOK_CONSUMER: &str = "codex-hook";
 const DETAIL_LIMIT: usize = 200;
+/// How much of a caller's recording the report reads, from its end.
+pub const RECORDING_WINDOW: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -149,5 +159,684 @@ pub fn take(paths: &RunPaths, consumer: &str, command: &str) -> Result<Option<Ru
 pub fn take_best_effort(paths: &RunPaths, consumer: &str, command: &str) {
     if events::acknowledge_best_effort(paths, consumer) {
         collected_best_effort(paths, consumer, command);
+    }
+}
+
+/// A recorded stage as the report reads it back.
+#[derive(Clone, Debug, Serialize)]
+pub struct StageEntry {
+    #[serde(skip)]
+    pub run: String,
+    pub ts: DateTime<Utc>,
+    pub stage: Stage,
+    pub adapter: Adapter,
+    pub consumer: String,
+    pub detail: Option<String>,
+    #[serde(skip)]
+    pub caller: Option<Target>,
+}
+
+fn stage_entry(event: &RunEvent) -> Option<StageEntry> {
+    if event.kind != NOTIFIED {
+        return None;
+    }
+    let data = &event.data;
+    Some(StageEntry {
+        run: event.handle.clone(),
+        ts: event.ts,
+        stage: serde_json::from_value(data.get("stage")?.clone()).ok()?,
+        adapter: serde_json::from_value(data.get("adapter")?.clone()).ok()?,
+        consumer: data.get("consumer")?.as_str()?.to_owned(),
+        detail: data
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        caller: data
+            .get("caller")
+            .and_then(|caller| serde_json::from_value(caller.clone()).ok()),
+    })
+}
+
+/// One turn of a Codex caller's recording.
+#[derive(Clone, Debug)]
+struct Turn {
+    id: String,
+    trigger: Option<String>,
+    started: DateTime<Utc>,
+    requests: usize,
+    /// It records a user message, and none is the agent-delegate wake.
+    foreign: bool,
+}
+
+/// The turns a recording's tail holds. `window_start` is the first record's
+/// time when the read began inside the file.
+#[derive(Debug)]
+struct Recording {
+    turns: Vec<Turn>,
+    window_start: Option<DateTime<Utc>>,
+}
+
+/// Read the last [`RECORDING_WINDOW`] bytes of a Codex rollout into turns.
+/// A turn's requests are its `token_count` events; one repeating the previous
+/// cumulative total records no new request and is not counted.
+fn read_codex_recording(path: &Path) -> std::io::Result<Recording> {
+    let mut file = File::open(path)?;
+    let length = file.metadata()?.len();
+    let offset = length.saturating_sub(RECORDING_WINDOW);
+    file.seek(SeekFrom::Start(offset))?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    if offset > 0 {
+        reader.read_until(b'\n', &mut line)?;
+    }
+    let mut recording = Recording {
+        turns: Vec::new(),
+        window_start: None,
+    };
+    let mut first = offset > 0;
+    let mut open = false;
+    let mut total: Option<Value> = None;
+    let mut wake_seen = false;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let Some(ts) = record
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+            .map(|ts| ts.with_timezone(&Utc))
+        else {
+            continue;
+        };
+        if std::mem::take(&mut first) {
+            recording.window_start = Some(ts);
+        }
+        let payload = &record["payload"];
+        match (record["type"].as_str(), payload["type"].as_str()) {
+            (Some("event_msg"), Some("task_started" | "turn_started")) => {
+                open = true;
+                wake_seen = false;
+                recording.turns.push(Turn {
+                    id: payload["turn_id"].as_str().unwrap_or_default().to_owned(),
+                    trigger: payload
+                        .pointer("/turn_attribution/turn_trigger")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    started: ts,
+                    requests: 0,
+                    foreign: false,
+                });
+            }
+            (Some("event_msg"), Some("task_complete" | "turn_complete" | "turn_aborted")) => {
+                open = false
+            }
+            (Some("event_msg"), Some("token_count")) => {
+                let Some(cumulative) = payload
+                    .pointer("/info/total_token_usage")
+                    .filter(|usage| !usage.is_null())
+                else {
+                    continue;
+                };
+                if total.as_ref() == Some(cumulative) {
+                    continue;
+                }
+                total = Some(cumulative.clone());
+                if let Some(turn) = recording.turns.last_mut().filter(|_| open) {
+                    turn.requests += 1;
+                }
+            }
+            (Some("response_item"), Some("message")) if payload["role"] == "user" => {
+                let wake = payload["content"].as_array().is_some_and(|blocks| {
+                    blocks.iter().any(|block| {
+                        block["text"]
+                            .as_str()
+                            .is_some_and(|text| text.starts_with(crate::watch::WAKE_PREFIX))
+                    })
+                });
+                wake_seen |= wake;
+                if let Some(turn) = recording.turns.last_mut().filter(|_| open) {
+                    turn.foreign = !wake_seen;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(recording)
+}
+
+/// Why a caller's or a run's requests are not counted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Unattributed {
+    /// The stages name no caller session.
+    CallerUnknown,
+    /// No recording of the caller session was found.
+    RecordingMissing,
+    /// The caller's recording could not be located or read.
+    RecordingUnreadable,
+    /// No stage records which turn of the caller a delivery opened.
+    TurnCorrelationUnrecorded,
+    /// The report reads no recording of this harness.
+    HarnessUnsupported,
+    /// The wake was released before the recording's read window begins.
+    ReadWindow,
+    /// No turn of the recording was opened by this wake.
+    WakeTurnNotFound,
+}
+
+impl Unattributed {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::CallerUnknown => "caller-unknown",
+            Self::RecordingMissing => "recording-missing",
+            Self::RecordingUnreadable => "recording-unreadable",
+            Self::TurnCorrelationUnrecorded => "turn-correlation-unrecorded",
+            Self::HarnessUnsupported => "harness-unsupported",
+            Self::ReadWindow => "read-window",
+            Self::WakeTurnNotFound => "wake-turn-not-found",
+        }
+    }
+}
+
+/// What the caller's context held when a wake turn ran.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WakeOutcome {
+    /// `hook codex` emitted a result as context in the turn.
+    ContextEmitted,
+    /// `hook codex` blocked the wake as stale.
+    Suppressed,
+    /// The turn carried no delivery stage: nothing new reached the caller.
+    Nothing,
+}
+
+impl WakeOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ContextEmitted => "context-emitted",
+            Self::Suppressed => "suppressed",
+            Self::Nothing => "nothing",
+        }
+    }
+}
+
+/// A turn of the caller that one run's wake opened.
+#[derive(Clone, Debug, Serialize)]
+pub struct WakeTurn {
+    pub turn: String,
+    pub started: DateTime<Utc>,
+    pub run: String,
+    pub requests: usize,
+    pub outcome: WakeOutcome,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RunDelivery {
+    pub run: String,
+    pub stages: Vec<StageEntry>,
+    /// Requests of the turns this run's wakes opened.
+    pub requests: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requests_reason: Option<Unattributed>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CallerDelivery {
+    pub caller: Option<Target>,
+    pub attribution: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Unattributed>,
+    /// Lead provider requests in turns that delegated delivery opened.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requests: Option<usize>,
+    /// The subset of `requests` in turns no result reached as context.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carrying_nothing_new: Option<usize>,
+    pub wakes: Vec<WakeTurn>,
+    pub runs: Vec<RunDelivery>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Report {
+    pub schema: &'static str,
+    pub callers: Vec<CallerDelivery>,
+    /// Runs whose event log could not be read.
+    pub unreadable: Vec<String>,
+}
+
+/// Where a Codex thread's recording is, if the native store holds one.
+fn codex_recording(thread: &str) -> std::result::Result<Option<PathBuf>, ()> {
+    use agent_tapes_discovery::{Discovery, Harness};
+    let mut found = None;
+    for store in Discovery::from_env().stores() {
+        if store.harness() != Harness::Codex {
+            continue;
+        }
+        match store.locate_exact(thread) {
+            Ok(Some(session)) => {
+                found = session.locator().map(Path::to_path_buf);
+                if found.is_some() {
+                    break;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(found)
+}
+
+/// Read every run's stages, grouped by the caller each concerns. With a
+/// session, only stages concerning it; with `since`, only stages recorded
+/// from then on. Reading never repairs, backfills or acknowledges a run.
+pub fn report(
+    store: &RunStore,
+    caller_session: Option<&str>,
+    since: Option<DateTime<Utc>>,
+) -> Result<Report> {
+    let mut unreadable = Vec::new();
+    let mut grouped: BTreeMap<Option<Target>, BTreeMap<String, Vec<StageEntry>>> = BTreeMap::new();
+    for paths in store.list_paths()? {
+        if !paths.events.exists() {
+            continue;
+        }
+        let events = match events::read_recorded(&paths) {
+            Ok(events) => events,
+            Err(_) => {
+                unreadable.push(paths.handle);
+                continue;
+            }
+        };
+        for entry in events.iter().filter_map(stage_entry) {
+            if since.is_some_and(|since| entry.ts < since)
+                || caller_session.is_some_and(|session| {
+                    entry
+                        .caller
+                        .as_ref()
+                        .is_none_or(|caller| caller.session != session)
+                })
+            {
+                continue;
+            }
+            grouped
+                .entry(entry.caller.clone())
+                .or_default()
+                .entry(entry.run.clone())
+                .or_default()
+                .push(entry);
+        }
+    }
+    let callers = grouped
+        .into_iter()
+        .map(|(caller, runs)| attribute(caller, runs))
+        .collect();
+    Ok(Report {
+        schema: REPORT_SCHEMA,
+        callers,
+        unreadable,
+    })
+}
+
+fn not_attributed(
+    caller: Option<Target>,
+    runs: BTreeMap<String, Vec<StageEntry>>,
+    reason: Unattributed,
+) -> CallerDelivery {
+    CallerDelivery {
+        caller,
+        attribution: "not-attributed",
+        reason: Some(reason),
+        requests: None,
+        carrying_nothing_new: None,
+        wakes: Vec::new(),
+        runs: runs
+            .into_iter()
+            .map(|(run, stages)| RunDelivery {
+                run,
+                stages,
+                requests: None,
+                requests_reason: Some(reason),
+            })
+            .collect(),
+    }
+}
+
+fn attribute(caller: Option<Target>, runs: BTreeMap<String, Vec<StageEntry>>) -> CallerDelivery {
+    let Some(target) = caller.clone() else {
+        return not_attributed(caller, runs, Unattributed::CallerUnknown);
+    };
+    match target.harness.as_str() {
+        "codex" => {}
+        "claude" => return not_attributed(caller, runs, Unattributed::TurnCorrelationUnrecorded),
+        _ => return not_attributed(caller, runs, Unattributed::HarnessUnsupported),
+    }
+    let recording = match codex_recording(&target.session) {
+        Ok(Some(path)) => match read_codex_recording(&path) {
+            Ok(recording) => recording,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return not_attributed(caller, runs, Unattributed::RecordingMissing)
+            }
+            Err(_) => return not_attributed(caller, runs, Unattributed::RecordingUnreadable),
+        },
+        Ok(None) => return not_attributed(caller, runs, Unattributed::RecordingMissing),
+        Err(()) => return not_attributed(caller, runs, Unattributed::RecordingUnreadable),
+    };
+    attribute_codex(target, runs, &recording)
+}
+
+/// A wake is a run's `transport-accepted` Codex queue. Taken in release
+/// order, each claims the first unclaimed queue-triggered turn that started
+/// after its release and is not another sender's queued message. A wake turn's
+/// outcome is the `hook codex` stage recorded between its start and the next
+/// turn's.
+fn attribute_codex(
+    target: Target,
+    runs: BTreeMap<String, Vec<StageEntry>>,
+    recording: &Recording,
+) -> CallerDelivery {
+    let mut wakes: Vec<(DateTime<Utc>, String)> = Vec::new();
+    for (run, stages) in &runs {
+        let watch: Vec<_> = stages
+            .iter()
+            .filter(|entry| entry.adapter == Adapter::CodexWatch)
+            .collect();
+        for accepted in watch
+            .iter()
+            .filter(|entry| entry.stage == Stage::TransportAccepted)
+        {
+            let released = watch
+                .iter()
+                .filter(|entry| entry.stage == Stage::Released && entry.ts <= accepted.ts)
+                .map(|entry| entry.ts)
+                .max()
+                .unwrap_or(accepted.ts);
+            wakes.push((released, run.clone()));
+        }
+    }
+    wakes.sort();
+    let hook: Vec<&StageEntry> = runs
+        .values()
+        .flatten()
+        .filter(|entry| entry.adapter == Adapter::CodexHook)
+        .collect();
+    let mut claimed = vec![false; recording.turns.len()];
+    let mut wake_turns = Vec::new();
+    let mut reasons: BTreeMap<String, Unattributed> = BTreeMap::new();
+    for (released, run) in wakes {
+        if recording
+            .window_start
+            .is_some_and(|window| released < window)
+        {
+            reasons.insert(run, Unattributed::ReadWindow);
+            continue;
+        }
+        let found = recording
+            .turns
+            .iter()
+            .enumerate()
+            .position(|(index, turn)| {
+                !claimed[index]
+                    && turn.trigger.as_deref() == Some("queue")
+                    && !turn.foreign
+                    && turn.started >= released
+            });
+        let Some(index) = found else {
+            reasons.insert(run, Unattributed::WakeTurnNotFound);
+            continue;
+        };
+        claimed[index] = true;
+        let turn = &recording.turns[index];
+        let end = recording.turns.get(index + 1).map(|next| next.started);
+        let within =
+            |entry: &&&StageEntry| entry.ts >= turn.started && end.is_none_or(|end| entry.ts < end);
+        let outcome = if hook
+            .iter()
+            .filter(within)
+            .any(|entry| entry.stage == Stage::ContextEmitted)
+        {
+            WakeOutcome::ContextEmitted
+        } else if hook
+            .iter()
+            .filter(within)
+            .any(|entry| entry.stage == Stage::Suppressed)
+        {
+            WakeOutcome::Suppressed
+        } else {
+            WakeOutcome::Nothing
+        };
+        wake_turns.push(WakeTurn {
+            turn: turn.id.clone(),
+            started: turn.started,
+            run,
+            requests: turn.requests,
+            outcome,
+        });
+    }
+    wake_turns.sort_by_key(|wake| wake.started);
+    let requests = wake_turns.iter().map(|wake| wake.requests).sum();
+    let carrying_nothing_new = wake_turns
+        .iter()
+        .filter(|wake| wake.outcome != WakeOutcome::ContextEmitted)
+        .map(|wake| wake.requests)
+        .sum();
+    let runs = runs
+        .into_iter()
+        .map(|(run, stages)| {
+            let reason = reasons.get(&run).copied();
+            RunDelivery {
+                requests: reason.is_none().then(|| {
+                    wake_turns
+                        .iter()
+                        .filter(|wake| wake.run == run)
+                        .map(|wake| wake.requests)
+                        .sum()
+                }),
+                requests_reason: reason,
+                run,
+                stages,
+            }
+        })
+        .collect();
+    CallerDelivery {
+        caller: Some(target),
+        attribution: "attributed",
+        reason: None,
+        requests: Some(requests),
+        carrying_nothing_new: Some(carrying_nothing_new),
+        wakes: wake_turns,
+        runs,
+    }
+}
+
+/// The report as text: a block per caller, its wake turns, then each run's
+/// stages in order.
+pub fn render_report(report: &Report) -> String {
+    let mut text = String::new();
+    for caller in &report.callers {
+        let name = caller.caller.as_ref().map_or_else(
+            || "unknown".to_owned(),
+            |caller| format!("{}:{}", caller.harness, caller.session),
+        );
+        match (caller.requests, caller.carrying_nothing_new, caller.reason) {
+            (Some(requests), Some(nothing), _) => text.push_str(&format!(
+                "caller {name}: {requests} lead requests in {} wake turns, {nothing} carrying nothing new\n",
+                caller.wakes.len()
+            )),
+            (_, _, reason) => text.push_str(&format!(
+                "caller {name}: requests not attributed ({})\n",
+                reason.map_or("unknown", Unattributed::as_str)
+            )),
+        }
+        for wake in &caller.wakes {
+            text.push_str(&format!(
+                "  wake turn {} {} run {}: {} requests, {}\n",
+                wake.turn,
+                wake.started
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                wake.run,
+                wake.requests,
+                wake.outcome.as_str()
+            ));
+        }
+        for run in &caller.runs {
+            let requests = match (run.requests, run.requests_reason) {
+                (Some(requests), _) => format!("{requests} requests"),
+                (None, reason) => format!(
+                    "requests not attributed ({})",
+                    reason.map_or("unknown", Unattributed::as_str)
+                ),
+            };
+            text.push_str(&format!("  run {}: {requests}\n", run.run));
+            for stage in &run.stages {
+                text.push_str(&format!(
+                    "    {} {} {} consumer={}",
+                    stage
+                        .ts
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    stage.stage.as_str(),
+                    stage.adapter.as_str(),
+                    stage.consumer
+                ));
+                if let Some(detail) = &stage.detail {
+                    text.push_str(&format!(" detail={detail}"));
+                }
+                text.push('\n');
+            }
+        }
+    }
+    for handle in &report.unreadable {
+        text.push_str(&format!("unreadable event log: {handle}\n"));
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(ts: &str, kind: &str, payload: Value) -> String {
+        format!(
+            "{}\n",
+            json!({"timestamp": ts, "type": kind, "payload": payload})
+        )
+    }
+
+    fn started(ts: &str, id: &str, trigger: &str) -> String {
+        line(
+            ts,
+            "event_msg",
+            json!({"type": "task_started", "turn_id": id, "turn_attribution": {"turn_trigger": trigger}}),
+        )
+    }
+
+    fn tokens(ts: &str, total: u64) -> String {
+        line(
+            ts,
+            "event_msg",
+            json!({"type": "token_count", "info": {"total_token_usage": {"input_tokens": total}}}),
+        )
+    }
+
+    fn user(ts: &str, text: &str) -> String {
+        line(
+            ts,
+            "response_item",
+            json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}),
+        )
+    }
+
+    fn write(name: &str, text: &str) -> PathBuf {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("delivery-unit-{}-{name}.jsonl", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// Claim: a `token_count` repeating the previous cumulative total is no
+    /// new request, and one outside any turn belongs to none. Rejects a count
+    /// of re-announced totals as provider requests.
+    #[test]
+    fn repeated_totals_and_counts_between_turns_are_not_requests() {
+        let path = write(
+            "repeated",
+            &[
+                started("2026-10-24T12:00:00.000Z", "a", "queue"),
+                tokens("2026-10-24T12:00:01.000Z", 10),
+                tokens("2026-10-24T12:00:02.000Z", 10),
+                tokens("2026-10-24T12:00:03.000Z", 20),
+                line(
+                    "2026-10-24T12:00:04.000Z",
+                    "event_msg",
+                    json!({"type": "task_complete"}),
+                ),
+                tokens("2026-10-24T12:00:05.000Z", 30),
+            ]
+            .concat(),
+        );
+        let recording = read_codex_recording(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(recording.turns.len(), 1);
+        assert_eq!(recording.turns[0].requests, 2);
+        assert_eq!(recording.window_start, None);
+    }
+
+    /// Claim: a queue-triggered turn opened by another sender's queued
+    /// message is not a wake turn, and one carrying the wake line beside
+    /// injected instructions is. Rejects attributing another tool's queued
+    /// turn to delegated delivery.
+    #[test]
+    fn another_senders_queued_turn_is_foreign() {
+        let wake = crate::completion_notification_message("thread");
+        let path = write(
+            "foreign",
+            &[
+                started("2026-10-24T12:00:00.000Z", "other", "queue"),
+                user("2026-10-24T12:00:00.100Z", "a lane returned"),
+                started("2026-10-24T12:00:01.000Z", "ours", "queue"),
+                user("2026-10-24T12:00:01.100Z", "# AGENTS.md instructions"),
+                user("2026-10-24T12:00:01.200Z", &wake),
+                started("2026-10-24T12:00:02.000Z", "blocked", "queue"),
+            ]
+            .concat(),
+        );
+        let recording = read_codex_recording(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let foreign: Vec<_> = recording
+            .turns
+            .iter()
+            .map(|turn| (turn.id.as_str(), turn.foreign))
+            .collect();
+        assert_eq!(
+            foreign,
+            [("other", true), ("ours", false), ("blocked", false)]
+        );
+    }
+
+    /// Claim: a read that starts inside the file skips the partial first
+    /// line and reports where its window begins. Rejects a tail read that
+    /// parses a cut record or hides that history was left unread.
+    #[test]
+    fn a_tail_read_names_its_window_start() {
+        let filler = format!(
+            "{{\"pad\":\"{}\"}}\n",
+            "x".repeat(RECORDING_WINDOW as usize)
+        );
+        let path = write(
+            "window",
+            &[filler, started("2026-10-24T12:00:00.000Z", "late", "queue")].concat(),
+        );
+        let recording = read_codex_recording(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(recording.turns.len(), 1);
+        assert_eq!(
+            recording.window_start,
+            Some("2026-10-24T12:00:00Z".parse().unwrap())
+        );
     }
 }

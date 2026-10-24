@@ -288,6 +288,28 @@ which prints the recorded event as one JSON line. An unknown stage or adapter
 refuses with status 2 and records nothing, the caller defaults to the run's
 recorded caller, and a run without an event log refuses with status 1.
 
+delivery [--caller-session SESSION] [--since DURATION] [--json] reports, per
+caller and run, the recorded stages and when, and the lead provider requests
+delegated delivery cost; --json prints one agent-delegate-delivery/1
+document. It only reads. Requests are counted, not turns. For a Codex caller
+each transport-accepted wake, taken in release order, claims the first
+unclaimed turn of the caller's rollout with turn_attribution.turn_trigger
+queue that started after the wake's released stage and is not another
+sender's queued message (a turn recording user messages, none of them the
+wake line). A turn's requests are its token_count events, a repeat of the
+previous cumulative total not counted. Its outcome is context-emitted or
+suppressed when hook codex recorded that stage between the turn's start and
+the next turn's, else nothing. requests sums the wake turns and
+carrying_nothing_new those whose outcome is not context-emitted, so a stale
+wake the hook blocked counts zero. The rollout is found through the native
+Codex store and read from its last 16 MiB: a wake released before that
+window reads read-window, one with no matching turn wake-turn-not-found. A
+caller reads as not attributed, never zero, when its rollout is missing
+(recording-missing) or unreadable (recording-unreadable), when it is a Claude
+caller, since no stage names the transcript turn its admitted prompt opened
+(turn-correlation-unrecorded), for another harness (harness-unsupported) and
+for stages naming no caller (caller-unknown).
+
 Harness adapters read JSON: status HANDLE --json, wait --json, watch --json,
 list --caller-session SESSION, and list --summary [--consumer NAME] --json for
 running, ready and stalled counts. status --json (agent-delegate-status/3)

@@ -1,5 +1,6 @@
 //! Every adapter records the stages a run's result passes on its way to a
-//! caller as `notified` events.
+//! caller as `notified` events, and the delivery report counts the caller's
+//! provider requests in the turns those deliveries opened.
 //!
 //! The fake `claude` backend holds its run open while the fixture's hold file
 //! exists, and the fake `codex` answers only `codex queue`, logging each call
@@ -13,6 +14,7 @@ mod run_wait;
 
 use agent_delegate::events::{self, RunState, COLLECT_CONSUMER};
 use agent_delegate::{completion_notification_message, CompletionWatchState, RunPaths, RunStore};
+use chrono::{DateTime, Duration as Span, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::fs;
@@ -26,6 +28,7 @@ use std::time::{Duration, Instant};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 const THREAD: &str = "019f0000-0000-7000-8000-0000000000d1";
+const UNRECORDED_THREAD: &str = "019f0000-0000-7000-8000-0000000000d2";
 const CLAUDE_SESSION: &str = "00000000-0000-4000-8000-0000000000d3";
 
 const CALLER_VARIABLES: [&str; 6] = [
@@ -244,6 +247,21 @@ printf '%s\n' '{{"type":"result","session_id":"00000000-0000-4000-8000-000000000
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
         output
+    }
+
+    fn report(&self, args: &[&str]) -> Value {
+        let output = self
+            .command()
+            .args(["delivery", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "delivery failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
     }
 }
 
@@ -522,6 +540,196 @@ fn notified_records_a_known_stage_and_refuses_an_unknown_one() {
         assert_eq!(output.status.code(), Some(2), "{stage} {adapter}");
     }
     assert_eq!(stages(&paths).len(), 2);
+}
+
+/// A rollout record at `ts`.
+fn record(ts: DateTime<Utc>, kind: &str, payload: Value) -> Value {
+    json!({"timestamp": ts.to_rfc3339_opts(SecondsFormat::Millis, true), "type": kind, "payload": payload})
+}
+
+fn turn_started(ts: DateTime<Utc>, id: &str, trigger: &str) -> Value {
+    record(
+        ts,
+        "event_msg",
+        json!({"type": "task_started", "turn_id": id,
+            "turn_attribution": {"turn_id": id, "turn_trigger": trigger}}),
+    )
+}
+
+fn turn_complete(ts: DateTime<Utc>, id: &str) -> Value {
+    record(
+        ts,
+        "event_msg",
+        json!({"type": "task_complete", "turn_id": id}),
+    )
+}
+
+fn token_count(ts: DateTime<Utc>, total: u64) -> Value {
+    record(
+        ts,
+        "event_msg",
+        json!({"type": "token_count", "info": {"total_token_usage": {"input_tokens": total, "output_tokens": 1}}}),
+    )
+}
+
+fn stage_time(paths: &RunPaths, adapter: &str, stage: &str) -> DateTime<Utc> {
+    stages(paths)
+        .into_iter()
+        .find(|event| event.data["adapter"] == adapter && event.data["stage"] == stage)
+        .unwrap_or_else(|| panic!("{} records no {adapter} {stage}", paths.handle))
+        .ts
+}
+
+/// Claim: the report counts a Codex caller's provider requests in the
+/// queue-triggered turns its runs' wakes opened: a wake whose turn carried
+/// the results counts its two `token_count` events, the stale wake the hook
+/// blocked counts zero, and no stage is labelled read or understood.
+/// Rejects counting turns instead of requests, and a blocked wake read as an
+/// empty one.
+#[test]
+fn the_report_counts_wake_turn_requests_from_the_rollout() {
+    let fixture = Fixture::new();
+    let first = fixture.dispatch(THREAD, true);
+    let second = fixture.dispatch(THREAD, true);
+    fixture.release();
+    for handle in [&first, &second] {
+        assert_eq!(
+            watch_settled(&fixture.paths(handle)),
+            CompletionWatchState::Queued
+        );
+    }
+    let wake = completion_notification_message(THREAD);
+    let output = fixture.hook(THREAD, &wake);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("additionalContext"));
+    let output = fixture.hook(THREAD, &wake);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("block"));
+
+    let emitted = stage_time(&fixture.paths(&first), "codex-hook", "context-emitted");
+    let suppressed = [&first, &second]
+        .iter()
+        .find_map(|handle| {
+            stages(&fixture.paths(handle))
+                .into_iter()
+                .find(|event| event.data["stage"] == "suppressed")
+        })
+        .expect("the blocked wake records suppressed")
+        .ts;
+    let millisecond = Span::milliseconds(1);
+    let carried = emitted - millisecond;
+    let blocked = suppressed - millisecond;
+    assert!(carried + millisecond * 3 < blocked);
+    fixture.write_rollout(
+        THREAD,
+        &[
+            turn_started(carried, "turn-carried", "queue"),
+            record(
+                carried,
+                "response_item",
+                json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": wake}]}),
+            ),
+            token_count(carried + millisecond, 100),
+            token_count(carried + millisecond * 2, 200),
+            turn_complete(carried + millisecond * 2, "turn-carried"),
+            turn_started(blocked, "turn-blocked", "queue"),
+            turn_complete(blocked + millisecond, "turn-blocked"),
+        ],
+    );
+
+    let report = fixture.report(&["--caller-session", THREAD]);
+    assert_eq!(report["schema"], "agent-delegate-delivery/1");
+    let callers = report["callers"].as_array().unwrap();
+    assert_eq!(callers.len(), 1, "{report:#}");
+    let caller = &callers[0];
+    assert_eq!(caller["caller"], codex_caller());
+    assert_eq!(caller["attribution"], "attributed");
+    assert_eq!(caller["requests"], 2, "{report:#}");
+    assert_eq!(caller["carrying_nothing_new"], 0, "{report:#}");
+    let wakes: Vec<_> = caller["wakes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|wake| {
+            (
+                wake["turn"].as_str().unwrap(),
+                wake["requests"].as_u64().unwrap(),
+                wake["outcome"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        wakes,
+        [
+            ("turn-carried", 2, "context-emitted"),
+            ("turn-blocked", 0, "suppressed")
+        ]
+    );
+    let text = report.to_string();
+    for label in ["\"read\"", "understood"] {
+        assert!(!text.contains(label), "{label} in {report:#}");
+    }
+
+    let output = fixture
+        .command()
+        .args(["delivery", "--caller-session", THREAD])
+        .output()
+        .unwrap();
+    let rendered = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        rendered.starts_with(&format!(
+            "caller codex:{THREAD}: 2 lead requests in 2 wake turns, 0 carrying nothing new\n"
+        )),
+        "{rendered}"
+    );
+    assert!(rendered.contains(" turn-blocked "), "{rendered}");
+    assert!(
+        rendered.contains(": 0 requests, suppressed\n"),
+        "{rendered}"
+    );
+}
+
+/// Claim: a caller without a rollout, and a Claude caller whose turns no
+/// stage correlates, read as not attributed rather than as zero requests.
+/// Rejects a missing recording reported as a delivery that cost nothing.
+#[test]
+fn an_uncorrelated_caller_reads_as_not_attributed() {
+    let fixture = Fixture::new();
+    let handle = fixture.dispatch(THREAD, false);
+    fixture.release();
+    fixture.await_finished(&handle);
+    for (harness, session) in [("codex", UNRECORDED_THREAD), ("claude", CLAUDE_SESSION)] {
+        let output = fixture
+            .command()
+            .args([
+                "notified",
+                "--run",
+                &handle,
+                "--consumer",
+                "lead",
+                "--stage",
+                "transport-accepted",
+                "--adapter",
+                "claude-plugin",
+                "--caller-harness",
+                harness,
+                "--caller-session",
+                session,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    }
+
+    for (session, reason) in [
+        (UNRECORDED_THREAD, "recording-missing"),
+        (CLAUDE_SESSION, "turn-correlation-unrecorded"),
+    ] {
+        let report = fixture.report(&["--caller-session", session]);
+        let caller = &report["callers"][0];
+        assert_eq!(caller["attribution"], "not-attributed", "{report:#}");
+        assert_eq!(caller["reason"], reason, "{report:#}");
+        assert!(caller.get("requests").is_none(), "{report:#}");
+        assert_eq!(caller["runs"][0]["requests"], Value::Null);
+    }
 }
 
 /// Claim: `notified` events after the terminal one leave every existing
