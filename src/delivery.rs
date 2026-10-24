@@ -692,8 +692,11 @@ fn rollouts_of(directory: &Path, thread: &str, found: &mut Vec<PathBuf>) -> bool
 }
 
 /// Read every run's stages, grouped by the caller each concerns. With a
-/// session, only stages concerning it; with `since`, only stages recorded
-/// from then on. Reading never repairs, backfills or acknowledges a run.
+/// session, only stages concerning it. With `since`, only stages recorded
+/// from then on and the wake turns of submissions accepted from then on are
+/// shown, while turns are matched to submissions over every recorded stage,
+/// so a cutoff never changes who owns a turn. Reading never repairs,
+/// backfills or acknowledges a run.
 pub fn report(
     store: &RunStore,
     caller_session: Option<&str>,
@@ -713,14 +716,12 @@ pub fn report(
             }
         };
         for entry in events.iter().filter_map(stage_entry) {
-            if since.is_some_and(|since| entry.ts < since)
-                || caller_session.is_some_and(|session| {
-                    entry
-                        .caller
-                        .as_ref()
-                        .is_none_or(|caller| caller.session != session)
-                })
-            {
+            if caller_session.is_some_and(|session| {
+                entry
+                    .caller
+                    .as_ref()
+                    .is_none_or(|caller| caller.session != session)
+            }) {
                 continue;
             }
             grouped
@@ -733,7 +734,8 @@ pub fn report(
     }
     let callers = grouped
         .into_iter()
-        .map(|(caller, runs)| attribute(caller, runs))
+        .filter(|(_, runs)| runs.values().flatten().any(|entry| shown(since, entry.ts)))
+        .map(|(caller, runs)| attribute(caller, runs, since))
         .collect();
     Ok(Report {
         schema: REPORT_SCHEMA,
@@ -742,9 +744,40 @@ pub fn report(
     })
 }
 
+/// Whether a time falls within the report's cutoff.
+fn shown(since: Option<DateTime<Utc>>, at: DateTime<Utc>) -> bool {
+    since.is_none_or(|since| at >= since)
+}
+
+/// The runs and stages within the report's cutoff, each run with the
+/// reason its requests are not attributed, if any.
+fn shown_runs(
+    runs: BTreeMap<String, Vec<StageEntry>>,
+    since: Option<DateTime<Utc>>,
+    reason: impl Fn(&str) -> Option<Unattributed>,
+    requests: impl Fn(&str) -> usize,
+) -> Vec<RunDelivery> {
+    runs.into_iter()
+        .filter_map(|(run, mut stages)| {
+            stages.retain(|entry| shown(since, entry.ts));
+            if stages.is_empty() {
+                return None;
+            }
+            let requests_reason = reason(&run);
+            Some(RunDelivery {
+                requests: requests_reason.is_none().then(|| requests(&run)),
+                requests_reason,
+                run,
+                stages,
+            })
+        })
+        .collect()
+}
+
 fn not_attributed(
     caller: Option<Target>,
     runs: BTreeMap<String, Vec<StageEntry>>,
+    since: Option<DateTime<Utc>>,
     reason: Unattributed,
 ) -> CallerDelivery {
     CallerDelivery {
@@ -755,41 +788,38 @@ fn not_attributed(
         request_basis: None,
         carrying_nothing_new: None,
         wakes: Vec::new(),
-        runs: runs
-            .into_iter()
-            .map(|(run, stages)| RunDelivery {
-                run,
-                stages,
-                requests: None,
-                requests_reason: Some(reason),
-            })
-            .collect(),
+        runs: shown_runs(runs, since, |_| Some(reason), |_| 0),
     }
 }
 
-fn attribute(caller: Option<Target>, runs: BTreeMap<String, Vec<StageEntry>>) -> CallerDelivery {
+fn attribute(
+    caller: Option<Target>,
+    runs: BTreeMap<String, Vec<StageEntry>>,
+    since: Option<DateTime<Utc>>,
+) -> CallerDelivery {
+    let unattributed = |reason| not_attributed(caller.clone(), runs.clone(), since, reason);
     let Some(target) = caller.clone() else {
-        return not_attributed(caller, runs, Unattributed::CallerUnknown);
+        return unattributed(Unattributed::CallerUnknown);
     };
     match target.harness.as_str() {
         "codex" => {}
-        "claude" => return not_attributed(caller, runs, Unattributed::TurnCorrelationUnrecorded),
-        _ => return not_attributed(caller, runs, Unattributed::HarnessUnsupported),
+        "claude" => return unattributed(Unattributed::TurnCorrelationUnrecorded),
+        _ => return unattributed(Unattributed::HarnessUnsupported),
     }
     let recording = match codex_occurrences(&target.session) {
         Ok(Some((occurrences, complete))) => {
             match read_codex_recording(&occurrences, complete, RECORDING_WINDOW) {
                 Ok(recording) => recording,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return not_attributed(caller, runs, Unattributed::RecordingMissing)
+                    return unattributed(Unattributed::RecordingMissing)
                 }
-                Err(_) => return not_attributed(caller, runs, Unattributed::RecordingUnreadable),
+                Err(_) => return unattributed(Unattributed::RecordingUnreadable),
             }
         }
-        Ok(None) => return not_attributed(caller, runs, Unattributed::RecordingMissing),
-        Err(()) => return not_attributed(caller, runs, Unattributed::RecordingUnreadable),
+        Ok(None) => return unattributed(Unattributed::RecordingMissing),
+        Err(()) => return unattributed(Unattributed::RecordingUnreadable),
     };
-    attribute_codex(target, runs, &recording)
+    attribute_codex(target, runs, &recording, since)
 }
 
 /// One `transport-accepted` Codex queue of a run: its submission ran from
@@ -848,11 +878,14 @@ fn submission_groups(runs: &BTreeMap<String, Vec<StageEntry>>) -> Vec<Vec<Wake>>
 /// the caller and owned by none, since a later release may queue first and
 /// no recorded identity ties a turn to its wake. A wake released before the
 /// window may own a turn left unread. A wake turn's outcome is the
-/// `hook codex` stage recorded between its start and the next turn's.
+/// `hook codex` stage recorded between its start and the next turn's. Every
+/// recorded stage takes part in matching; a turn is shown when a wake of the
+/// group that claimed it was accepted within `since`.
 fn attribute_codex(
     target: Target,
     runs: BTreeMap<String, Vec<StageEntry>>,
     recording: &Recording,
+    since: Option<DateTime<Utc>>,
 ) -> CallerDelivery {
     let hook: Vec<&StageEntry> = runs
         .values()
@@ -864,13 +897,19 @@ fn attribute_codex(
     let mut reasons: BTreeMap<String, Unattributed> = BTreeMap::new();
     for group in submission_groups(&runs) {
         let members: BTreeSet<&str> = group.iter().map(|wake| wake.run.as_str()).collect();
+        let group_shown = group.iter().any(|wake| shown(since, wake.accepted));
+        let mut reason = |run: &str, why| {
+            if group_shown {
+                reasons.insert(run.to_owned(), why);
+            }
+        };
         let (inside, outside): (Vec<&Wake>, Vec<&Wake>) = group.iter().partition(|wake| {
             recording
                 .window_start
                 .is_none_or(|window| wake.released >= window)
         });
         for wake in outside {
-            reasons.insert(wake.run.clone(), Unattributed::OutsideRecordingWindow);
+            reason(&wake.run, Unattributed::OutsideRecordingWindow);
         }
         let Some(first) = inside.first() else {
             continue;
@@ -891,13 +930,16 @@ fn attribute_codex(
         let owner = (members.len() == 1).then(|| first.run.clone());
         for wake in &inside {
             if owner.is_none() {
-                reasons.insert(wake.run.clone(), Unattributed::Ambiguous);
+                reason(&wake.run, Unattributed::Ambiguous);
             } else if found.len() < inside.len() {
-                reasons.insert(wake.run.clone(), Unattributed::WakeTurnNotFound);
+                reason(&wake.run, Unattributed::WakeTurnNotFound);
             }
         }
         for index in found {
             claimed[index] = true;
+            if !group_shown {
+                continue;
+            }
             let turn = &recording.turns[index];
             let end = recording.turns.get(index + 1).map(|next| next.started);
             let within = |entry: &&&StageEntry| {
@@ -939,24 +981,18 @@ fn attribute_codex(
         .filter(|wake| wake.outcome != WakeOutcome::ContextEmitted)
         .map(|wake| wake.requests)
         .sum();
-    let runs = runs
-        .into_iter()
-        .map(|(run, stages)| {
-            let reason = reasons.get(&run).copied();
-            RunDelivery {
-                requests: reason.is_none().then(|| {
-                    wake_turns
-                        .iter()
-                        .filter(|wake| wake.run.as_deref() == Some(run.as_str()))
-                        .map(|wake| wake.requests)
-                        .sum()
-                }),
-                requests_reason: reason,
-                run,
-                stages,
-            }
-        })
-        .collect();
+    let runs = shown_runs(
+        runs,
+        since,
+        |run| reasons.get(run).copied(),
+        |run| {
+            wake_turns
+                .iter()
+                .filter(|wake| wake.run.as_deref() == Some(run))
+                .map(|wake| wake.requests)
+                .sum()
+        },
+    );
     CallerDelivery {
         caller: Some(target),
         attribution: "attributed",

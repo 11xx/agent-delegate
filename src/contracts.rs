@@ -302,7 +302,10 @@ recorded caller, and a run without an event log refuses with status 1.
 delivery [--caller-session SESSION] [--since DURATION] [--json] reports, per
 caller and run, the recorded stages and when each was observed, and the lead
 provider requests delegated delivery cost; --json prints one
-agent-delegate-delivery/1 document. It only reads. Requests are counted, not
+agent-delegate-delivery/1 document. --since shows the stages observed within
+the duration and the wake turns of submissions accepted within it, while
+turns are matched over every recorded stage, so a cutoff never changes which
+run owns a turn. It only reads. Requests are counted, not
 turns. For a Codex caller each transport-accepted wake claims a turn of the
 caller's rollout with turn_attribution.turn_trigger queue that started after
 the wake's released stage and is not another sender's queued message (a turn

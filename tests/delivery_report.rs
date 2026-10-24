@@ -5,6 +5,7 @@
 //! directly, at fixed times, and reads them back through
 //! `agent-delegate delivery --json`.
 
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -113,9 +114,22 @@ impl Fixture {
     }
 
     fn report(&self) -> Value {
+        self.report_with(&[])
+    }
+
+    /// [`Fixture::report`] with only stages observed `seconds` or more
+    /// after 2026-10-24T12:00:00Z shown, through `--since`.
+    fn report_since(&self, seconds: i64) -> Value {
+        let anchor: DateTime<Utc> = ts(0.0).parse().unwrap();
+        let window = (Utc::now() - anchor).num_seconds() - seconds;
+        self.report_with(&["--since", &format!("{window}s")])
+    }
+
+    fn report_with(&self, args: &[&str]) -> Value {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-delegate"));
         command
             .args(["delivery", "--caller-session", THREAD, "--json"])
+            .args(args)
             .env("HOME", self.root.join("home"))
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("XDG_DATA_HOME", self.root.join("data"))
@@ -505,6 +519,114 @@ fn sequential_submissions_keep_their_own_turns() {
             ("run-a".to_owned(), json!(1), Value::Null),
             ("run-b".to_owned(), json!(2), Value::Null),
         ],
+        "{caller:#}"
+    );
+}
+
+/// Claim: a `--since` cutoff falling inside one wake's submission leaves the
+/// overlapping submissions ambiguous, as the whole history reads, while the
+/// release before the cutoff is not shown. Rejects matching turns on only
+/// the stages within the cutoff, which reads the cut-off wake's submission
+/// as starting at its acceptance and swaps the two runs' turns with exact
+/// counts.
+#[test]
+fn a_cutoff_inside_a_submission_keeps_it_ambiguous() {
+    let fixture = Fixture::new();
+    fixture.run(
+        "run-a",
+        &[
+            (1.0, "released", "codex-watch"),
+            (30.0, "transport-accepted", "codex-watch"),
+        ],
+    );
+    fixture.run(
+        "run-b",
+        &[
+            (10.0, "released", "codex-watch"),
+            (20.0, "transport-accepted", "codex-watch"),
+        ],
+    );
+    fixture.rollout(
+        &rollout_name("12-00-00", None),
+        &[
+            queue_turn(25.0, "a-first"),
+            tokens(25.1, 10),
+            complete(25.2, "a-first"),
+            queue_turn(35.0, "b-second"),
+            tokens(35.1, 20),
+            tokens(35.2, 30),
+            complete(35.3, "b-second"),
+        ],
+        1000,
+    );
+
+    let caller = fixture.report_since(5);
+    assert_eq!(caller["requests"], 3, "{caller:#}");
+    assert_eq!(
+        runs(&caller),
+        [
+            ("run-a".to_owned(), Value::Null, json!("ambiguous")),
+            ("run-b".to_owned(), Value::Null, json!("ambiguous")),
+        ],
+        "{caller:#}"
+    );
+    for wake in caller["wakes"].as_array().unwrap() {
+        assert_eq!(wake["run"], Value::Null, "{caller:#}");
+        assert_eq!(wake["ambiguous_among"], json!(["run-a", "run-b"]));
+    }
+    let shown: Vec<_> = caller["runs"][0]["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|stage| stage["stage"].as_str().unwrap())
+        .collect();
+    assert_eq!(shown, ["transport-accepted"], "{caller:#}");
+}
+
+/// Claim: a wake wholly before a `--since` cutoff keeps the turn it opened
+/// after the cutoff, so a later wake shown in the window owns only its own.
+/// Rejects matching turns on only the stages within the cutoff, which hands
+/// the earlier wake's turn to the later one.
+#[test]
+fn a_wake_before_the_cutoff_keeps_its_later_turn() {
+    let fixture = Fixture::new();
+    fixture.run(
+        "run-c",
+        &[
+            (1.0, "released", "codex-watch"),
+            (2.0, "transport-accepted", "codex-watch"),
+        ],
+    );
+    fixture.run(
+        "run-d",
+        &[
+            (7.0, "released", "codex-watch"),
+            (8.0, "transport-accepted", "codex-watch"),
+        ],
+    );
+    fixture.rollout(
+        &rollout_name("12-00-00", None),
+        &[
+            queue_turn(8.5, "c-turn"),
+            tokens(8.6, 10),
+            complete(8.7, "c-turn"),
+            queue_turn(9.0, "d-turn"),
+            tokens(9.1, 20),
+            tokens(9.2, 30),
+            complete(9.3, "d-turn"),
+        ],
+        1000,
+    );
+
+    let caller = fixture.report_since(5);
+    assert_eq!(
+        runs(&caller),
+        [("run-d".to_owned(), json!(2), Value::Null)],
+        "{caller:#}"
+    );
+    assert_eq!(
+        wakes(&caller),
+        [("d-turn".to_owned(), json!("run-d"), 2, "nothing".to_owned())],
         "{caller:#}"
     );
 }

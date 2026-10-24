@@ -982,9 +982,12 @@ agent-delegate delivery [--caller-session SESSION] [--since DURATION] [--json]
 
 For each caller, and each run within it, the report lists the stages and
 when each was observed; `--json` prints one `agent-delegate-delivery/1`
-document. `--caller-session` keeps the stages concerning that session and
-`--since` those observed within the duration. It only reads: it never
-repairs, backfills or acknowledges a run.
+document. `--caller-session` keeps the stages concerning that session.
+`--since` shows the stages observed within the duration and the wake turns
+of submissions accepted within it, and lists only the runs and callers with
+a stage shown; turns are still matched to submissions over every recorded
+stage, so a cutoff never changes which run owns a turn. It only reads: it
+never repairs, backfills or acknowledges a run.
 
 Requests are counted, not turns. For a Codex caller, each
 `transport-accepted` wake claims a turn of the caller's rollout whose
