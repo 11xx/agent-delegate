@@ -317,13 +317,16 @@ sums the wake turns and carrying_nothing_new those whose outcome is not
 context-emitted. A stale wake the hook blocked counts zero below Codex's
 compaction threshold; a wake turn opening above it compacts before the hook
 runs, and that compaction is counted. The rollout is found through the native
-Codex store and read from its last 16 MiB: a wake released before that
-window reads read-window, one with no matching turn wake-turn-not-found. A
-caller reads as not attributed, never zero, when its rollout is missing
-(recording-missing) or unreadable (recording-unreadable), when it is a Claude
-caller, since no stage names the transcript turn its admitted prompt opened
-(turn-correlation-unrecorded), for another harness (harness-unsupported) and
-for stages naming no caller (caller-unknown).
+Codex store with every earlier rollout of the thread beside it, a resumed
+thread continuing in a newer file, and read from the end of the newest back,
+16 MiB in all, a turn or response repeated in a later rollout read once.
+When earlier history is left unread, a wake released before the first record
+read reads outside-recording-window; one with no matching turn reads
+wake-turn-not-found. A caller reads as not attributed, never zero, when its
+rollout is missing (recording-missing) or unreadable (recording-unreadable),
+when it is a Claude caller, since no stage names the transcript turn its
+admitted prompt opened (turn-correlation-unrecorded), for another harness
+(harness-unsupported) and for stages naming no caller (caller-unknown).
 
 Harness adapters read JSON: status HANDLE --json, wait --json, watch --json,
 list --caller-session SESSION, and list --summary [--consumer NAME] --json for

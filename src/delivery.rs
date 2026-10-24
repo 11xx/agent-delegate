@@ -306,8 +306,8 @@ pub enum RequestBasis {
     TokenCountAdvances,
 }
 
-/// The turns a recording's tail holds. `window_start` is the first record's
-/// time when the read began inside the file.
+/// The turns read from a thread's recordings. `window_start` is the first
+/// record's time when earlier history of the thread was left unread.
 #[derive(Debug)]
 struct Recording {
     turns: Vec<Turn>,
@@ -315,16 +315,47 @@ struct Recording {
     basis: RequestBasis,
 }
 
-/// Read the last [`RECORDING_WINDOW`] bytes of a Codex rollout into turns.
-fn read_codex_recording(path: &Path) -> std::io::Result<Recording> {
-    let file = File::open(path)?;
-    let offset = file.metadata()?.len().saturating_sub(RECORDING_WINDOW);
+/// Read a thread's rollouts, oldest first, into turns: the newest from its
+/// end, then each earlier one while `budget` bytes in all remain. A thread
+/// resumed into a newer rollout keeps its earlier turns in the older ones.
+/// History left unread, by the budget, an unreadable earlier rollout, or an
+/// incomplete search for them, sets the window start.
+fn read_codex_recording(
+    occurrences: &[PathBuf],
+    complete: bool,
+    budget: u64,
+) -> std::io::Result<Recording> {
+    let mut segments = Vec::new();
+    let mut remaining = budget;
+    let mut truncated = !complete;
+    for (index, path) in occurrences.iter().rev().enumerate() {
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let opened = File::open(path).and_then(|file| Ok((file.metadata()?.len(), file)));
+        let (length, file) = match opened {
+            Ok(opened) => opened,
+            Err(error) if index == 0 => return Err(error),
+            Err(_) => {
+                truncated = true;
+                break;
+            }
+        };
+        let offset = length.saturating_sub(remaining);
+        remaining -= length - offset;
+        truncated |= offset > 0;
+        segments.push((file, offset));
+    }
     let mut reader = RolloutReader::default();
-    reader.read(file, offset, offset > 0)?;
+    for (index, (file, offset)) in segments.into_iter().rev().enumerate() {
+        reader.read(file, offset, index == 0 && truncated)?;
+    }
     Ok(reader.finish())
 }
 
-/// Turns and request evidence accumulated from a rollout.
+/// Turns and request evidence accumulated across a thread's rollouts.
+/// Turns and responses repeated in a later rollout are read once.
 #[derive(Default)]
 struct RolloutReader {
     turns: Vec<Turn>,
@@ -336,8 +367,8 @@ struct RolloutReader {
 }
 
 impl RolloutReader {
-    /// Read a rollout from `offset`; `boundary` marks its first record as the
-    /// start of the window.
+    /// Read one rollout from `offset`; `boundary` marks its first record as
+    /// the start of the window.
     fn read(&mut self, mut file: File, offset: u64, boundary: bool) -> std::io::Result<()> {
         file.seek(SeekFrom::Start(offset))?;
         let mut reader = BufReader::new(file);
@@ -478,8 +509,9 @@ pub enum Unattributed {
     TurnCorrelationUnrecorded,
     /// The report reads no recording of this harness.
     HarnessUnsupported,
-    /// The wake was released before the recording's read window begins.
-    ReadWindow,
+    /// The wake was released before the read window of the caller's
+    /// recordings begins, so its turn may lie in history left unread.
+    OutsideRecordingWindow,
     /// No turn of the recording was opened by this wake.
     WakeTurnNotFound,
 }
@@ -492,7 +524,7 @@ impl Unattributed {
             Self::RecordingUnreadable => "recording-unreadable",
             Self::TurnCorrelationUnrecorded => "turn-correlation-unrecorded",
             Self::HarnessUnsupported => "harness-unsupported",
-            Self::ReadWindow => "read-window",
+            Self::OutsideRecordingWindow => "outside-recording-window",
             Self::WakeTurnNotFound => "wake-turn-not-found",
         }
     }
@@ -567,26 +599,74 @@ pub struct Report {
     pub unreadable: Vec<String>,
 }
 
-/// Where a Codex thread's recording is, if the native store holds one.
-fn codex_recording(thread: &str) -> std::result::Result<Option<PathBuf>, ()> {
+/// A Codex thread's rollouts, oldest first, if the native store holds one:
+/// the occurrence the store resolves for the thread, which is its newest,
+/// and every earlier one found beside it. The flag says whether the search
+/// for earlier ones read every directory.
+fn codex_occurrences(thread: &str) -> std::result::Result<Option<(Vec<PathBuf>, bool)>, ()> {
     use agent_tapes_discovery::{Discovery, Harness};
-    let mut found = None;
     for store in Discovery::from_env().stores() {
         if store.harness() != Harness::Codex {
             continue;
         }
-        match store.locate_exact(thread) {
-            Ok(Some(session)) => {
-                found = session.locator().map(Path::to_path_buf);
-                if found.is_some() {
-                    break;
+        let located = match store.locate_exact(thread) {
+            Ok(session) => session.and_then(|session| session.locator().map(Path::to_path_buf)),
+            Err(_) => return Err(()),
+        };
+        let Some(located) = located else {
+            continue;
+        };
+        let mut occurrences = Vec::new();
+        let complete = store
+            .root()
+            .is_none_or(|root| rollouts_of(root, thread, &mut occurrences));
+        let modified = |path: &PathBuf| {
+            std::fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+        };
+        let newest = modified(&located);
+        occurrences.retain(|path| *path != located && modified(path) <= newest);
+        occurrences.sort_by_cached_key(|path| (modified(path), path.clone()));
+        occurrences.push(located);
+        return Ok(Some((occurrences, complete)));
+    }
+    Ok(None)
+}
+
+/// Collect the rollouts of `thread` below `directory`, plain or resumed
+/// (`rollout-STAMP-THREAD[_ROLLOUT].jsonl`), returning whether every
+/// directory could be read.
+fn rollouts_of(directory: &Path, thread: &str, found: &mut Vec<PathBuf>) -> bool {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return false;
+    };
+    let mut complete = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => complete &= rollouts_of(&path, thread, found),
+            Ok(kind) if kind.is_file() => {
+                let named = entry.file_name().to_str().is_some_and(|name| {
+                    name.strip_prefix("rollout-")
+                        .and_then(|rest| rest.strip_suffix(".jsonl"))
+                        .and_then(|rest| rest.split('_').next())
+                        .and_then(|stem| stem.strip_suffix(thread))
+                        .is_some_and(|stamp| stamp.ends_with('-'))
+                });
+                if named {
+                    found.push(path);
                 }
             }
-            Ok(None) => {}
-            Err(_) => return Err(()),
+            Ok(_) => {}
+            Err(_) => complete = false,
         }
     }
-    Ok(found)
+    complete
 }
 
 /// Read every run's stages, grouped by the caller each concerns. With a
@@ -674,14 +754,16 @@ fn attribute(caller: Option<Target>, runs: BTreeMap<String, Vec<StageEntry>>) ->
         "claude" => return not_attributed(caller, runs, Unattributed::TurnCorrelationUnrecorded),
         _ => return not_attributed(caller, runs, Unattributed::HarnessUnsupported),
     }
-    let recording = match codex_recording(&target.session) {
-        Ok(Some(path)) => match read_codex_recording(&path) {
-            Ok(recording) => recording,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return not_attributed(caller, runs, Unattributed::RecordingMissing)
+    let recording = match codex_occurrences(&target.session) {
+        Ok(Some((occurrences, complete))) => {
+            match read_codex_recording(&occurrences, complete, RECORDING_WINDOW) {
+                Ok(recording) => recording,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return not_attributed(caller, runs, Unattributed::RecordingMissing)
+                }
+                Err(_) => return not_attributed(caller, runs, Unattributed::RecordingUnreadable),
             }
-            Err(_) => return not_attributed(caller, runs, Unattributed::RecordingUnreadable),
-        },
+        }
         Ok(None) => return not_attributed(caller, runs, Unattributed::RecordingMissing),
         Err(()) => return not_attributed(caller, runs, Unattributed::RecordingUnreadable),
     };
@@ -731,7 +813,7 @@ fn attribute_codex(
             .window_start
             .is_some_and(|window| released < window)
         {
-            reasons.insert(run, Unattributed::ReadWindow);
+            reasons.insert(run, Unattributed::OutsideRecordingWindow);
             continue;
         }
         let found = recording
@@ -939,7 +1021,8 @@ mod tests {
             ]
             .concat(),
         );
-        let recording = read_codex_recording(&path).unwrap();
+        let recording =
+            read_codex_recording(std::slice::from_ref(&path), true, RECORDING_WINDOW).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(recording.turns.len(), 1);
         assert_eq!(recording.turns[0].requests, 2);
@@ -965,7 +1048,8 @@ mod tests {
             ]
             .concat(),
         );
-        let recording = read_codex_recording(&path).unwrap();
+        let recording =
+            read_codex_recording(std::slice::from_ref(&path), true, RECORDING_WINDOW).unwrap();
         let _ = std::fs::remove_file(&path);
         let foreign: Vec<_> = recording
             .turns
@@ -975,6 +1059,55 @@ mod tests {
         assert_eq!(
             foreign,
             [("other", true), ("ours", false), ("blocked", false)]
+        );
+    }
+
+    /// Claim: the read budget is shared by a thread's rollouts from the
+    /// newest back, and the window starts inside the earliest one it
+    /// reached. Rejects a budget per file, which reads past the bound, and a
+    /// read that hides that earlier history was left unread.
+    #[test]
+    fn earlier_rollouts_share_one_read_budget() {
+        let earliest = write(
+            "earliest",
+            &started("2026-10-24T12:00:00.000Z", "first", "queue"),
+        );
+        let earlier = write(
+            "earlier",
+            &[
+                started("2026-10-24T12:00:01.000Z", "second", "queue"),
+                started("2026-10-24T12:00:02.000Z", "third", "queue"),
+            ]
+            .concat(),
+        );
+        let newest = write(
+            "newest",
+            &started("2026-10-24T12:00:03.000Z", "fourth", "queue"),
+        );
+        let length = |path: &PathBuf| std::fs::metadata(path).unwrap().len();
+        let budget = length(&newest) + length(&earlier) - 1;
+        let occurrences = [earliest.clone(), earlier.clone(), newest.clone()];
+        let recording = read_codex_recording(&occurrences, true, budget).unwrap();
+        let whole = read_codex_recording(&occurrences, true, RECORDING_WINDOW).unwrap();
+        let unsearched = read_codex_recording(&occurrences, false, RECORDING_WINDOW).unwrap();
+        for path in occurrences {
+            let _ = std::fs::remove_file(path);
+        }
+        let turns: Vec<_> = recording
+            .turns
+            .iter()
+            .map(|turn| turn.id.as_str())
+            .collect();
+        assert_eq!(turns, ["third", "fourth"]);
+        assert_eq!(
+            recording.window_start,
+            Some("2026-10-24T12:00:02Z".parse().unwrap())
+        );
+        assert_eq!(whole.turns.len(), 4);
+        assert_eq!(whole.window_start, None);
+        assert_eq!(
+            unsearched.window_start,
+            Some("2026-10-24T12:00:00Z".parse().unwrap())
         );
     }
 
@@ -991,7 +1124,8 @@ mod tests {
             "window",
             &[filler, started("2026-10-24T12:00:00.000Z", "late", "queue")].concat(),
         );
-        let recording = read_codex_recording(&path).unwrap();
+        let recording =
+            read_codex_recording(std::slice::from_ref(&path), true, RECORDING_WINDOW).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(recording.turns.len(), 1);
         assert_eq!(

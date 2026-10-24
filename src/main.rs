@@ -178,7 +178,7 @@ enum Command {
     ///
     /// Read only. A Codex caller's requests are the distinct responses of
     /// the queue-triggered turns its runs' wakes opened, compactions
-    /// included, read from the last 16 MiB of its rollout; a caller whose
+    /// included, read from the last 16 MiB of its rollouts; a caller whose
     /// turns cannot be correlated reads as not attributed. No stage says a
     /// model read or understood a result.
     Delivery(DeliveryArgs),

@@ -209,6 +209,22 @@ fn wakes(caller: &Value) -> Vec<(String, Value, u64, String)> {
         .collect()
 }
 
+/// Each run as (run, requests, reason).
+fn runs(caller: &Value) -> Vec<(String, Value, Value)> {
+    caller["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| {
+            (
+                run["run"].as_str().unwrap().to_owned(),
+                run["requests"].clone(),
+                run.get("requests_reason").cloned().unwrap_or(Value::Null),
+            )
+        })
+        .collect()
+}
+
 /// Claim: a pre-sampling remote compaction in a wake turn the hook then
 /// blocked is one provider request, counted from its usage record although
 /// Codex's cumulative `token_count` total stands still for it. Rejects a
@@ -322,5 +338,76 @@ fn a_rollout_without_usage_records_counts_total_advances() {
     assert_eq!(
         caller["request_basis"], "token-count-advances",
         "{caller:#}"
+    );
+}
+
+/// Claim: once a thread continues in a newer rollout, a wake released before
+/// it claims its turn in the earlier rollout, and the newer rollout's turn
+/// stays with the wake that opened it. Rejects reading only the newest
+/// occurrence, which lets an old wake take a resumed thread's new turn and
+/// leaves the new wake unattributed.
+#[test]
+fn an_earlier_wake_keeps_its_turn_in_the_earlier_rollout() {
+    let fixture = Fixture::new();
+    fixture.run(
+        "run-old",
+        &[
+            (1.0, "released", "codex-watch"),
+            (2.0, "transport-accepted", "codex-watch"),
+        ],
+    );
+    fixture.run(
+        "run-new",
+        &[
+            (10.0, "released", "codex-watch"),
+            (11.0, "transport-accepted", "codex-watch"),
+        ],
+    );
+    fixture.rollout(
+        &rollout_name("12-00-00", None),
+        &[
+            queue_turn(3.0, "old-turn"),
+            tokens(3.1, 10),
+            complete(3.2, "old-turn"),
+        ],
+        1000,
+    );
+    fixture.rollout(
+        &rollout_name("12-00-10", Some("019f0000-0000-7000-8000-0000000000d2")),
+        &[
+            queue_turn(12.0, "new-turn"),
+            tokens(12.1, 20),
+            tokens(12.2, 30),
+            complete(12.3, "new-turn"),
+        ],
+        2000,
+    );
+
+    let caller = fixture.report();
+    assert_eq!(
+        wakes(&caller),
+        [
+            (
+                "old-turn".to_owned(),
+                json!("run-old"),
+                1,
+                "nothing".to_owned()
+            ),
+            (
+                "new-turn".to_owned(),
+                json!("run-new"),
+                2,
+                "nothing".to_owned()
+            ),
+        ],
+        "{caller:#}"
+    );
+    assert_eq!(caller["requests"], 3, "{caller:#}");
+    assert_eq!(
+        runs(&caller),
+        [
+            ("run-new".to_owned(), json!(2), Value::Null),
+            ("run-old".to_owned(), json!(1), Value::Null),
+        ]
     );
 }
