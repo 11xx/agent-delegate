@@ -28,7 +28,10 @@ memory scope. Helpers that outlive their caller start in scopes of their own: th
 `follow-up` keeper (`agent-delegate-follow-up-<handle>-<index>`), each
 completion watcher (`agent-delegate-watch-<handle>-<attempt>`) and the
 `wait --cancel-on-hangup` guardian (`agent-delegate-wait-<handle>-<pid>`), so
-a waiter killed together with its unit still cancels its run. A unit name
+a waiter killed together with its unit still cancels its run. The detached
+writer that records delivery stages is the exception: it outlives the
+command that handed it the stages but stays in that command's cgroup, so
+stopping the caller's unit can end it before it appends them. A unit name
 past systemd's 255-character limit, as a long `--label` produces, keeps its
 leading part and ends in a digest of the whole name. The run record's
 `supervisor_unit` holds the unit and the cgroup the supervisor read from its
@@ -987,9 +990,12 @@ For each caller, and each run within it, the report lists the stages and
 when each was observed; `--json` prints one `agent-delegate-delivery/1`
 document. `--caller-session` keeps the stages concerning that session.
 `--since` shows the stages observed within the duration and the wake turns
-of submissions accepted within it, and lists only the runs and callers with
-a stage shown; turns are still matched to submissions over every recorded
-stage, so a cutoff never changes which run owns a turn. It only reads: it
+of every submission group with a submission accepted within it, and lists
+only the runs and callers with a stage shown. A group straddling the cutoff
+keeps all its turns, those of its earlier submissions included, and a group
+of several runs' submissions still owns none of them. Turns are matched to
+submissions over every recorded stage, so a cutoff never changes which run
+owns a turn. It only reads: it
 never repairs, backfills or acknowledges a run.
 
 Requests are counted, not turns. For a Codex caller, each

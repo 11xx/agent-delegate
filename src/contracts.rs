@@ -303,9 +303,10 @@ delivery [--caller-session SESSION] [--since DURATION] [--json] reports, per
 caller and run, the recorded stages and when each was observed, and the lead
 provider requests delegated delivery cost; --json prints one
 agent-delegate-delivery/1 document. --since shows the stages observed within
-the duration and the wake turns of submissions accepted within it, while
-turns are matched over every recorded stage, so a cutoff never changes which
-run owns a turn. It only reads. Requests are counted, not
+the duration and the wake turns of every submission group with a submission
+accepted within it: a group straddling the cutoff keeps all its turns, and a
+group of several runs' submissions still owns none. Turns are matched over
+every recorded stage, so a cutoff never changes which run owns a turn. It only reads. Requests are counted, not
 turns. For a Codex caller each transport-accepted wake claims a turn of the
 caller's rollout with turn_attribution.turn_trigger queue that started after
 the wake's released stage and is not another sender's queued message (a turn
@@ -1069,7 +1070,9 @@ run lifecycle
   unit that dispatched it: before `run` returns, the supervisor runs in the
   transient agent-delegate-supervisor-<handle>.scope, and the backend runs
   inside it or in its memory scope. Queue and follow-up keepers, completion
-  watchers and --cancel-on-hangup guardians start in scopes of their own.
+  watchers and --cancel-on-hangup guardians start in scopes of their own;
+  the detached delivery-stage writer stays in its caller's cgroup, so
+  stopping that unit can lose the stages it was handed.
   A unit name past systemd's 255-character limit keeps its leading part and
   ends in a digest of the whole name. Helper arguments reach the helper
   verbatim: systemd-run is given --expand-environment=no where it has it.

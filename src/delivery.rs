@@ -159,7 +159,8 @@ const STAGE_SYNC_DELAY_OVERRIDE: &str = "AGENT_DELEGATE_STAGE_SYNC_DELAY_MS";
 /// soon as the writer starts: no delivery waits on the event log's lock or
 /// its fsync. The writer holds no stdio, so a caller that waits for this
 /// process's output, as Codex does for `hook codex`, never waits for it, and
-/// it outlives this process. Each stage keeps the time it was observed as
+/// it outlives this process, though not its cgroup: stopping the caller's
+/// unit can end it before it appends the stages. Each stage keeps the time it was observed as
 /// `at`; the event's own `ts` is when the writer appended it.
 pub fn defer(paths: &RunPaths, stages: &[StageRecord]) {
     if stages.is_empty() || !paths.events.exists() {
