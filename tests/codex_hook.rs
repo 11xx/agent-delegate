@@ -2,8 +2,9 @@
 mod executable;
 #[path = "common/run_wait.rs"]
 mod run_wait;
+use agent_delegate::control::{render_follow_up_notice, ControlOutcome};
 use agent_delegate::events::{self, COLLECT_CONSUMER};
-use agent_delegate::{RunPaths, RunStore};
+use agent_delegate::{completion_notification_message, RunPaths, RunStore};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
@@ -19,6 +20,7 @@ struct Fixture {
     state: PathBuf,
     repo: PathBuf,
     brief: PathBuf,
+    hold: PathBuf,
 }
 
 impl Fixture {
@@ -36,8 +38,15 @@ impl Fixture {
         fs::create_dir_all(&repo).unwrap();
         let brief = root.join("brief.md");
         fs::write(&brief, "A bounded fixture run.\n").unwrap();
+        let hold = root.join("hold");
         executable::write_executable(&bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"claude\",\"effort\":\"low\",\"model\":\"fixture-model\",\"profile\":\"implement\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n");
-        executable::write_executable(&bin.join("claude"), "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"00000000-0000-4000-8000-000000000001\"}' '{\"type\":\"result\",\"session_id\":\"00000000-0000-4000-8000-000000000001\",\"result\":\"done\"}'\n");
+        executable::write_executable(
+            &bin.join("claude"),
+            format!(
+                "#!/bin/sh\nwhile [ -e '{}' ]; do sleep 0.05; done\n",
+                hold.display()
+            ) + "printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"00000000-0000-4000-8000-000000000001\"}' '{\"type\":\"result\",\"session_id\":\"00000000-0000-4000-8000-000000000001\",\"result\":\"done\"}'\n",
+        );
 
         Self {
             root,
@@ -45,6 +54,7 @@ impl Fixture {
             state,
             repo,
             brief,
+            hold,
         }
     }
 
@@ -85,6 +95,23 @@ impl Fixture {
     /// Launch a run for `thread` and wait until it is finished without
     /// collecting it.
     fn finished_run(&self, thread: &str) -> String {
+        let handle = self.launch(thread);
+        self.await_finished(&handle);
+        handle
+    }
+
+    /// Launch a run for `thread` whose backend stays running, with no exit
+    /// record and no terminal event, until [`Self::release`].
+    fn held_run(&self, thread: &str) -> String {
+        fs::write(&self.hold, "").unwrap();
+        self.launch(thread)
+    }
+
+    fn release(&self) {
+        fs::remove_file(&self.hold).unwrap();
+    }
+
+    fn launch(&self, thread: &str) -> String {
         let output = self
             .command()
             .args([
@@ -106,20 +133,22 @@ impl Fixture {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let handle = String::from_utf8(output.stdout)
+        String::from_utf8(output.stdout)
             .unwrap()
             .lines()
             .find_map(|line| line.strip_prefix("handle: "))
             .unwrap()
-            .to_owned();
-        let paths = self.paths(&handle);
+            .to_owned()
+    }
+
+    fn await_finished(&self, handle: &str) {
+        let paths = self.paths(handle);
         run_wait::until(&paths, "finished run", || {
             events::pending(&paths, COLLECT_CONSUMER)
                 .ok()
                 .flatten()
                 .is_some()
         });
-        handle
     }
 
     fn hook(&self, stdin: &str) -> Output {
@@ -146,6 +175,23 @@ impl Fixture {
         let output = self.hook(&format!("{{\"session_id\":\"{thread}\"}}"));
         hook_context(&output.stdout)
     }
+
+    /// Submit `prompt` to the hook as Codex does for a `UserPromptSubmit`.
+    fn submit(&self, thread: &str, prompt: &str) -> Output {
+        self.hook(
+            &serde_json::json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": thread,
+                "prompt": prompt,
+            })
+            .to_string(),
+        )
+    }
+
+    /// Submit the bare wake line a completion watcher queues for `thread`.
+    fn wake(&self, thread: &str) -> Output {
+        self.submit(thread, &completion_notification_message(thread))
+    }
 }
 
 impl Drop for Fixture {
@@ -160,6 +206,49 @@ fn block_handles(output: &str) -> Vec<String> {
         .filter_map(|line| line.strip_prefix("[agent-delegate] run "))
         .map(|rest| rest.split(' ').next().unwrap().to_owned())
         .collect()
+}
+
+/// The reason of a `decision: block` answer, which never carries context.
+fn rejection(stdout: &[u8]) -> Option<String> {
+    if stdout.is_empty() {
+        return None;
+    }
+    let payload: serde_json::Value = serde_json::from_slice(stdout).unwrap();
+    payload.get("decision")?;
+    assert_eq!(payload["decision"], "block", "{payload}");
+    assert!(
+        payload.get("hookSpecificOutput").is_none(),
+        "a rejection carried context: {payload}"
+    );
+    Some(payload["reason"].as_str().unwrap().to_owned())
+}
+
+/// Controls holding one automatic follow-up launch in `outcome`, kept by this
+/// test process so that reading them leaves the launch unresolved.
+fn pending_launch_controls(outcome: &str) -> serde_json::Value {
+    let stat = fs::read_to_string(format!("/proc/{}/stat", std::process::id())).unwrap();
+    let start: u64 = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .parse()
+        .unwrap();
+    serde_json::json!({
+        "follow_up": [{"command_id": "pending-launch", "requester": null, "digest": "fixture", "outcome": outcome,
+            "detail": "launch pending", "keeper": {"pid": std::process::id(),
+                "boot_id": fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim(),
+                "start_time_ticks": start}}]
+    })
+}
+
+/// Append a line no event parser accepts, returning the log as it was.
+fn break_log(paths: &RunPaths) -> String {
+    let text = fs::read_to_string(&paths.events).unwrap();
+    fs::write(&paths.events, format!("{text}{{not json}}\n")).unwrap();
+    text
 }
 
 fn hook_context(stdout: &[u8]) -> String {
@@ -340,22 +429,7 @@ fn hook_defers_live_launch_outcomes_and_delivers_the_final_rejection_once() {
         let fixture = Fixture::new();
         let handle = fixture.finished_run("T1");
         let paths = fixture.paths(&handle);
-        let stat = fs::read_to_string(format!("/proc/{}/stat", std::process::id())).unwrap();
-        let start: u64 = stat
-            .rsplit_once(')')
-            .unwrap()
-            .1
-            .split_whitespace()
-            .nth(19)
-            .unwrap()
-            .parse()
-            .unwrap();
-        let mut controls = serde_json::json!({
-            "follow_up": [{"command_id": "pending-launch", "requester": null, "digest": "fixture", "outcome": outcome,
-                "detail": "launch pending", "keeper": {"pid": std::process::id(),
-                    "boot_id": fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim(),
-                    "start_time_ticks": start}}]
-        });
+        let mut controls = pending_launch_controls(outcome);
         fs::write(paths.dir.join("controls.json"), controls.to_string()).unwrap();
         let later = fixture.finished_run("T1");
         assert_eq!(block_handles(&fixture.hook_stdout("T1")), vec![later]);
@@ -434,4 +508,272 @@ fn oversized_follow_up_outcomes_do_not_starve_later_completions() {
     assert_eq!(result["follow_up"][0]["detail"], diagnostic);
     assert_eq!(result["follow_up"].as_array().unwrap().len(), 41);
     assert_eq!(fixture.hook_stdout("T1"), "");
+}
+
+/// A bare wake whose only result the hook already attached is consumed with a
+/// reason instead of reaching the model with nothing to deliver, and the
+/// rejection records nothing.
+#[test]
+fn bare_wake_after_the_hook_reported_the_run_is_rejected() {
+    let fixture = Fixture::new();
+    let handle = fixture.finished_run("T1");
+    assert_eq!(
+        block_handles(&fixture.hook_stdout("T1")),
+        vec![handle.clone()]
+    );
+    let log = fs::read(fixture.paths(&handle).events).unwrap();
+    let reason = rejection(&fixture.wake("T1").stdout).expect("the stale wake was not rejected");
+    assert!(!reason.trim().is_empty());
+    assert_eq!(fs::read(fixture.paths(&handle).events).unwrap(), log);
+}
+
+/// A bare wake for a result the caller already collected with `wait` is
+/// rejected, and the rejection acknowledges nothing for the hook.
+#[test]
+fn bare_wake_after_wait_collected_the_run_is_rejected() {
+    let fixture = Fixture::new();
+    let handle = fixture.finished_run("T1");
+    let output = fixture
+        .command()
+        .args(["wait", &handle, "--timeout", "10"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let reason = rejection(&fixture.wake("T1").stdout).expect("the stale wake was not rejected");
+    assert!(!reason.trim().is_empty());
+    assert!(events::pending(&fixture.paths(&handle), "codex-hook")
+        .unwrap()
+        .is_some());
+}
+
+/// A bare wake with a finished result attaches it as context, without a
+/// rejection, and acknowledges it.
+#[test]
+fn bare_wake_with_a_finished_run_attaches_it_without_rejecting() {
+    let fixture = Fixture::new();
+    let handle = fixture.finished_run("T1");
+    let output = fixture.wake("T1");
+    assert_eq!(rejection(&output.stdout), None);
+    assert_eq!(
+        block_handles(&hook_context(&output.stdout)),
+        vec![handle.clone()]
+    );
+    assert!(events::pending(&fixture.paths(&handle), "codex-hook")
+        .unwrap()
+        .is_none());
+}
+
+/// Only a `UserPromptSubmit` whose entire prompt is its own thread's wake line
+/// can be rejected. Every other prompt reaches the model, including a decorated
+/// wake, and an ordinary prompt still collects.
+#[test]
+fn only_the_exact_wake_line_of_the_thread_can_be_rejected() {
+    let fixture = Fixture::new();
+    let reported = fixture.finished_run("T1");
+    fixture.hook_stdout("T1");
+    assert!(rejection(&fixture.wake("T1").stdout).is_some());
+    let wake = completion_notification_message("T1");
+    let notice = render_follow_up_notice(
+        &fixture.paths(&reported),
+        &[ControlOutcome {
+            handle: reported.clone(),
+            command_id: "rejected-brief".into(),
+            outcome: "rejected".into(),
+            detail: Some("fixture launch refused".into()),
+            new_handle: None,
+            command_ids: Vec::new(),
+            superseded_by: None,
+        }],
+    );
+    let submit = |fields: serde_json::Value| {
+        let mut payload = serde_json::json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "T1",
+        });
+        for (name, value) in fields.as_object().unwrap() {
+            if value.is_null() {
+                payload.as_object_mut().unwrap().remove(name);
+            } else {
+                payload[name] = value.clone();
+            }
+        }
+        payload
+    };
+    let prompts = [
+        "continue".to_owned(),
+        completion_notification_message("T2"),
+        format!("\"{wake}\""),
+        format!("> {wake}"),
+        format!("Why did this arrive?\n{wake}"),
+        format!("{wake}\nWhy did this arrive?"),
+        format!("{wake}\n"),
+        format!(" {wake}"),
+        wake.trim_end_matches(" --ack").to_owned(),
+        format!("{wake}\n{notice}"),
+    ];
+    let mut payloads: Vec<_> = prompts
+        .iter()
+        .map(|prompt| submit(serde_json::json!({ "prompt": prompt })))
+        .collect();
+    payloads.extend([
+        submit(serde_json::json!({})),
+        submit(serde_json::json!({ "prompt": 7 })),
+        submit(serde_json::json!({ "prompt": wake, "hook_event_name": null })),
+        submit(serde_json::json!({ "prompt": wake, "hook_event_name": "Stop" })),
+        submit(serde_json::json!({ "prompt": wake, "session_id": "T2" })),
+    ]);
+    for payload in payloads {
+        let output = fixture.hook(&payload.to_string());
+        assert!(
+            output.stdout.is_empty(),
+            "{payload}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    let output = fixture
+        .hook(&submit(serde_json::json!({ "prompt": wake, "session_id": null })).to_string());
+    assert!(output.stdout.is_empty());
+    assert!(!output.stderr.is_empty());
+
+    let later = fixture.finished_run("T1");
+    let output = fixture.submit("T1", "continue");
+    assert_eq!(rejection(&output.stdout), None);
+    assert_eq!(block_handles(&hook_context(&output.stdout)), vec![later]);
+}
+
+/// A scan that cannot settle a run never rejects the wake: an unreadable log,
+/// a launch still in flight or unreadable launch outcomes all keep it, a
+/// healthy result beside them is still attached and acknowledged, and the
+/// uncertain runs stay pending.
+#[test]
+fn uncertain_scans_keep_the_wake_and_still_attach_healthy_results() {
+    let fixture = Fixture::new();
+    let broken = fixture.finished_run("T1");
+    break_log(&fixture.paths(&broken));
+    let output = fixture.wake("T1");
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8(output.stderr).unwrap().contains(&broken));
+
+    let controls = [
+        pending_launch_controls("accepted").to_string(),
+        pending_launch_controls("dispatching").to_string(),
+        "{broken".to_owned(),
+    ];
+    for controls in &controls {
+        let fixture = Fixture::new();
+        let deferred = fixture.finished_run("T1");
+        let paths = fixture.paths(&deferred);
+        fs::write(paths.dir.join("controls.json"), controls).unwrap();
+        assert!(fixture.wake("T1").stdout.is_empty(), "{controls}");
+        assert!(events::pending(&paths, "codex-hook").unwrap().is_some());
+
+        let fixture = Fixture::new();
+        let reported = fixture.finished_run("T1");
+        fixture.hook_stdout("T1");
+        let paths = fixture.paths(&reported);
+        fs::write(paths.dir.join("controls.json"), controls).unwrap();
+        assert!(fixture.wake("T1").stdout.is_empty(), "{controls}");
+    }
+
+    let fixture = Fixture::new();
+    let broken = fixture.finished_run("T1");
+    let deferred = fixture.finished_run("T1");
+    let healthy = fixture.finished_run("T1");
+    let log = break_log(&fixture.paths(&broken));
+    fs::write(
+        fixture.paths(&deferred).dir.join("controls.json"),
+        pending_launch_controls("accepted").to_string(),
+    )
+    .unwrap();
+    let output = fixture.wake("T1");
+    assert_eq!(rejection(&output.stdout), None);
+    assert_eq!(
+        block_handles(&hook_context(&output.stdout)),
+        vec![healthy.clone()]
+    );
+    assert!(events::pending(&fixture.paths(&healthy), "codex-hook")
+        .unwrap()
+        .is_none());
+    assert!(fixture.wake("T1").stdout.is_empty());
+    assert!(events::pending(&fixture.paths(&deferred), "codex-hook")
+        .unwrap()
+        .is_some());
+    fs::write(fixture.paths(&broken).events, log).unwrap();
+    assert!(events::pending(&fixture.paths(&broken), "codex-hook")
+        .unwrap()
+        .is_some());
+}
+
+/// An exit record whose terminal event the hook cannot see never lets the wake
+/// be rejected. A log that lost its terminal event is backfilled from the exit
+/// record and attached; a run with no event log keeps the wake.
+#[test]
+fn an_exit_record_without_a_visible_terminal_event_keeps_the_wake() {
+    let fixture = Fixture::new();
+    let handle = fixture.finished_run("T1");
+    let paths = fixture.paths(&handle);
+    let text = fs::read_to_string(&paths.events).unwrap();
+    let unterminated: String = text
+        .split_inclusive('\n')
+        .take_while(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            !events::is_terminal(event["kind"].as_str().unwrap())
+        })
+        .collect();
+    assert!(unterminated.len() < text.len());
+    fs::write(&paths.events, unterminated).unwrap();
+    let output = fixture.wake("T1");
+    assert_eq!(rejection(&output.stdout), None);
+    assert_eq!(block_handles(&hook_context(&output.stdout)), vec![handle]);
+
+    let handle = fixture.finished_run("T1");
+    let paths = fixture.paths(&handle);
+    fs::remove_file(&paths.events).unwrap();
+    assert!(paths.read_exit_stored().unwrap().is_some());
+    assert!(events::pending(&paths, "codex-hook").unwrap().is_none());
+    let output = fixture.wake("T1");
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+/// A run directory without metadata cannot be attributed: an abandoned
+/// dispatch holding no result leaves a stale wake rejected, while one holding
+/// an exit record keeps the wake.
+#[test]
+fn a_run_without_metadata_keeps_the_wake_only_while_it_could_hold_a_result() {
+    let fixture = Fixture::new();
+    fixture.finished_run("T1");
+    fixture.hook_stdout("T1");
+    let abandoned = fixture.paths("claude-20260101T000000Z-0000");
+    fs::create_dir_all(&abandoned.dir).unwrap();
+    fs::write(&abandoned.log, "").unwrap();
+    assert!(rejection(&fixture.wake("T1").stdout).is_some());
+
+    let unattributed = fixture.finished_run("T1");
+    let paths = fixture.paths(&unattributed);
+    fs::remove_file(&paths.meta).unwrap();
+    assert!(paths.read_exit_stored().unwrap().is_some());
+    assert!(fixture.wake("T1").stdout.is_empty());
+}
+
+/// Rejecting a stale wake while another run is still live consumes nothing:
+/// that run's result is attached by the wake its completion brings, and the
+/// wake after that is rejected again.
+#[test]
+fn a_run_finishing_after_a_rejection_is_attached_by_the_next_wake() {
+    let fixture = Fixture::new();
+    fixture.finished_run("T1");
+    fixture.hook_stdout("T1");
+    let live = fixture.held_run("T1");
+    assert!(fixture.paths(&live).read_exit_stored().unwrap().is_none());
+    assert!(rejection(&fixture.wake("T1").stdout).is_some());
+    fixture.release();
+    fixture.await_finished(&live);
+    let output = fixture.wake("T1");
+    assert_eq!(rejection(&output.stdout), None);
+    assert_eq!(block_handles(&hook_context(&output.stdout)), vec![live]);
+    assert!(rejection(&fixture.wake("T1").stdout).is_some());
 }

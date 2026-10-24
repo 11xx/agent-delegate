@@ -18,8 +18,8 @@ use agent_delegate::{
     arm_completion_watch, backend_contracts, bind_identified_executor,
     build_claude_invocation_with_steering, build_codex_invocation,
     build_codex_steerable_invocation, build_opencode_invocation, build_pi_invocation_with_steering,
-    close_computer_use_playground, computer_use_contract, deadline_from,
-    default_first_output_timeout, hand_off_playground, host_cleanup_pending,
+    close_computer_use_playground, completion_notification_message, computer_use_contract,
+    deadline_from, default_first_output_timeout, hand_off_playground, host_cleanup_pending,
     inspect_completion_watch, inspect_status, is_process_alive, kill_child, observe_first_artifact,
     profile_is_write_shaped, reconcile_orphaned_computer_use_run, record_arc_end, record_dispatch,
     record_supervisor_failure, render_completion_watch, render_status, resolve_route,
@@ -899,9 +899,11 @@ struct EventsArgs {
 
 #[derive(Debug, Subcommand)]
 enum HookCommand {
-    /// Include retained automatic follow-up outcomes and rejection reasons.
     /// Codex `UserPromptSubmit` hook: emit finished, unreported runs of the
-    /// payload's `session_id` thread as JSON additionalContext and mark them reported.
+    /// payload's `session_id` thread as JSON additionalContext, with retained
+    /// automatic follow-up outcomes and rejection reasons, and mark them
+    /// reported. A prompt that is exactly the thread's completion wake line is
+    /// rejected with decision block while a complete scan shows no result owed.
     Codex,
 }
 
@@ -3522,6 +3524,8 @@ fn command_ack(args: AckArgs) -> Result<()> {
 const CODEX_HOOK_CONSUMER: &str = "codex-hook";
 const CODEX_HOOK_OUTPUT_LIMIT: usize = 8000;
 const CODEX_HOOK_BLOCK_OUTPUT_LIMIT: usize = 6000;
+const CODEX_HOOK_STALE_WAKE_REASON: &str =
+    "[agent-delegate] no delegated result is owed to this thread";
 
 fn command_hook_codex() -> Result<()> {
     let mut input = String::new();
@@ -3532,35 +3536,35 @@ fn command_hook_codex() -> Result<()> {
         .and_then(serde_json::Value::as_str)
         .context("hook payload has no session_id")?;
     let store = RunStore::from_env()?;
+    let (runs, unattributed) = thread_event_runs(&store, thread)?;
+    // A bare wake is rejected only while every run in the store reads as
+    // owing this thread nothing. A run without metadata cannot be attributed,
+    // so it reads that way only while it holds no result at all.
+    let mut stale_wake = is_bare_completion_wake(&payload, thread)
+        && unattributed
+            .iter()
+            .all(|paths| !paths.events.exists() && holds_no_result(paths));
     let mut finished = Vec::new();
-    for paths in matching_event_runs(&store, Some(thread))? {
-        let pending = |consumer| agent_delegate::events::pending(&paths, consumer);
-        match (
-            pending(CODEX_HOOK_CONSUMER),
-            pending(agent_delegate::events::COLLECT_CONSUMER),
-        ) {
-            (Ok(Some(terminal)), Ok(Some(_))) => {
-                match agent_delegate::control::follow_up_outcomes(&paths) {
-                    Ok(outcomes)
-                        if !outcomes.iter().any(|command| command.outcome == "accepted") =>
-                    {
-                        finished.push((paths, terminal, outcomes));
-                    }
-                    Ok(_) => {}
-                    Err(error) => eprintln!(
-                        "agent-delegate hook codex: defer {}: {error:#}",
-                        paths.handle
-                    ),
-                }
+    for paths in runs {
+        match codex_hook_run(&paths) {
+            CodexHookRun::Finished(terminal, outcomes) => {
+                stale_wake = false;
+                finished.push((paths, *terminal, outcomes));
             }
-            (Err(error), _) | (_, Err(error)) => {
-                eprintln!(
-                    "agent-delegate hook codex: skip {}: {error:#}",
-                    paths.handle
-                );
+            CodexHookRun::Taken => {
+                stale_wake = stale_wake
+                    && agent_delegate::control::follow_up_outcomes(&paths)
+                        .is_ok_and(|outcomes| launches_settled(&outcomes));
             }
-            _ => {}
+            CodexHookRun::Unfinished => stale_wake = stale_wake && holds_no_result(&paths),
+            CodexHookRun::Unsettled => stale_wake = false,
         }
+    }
+    if stale_wake {
+        return write_codex_hook_output(&serde_json::json!({
+            "decision": "block",
+            "reason": CODEX_HOOK_STALE_WAKE_REASON,
+        }));
     }
     finished.sort_by_key(|(_, terminal, _)| terminal.ts);
 
@@ -3581,16 +3585,12 @@ fn command_hook_codex() -> Result<()> {
         ));
     }
     if !output.is_empty() {
-        let payload = serde_json::json!({
+        write_codex_hook_output(&serde_json::json!({
             "hookSpecificOutput": {
                 "hookEventName": "UserPromptSubmit",
                 "additionalContext": output,
             }
-        });
-        let mut stdout = io::stdout().lock();
-        serde_json::to_writer(&mut stdout, &payload)?;
-        writeln!(stdout)?;
-        stdout.flush()?;
+        }))?;
     }
     for (paths, seq) in delivered {
         agent_delegate::events::emit_best_effort(
@@ -3600,6 +3600,91 @@ fn command_hook_codex() -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn write_codex_hook_output(payload: &serde_json::Value) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer(&mut stdout, payload)?;
+    writeln!(stdout)?;
+    stdout.flush()?;
+    Ok(())
+}
+
+/// Whether the payload is a `UserPromptSubmit` whose entire prompt is the
+/// thread's completion wake line.
+fn is_bare_completion_wake(payload: &serde_json::Value, thread: &str) -> bool {
+    let field = |name| payload.get(name).and_then(serde_json::Value::as_str);
+    field("hook_event_name") == Some("UserPromptSubmit")
+        && field("prompt") == Some(completion_notification_message(thread).as_str())
+}
+
+/// One of the thread's runs, as one read of its event log shows it.
+enum CodexHookRun {
+    /// Pending for both `codex-hook` and `collect`, with settled launches.
+    Finished(
+        Box<agent_delegate::events::RunEvent>,
+        Vec<agent_delegate::control::ControlOutcome>,
+    ),
+    /// Its terminal result was reported by the hook or collected.
+    Taken,
+    /// No terminal event is visible: the run has none, or no event log.
+    Unfinished,
+    /// An unreadable log, or a finished run deferred on its launch outcomes.
+    Unsettled,
+}
+
+fn codex_hook_run(paths: &RunPaths) -> CodexHookRun {
+    if !paths.events.exists() {
+        return CodexHookRun::Unfinished;
+    }
+    let events = match agent_delegate::events::read(paths) {
+        Ok(events) => events,
+        Err(error) => {
+            eprintln!(
+                "agent-delegate hook codex: skip {}: {error:#}",
+                paths.handle
+            );
+            return CodexHookRun::Unsettled;
+        }
+    };
+    let pending = |consumer| agent_delegate::events::pending_in(&events, consumer);
+    match (
+        pending(CODEX_HOOK_CONSUMER),
+        pending(agent_delegate::events::COLLECT_CONSUMER),
+    ) {
+        (Some(terminal), Some(_)) => match agent_delegate::control::follow_up_outcomes(paths) {
+            Ok(outcomes) if launches_settled(&outcomes) => {
+                CodexHookRun::Finished(Box::new(terminal), outcomes)
+            }
+            Ok(_) => CodexHookRun::Unsettled,
+            Err(error) => {
+                eprintln!(
+                    "agent-delegate hook codex: defer {}: {error:#}",
+                    paths.handle
+                );
+                CodexHookRun::Unsettled
+            }
+        },
+        _ if events
+            .iter()
+            .any(|event| agent_delegate::events::is_terminal(&event.kind)) =>
+        {
+            CodexHookRun::Taken
+        }
+        _ => CodexHookRun::Unfinished,
+    }
+}
+
+/// Whether no automatic follow-up launch is still dispatching or in flight.
+fn launches_settled(outcomes: &[agent_delegate::control::ControlOutcome]) -> bool {
+    !outcomes.iter().any(|command| command.outcome == "accepted")
+}
+
+/// Whether a run without a visible terminal event has no exit record either.
+/// Such a run holds no result yet, and a watcher on it wakes only after its
+/// exit record appears.
+fn holds_no_result(paths: &RunPaths) -> bool {
+    matches!(paths.read_exit_stored(), Ok(None))
 }
 
 fn codex_hook_block(
@@ -3983,23 +4068,43 @@ fn matching_event_runs(store: &RunStore, caller_session: Option<&str>) -> Result
         .collect()
 }
 
+/// The event runs `thread` dispatched, and the runs without metadata to
+/// attribute them by.
+fn thread_event_runs(store: &RunStore, thread: &str) -> Result<(Vec<RunPaths>, Vec<RunPaths>)> {
+    let mut runs = Vec::new();
+    let mut unattributed = Vec::new();
+    for path in store.list_paths()? {
+        match event_run_attribution(&path, Some(thread))? {
+            Some(true) => runs.push(path),
+            Some(false) => {}
+            None => unattributed.push(path),
+        }
+    }
+    Ok((runs, unattributed))
+}
+
 /// Whether a run carries an event stream and, when a session is named, was
 /// dispatched by it. A hosted run has no event stream.
 fn event_run_matches(path: &RunPaths, caller_session: Option<&str>) -> Result<bool> {
+    Ok(event_run_attribution(path, caller_session)?.unwrap_or(false))
+}
+
+/// [`event_run_matches`], or `None` for a run without metadata.
+fn event_run_attribution(path: &RunPaths, caller_session: Option<&str>) -> Result<Option<bool>> {
     match path.read_meta() {
-        Ok(meta) if agent_delegate::hosted::is_hosted(&meta) => Ok(false),
-        Ok(meta) => Ok(caller_session.is_none_or(|session| {
+        Ok(meta) if agent_delegate::hosted::is_hosted(&meta) => Ok(Some(false)),
+        Ok(meta) => Ok(Some(caller_session.is_none_or(|session| {
             meta.caller
                 .as_ref()
                 .is_some_and(|caller| caller.session == session)
-        })),
+        }))),
         Err(error)
             if error
                 .root_cause()
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) =>
         {
-            Ok(false)
+            Ok(None)
         }
         Err(error) => Err(error),
     }

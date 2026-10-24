@@ -374,8 +374,11 @@ pub fn render_completion_watch(watch: &CompletionWatch) -> String {
     result
 }
 
-/// The wake line is identical for every run of a thread, so a repeated wake is
-/// harmless; run details reach the thread through `hook codex`.
+/// The wake line is identical for every run of a thread and hands collection
+/// to the thread's `hook codex`, which attaches the finished runs. A bare wake
+/// that a complete scan of the thread's runs proves stale is rejected before
+/// normal sampling; an uncertain or decorated wake reaches the thread and
+/// keeps the recovery command the line names.
 pub fn completion_notification_message(thread: &str) -> String {
     format!(
         "[agent-delegate] delegated work finished. Results for this thread are attached as context; if none are, run: agent-delegate events --pending --consumer codex-hook --caller-session {thread} --ack"

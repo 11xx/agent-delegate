@@ -561,8 +561,9 @@ The full ID or unambiguous prefix resolves through agent-tapes-discovery at
 arm time. The watcher pins the canonical ID and harness without storing a
 store path or transcript content, then listens for the supervisor's exit
 record. Queue delivery supports Codex only; unsupported harnesses and
-incomplete discovery fail before arming. The wake starts with a fixed line,
-followed by retained automatic follow-up outcomes and rejection reasons.
+incomplete discovery fail before arming. The wake starts with a fixed line
+that hands collection to the hook below, followed by retained automatic
+follow-up outcomes and rejection reasons.
 Notification waits for queued automatic follow-up launch attempts to finish.
 Automatic outcome notices fit within 2000 UTF-8 bytes, mark elided fields or
 outcomes, and name wait --json for full diagnostics retained in controls.json.
@@ -574,6 +575,14 @@ installed as a UserPromptSubmit hook in ~/.codex/hooks.json:
   {"hooks":[{"command":"agent-delegate hook codex","timeout":5,"type":"command"}]}
 Hook run blocks fit within 6000 UTF-8 bytes with explicit context elision and
 their full-result collection command.
+A prompt that is exactly the thread's wake line is answered with decision
+block when a complete, readable scan of the store shows each of the thread's
+runs reported or collected with its launches settled, or still without an
+exit record, and no run without metadata holding an exit record or event
+log. Codex consumes that stale wake before normal sampling; the block carries
+no results and acknowledges nothing. A decorated wake, any other prompt, and
+a scan with an unreadable or deferred run, or an exit record whose terminal
+event is not visible, keep the wake and its recovery path.
 Without the hook, run the command the wake line names. A caller explicitly
 collecting a retained result can use agent-delegate wait <HANDLE>.
 

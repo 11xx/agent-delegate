@@ -115,6 +115,14 @@ thread through [`hook codex`](#hook-codex), installed in the
 {"hooks":[{"command":"agent-delegate hook codex","timeout":5,"type":"command"}]}
 ```
 
+The wake line hands collection to that hook. Every run's watcher queues the
+same line, and the first hook invocation attaches every finished run, so
+later wakes in the wave, or a wake for a result already taken with `wait`,
+find nothing to attach. The hook rejects such a bare wake when its scan proves
+it stale, and Codex consumes it before normal sampling. A wake carrying
+follow-up outcomes, or one the scan cannot prove stale, reaches the thread
+and keeps the recovery command the line names.
+
 Without the hook, the command the wake line names prints and acknowledges the
 same runs. A successful
 queue call is recorded as queued; that proves acceptance by the Codex CLI, not
@@ -810,9 +818,28 @@ After writing the object, it acknowledges those runs for `codex-hook`.
 The included run blocks together fit within 8000 UTF-8 bytes; an
 `N more finished runs` line names the command that lists any
 remainder. Unprinted runs stay pending for the next invocation. With
-nothing pending it writes nothing to stdout. It always exits 0: malformed stdin, a
-missing `session_id`, or an unreadable store prints nothing on stdout and one
-diagnostic line on stderr.
+nothing pending, and no stale wake to reject, it writes nothing to stdout. It
+always exits 0: malformed stdin, a missing `session_id`, or an unreadable store
+prints nothing on stdout and one diagnostic line on stderr.
+
+A payload whose `hook_event_name` is `UserPromptSubmit` and whose entire
+`prompt` is the thread's wake line is a bare wake. When a complete, readable
+scan of the store shows that nothing is owed to the thread, the hook writes
+
+```json
+{"decision":"block","reason":"[agent-delegate] no delegated result is owed to this thread"}
+```
+
+and Codex consumes the wake before normal sampling. Nothing is owed when each
+of the thread's runs was reported or collected and has no automatic follow-up
+launch still dispatching or in flight, or has neither an exit record nor a
+terminal event, and no run without metadata has an exit record or an event
+log. The rejection carries no context and acknowledges nothing. A wake
+decorated with follow-up outcomes, a prompt that quotes, embeds, trims or
+extends the line, another thread's line and a payload missing either field are
+never rejected, and neither is a wake whose scan meets an unreadable log, a
+deferred launch, unreadable launch outcomes, or an exit record whose terminal
+event is not visible; those prompts get the output described above.
 
 ### `wait-any`
 
