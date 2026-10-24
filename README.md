@@ -68,7 +68,7 @@ point-of-use contract for this workflow.
 
 ## Completion watch
 
-A run dispatched from a Codex thread notifies that thread when it ends.
+A local run dispatched from a Codex thread notifies that thread when it ends.
 `run`, `resume`, `fork` and `rerun` arm the completion watch of the recorded
 Codex caller once the run is launched, and print
 
@@ -90,10 +90,14 @@ the error, and a `rearm:` line names the recovery:
 
     agent-delegate watch HANDLE --notify THREAD --rearm
 
-`watch` arms the same detached notification by hand, for any run and native
-session:
+`watch` arms the same detached notification by hand, for any local run and
+native session:
 
     agent-delegate watch HANDLE --notify SESSION-ID
+
+A hosted run is not watched: its dispatch arms nothing and `watch` refuses it.
+It is followed through its explicit observation workflow, `wait`, `follow` or
+`events --run` (see [Watching a hosted run](#watching-a-hosted-run)).
 
 At arm time, `SESSION-ID` may be a full native session ID or an unambiguous
 prefix. `agent-tapes-discovery` resolves it from the native Claude, Codex, Pi,

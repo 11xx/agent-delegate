@@ -564,7 +564,7 @@ extension mechanism. The task lifecycle belongs to the harness; follow owns
 the event stream, consumer acknowledgement and liveness claim. Native task
 registration does not launch another backend.
 
-A run dispatched from a Codex thread notifies that thread through the Codex
+A local run dispatched from a Codex thread notifies that thread through the Codex
 queue. run, resume, fork and rerun arm the recorded Codex caller's completion
 watch once the run is launched and print `watch:   armed for codex:<thread>`
 in place of the wait hint; the caller resolves only as an exact ID in the
@@ -576,7 +576,7 @@ adapter collects results its own way, and the queue delivers to Codex only. A
 failed arm keeps the dispatch successful and the run running, and prints the
 error beside its recovery command:
   agent-delegate watch <HANDLE> --notify <SESSION-ID> --rearm
-watch arms the same notification by hand for any run:
+watch arms the same notification by hand for any local run:
   agent-delegate watch <HANDLE> --notify <SESSION-ID>
 The full ID or unambiguous prefix resolves through agent-tapes-discovery at
 arm time. The watcher pins the canonical ID and harness without storing a
@@ -585,6 +585,8 @@ record. Queue delivery supports Codex only; unsupported harnesses and
 incomplete discovery fail before arming. The wake starts with a fixed line
 that hands collection to the hook below, followed by retained automatic
 follow-up outcomes and rejection reasons.
+A hosted run arms no watch and watch refuses it; follow it with its explicit
+observation workflow: wait, follow or events --run.
 Notification waits for queued automatic follow-up launch attempts to finish.
 Automatic outcome notices fit within 2000 UTF-8 bytes, mark elided fields or
 outcomes, and name wait --json for full diagnostics retained in controls.json.
