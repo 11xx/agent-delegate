@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -90,7 +90,7 @@ print(json.dumps({'type':'agent_settled'}), flush=True)
 import json, os, sys, time, datetime, threading, shutil
 with open(os.environ['FAKE_LAUNCH_LOG'], 'a') as f: f.write(json.dumps(sys.argv[1:]) + '\n')
 if 'queue' in sys.argv:
-    if '--help' in sys.argv: print('--thread --message')
+    if '--help' in sys.argv: print('legacy queue' if os.path.exists(os.path.join(os.environ['HOME'], 'queue-unsupported')) else '--thread --message')
     else:
         notice = os.path.join(os.environ['HOME'], 'notice')
         with open(notice + '.tmp', 'w') as f: f.write(sys.argv[sys.argv.index('--message') + 1])
@@ -1737,6 +1737,156 @@ fn assert_queued_rejection_notice(diagnostic: &str) {
     if diagnostic.len() > 512 {
         assert!(text.contains("[elided]"));
     }
+}
+
+const CALLER: &str = "00000000-0000-4000-8000-000000000009";
+
+impl Fixture {
+    /// Record `CALLER` in the native Codex store so a dispatch resolves it.
+    fn codex_caller_session(&self) {
+        let sessions = self.root.join(".codex/sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(
+            sessions.join(format!("rollout-2026-01-01T00-00-00-{CALLER}.jsonl")),
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": {"id": CALLER, "cwd": self.repo, "timestamp": chrono::Utc::now()}
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+    }
+
+    /// Make every later `codex queue --help` lack the thread target, so a
+    /// resumed child's watch cannot arm.
+    fn unsupport_queue(&self) {
+        fs::write(self.root.join("queue-unsupported"), "").unwrap();
+    }
+
+    fn follow_up_from_caller(&self, handle: &str, id: &str, json: bool) -> Output {
+        let mut command = self.command();
+        command.env("CODEX_THREAD_ID", CALLER).args([
+            "follow-up",
+            handle,
+            "--brief",
+            self.brief.to_str().unwrap(),
+            "--command-id",
+            id,
+        ]);
+        if json {
+            command.arg("--json");
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+}
+
+fn assert_arming_failure(outcome: &agent_delegate::control::ControlOutcome) -> String {
+    assert_eq!(outcome.outcome, "applied");
+    let child = outcome.new_handle.clone().expect("a launched child");
+    assert!(
+        outcome
+            .notification
+            .as_deref()
+            .is_some_and(|text| text.starts_with(&format!(
+                "no completion notification is armed: arming for codex:{CALLER} failed: "
+            ))),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        outcome.rearm.as_deref(),
+        Some(format!("agent-delegate watch {child} --notify {CALLER} --rearm").as_str())
+    );
+    child
+}
+
+/// Claim: an immediate follow-up whose resumed child cannot arm its watch
+/// stays `applied` and reports the arming failure and exact rearm command in
+/// its printed and retained outcome. Rejects an outcome that keeps only the
+/// child handle, leaving the caller unaware it will not be notified.
+#[test]
+fn terminal_follow_up_reports_the_child_arming_failure() {
+    let fixture = Fixture::new("claude");
+    fixture.codex_caller_session();
+    fs::write(&fixture.gate, "ready").unwrap();
+    let handle = fixture.run("claude", false);
+    fixture.wait_for(|| fixture.paths(&handle).read_exit().unwrap().is_some());
+    fixture.unsupport_queue();
+
+    let output = fixture.follow_up_from_caller(&handle, "unarmed", false);
+    let text = String::from_utf8(output.stdout).unwrap();
+    let outcomes = agent_delegate::control::follow_up_outcomes(&fixture.paths(&handle)).unwrap();
+    let child = assert_arming_failure(&outcomes[0]);
+    assert!(
+        text.lines().any(|line| line
+            .starts_with("watch: no completion notification is armed: arming for codex:")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line
+                == format!("rearm: agent-delegate watch {child} --notify {CALLER} --rearm")),
+        "{text}"
+    );
+    let json: Value = serde_json::from_slice(
+        &fixture
+            .follow_up_from_caller(&handle, "unarmed", true)
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        json["rearm"],
+        format!("agent-delegate watch {child} --notify {CALLER} --rearm")
+    );
+}
+
+/// Claim: a queued follow-up whose resumed child cannot arm its watch reports
+/// the arming failure and exact rearm command in the parent's completion
+/// notice and retained outcome. Rejects a notice that names only the child,
+/// whose result then waits for an unrelated later prompt.
+#[test]
+fn queued_follow_up_notice_reports_the_child_arming_failure() {
+    let fixture = Fixture::new("claude");
+    fixture.codex_caller_session();
+    let handle = fixture.run("claude", false);
+    let output = fixture
+        .command()
+        .args(["watch", &handle, "--notify", CALLER])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fixture.follow_up_from_caller(&handle, "queued-unarmed", true);
+    fixture.unsupport_queue();
+    fs::write(&fixture.gate, "ready").unwrap();
+
+    let notice = fixture.root.join("notice");
+    fixture.wait_for(|| notice.exists());
+    let text = fs::read_to_string(notice).unwrap();
+    let outcomes = agent_delegate::control::follow_up_outcomes(&fixture.paths(&handle)).unwrap();
+    let child = assert_arming_failure(&outcomes[0]);
+    assert!(text.contains("follow-up queued-unarmed applied"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "  watch: no completion notification is armed: arming for codex:{CALLER} failed: "
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "  rearm: agent-delegate watch {child} --notify {CALLER} --rearm\n"
+        )),
+        "{text}"
+    );
 }
 
 #[test]

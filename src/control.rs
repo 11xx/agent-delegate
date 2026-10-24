@@ -26,6 +26,14 @@ pub struct ControlOutcome {
     pub detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_handle: Option<String>,
+    /// The resumed child's completion-notification outcome, as its dispatch
+    /// reported it: armed, why none is armed, or why arming failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notification: Option<String>,
+    /// The exact command that arms the resumed child's watch after a failed
+    /// arm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rearm: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub command_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -51,6 +59,10 @@ struct ControlCommand {
     brief_path: Option<PathBuf>,
     #[serde(default)]
     new_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notification: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rearm: Option<String>,
     #[serde(default)]
     sent_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -259,9 +271,22 @@ pub fn render_follow_up_outcomes(outcomes: &[ControlOutcome]) -> String {
                     .as_ref()
                     .map(|handle| format!("; child={handle}"))
                     .unwrap_or_default()
-            )
+            ) + &notification_lines(command, |text, _| text.to_owned())
         })
         .collect()
+}
+
+/// The resumed child's notification outcome and rearm command, one line each,
+/// beside the follow-up outcome that launched it.
+fn notification_lines(command: &ControlOutcome, excerpt: impl Fn(&str, usize) -> String) -> String {
+    let mut lines = String::new();
+    if let Some(notification) = &command.notification {
+        lines.push_str(&format!("  watch: {}\n", excerpt(notification, 512)));
+    }
+    if let Some(rearm) = &command.rearm {
+        lines.push_str(&format!("  rearm: {}\n", excerpt(rearm, 256)));
+    }
+    lines
 }
 
 const FOLLOW_UP_NOTICE_LIMIT: usize = 2000;
@@ -302,7 +327,7 @@ pub fn render_follow_up_notice(paths: &RunPaths, outcomes: &[ControlOutcome]) ->
                 .as_ref()
                 .map(|handle| format!("; child={}", notice_excerpt(handle, 128)))
                 .unwrap_or_default()
-        );
+        ) + &notification_lines(command, notice_excerpt);
         let remaining = format!("… [{} follow-up outcomes elided]\n", outcomes.len() - index);
         if notice.len() + line.len() + reference.len() + remaining.len() > FOLLOW_UP_NOTICE_LIMIT {
             notice.push_str(&remaining);
@@ -385,6 +410,8 @@ fn result(paths: &RunPaths, command: &ControlCommand) -> ControlOutcome {
         },
         detail: command.detail.clone(),
         new_handle: command.new_handle.clone(),
+        notification: command.notification.clone(),
+        rearm: command.rearm.clone(),
         command_ids: command.command_ids.clone(),
         superseded_by: command.superseded_by.clone(),
     }
@@ -400,6 +427,12 @@ fn event(paths: &RunPaths, kind: &str, command: &ControlCommand) {
     data[key] = json!(command.digest);
     if let Some(handle) = &command.new_handle {
         data["new_handle"] = json!(handle);
+    }
+    if let Some(notification) = &command.notification {
+        data["notification"] = json!(notification);
+    }
+    if let Some(rearm) = &command.rearm {
+        data["rearm"] = json!(rearm);
     }
     if !command.command_ids.is_empty() {
         data["command_ids"] = json!(command.command_ids);
@@ -497,6 +530,8 @@ pub fn request_steer(paths: &RunPaths, command_id: &str, text: &str) -> Result<C
             text: Some(text.into()),
             brief_path: None,
             new_handle: None,
+            notification: None,
+            rearm: None,
             sent_at: None,
             command_ids: Vec::new(),
             supersedes: None,
@@ -960,6 +995,8 @@ pub fn request_follow_up_with_images(
             text: None,
             brief_path: Some(brief_path),
             new_handle: None,
+            notification: None,
+            rearm: None,
             sent_at: None,
             command_ids: Vec::new(),
             supersedes: supersedes.map(str::to_owned),
@@ -1049,7 +1086,7 @@ fn update_follow_ups(
     expected: &str,
     outcome: &str,
     detail: &str,
-    new_handle: Option<&str>,
+    launch: Option<&ResumeLaunch>,
 ) -> Result<()> {
     paths.with_cancel_lock(|| {
         let mut controls = read_controls(paths)?;
@@ -1063,7 +1100,9 @@ fn update_follow_ups(
             if command.outcome == expected {
                 command.outcome = outcome.into();
                 command.detail = Some(detail.into());
-                command.new_handle = new_handle.map(str::to_owned);
+                command.new_handle = launch.map(|launch| launch.handle.clone());
+                command.notification = launch.and_then(|launch| launch.notification.clone());
+                command.rearm = launch.and_then(|launch| launch.rearm.clone());
                 changed.push(command.clone());
             }
         }
@@ -1075,8 +1114,33 @@ fn update_follow_ups(
     })
 }
 
+/// What a follow-up's `resume` dispatch reported: the child's handle and the
+/// outcome of arming its completion watch, read from the dispatch's `handle:`,
+/// `watch:` and `rearm:` fields.
+struct ResumeLaunch {
+    handle: String,
+    notification: Option<String>,
+    rearm: Option<String>,
+}
+
+impl ResumeLaunch {
+    fn parse(stdout: &str) -> Result<Self> {
+        let field = |key: &str| {
+            stdout
+                .lines()
+                .find_map(|line| line.strip_prefix(key))
+                .map(|value| value.trim().to_owned())
+        };
+        Ok(Self {
+            handle: field("handle:").context("resume returned no handle")?,
+            notification: field("watch:"),
+            rearm: field("rearm:"),
+        })
+    }
+}
+
 fn dispatch_follow_ups(paths: &RunPaths, ids: &[String]) -> Result<()> {
-    let launched = (|| -> Result<String> {
+    let launched = (|| -> Result<ResumeLaunch> {
         while paths
             .read_meta()?
             .lifecycle
@@ -1144,20 +1208,16 @@ fn dispatch_follow_ups(paths: &RunPaths, ids: &[String]) -> Result<()> {
                 String::from_utf8_lossy(&output.stderr).trim()
             );
         }
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .find_map(|line| line.strip_prefix("handle: "))
-            .map(str::to_owned)
-            .context("resume returned no handle")
+        ResumeLaunch::parse(&String::from_utf8_lossy(&output.stdout))
     })();
     match launched {
-        Ok(handle) => update_follow_ups(
+        Ok(launch) => update_follow_ups(
             paths,
             ids,
             "dispatching",
             "applied",
             "brief delivered to resumed child",
-            Some(&handle),
+            Some(&launch),
         ),
         Err(error) => update_follow_ups(
             paths,

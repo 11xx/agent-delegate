@@ -584,6 +584,8 @@ fn only_the_exact_wake_line_of_the_thread_can_be_rejected() {
             outcome: "rejected".into(),
             detail: Some("fixture launch refused".into()),
             new_handle: None,
+            notification: None,
+            rearm: None,
             command_ids: Vec::new(),
             superseded_by: None,
         }],

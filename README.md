@@ -124,7 +124,9 @@ The notification starts with a fixed wake line per thread:
     [agent-delegate] delegated work finished. Results for this thread are attached as context; if none are, run: agent-delegate events --pending --consumer codex-hook --caller-session THREAD --ack
 
 Automatic follow-up outcomes follow the wake line, including command IDs,
-rejection reasons and resumed child handles. The watcher waits for queued
+rejection reasons and resumed child handles. Each launched child's own
+`watch:` outcome and, after a failed arm, its `rearm:` command follow its
+outcome line. The watcher waits for queued
 automatic follow-up launch attempts to finish before sending the notice.
 The outcome notice fits within 2000 UTF-8 bytes, marks elided fields or outcomes,
 and names the `wait --json` command for full retained diagnostics.
@@ -676,7 +678,9 @@ through `/proc/<pid>/exe`, so replacing the installed executable during the
 parent run still delivers, and another `agent-delegate` on `PATH` never writes
 the resumed record.
 `status` and completion notices report each retained follow-up outcome,
-including rejection reasons. Each pending command retains its keeper's Linux
+including rejection reasons. An applied outcome also retains the resumed
+child's notification outcome as `notification` and, when its watch failed to
+arm, the exact recovery command as `rearm`; the follow-up stays `applied`. Each pending command retains its keeper's Linux
 process ID, boot ID and process start time. An exited keeper produces a retained
 rejection when outcomes are observed. If it dies during dispatch, the rejection
 marks delivery unverified; inspect the retained results before retrying. A
@@ -751,7 +755,8 @@ valid for readers; unrecognized kinds remain readable.
 append order.
 `steer` and `follow-up` data contain `command_id`, `requester`,
 `text_digest` or `brief_digest`, `outcome`, and `detail`. A dispatched
-follow-up also carries `new_handle`. Replacements produce a `rejected`
+follow-up also carries `new_handle`, and `notification` and `rearm` when the
+resumed child reported them. Replacements produce a `rejected`
 follow-up event for the displaced command. Events contain digests rather
 than the message or brief text. Delivery outcomes come from the durable
 control record even if best-effort event emission fails.

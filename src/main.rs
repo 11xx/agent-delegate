@@ -2839,6 +2839,12 @@ fn print_control_outcome(
         if let Some(handle) = &outcome.new_handle {
             outln!("new handle: {handle}");
         }
+        if let Some(notification) = &outcome.notification {
+            outln!("watch: {notification}");
+        }
+        if let Some(rearm) = &outcome.rearm {
+            outln!("rearm: {rearm}");
+        }
         if !outcome.command_ids.is_empty() {
             outln!(
                 "command ids: {}",
