@@ -3836,6 +3836,12 @@ const CODEX_HOOK_OUTPUT_LIMIT: usize = 8000;
 const CODEX_HOOK_BLOCK_OUTPUT_LIMIT: usize = 6000;
 const CODEX_HOOK_STALE_WAKE_REASON: &str =
     "[agent-delegate] no delegated result is owed to this thread";
+/// How long the hook's scan waits, in all, on run locks another process
+/// holds. A run still locked then reads as unreadable for this prompt.
+const CODEX_HOOK_SCAN_WAIT: Duration = Duration::from_millis(1500);
+/// How long the hook's acknowledgements wait, in all, on the same locks.
+/// Together with the scan they stay well inside Codex's five-second timeout.
+const CODEX_HOOK_ACK_WAIT: Duration = Duration::from_millis(1000);
 
 fn command_hook_codex() -> Result<()> {
     let mut input = String::new();
@@ -3859,8 +3865,9 @@ fn command_hook_codex() -> Result<()> {
             .all(|paths| !paths.events.exists() && holds_no_result(paths));
     let mut finished = Vec::new();
     let mut taken = Vec::new();
+    let scan_deadline = Instant::now() + CODEX_HOOK_SCAN_WAIT;
     for paths in runs {
-        match codex_hook_run(&paths) {
+        match codex_hook_run(&paths, scan_deadline) {
             CodexHookRun::Finished(terminal, outcomes) => {
                 stale_wake = false;
                 finished.push((paths, *terminal, outcomes));
@@ -3928,11 +3935,13 @@ fn command_hook_codex() -> Result<()> {
         }))?;
     }
     let emitted = stage(agent_delegate::delivery::Stage::ContextEmitted, None);
+    let ack_deadline = Instant::now() + CODEX_HOOK_ACK_WAIT;
     for (paths, seq) in &delivered {
-        agent_delegate::events::emit_best_effort(
+        agent_delegate::events::emit_best_effort_until(
             paths,
             "acknowledged",
             serde_json::json!({"consumer": CODEX_HOOK_CONSUMER, "through_seq": seq}),
+            ack_deadline,
         );
     }
     for (paths, _) in delivered {
@@ -3992,15 +4001,18 @@ enum CodexHookRun {
     Taken(chrono::DateTime<Utc>),
     /// No terminal event is visible: the run has none, or no event log.
     Unfinished,
-    /// An unreadable log, or a finished run deferred on its launch outcomes.
+    /// An unreadable log, one still locked when the scan's wait ran out, or
+    /// a finished run deferred on its launch outcomes.
     Unsettled,
 }
 
-fn codex_hook_run(paths: &RunPaths) -> CodexHookRun {
+/// Read one of the thread's runs, waiting for its locks no later than
+/// `deadline`.
+fn codex_hook_run(paths: &RunPaths, deadline: Instant) -> CodexHookRun {
     if !paths.events.exists() {
         return CodexHookRun::Unfinished;
     }
-    let events = match agent_delegate::events::read(paths) {
+    let events = match agent_delegate::events::read_until(paths, deadline) {
         Ok(events) => events,
         Err(error) => {
             eprintln!(

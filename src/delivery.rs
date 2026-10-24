@@ -148,6 +148,11 @@ pub const STAGE_WRITER_COMMAND: &str = "__record-stages";
 /// before it starts, so a test can show that no delivery waits on one.
 const STAGE_DELAY_OVERRIDE: &str = "AGENT_DELEGATE_STAGE_DELAY_MS";
 
+/// Test seam: a whole number of milliseconds here makes the writer hold the
+/// run's locks that long after each stage's fsync, as a slow disk would, so
+/// a test can show that no hook waits on a stage append in progress.
+const STAGE_SYNC_DELAY_OVERRIDE: &str = "AGENT_DELEGATE_STAGE_SYNC_DELAY_MS";
+
 /// Hand `stages` to a detached writer that appends them to the run in order.
 ///
 /// An adapter calls this once its delivery is done, and the call returns as
@@ -193,6 +198,12 @@ pub fn write_deferred(run_dir: &Path, stages: &str) -> Result<()> {
         .and_then(|millis| millis.parse().ok())
     {
         std::thread::sleep(std::time::Duration::from_millis(delay));
+    }
+    if let Some(stall) = std::env::var(STAGE_SYNC_DELAY_OVERRIDE)
+        .ok()
+        .and_then(|millis| millis.parse().ok())
+    {
+        events::stall_after_each_sync(std::time::Duration::from_millis(stall));
     }
     for data in stages {
         events::emit_best_effort(&paths, NOTIFIED, data);

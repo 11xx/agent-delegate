@@ -19,6 +19,8 @@ pub const EVENT_SCHEMA: &str = "agent-delegate-run-event/2";
 pub const STATE_SCHEMA: &str = "agent-delegate-run-state/2";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static REPORTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// How long this process holds the run's locks after each event's fsync.
+static SYNC_STALL: OnceLock<Duration> = OnceLock::new();
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const LOCK_BACKOFF: Duration = Duration::from_millis(10);
 
@@ -57,11 +59,22 @@ pub(crate) fn best_effort(paths: &RunPaths, operation: impl FnOnce() -> Result<(
 }
 
 pub fn emit_best_effort(paths: &RunPaths, kind: &str, data: Value) {
+    emit_best_effort_until(paths, kind, data, Instant::now() + LOCK_WAIT);
+}
+
+/// [`emit_best_effort`], waiting for the run's locks no later than
+/// `deadline`; an event that cannot take them by then is not appended.
+/// Test seam: hold the run's locks for `stall` after every fsync of an
+/// appended event in this process, as a slow disk would.
+pub(crate) fn stall_after_each_sync(stall: Duration) {
+    let _ = SYNC_STALL.set(stall);
+}
+
+pub fn emit_best_effort_until(paths: &RunPaths, kind: &str, data: Value, deadline: Instant) {
     if !paths.events.exists() {
         return;
     }
     best_effort(paths, || {
-        let deadline = Instant::now() + LOCK_WAIT;
         let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), Some(deadline))?;
         transition(
             paths,
@@ -843,6 +856,9 @@ fn transition(
             line.push(b'\n');
             file.write_all(&line)?;
             file.sync_all()?;
+            if let Some(stall) = SYNC_STALL.get() {
+                std::thread::sleep(*stall);
+            }
             log.push(event.clone(), line)?;
             atomic_json(&paths.state, &projected_state(paths, log.state.clone()))?;
             if requested {
@@ -1076,7 +1092,7 @@ pub(crate) fn read_recorded(paths: &RunPaths) -> Result<Vec<RunEvent>> {
 }
 
 /// Read current events without waiting past `deadline` for an owner lock.
-pub(crate) fn read_until(paths: &RunPaths, deadline: Instant) -> Result<Vec<RunEvent>> {
+pub fn read_until(paths: &RunPaths, deadline: Instant) -> Result<Vec<RunEvent>> {
     read_with_deadline(paths, Some(deadline))
 }
 

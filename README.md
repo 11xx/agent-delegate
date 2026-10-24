@@ -811,7 +811,10 @@ consumer whose `through_seq` reaches the terminal event's `seq`. A run without
 an event log is never pending, and acknowledging it writes nothing. An
 acknowledgement checks that the run is pending and appends under one hold of
 the run's lifecycle lock, so of concurrent acknowledgements for one consumer
-exactly one writes and claims the result. `wait`
+exactly one writes and claims the result. [`hook codex`](#hook-codex) is the
+exception: it checks pending in its scan and appends its `codex-hook`
+acknowledgement after writing its answer, under a separate hold, so two hooks
+running at once for one thread can both report a result. `wait`
 records consumer `collect` when it returns a terminal result, never on a
 timeout, stall or refusal; a failure to record it does not change what `wait`
 prints or returns.
@@ -1047,6 +1050,13 @@ the reason, the report path, the first 1500 characters of the report, and the
 bytes, marks elided context and retains its full-result collection command.
 After writing the object, it acknowledges those runs for `codex-hook` and
 then records `context-emitted` on each.
+The hook stays well inside Codex's five-second timeout however busy the
+store is. Its scan waits at most 1.5 seconds in all for run locks another
+process holds, such as a stage writer syncing to disk, and reads a run still
+locked then as unreadable for this prompt: it is neither reported nor
+rejected and stays pending. Its acknowledgements wait at most one second in
+all; a run whose acknowledgement is not appended by then stays pending and
+is reported again on the next prompt.
 The included run blocks together fit within 8000 UTF-8 bytes; an
 `N more finished runs` line names the command that lists any
 remainder. Unprinted runs stay pending for the next invocation. With
@@ -1074,8 +1084,8 @@ most plausibly came from.
 
 A wake decorated with follow-up outcomes, a prompt that quotes, embeds, trims
 or extends the line, another thread's line and a payload missing either field
-are never rejected, and neither is a wake whose scan meets an unreadable log,
-a deferred launch, unreadable launch outcomes, or an exit record whose
+are never rejected, and neither is a wake whose scan meets an unreadable or
+still-locked log, a deferred launch, unreadable launch outcomes, or an exit record whose
 terminal event is not visible; those prompts get the output described above.
 
 ### `wait-any`

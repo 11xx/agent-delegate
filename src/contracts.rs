@@ -252,9 +252,11 @@ the failed write on stderr and leaves the results pending.
 acknowledged {consumer, through_seq} records that a consumer took a run's
 terminal result; a run is pending for a consumer until then. Checking pending
 and appending happen under one lock, so of concurrent acknowledgements for one
-consumer exactly one writes. wait records consumer collect when it returns a
-terminal result. Runs without an event log
-are never pending. events --pending --json --consumer NAME --run HANDLE...
+consumer exactly one writes. hook codex is the exception: it checks pending in
+its scan and acknowledges codex-hook after its answer, under a separate hold,
+so two hooks running at once for one thread can both report a result. wait
+records consumer collect when it returns a terminal result. Runs without an
+event log are never pending. events --pending --json --consumer NAME --run HANDLE...
 [--ack] prints one agent-delegate-pending/1 line per named run: {schema, run,
 consumer, state}, state pending with terminal (the terminal event),
 acknowledged with acknowledged {seq, ts} of the consumer's acknowledgement,
@@ -679,7 +681,12 @@ block when a complete, readable scan of the store finds the thread's runs and
 shows each of them reported or collected with its launches settled, or still
 without an exit record, and no run without metadata holding an exit record or
 event log. Codex consumes that stale wake before normal sampling; the block
-carries no results and acknowledges nothing. A decorated wake, any other
+carries no results and acknowledges nothing. The hook's scan waits at most
+1.5 s in all for run locks held elsewhere, such as by a stage writer syncing,
+and reads a run still locked then as unreadable: neither reported nor
+rejected, it stays pending. Its acknowledgements wait at most 1 s in all; a
+run not acknowledged by then stays pending and is reported again on the next
+prompt. A decorated wake, any other
 prompt, and a scan with no run of the thread, an unreadable or deferred run,
 or an exit record whose terminal event is not visible, keep the wake and its
 recovery path.

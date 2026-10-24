@@ -477,6 +477,55 @@ fn a_stalled_stage_append_delays_no_hook_answer() {
     );
 }
 
+/// Claim: `hook codex` answers and exits within Codex's five-second hook
+/// timeout while the watcher's stage writer holds the run's locks through a
+/// slow fsync, and the run it could not read stays pending, unrejected, for
+/// the next prompt. Rejects a hook whose scan waits on the lock a stage
+/// append in progress holds, which times the hook out on the wake the
+/// watcher just queued.
+#[test]
+fn a_stage_append_holding_the_run_lock_delays_no_hook_answer() {
+    let fixture = Fixture::new();
+    let mut dispatch = fixture.codex_caller(THREAD);
+    dispatch.env("AGENT_DELEGATE_STAGE_SYNC_DELAY_MS", "7000");
+    let handle = fixture.dispatch_with(dispatch, true);
+    fixture.release();
+    let paths = fixture.paths(&handle);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !fs::read_to_string(&paths.events)
+        .unwrap()
+        .contains("\"stage\":\"released\"")
+    {
+        assert!(Instant::now() < deadline, "the watcher recorded no release");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(stage_writers::running(&paths.dir));
+
+    let mut hook = fixture.command();
+    hook.args(["hook", "codex"]);
+    let wake = json!({"hook_event_name": "UserPromptSubmit", "session_id": THREAD,
+        "prompt": completion_notification_message(THREAD)});
+    let output = fixture
+        .within_hook_timeout(hook, &wake.to_string())
+        .expect("the hook answered within its timeout");
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(&format!("skip {handle}")),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stage_writers::running(&paths.dir));
+
+    stage_writers::settle(&paths.dir);
+    assert!(events::pending(&paths, "codex-hook").unwrap().is_some());
+    let output = fixture.hook(THREAD, "continue");
+    assert!(String::from_utf8_lossy(&output.stdout).contains(&handle));
+}
+
 /// Claim: `wait` returns its result, acknowledged, while its `collected`
 /// append stalls past Codex's hook timeout. Rejects a collector whose exit
 /// waits on the stage that describes the collection.
