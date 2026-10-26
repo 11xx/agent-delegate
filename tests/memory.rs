@@ -1062,7 +1062,7 @@ fn status_reports_retained_oom_evidence_separately_from_the_dispatch_request() {
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
     let status = inspect();
-    assert_eq!(status["schema"], "agent-delegate-status/3");
+    assert_eq!(status["schema"], "agent-delegate-status/4");
     assert_eq!(status["state"]["dispatch"]["memory"]["applied"], false);
     assert_eq!(status["signals"]["memory"]["applied"], true);
     assert_eq!(

@@ -78,6 +78,9 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
     {
         anyhow::bail!("scoped memory and swap limits do not match the requested budgets");
     }
+    if let Some(percent) = memory.cpu_quota_percent {
+        memory::verify_cpu_quota(&path, percent)?;
+    }
     let effective_bytes = memory::effective_limit(Path::new("/sys/fs/cgroup"), &path);
     paths.modify_meta(|meta| {
         if let Some(memory) = meta.memory.as_mut() {
@@ -908,6 +911,16 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             }
         }
     });
+    if scope.is_none()
+        && initial_meta
+            .memory
+            .as_ref()
+            .is_some_and(|limit| limit.cpu_quota_percent.is_some())
+    {
+        let error = anyhow::anyhow!("requested CPU quota requires a verified resource scope");
+        finish_startup_failure(paths, &error)?;
+        return Err(error);
+    }
     let mut command = backend_command(paths, &initial_meta, prompt.is_some(), scope.as_ref())?;
 
     let dispatch_started = Instant::now();
@@ -1019,6 +1032,17 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             })?;
             let _ = child.kill();
             let _ = child.wait();
+            if initial_meta
+                .memory
+                .as_ref()
+                .is_some_and(|limit| limit.cpu_quota_percent.is_some())
+            {
+                let error = anyhow::anyhow!(
+                    "requested CPU quota could not be verified; refusing unscoped backend"
+                );
+                finish_startup_failure(paths, &error)?;
+                return Err(error);
+            }
             let mut direct = backend_command(paths, &initial_meta, prompt.is_some(), None)?;
             install_new_session(&mut direct, computer_use)?;
             child = direct
@@ -4048,6 +4072,7 @@ mod tests {
         meta.memory = Some(memory::MemoryLimit {
             requested_bytes: 1024,
             total_bytes: 2048,
+            cpu_quota_percent: None,
             high_bytes: None,
             slice: None,
             host_reserve_bytes: None,

@@ -16,6 +16,51 @@ Run metadata, controls, event logs and state snapshots must be regular files.
 Dashboard action validation rejects FIFOs and devices before reading, so a
 damaged run directory cannot occupy the shared validation worker indefinitely.
 
+## Managed swarms
+
+`agent-delegate swarm` manages a durable queue of lanes declared in a JSON
+manifest. The lead chooses the work, briefs and routes; the controller owns
+admission, dependencies, retained launch identity and lifecycle controls.
+
+```sh
+agent-delegate swarm validate swarm.json
+agent-delegate swarm start swarm.json
+agent-delegate swarm events example --follow --until-terminal
+```
+
+The `agent-delegate-swarm/1` manifest names an `id`, resource `guards`, and
+`lanes`. Each lane names `id`, `repo`, `brief`, `profile`, `backend`, and an
+Arc `subject` containing exactly one `change` or `journal`. Relative paths
+resolve against the manifest. Optional `items` have one owner; `depends_on`
+and `priority` express ordering. Route validation precedes all dispatches.
+The guide printed by the binary and `swarm --help` describe the controls.
+`swarm events ID --attention --follow` limits the feed to failures, holds,
+quota stops and handoffs.
+`swarm report ID` joins retained lane outcomes, Arc subjects and handoffs.
+Successful process exits do not establish task acceptance or approval.
+
+`pause` stops admission while running lanes finish. `freeze` and `thaw`
+control verified owned scopes; frozen lanes retain memory and build leases.
+`caps` replaces live resource limits, `cancel` preserves terminal outcomes,
+and `resume` recovers a stopped controller. Requeue uses the retained session
+while warm; `--fresh --brief FILE --reason TEXT` requires a reconstruction
+brief. Quota exhaustion stops admission until `resume --clear-quota`.
+Capacity retries are bounded and preserve the lane session. Quota burn needs
+both the manifest's opt-in and `start --allow-quota-burn`.
+
+Default guards permit four running lanes and one building lane, with two
+build jobs and a 200% CPU quota per lane. The ordinary memory admission
+remains authoritative; builders also need 20 GiB free disk. A configured CPU
+quota is applied before backend work and refuses startup if enforcement is
+unavailable. The optional ordinary-run setting is
+`AGENT_DELEGATE_CPU_QUOTA_PERCENT`.
+Changes to CPU and build-job caps apply to subsequent launches.
+
+The central event feed and per-lane outcome/handoff records survive the
+lead's restart. The controller and supervisors use their own user units
+where a manager is available. Launch intent and resource leases are durable;
+an uncertain launch stays held rather than creating a second run.
+
 ## Run lifetime
 
 A dispatched run belongs to its own user unit and outlives the process and
@@ -577,7 +622,7 @@ it. Two watchers of one run never count an event twice: each answer counts
 only the events above the cursor recorded when it is applied.
 
 `follow` prints a header, a line per kept answer, then the terminal summary.
-`events --run HANDLE` prints the run's `agent-delegate-run-event/2` log:
+`events --run HANDLE` prints the run's `agent-delegate-run-event/3` log:
 `dispatched`, an `activity` event per kept answer (`type:
 hosted-observation`) carrying the counts and cursor, `needs-input` when the
 session starts requiring action, and exactly one terminal kind at the final
@@ -856,7 +901,7 @@ cleanup. This command-ID queue is distinct from computer-use
 `agent-delegate events --run HANDLE --follow` prints only JSON lines. Select
 several runs with repeated `--run`, or select runs by exact
 `--caller-session SESSION`; with neither, all retained runs match. Each event
-uses `agent-delegate-run-event/2` and carries `schema`, `handle`, `seq`, `id`
+uses `agent-delegate-run-event/3` and carries `schema`, `handle`, `seq`, `id`
 (`HANDLE#SEQ`), UTC `ts`, CU `attempt` (1 otherwise), `kind`, `caller`, and an
 object `data`. Dispatch records the route including selection kind and
 `route_version`, backend, mode, parent, label, repo, caller, and Arc change.
@@ -1004,7 +1049,7 @@ run-scoped follow ends after all selected runs' terminal events are printed.
 Caller-scoped and unfiltered follows include newly dispatched runs and remain
 open; `--until-terminal` fixes their scope to the matching runs at startup and
 ends when those runs are terminal. `state.json` uses
-`agent-delegate-run-state/2` and folds the ordered log. An `exit` file stores
+`agent-delegate-run-state/3` and folds the ordered log. An `exit` file stores
 the terminal kind; a missing terminal event is backfilled with that kind.
 Older exit records without a kind backfill as `exited`. When status, reason or
 end timestamp in `exit` differs from the folded terminal record, the next
@@ -1742,7 +1787,7 @@ authority answered without this session. The status line identifies whether
 the backend reports, does not report, or has an unknown reporting expectation.
 
 `status HANDLE --json` prints one object with schema
-`agent-delegate-status/3`, the same observations under `signals`, the
+`agent-delegate-status/4`, the same observations under `signals`, the
 backend session file under `backend_session_file`, retained follow-up outcomes
 under `signals.follow_up`, the supervisor's `unit`, `cgroup` or
 `shared_reason` under `signals.supervisor_unit`, each helper sharing its
@@ -2777,9 +2822,9 @@ of one dispatch record cannot both reserve it.
   answer that settled a final state, and the `watch` object; `program` and
   `argv` are the adapter's create invocation. A hosted run's `events.jsonl`
   is created by its first `wait`, `follow` or `events --run`.
-- `events.jsonl` carries `agent-delegate-run-event/2` objects with per-run
+- `events.jsonl` carries `agent-delegate-run-event/3` objects with per-run
   sequence numbers starting at 1. `state.json` carries the
-  `agent-delegate-run-state/2` fold and is rebuilt from complete event lines
+  `agent-delegate-run-state/3` fold and is rebuilt from complete event lines
   when missing or behind. Terminal snapshots fill missing child PID, executor
   ID, first artifact and reroute target fields from `meta.json`. The transition
   writer truncates an incomplete final line before appending. Writers resume

@@ -33,6 +33,9 @@ pub const CGROUP_ROOT_VARIABLE: &str = "AGENT_DELEGATE_CGROUP_ROOT";
 /// Test seam: names the file read in place of `/proc/meminfo` for the host's
 /// `MemAvailable`.
 pub const MEMINFO_VARIABLE: &str = "AGENT_DELEGATE_MEMINFO";
+/// A per-launch CPU percentage retained beside the memory scope. Swarm
+/// controllers set it before dispatch; an absent value adds no CPU quota.
+pub const CPU_QUOTA_VARIABLE: &str = "AGENT_DELEGATE_CPU_QUOTA_PERCENT";
 /// The words that open a refusal from [`admit`].
 pub const ADMISSION_REFUSED: &str = "memory admission refused";
 const PROBE_LIMIT_BYTES: u64 = 16 * MIB;
@@ -41,6 +44,8 @@ const PROBE_LIMIT_BYTES: u64 = 16 * MIB;
 pub struct MemoryLimit {
     pub requested_bytes: u64,
     pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_quota_percent: Option<u32>,
     /// The slice's MemoryHigh, below `total_bytes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high_bytes: Option<u64>,
@@ -335,6 +340,7 @@ pub fn selected(run: Option<&str>) -> Result<MemoryLimit> {
     Ok(MemoryLimit {
         requested_bytes: requested.unwrap_or(DEFAULT_RUN_BYTES.min(budget.total_bytes)),
         total_bytes: budget.total_bytes,
+        cpu_quota_percent: selected_cpu_quota()?,
         high_bytes: Some(budget.high_bytes),
         slice: Some(budget.slice),
         host_reserve_bytes: Some(budget.host_reserve_bytes),
@@ -346,6 +352,37 @@ pub fn selected(run: Option<&str>) -> Result<MemoryLimit> {
         oom_kill_observed: false,
         effective_bytes: None,
     })
+}
+
+fn selected_cpu_quota() -> Result<Option<u32>> {
+    match std::env::var(CPU_QUOTA_VARIABLE) {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Ok(raw) => {
+            let quota: u32 = raw
+                .parse()
+                .context("CPU quota must be a positive integer percentage")?;
+            if quota == 0 {
+                bail!("CPU quota must be greater than zero");
+            }
+            Ok(Some(quota))
+        }
+        Err(error) => Err(error).context("CPU quota is not UTF-8"),
+    }
+}
+
+pub(crate) fn verify_cpu_quota(cgroup: &Path, percent: u32) -> Result<()> {
+    let text = fs::read_to_string(cgroup.join("cpu.max")).context("read scoped CPU quota")?;
+    let mut values = text.split_whitespace();
+    let quota = values.next().and_then(|value| value.parse::<u64>().ok());
+    let period = values.next().and_then(|value| value.parse::<u64>().ok());
+    if values.next().is_some()
+        || !matches!((quota, period), (Some(quota), Some(period))
+            if quota > 0 && period > 0 && percent > 0
+                && u128::from(quota) * 100 <= u128::from(period) * u128::from(percent))
+    {
+        bail!("scoped CPU quota does not enforce the requested {percent}% limit");
+    }
+    Ok(())
 }
 
 /// The cgroup filesystem root admission reads: [`CGROUP_ROOT_VARIABLE`] when
@@ -853,8 +890,11 @@ pub fn scope_command(
             // records its status. continue keeps the helper alive to report 137.
             "-p",
             "OOMPolicy=continue",
-            "--",
         ]);
+    if let Some(percent) = limit.cpu_quota_percent {
+        command.args(["-p", &format!("CPUQuota={percent}%")]);
+    }
+    command.arg("--");
     command
         .arg(executable)
         .arg("__scope_exec")
@@ -950,6 +990,7 @@ mod tests {
         let mut limit = MemoryLimit {
             requested_bytes: GIB,
             total_bytes: total,
+            cpu_quota_percent: None,
             high_bytes: Some(20 * GIB),
             slice: None,
             host_reserve_bytes: None,
@@ -988,6 +1029,7 @@ mod tests {
         MemoryLimit {
             requested_bytes: GIB,
             total_bytes: 2 * GIB,
+            cpu_quota_percent: None,
             high_bytes: None,
             slice: None,
             host_reserve_bytes: None,
@@ -1298,5 +1340,80 @@ mod tests {
         fs::remove_file(parent.join("memory.max")).unwrap();
         assert_eq!(effective_limit(&root, &scope), None);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A scope helper may launch a CPU-bounded backend only after the kernel
+    /// reports an equal or tighter quota. An unlimited or looser scope fails.
+    #[test]
+    fn cpu_scope_verification_rejects_unbounded_or_looser_limits() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/cpu-scope-verification-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        for accepted in ["200000 100000\n", "100000 100000\n"] {
+            fs::write(root.join("cpu.max"), accepted).unwrap();
+            verify_cpu_quota(&root, 200).unwrap();
+        }
+        for refused in [
+            "max 100000\n",
+            "300000 100000\n",
+            "0 100000\n",
+            "1 0\n",
+            "malformed\n",
+            "100000 100000 extra\n",
+        ] {
+            fs::write(root.join("cpu.max"), refused).unwrap();
+            assert!(verify_cpu_quota(&root, 200).is_err(), "{refused:?}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+    /// The CPU quota belongs to systemd's initial scope properties, before its
+    /// command separator. A backend argument or a later update leaves a launch gap.
+    #[test]
+    fn cpu_quota_is_an_initial_scope_property() {
+        let mut limit: MemoryLimit = serde_json::from_value(serde_json::json!({
+            "requested_bytes":GIB,"total_bytes":16*GIB,"cpu_quota_percent":200,
+            "slice":"agent-delegate-test.slice","applied":false
+        }))
+        .unwrap();
+        let scope = Scope {
+            unit: "fixture".into(),
+            verbatim: None,
+        };
+        let mut command = Command::new("systemd-run");
+        scope_command(
+            &mut command,
+            &limit,
+            &scope,
+            Path::new("fixture-executable"),
+            Path::new("fixture-run"),
+        );
+        let arguments: Vec<_> = command
+            .get_args()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect();
+        let separator = arguments
+            .iter()
+            .position(|argument| argument == "--")
+            .unwrap();
+        let quota = arguments
+            .iter()
+            .position(|argument| argument == "CPUQuota=200%")
+            .expect("CPU quota must be applied at scope creation");
+        assert!(quota < separator);
+        assert_eq!(arguments[quota - 1], "-p");
+        limit.cpu_quota_percent = None;
+        let mut ordinary = Command::new("systemd-run");
+        scope_command(
+            &mut ordinary,
+            &limit,
+            &scope,
+            Path::new("fixture-executable"),
+            Path::new("fixture-run"),
+        );
+        assert!(!ordinary
+            .get_args()
+            .any(|argument| argument.to_string_lossy().starts_with("CPUQuota=")));
     }
 }

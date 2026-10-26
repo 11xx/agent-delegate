@@ -215,7 +215,7 @@ fn status_json_reports_signals_and_folded_state() {
     let output = run(&fixture, &["status", &handle, "--json"]);
     assert!(output.status.success());
     let object = json_out(&output);
-    assert_eq!(object["schema"], "agent-delegate-status/3");
+    assert_eq!(object["schema"], "agent-delegate-status/4");
     assert!(object["backend_session_file"]["state"].is_string());
     assert_eq!(object["signals"]["handle"], handle.as_str());
     assert!(object["signals"]["exit"].is_string());
@@ -266,8 +266,8 @@ fn claude_background_warning_reaches_terminal_events_and_status() {
             String::from_utf8_lossy(&output.stderr)
         );
         let status = json_out(&output);
-        assert_eq!(status["schema"], "agent-delegate-status/3");
-        assert_eq!(status["state"]["schema"], "agent-delegate-run-state/2");
+        assert_eq!(status["schema"], "agent-delegate-status/4");
+        assert_eq!(status["state"]["schema"], "agent-delegate-run-state/3");
         assert_eq!(status["state"]["terminal"], "exited");
         assert_eq!(status["state"]["exit"]["status"], 0);
         assert_eq!(
@@ -295,13 +295,15 @@ fn claude_background_warning_reaches_terminal_events_and_status() {
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .find(|event| event["kind"] == "exited")
             .unwrap();
-        assert_eq!(terminal["schema"], "agent-delegate-run-event/2");
+        assert_eq!(terminal["schema"], "agent-delegate-run-event/3");
         assert_eq!(terminal["data"], status["state"]["exit"]);
         let mut old = fixture.events(&handle);
-        for event in &mut old {
-            event.schema = "agent-delegate-run-event/1".into();
+        for schema in ["agent-delegate-run-event/1", "agent-delegate-run-event/2"] {
+            for event in &mut old {
+                event.schema = schema.into();
+            }
+            assert!(events::RunState::fold(&handle, &old).is_ok());
         }
-        assert!(events::RunState::fold(&handle, &old).is_ok());
     }
 }
 

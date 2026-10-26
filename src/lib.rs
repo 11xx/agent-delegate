@@ -34,6 +34,7 @@ mod route;
 mod state_file;
 mod status;
 mod store;
+pub mod swarm;
 mod terminal;
 pub mod usage;
 pub mod user_unit;

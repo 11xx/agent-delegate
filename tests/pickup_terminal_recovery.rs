@@ -175,7 +175,8 @@ fn a_missing_retained_run_refuses_recovery() {
     let output = fixture.pickup();
     assert!(!output.status.success(), "{output:?}");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("retained pickup run prior-scout is missing"),
+        String::from_utf8_lossy(&output.stderr)
+            .contains("retained pickup run prior-scout is missing"),
         "{output:?}"
     );
     assert!(!fixture.root.join("bundle/pickup/coverage.json").exists());

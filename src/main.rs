@@ -62,6 +62,14 @@ fn launch_help() -> String {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Manage a durable queue of delegated lanes with shared resource guards.
+    Swarm(agent_delegate::swarm::SwarmArgs),
+    /// Run a retained swarm controller.
+    #[command(hide = true)]
+    SwarmController {
+        #[arg(long)]
+        swarm_dir: PathBuf,
+    },
     /// Start a bounded task.
     Run(RunArgs),
     /// Continue a retained task.
@@ -560,7 +568,7 @@ struct StatusArgs {
     /// Print retained follow-up outcomes, including rejection reasons, and the
     /// run's signals, its structured backend session file, its
     /// folded event state and, once it has finished, the usage its backend
-    /// session recorded as one agent-delegate-status/3 JSON object.
+    /// session recorded as one agent-delegate-status/4 JSON object.
     /// usage.measurement is the session's figure; a run sharing its session
     /// with other runs also carries run_span, its own requests from its start
     /// to its terminal record, and split, every run's span and the remainder
@@ -1253,6 +1261,12 @@ fn run_cli() -> Result<Option<i32>> {
         Command::Backends => {
             out!("{}", backend_contracts());
             Ok(None)
+        }
+        Command::Swarm(args) => {
+            agent_delegate::swarm::command_with_output(args, &mut CliStdout::lock()).map(|_| None)
+        }
+        Command::SwarmController { swarm_dir } => {
+            agent_delegate::swarm::run_controller(&swarm_dir).map(|_| None)
         }
         Command::Run(args) => command_run(args),
         Command::Resume(args) => {
@@ -2861,7 +2875,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
         )?;
         let usage = agent_delegate::usage::run_usage(&paths);
         let object = serde_json::json!({
-            "schema": "agent-delegate-status/3",
+            "schema": "agent-delegate-status/4",
             "signals": signals,
             "backend_session_file": signals.backend_session,
             "state": state,

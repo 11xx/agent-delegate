@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use crate::{ExitRecord, RunMeta, RunPaths};
 
-pub const EVENT_SCHEMA: &str = "agent-delegate-run-event/2";
-pub const STATE_SCHEMA: &str = "agent-delegate-run-state/2";
+pub const EVENT_SCHEMA: &str = "agent-delegate-run-event/3";
+pub const STATE_SCHEMA: &str = "agent-delegate-run-state/3";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static REPORTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 /// How long this process holds the run's locks after each event's fsync.
@@ -245,7 +245,7 @@ impl RunState {
         let state = self;
         if !matches!(
             event.schema.as_str(),
-            EVENT_SCHEMA | "agent-delegate-run-event/1"
+            EVENT_SCHEMA | "agent-delegate-run-event/2" | "agent-delegate-run-event/1"
         ) || event.handle != state.handle
             || event.seq != state.last_seq + 1
             || event.id != format!("{}#{}", state.handle, event.seq)

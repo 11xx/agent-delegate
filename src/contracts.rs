@@ -4,6 +4,48 @@ pub fn cli_guide() -> &'static str {
 Use this tool for bounded backend dispatches. The caller chooses the profile,
 backend and follow-up shape; the retained handle is the authority for one run.
 
+MANAGED SWARMS
+  swarm validate MANIFEST validates routes, dependencies, item ownership and
+  Arc subjects without dispatching. swarm start MANIFEST retains a versioned
+  agent-delegate-swarm/1 JSON manifest and starts a durable controller;
+  --foreground keeps it in the invoking process. A manifest names its id,
+  guards and lanes. Each lane names id, repo, brief, profile, backend and
+  subject (exactly one change or journal), with optional items, depends_on,
+  priority, builds, memory_max and directed route selection. Relative paths
+  resolve against the manifest directory. Routing validates every selection
+  before the first launch and again at dispatch.
+  swarm status ID reports retained state and controller liveness.
+  swarm report ID joins lane outcomes, subjects and handoffs; zero exit
+  statuses describe process outcomes, not acceptance or approval.
+  swarm events ID --follow --until-terminal follows one central event feed.
+  --attention limits the feed to failures, holds, quota stops and handoffs.
+  pause stops admission; resume recovers a stopped controller. freeze/thaw
+  controls owned lane scopes. caps replaces live guards from JSON. cancel
+  stops a lane or the swarm while retaining outcomes. requeue resumes the
+  lane's retained session while warm; --fresh --brief FILE --reason TEXT
+  requires a self-contained reconstruction brief. Quota stops require an
+  explicit resume --clear-quota; quota exhaustion is never retried. Capacity
+  retries resume the same session with bounded backoff while warm.
+  Guards default to four running lanes, one build slot, two build jobs,
+  200% CPU quota per lane, the ordinary host-memory reserve, and 20 GiB free
+  disk for builders. Frozen lanes return running seats while retaining their
+  memory and build leases. CPU quotas bind before backend work; unavailable
+  enforcement refuses a configured quota. AGENT_DELEGATE_CPU_QUOTA_PERCENT
+  supplies the corresponding optional ordinary-run limit.
+  Replacing CPU or build-job caps governs subsequent launches.
+  The controller persists dependencies, launch intent, handles, resource
+  leases and structured outcomes. Launch uncertainty holds a lane instead
+  of duplicating it. Item ownership and admission are serialized across the
+  store. Controller and lane supervisors use their own user units where a
+  manager is available. Scheduling consumes filesystem events and deadlines;
+  the lead plans lanes and integration, and reads the feed for decisions.
+  A quota-burn manifest also requires start --allow-quota-burn.
+  Structured surfaces are agent-delegate-swarm/1 (manifest),
+  agent-delegate-swarm-validation/1, agent-delegate-swarm-state/1,
+  agent-delegate-swarm-status/1, agent-delegate-swarm-event/1,
+  agent-delegate-swarm-outcome/1, agent-delegate-swarm-handoff/1 and
+  agent-delegate-swarm-report/1.
+
 Default runs use unfenced access: Claude runs use bypassPermissions, Pi runs
 keep their default tools and Codex runs default to danger-full-access.
 Read-only on Claude and Pi is an instruction. A Claude or Pi run on any profile other than
@@ -225,7 +267,7 @@ counts by kind. An answer that adds events or changes the state or whether
 input is needed is kept as RUN/hosted-observe-N.json; the rest are counted,
 not kept. The observe answer that settles a final state is named as its
 observation. follow prints a line per kept answer; events --run prints
-agent-delegate-run-event/2 lines: dispatched, an activity event per kept
+agent-delegate-run-event/3 lines: dispatched, an activity event per kept
 answer (type hosted-observation) with the counts and cursor, needs-input
 when the session starts requiring action, and exactly one terminal kind at
 the final state. events --follow polls the named hosted runs as follow does.
@@ -264,7 +306,7 @@ collection. Options that shape a local process refuse with --hosted.
 
 events [--run HANDLE...] [--caller-session SESSION] [--after HANDLE#SEQ] [--cursor FILE]
        [--follow] [--until-terminal]
-prints JSON lines from agent-delegate-run-event/2. Each event has handle,
+prints JSON lines from agent-delegate-run-event/3. Each event has handle,
 monotonic seq, HANDLE#SEQ id, UTC ts, attempt, kind, caller and object data.
 Dispatch includes the route and its selection kind and route_version, backend,
 mode, parent, label, repo, caller and Arc change. Dispatch flags
@@ -393,7 +435,7 @@ admitted prompt opened (turn-correlation-unrecorded), for another harness
 
 Harness adapters read JSON: status HANDLE --json, wait --json, watch --json,
 list --caller-session SESSION, and list --summary [--consumer NAME] --json for
-running, ready and stalled counts. status --json (agent-delegate-status/3)
+running, ready and stalled counts. status --json (agent-delegate-status/4)
 carries retained automatic follow-up outcomes under signals.follow_up, including
 rejection reasons, and backend_session_file {state, path, age_secs} beside the rendered
 signals; read the session path there, never from signal prose. A finished
@@ -617,7 +659,7 @@ its files; it reads any other run's files and records the keys they settle.
 exit-annotated carries a later exit record and updates the snapshot;
 rerouted names the replacement on the original run, while dispatched carries
 rerouted_from on the replacement. Both relationships fold into state.json.
-state.json uses agent-delegate-run-state/2 and folds events.jsonl. Missing
+state.json uses agent-delegate-run-state/3 and folds events.jsonl. Missing
 snapshots are rebuilt; incomplete final lines are ignored until a writer
 truncates them. Writers resume the fold from .events-fold.json and read only
 lines after the final line it names, so an append costs the same at any log
