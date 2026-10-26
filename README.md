@@ -447,6 +447,10 @@ owns a playground: a warm resume takes it over, and the parent's record stays
 
 ## Hosted runs
 
+A retained hosted dispatch stays reserved when its run metadata cannot be
+read or is missing. An expired hosted wait starts no new provider
+observation; an already-final retained result remains collectable.
+
 A hosted run is a provider-supervised backend. Its truth is a provider cloud
 session reached through an external adapter command, agent-remote's
 `hosted-provider`, not a local child process: it has no systemd scope, child

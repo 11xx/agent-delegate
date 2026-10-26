@@ -168,6 +168,9 @@ then
 runs from an argv, stdin closed, in its own process group, killed after
 --hosted-timeout (default 600 seconds). Its stdout is one JSON document; its
 stderr is kept, bounded, in a 0600 file in the run directory and never shown.
+Unreadable or missing metadata for a retained hosted dispatch keeps its
+reservation. An expired wait starts no new observation; an already-final
+retained outcome remains collectable.
 States:
   reserved     the record is reserved; no create request was sent
   uncertain    a create may have reached the provider and no answer settled

@@ -623,6 +623,8 @@ struct WaitArgs {
     follow: bool,
     /// Stop waiting for the parent exit after this many seconds and exit 124
     /// without killing the child. Follow-up launch collection can take longer.
+    /// An expired hosted wait starts no new observation; an already-final
+    /// hosted result remains collectable.
     #[arg(long, value_name = "SECS")]
     timeout: Option<u64>,
     #[arg(long, value_name = "SECS")]

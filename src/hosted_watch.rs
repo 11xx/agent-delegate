@@ -807,14 +807,6 @@ pub fn watch(
 ) -> Result<WatchEnd> {
     let mut watcher = Watcher::new(paths, options);
     loop {
-        match watcher.poll(report)? {
-            Step::Final(state) => return Ok(WatchEnd::Final(state)),
-            Step::Unobservable(reason) => return Ok(WatchEnd::Unobservable(reason)),
-            Step::Waiting => {}
-        }
-        let next = Instant::now() + options.poll;
-        let wake = deadline.map_or(next, |deadline| deadline.min(next));
-        std::thread::sleep(wake.saturating_duration_since(Instant::now()));
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             let state = hosted_of(&paths.read_meta()?)?.effective().state;
             if state.is_final() {
@@ -823,6 +815,14 @@ pub fn watch(
             }
             return Ok(WatchEnd::TimedOut);
         }
+        match watcher.poll(report)? {
+            Step::Final(state) => return Ok(WatchEnd::Final(state)),
+            Step::Unobservable(reason) => return Ok(WatchEnd::Unobservable(reason)),
+            Step::Waiting => {}
+        }
+        let next = Instant::now() + options.poll;
+        let wake = deadline.map_or(next, |deadline| deadline.min(next));
+        std::thread::sleep(wake.saturating_duration_since(Instant::now()));
     }
 }
 

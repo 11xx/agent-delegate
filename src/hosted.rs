@@ -762,8 +762,22 @@ fn lock_store(store: &RunStore) -> Result<File> {
 /// create for the same record could start a second session.
 fn refuse_held_dispatch(store: &RunStore, digest: &str) -> Result<()> {
     for paths in store.list_paths()? {
-        let Ok(meta) = paths.read_meta() else {
-            continue;
+        let meta = match paths.read_meta() {
+            Ok(meta) => meta,
+            Err(error) => {
+                match fs::symlink_metadata(paths.dir.join("dispatch.json")) {
+                    Ok(_) => bail!(
+                        "refused before reservation: cannot establish dispatch ownership for hosted run {}: {error:#}; restore its run record before launching another hosted session",
+                        paths.handle
+                    ),
+                    Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(marker_error) => {
+                        return Err(marker_error).with_context(|| {
+                            format!("inspect hosted dispatch reservation {}", paths.handle)
+                        });
+                    }
+                }
+            }
         };
         let Some(hosted) = meta.hosted.as_ref() else {
             continue;
