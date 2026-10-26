@@ -1079,6 +1079,8 @@ agent-delegate delivery [--caller-session SESSION] [--since DURATION] [--json]
 For each caller, and each run within it, the report lists the stages and
 when each was observed; `--json` prints one `agent-delegate-delivery/1`
 document. `--caller-session` keeps the stages concerning that session.
+A log that cannot be read, or whose presence cannot be established, is listed
+in `unreadable`; a log established absent is omitted.
 `--since` shows the stages observed within the duration and the wake turns
 of every submission group with a submission accepted within it, and lists
 only the runs and callers with a stage shown. A group straddling the cutoff

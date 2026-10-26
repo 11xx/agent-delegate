@@ -1012,7 +1012,8 @@ struct DeliveryArgs {
     /// Only stages recorded within this duration (s, m, h or d).
     #[arg(long, value_name = "DURATION")]
     since: Option<String>,
-    /// Print one agent-delegate-delivery/1 document.
+    /// Print one agent-delegate-delivery/1 document. Logs that cannot be read
+    /// or whose presence cannot be established are listed in unreadable.
     #[arg(long)]
     json: bool,
 }

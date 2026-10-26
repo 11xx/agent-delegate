@@ -697,7 +697,8 @@ fn rollouts_of(directory: &Path, thread: &str, found: &mut Vec<PathBuf>) -> bool
 /// from then on and the wake turns of submissions accepted from then on are
 /// shown, while turns are matched to submissions over every recorded stage,
 /// so a cutoff never changes who owns a turn. Reading never repairs,
-/// backfills or acknowledges a run.
+/// backfills or acknowledges a run. An event log whose presence cannot be
+/// established is reported as unreadable.
 pub fn report(
     store: &RunStore,
     caller_session: Option<&str>,
@@ -706,8 +707,13 @@ pub fn report(
     let mut unreadable = Vec::new();
     let mut grouped: BTreeMap<Option<Target>, BTreeMap<String, Vec<StageEntry>>> = BTreeMap::new();
     for paths in store.list_paths()? {
-        if !paths.events.exists() {
-            continue;
+        match paths.events.try_exists() {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => {
+                unreadable.push(paths.handle);
+                continue;
+            }
         }
         let events = match events::read_recorded(&paths) {
             Ok(events) => events,

@@ -349,6 +349,8 @@ which prints the recorded event as one JSON line. An unknown stage or adapter
 refuses with status 2 and records nothing, the caller defaults to the run's
 recorded caller, and a run without an event log refuses with status 1.
 
+A delivery log that cannot be read, or whose presence cannot be established,
+is listed in unreadable; a log established absent is omitted.
 delivery [--caller-session SESSION] [--since DURATION] [--json] reports, per
 caller and run, the recorded stages and when each was observed, and the lead
 provider requests delegated delivery cost; --json prints one
