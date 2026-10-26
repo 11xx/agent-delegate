@@ -1594,7 +1594,7 @@ mod tests {
             reconcile: false,
         };
         let lane = &plan.lanes[0];
-        lane_run_args(&plan, &lane.id, &lane.brief, &options)
+        lane_run_args(&plan, "pickup-s0-0-attempt", &lane.brief, &options)
             .into_iter()
             .map(|arg| arg.into_string().unwrap())
             .collect()
@@ -1618,7 +1618,7 @@ mod tests {
                     "--sandbox",
                     sandbox,
                     "--label",
-                    "pickup-s0-0",
+                    "pickup-s0-0-attempt",
                     "--memory-max",
                     "1G",
                     "--brief",
