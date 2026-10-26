@@ -1243,6 +1243,10 @@ earlier `wait-any` are not returned again.
 
 ### `pickup`
 
+Recovery classifies retained terminal outcomes before new launches, including
+quota stops. Unreadable retained state refuses recovery. A dry run preserves
+prior generated reread references when verified facts cannot be read.
+
 Pick up a session's work from its recordings when that session cannot itself
 be resumed.
 
@@ -1331,10 +1335,13 @@ to its read-only brief.
 Without it, pickup runs every lane whose output does not validate as covered,
 so a rerun on the same bundle launches only the lanes still missing.
 `DIR/pickup/run-state.json` (`pickup-run-state/1`) records each lane's
-attempts, handles and failures when it launches and when it finishes. A rerun
-after an interruption therefore collects a lane whose last run has not ended,
-even one whose output already validates, instead of launching a second one:
-that run holds a slot, and a usage-limit refusal from it stops launching. A
+attempts, handles, failures, a durable `launching` intent and the last
+`collected` handle. Each intent names a unique attempt label, bundle and
+backend before dispatch. Recovery binds only one exact retained run; missing,
+ambiguous or conflicting receipts refuse another launch. Recovery collects every uncollected retained outcome before
+admitting new work, even when its output validates or its run has ended.
+A live run holds a slot; a terminal usage-limit refusal stops launching.
+Unreadable retained state refuses recovery. A
 lane skipped as covered keeps the runs behind its facts. A pickup holds
 `DIR/pickup.lock` throughout and refuses a bundle another pickup is using. A
 bundle whose `workset.json` froze another session, or the same id under
@@ -1347,7 +1354,7 @@ instead of failing. Each lane is an `agent-delegate
 run --profile explore` on `--backend` with `--sandbox read-only`, or
 `workspace-write` on Codex, whose read-only OS sandbox would block the lane's
 one write: a Codex scout's OS sandbox confines its writes to the bundle. Each
-run gets the lane's brief, the label `pickup-<lane>` and the bundle as its working directory, so
+run gets the lane's brief, a unique attempt label beginning `pickup-<lane>` and the bundle as its working directory, so
 it gets the routing, memory scope, events and Arc ceremonies of any run;
 `--arc` and its subject pass through, and are refused when the bundle is not
 inside a Git repository. Finished lanes are collected as `wait-any` does,

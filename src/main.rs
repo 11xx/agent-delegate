@@ -216,7 +216,9 @@ enum Command {
     /// pickup-run/1). Exit 0 when every lane is covered and every source is
     /// intact, 2 on a partial result. A rerun collects scouts an interrupted
     /// pickup left running (BUNDLE/pickup/run-state.json) instead of
-    /// launching them again; one pickup at a time holds a bundle, and a
+    /// launching them again, and classifies retained terminal outcomes before
+    /// new launches. Unreadable retained state refuses recovery. One pickup
+    /// at a time holds a bundle, and a
     /// bundle frozen for another session is refused. Progress goes to stderr
     /// as lanes launch and finish. --backend opencode is refused: run refuses
     /// --sandbox for it. A next block then names the verified
@@ -1067,7 +1069,8 @@ struct PickupArgs {
     /// so a rerun on the same session resumes its pickup.
     #[arg(long, value_name = "DIR")]
     bundle: Option<PathBuf>,
-    /// Write the briefs and plan and launch nothing.
+    /// Write the briefs and plan and launch nothing. Unreadable verified facts
+    /// preserve the prior generated reread references.
     #[arg(long)]
     dry_run: bool,
     /// Backend every lane runs on.

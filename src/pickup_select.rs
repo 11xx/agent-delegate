@@ -175,27 +175,32 @@ pub fn shell_quote(value: &str) -> String {
 /// at most `LOCATE_BATCH_REFS` refs so each stays under tapes locate's
 /// limit. Returns each kind's ref count and files.
 fn write_reread(dir: &Path, verified: &Path) -> Result<Vec<(&'static str, usize, Vec<PathBuf>)>> {
-    let reread = dir.join("reread");
-    if reread.exists() {
-        fs::remove_dir_all(&reread).with_context(|| format!("remove {}", reread.display()))?;
-    }
-    let _ = fs::remove_file(dir.join("reread.jsonl"));
     // Streamed: the verified facts are not held in memory at once.
-    let Ok(file) = crate::pickup_io::open_regular(verified, u64::MAX) else {
-        return Ok(Vec::new());
+    let file = match crate::pickup_io::open_regular(verified, u64::MAX) {
+        Ok(file) => Some(file),
+        Err(crate::pickup_io::ReadRefusal::Missing) => None,
+        Err(refusal) => bail!("{} {refusal}", verified.display()),
     };
     let mut by_kind: Vec<(&'static str, Vec<String>)> = REREAD_KINDS
         .iter()
         .map(|kind| (*kind, Vec::new()))
         .collect();
-    for line in std::io::BufRead::lines(std::io::BufReader::new(file)).map_while(Result::ok) {
-        let Ok(fact) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if let Some((_, refs)) = by_kind.iter_mut().find(|(kind, _)| fact["kind"] == *kind) {
-            refs.push(json!({"ref": fact["ref"], "lane": fact["lane"]}).to_string());
+    if let Some(file) = file {
+        for line in std::io::BufRead::lines(std::io::BufReader::new(file)) {
+            let line = line.with_context(|| format!("read {}", verified.display()))?;
+            let Ok(fact) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if let Some((_, refs)) = by_kind.iter_mut().find(|(kind, _)| fact["kind"] == *kind) {
+                refs.push(json!({"ref": fact["ref"], "lane": fact["lane"]}).to_string());
+            }
         }
     }
+    let reread = dir.join("reread");
+    if reread.exists() {
+        fs::remove_dir_all(&reread).with_context(|| format!("remove {}", reread.display()))?;
+    }
+    let _ = fs::remove_file(dir.join("reread.jsonl"));
     fs::create_dir_all(&reread).with_context(|| format!("create {}", reread.display()))?;
     let mut written = Vec::new();
     for (kind, refs) in by_kind.into_iter().filter(|(_, refs)| !refs.is_empty()) {

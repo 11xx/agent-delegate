@@ -17,7 +17,7 @@ use crate::pickup_reconcile::{
     input_len, relation_counts, validate_reconcile_output, write_compact_inputs, JoinTargets,
     ReconcileOutcome, ReconcilePaths, INPUT_CAP_BYTES, LANE_ID as RECONCILE_LANE,
 };
-use crate::store::RunStore;
+use crate::store::{ExitRecord, RunMode, RunStore};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -113,6 +113,36 @@ struct RunHistory {
     /// Why each failed attempt failed, in attempt order.
     #[serde(default)]
     failures: Vec<String>,
+    /// The latest handle whose terminal outcome this pickup collected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    collected: Option<String>,
+    /// The dispatch identity retained before its launcher starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launching: Option<LaunchIntent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LaunchIntent {
+    label: String,
+    backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inputs: Option<InputDigests>,
+}
+
+impl LaunchIntent {
+    fn new(lane: &str, backend: &str, inputs: Option<InputDigests>) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            label: format!("pickup-{lane}-{}-{nanos:x}-{serial:x}", std::process::id()),
+            backend: backend.to_owned(),
+            inputs,
+        }
+    }
 }
 
 /// The SHA-256 of the reconciliation lane's compact inputs, as it read them.
@@ -173,15 +203,23 @@ struct StateFile {
 
 impl StateFile {
     /// The bundle's run state, or what its last `coverage.json` recorded.
-    fn load(bundle: &Path) -> Self {
+    fn load(bundle: &Path) -> Result<Self> {
         let path = bundle.join("pickup/run-state.json");
-        let read = |path: &Path| -> Option<Value> {
-            serde_json::from_slice(&read_bounded(path, STATE_CAP_BYTES).ok()?).ok()
+        let read = |path: &Path| -> Result<Option<Value>> {
+            let bytes = match read_bounded(path, STATE_CAP_BYTES) {
+                Ok(bytes) => bytes,
+                Err(ReadRefusal::Missing) => return Ok(None),
+                Err(refusal) => bail!("{} {refusal}", path.display()),
+            };
+            serde_json::from_slice(&bytes)
+                .map(Some)
+                .with_context(|| format!("parse {}", path.display()))
         };
-        let state = match read(&path) {
-            Some(value) => serde_json::from_value(value).unwrap_or_default(),
+        let state = match read(&path)? {
+            Some(value) => serde_json::from_value(value)
+                .with_context(|| format!("read pickup history {}", path.display()))?,
             None => {
-                let report = read(&bundle.join("pickup/coverage.json")).unwrap_or(Value::Null);
+                let report = read(&bundle.join("pickup/coverage.json"))?.unwrap_or(Value::Null);
                 RunState {
                     lanes: report["lanes"]
                         .as_array()
@@ -198,7 +236,7 @@ impl StateFile {
                 }
             }
         };
-        StateFile { path, state }
+        Ok(StateFile { path, state })
     }
 
     fn save(&self) -> Result<()> {
@@ -222,15 +260,66 @@ impl StateFile {
     }
 }
 
-/// Whether a recorded run has not ended: its record exists with no exit.
-fn is_live(handle: &str) -> bool {
-    let Ok(store) = RunStore::from_env() else {
-        return false;
+/// A retained run still live or whose terminal outcome has not been collected.
+fn pending_run(history: &RunHistory) -> Result<Option<(String, Option<ExitRecord>)>> {
+    let Some(handle) = history.handles.last() else {
+        return Ok(None);
     };
-    let Ok(paths) = store.paths(handle) else {
-        return false;
+    let paths = RunStore::from_env()?.paths(handle)?;
+    if !paths.dir.try_exists()? {
+        bail!("retained pickup run {handle} is missing; refusing uncertain recovery");
+    }
+    let exit = paths
+        .read_exit_stored()
+        .with_context(|| format!("read retained pickup run {handle}"))?;
+    if exit.is_none() || history.collected.as_ref() != Some(handle) {
+        Ok(Some((handle.clone(), exit)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Bind an interrupted dispatch only to its exact retained run identity.
+fn recover_launch(
+    history: &mut RunHistory,
+    plan: &Plan,
+) -> Result<Option<(String, Option<InputDigests>)>> {
+    let Some(intent) = history.launching.as_ref() else {
+        return Ok(None);
     };
-    paths.dir.is_dir() && matches!(paths.read_exit(), Ok(None))
+    let prefix = format!("{}-", intent.label);
+    let candidates = RunStore::from_env()?.list_paths()?;
+    let mut matching = Vec::new();
+    for paths in candidates
+        .iter()
+        .filter(|paths| paths.handle.starts_with(&prefix))
+    {
+        let meta = paths
+            .read_meta()
+            .with_context(|| format!("read pickup launch intent {}", intent.label))?;
+        if meta.label != intent.label
+            || meta.repo != plan.bundle
+            || meta.backend != intent.backend
+            || meta.mode != RunMode::Run
+        {
+            bail!(
+                "pickup launch intent {} has conflicting retained identity; refusing a duplicate",
+                intent.label
+            );
+        }
+        matching.push(paths.handle.clone());
+    }
+    let handle = match matching.as_slice() {
+        [handle] => handle.clone(),
+        [] => bail!("pickup launch intent {} has no matching retained run; dispatch is uncertain, refusing a duplicate", intent.label),
+        _ => bail!("pickup launch intent {} matches {} retained runs; refusing a duplicate", intent.label, matching.len()),
+    };
+    let inputs = intent.inputs.clone();
+    if !history.handles.contains(&handle) {
+        history.handles.push(handle.clone());
+    }
+    history.launching = None;
+    Ok(Some((handle, inputs)))
 }
 
 #[derive(Debug)]
@@ -297,15 +386,19 @@ impl Lanes<'_> {
                 let run = &mut self.runs[index];
                 run.fresh += 1;
                 run.history.attempts += 1;
+                let intent = LaunchIntent::new(&lane.id, &self.options.backend, None);
+                run.history.launching = Some(intent.clone());
+                self.state.set_lane(&lane.id, &run.history)?;
                 match start_lane(
                     &self.exe,
                     self.plan,
-                    &lane.id,
+                    &intent.label,
                     &lane.brief,
                     &lane.output,
                     self.options,
                 ) {
                     Ok(handle) => {
+                        run.history.launching = None;
                         progress(format_args!(
                             "lane {} attempt {} launched",
                             lane.id, run.history.attempts
@@ -314,16 +407,21 @@ impl Lanes<'_> {
                         self.live.push((handle, index));
                     }
                     Err(error) if error.is::<NoMemory>() && !self.live.is_empty() => {
+                        run.history.launching = None;
                         run.fresh -= 1;
                         run.history.attempts -= 1;
                         progress(format_args!(
                             "lane {} waits for a running lane: {error:#}",
                             lane.id
                         ));
+                        self.state.set_lane(&lane.id, &run.history)?;
                         self.queue.push_front(index);
                         break;
                     }
                     Err(error) => {
+                        if error.is::<NoMemory>() {
+                            run.history.launching = None;
+                        }
                         progress(format_args!(
                             "lane {} attempt {} failed to launch: {error:#}",
                             lane.id, run.history.attempts
@@ -353,15 +451,16 @@ impl Lanes<'_> {
                 .with_context(|| {
                     format!("wait-any returned {handle}, which pickup did not launch")
                 })?;
-            let (_, index) = self.live.remove(position);
-            self.collect(index, reason.as_deref());
+            let (handle, index) = self.live.remove(position);
+            self.collect(index, &handle, reason.as_deref());
             self.save(index)?;
         }
     }
 
-    fn collect(&mut self, index: usize, reason: Option<&str>) {
+    fn collect(&mut self, index: usize, handle: &str, reason: Option<&str>) {
         let lane = &self.plan.lanes[index];
         let run = &mut self.runs[index];
+        run.history.collected = Some(handle.to_owned());
         let attempt = run.history.attempts;
         if reason.and_then(terminal_backend_reason) == Some("usage-limit") {
             progress(format_args!(
@@ -415,7 +514,7 @@ pub fn launch(plan: &Plan, options: &LaunchOptions) -> Result<PickupSummary> {
         );
     }
     let exe = std::env::current_exe().context("locate the agent-delegate executable")?;
-    let state = StateFile::load(&plan.bundle);
+    let state = StateFile::load(&plan.bundle)?;
     let mut lanes = Lanes {
         exe,
         plan,
@@ -427,24 +526,22 @@ pub fn launch(plan: &Plan, options: &LaunchOptions) -> Result<PickupSummary> {
         quota_stop: false,
         state,
     };
+    let mut terminal = Vec::new();
     for (index, lane) in plan.lanes.iter().enumerate() {
-        let history = lanes
+        let mut history = lanes
             .state
             .state
             .lanes
             .get(&lane.id)
             .cloned()
             .unwrap_or_default();
+        if recover_launch(&mut history, plan)?.is_some() {
+            lanes.state.set_lane(&lane.id, &history)?;
+        }
         let outcome = validate_lane_output(&lane.output, &lane_spec(lane));
         let covered = is_covered(&outcome);
-        // A run an interrupted pickup left behind is collected, not
-        // relaunched, even when its output already validates: it holds a
-        // slot, and how it ends still counts.
-        let live = history
-            .handles
-            .last()
-            .filter(|handle| is_live(handle))
-            .cloned();
+        // Covered output does not establish how its run ended.
+        let pending = pending_run(&history)?;
         lanes.runs.push(LaneRun {
             state: if covered {
                 LaneState::Covered
@@ -455,17 +552,22 @@ pub fn launch(plan: &Plan, options: &LaunchOptions) -> Result<PickupSummary> {
             fresh: 0,
             outcome: covered.then_some(outcome),
         });
-        match live {
-            Some(handle) => {
+        match pending {
+            Some((handle, None)) => {
                 progress(format_args!(
                     "lane {} collecting run {handle} an earlier pickup left running",
                     lane.id
                 ));
                 lanes.live.push((handle, index))
             }
+            Some((handle, Some(exit))) => terminal.push((index, handle, exit)),
             None if !covered => lanes.queue.push_back(index),
             None => {}
         }
+    }
+    for (index, handle, exit) in terminal {
+        lanes.collect(index, &handle, exit.reason.as_deref());
+        lanes.save(index)?;
     }
     lanes.run()?;
 
@@ -514,7 +616,7 @@ fn lane_sandbox(backend: &str) -> &'static str {
 }
 
 /// The `agent-delegate` arguments that launch one lane.
-fn lane_run_args(plan: &Plan, id: &str, brief: &Path, options: &LaunchOptions) -> Vec<OsString> {
+fn lane_run_args(plan: &Plan, label: &str, brief: &Path, options: &LaunchOptions) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "run",
         "--profile",
@@ -524,7 +626,7 @@ fn lane_run_args(plan: &Plan, id: &str, brief: &Path, options: &LaunchOptions) -
         "--sandbox",
         lane_sandbox(&options.backend),
         "--label",
-        &format!("pickup-{id}"),
+        label,
         "--memory-max",
         LANE_MEMORY_MAX,
     ]
@@ -552,14 +654,14 @@ fn lane_run_args(plan: &Plan, id: &str, brief: &Path, options: &LaunchOptions) -
 fn start_lane(
     exe: &Path,
     plan: &Plan,
-    id: &str,
+    label: &str,
     brief: &Path,
     output: &Path,
     options: &LaunchOptions,
 ) -> Result<String> {
     remove_if_present(output)?;
     let mut command = Command::new(exe);
-    command.args(lane_run_args(plan, id, brief, options));
+    command.args(lane_run_args(plan, label, brief, options));
     let output = command.output().context("start agent-delegate run")?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1180,7 +1282,7 @@ pub fn withdraw_unpinned_joins(bundle: &Path) -> Result<()> {
     if !paths.joins_verified.exists() {
         return Ok(());
     }
-    let state = StateFile::load(bundle);
+    let state = StateFile::load(bundle)?;
     let pinned = state
         .state
         .reconcile
@@ -1205,11 +1307,14 @@ fn cancel_and_wait(exe: &Path, handle: &str) -> Result<()> {
         .args(["cancel", handle])
         .output()
         .context("run agent-delegate cancel")?;
-    if !output.status.success() && is_live(handle) {
-        bail!(
-            "cancelling {handle} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+    if !output.status.success() {
+        let paths = RunStore::from_env()?.paths(handle)?;
+        if paths.dir.try_exists()? && paths.read_exit_stored()?.is_none() {
+            bail!(
+                "cancelling {handle} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
     }
     wait_any(exe, &[handle])?;
     Ok(())
@@ -1227,6 +1332,12 @@ fn reconcile(
 ) -> Result<ReconcileRecord> {
     let paths = ReconcilePaths::new(&plan.bundle);
     let mut history = state.state.reconcile.clone().unwrap_or_default();
+    if let Some((handle, inputs)) = recover_launch(&mut history.runs, plan)? {
+        if let Some(inputs) = inputs {
+            history.launch_inputs.insert(handle, inputs);
+        }
+        state.set_reconcile(&history)?;
+    }
     // The size is checked before either input is loaded.
     let input = input_len(&paths)?;
     let oversized = (input > INPUT_CAP_BYTES).then(|| {
@@ -1246,20 +1357,35 @@ fn reconcile(
     // A run an earlier pickup left running is collected when it read these
     // inputs; otherwise it is cancelled before anything else writes its
     // output.
-    if let Some(handle) = history
-        .runs
-        .handles
-        .last()
-        .filter(|handle| is_live(handle))
-        .cloned()
-    {
+    if let Some((handle, exit)) = pending_run(&history.runs)? {
+        if exit
+            .as_ref()
+            .and_then(|exit| exit.reason.as_deref())
+            .and_then(terminal_backend_reason)
+            == Some("usage-limit")
+        {
+            history.runs.collected = Some(handle);
+            history.runs.failures.push("usage-limit refusal".to_owned());
+            history.output_run = None;
+            state.set_reconcile(&history)?;
+            withdraw_joins(&paths)?;
+            return Ok(ReconcileRecord::new(ReconcileState::Failed, &history));
+        }
         if current.is_some() && history.launch_inputs.get(&handle) == current.as_ref() {
             progress(format_args!(
                 "reconcile collecting run {handle} an earlier pickup left running"
             ));
-            let (_, reason) = wait_any(exe, &[handle.as_str()])?;
+            let reason = match exit {
+                Some(exit) => exit.reason,
+                None => wait_any(exe, &[handle.as_str()])?.1,
+            };
+            history.runs.collected = Some(handle.clone());
             if reason.as_deref().and_then(terminal_backend_reason) == Some("usage-limit") {
                 history.runs.failures.push("usage-limit refusal".to_owned());
+                history.output_run = None;
+                state.set_reconcile(&history)?;
+                withdraw_joins(&paths)?;
+                return Ok(ReconcileRecord::new(ReconcileState::Failed, &history));
             } else if let Some(targets) = current.as_ref().map(|_| JoinTargets::read(&paths)) {
                 match validate_reconcile_output(&paths.output, &targets?) {
                     ReconcileOutcome::Covered { .. } => history.output_run = Some(handle),
@@ -1270,7 +1396,10 @@ fn reconcile(
             progress(format_args!(
                 "reconcile cancelling run {handle}: it read other inputs"
             ));
-            cancel_and_wait(exe, &handle)?;
+            if exit.is_none() {
+                cancel_and_wait(exe, &handle)?;
+            }
+            history.runs.collected = Some(handle.clone());
             history
                 .runs
                 .failures
@@ -1325,10 +1454,13 @@ fn reconcile(
     while fresh < MAX_ATTEMPTS {
         fresh += 1;
         history.runs.attempts += 1;
+        let intent = LaunchIntent::new(RECONCILE_LANE, &options.backend, Some(current.clone()));
+        history.runs.launching = Some(intent.clone());
+        state.set_reconcile(&history)?;
         let started = start_lane(
             exe,
             plan,
-            RECONCILE_LANE,
+            &intent.label,
             &paths.brief,
             &paths.output,
             options,
@@ -1336,6 +1468,9 @@ fn reconcile(
         let handle = match started {
             Ok(handle) => handle,
             Err(error) => {
+                if error.is::<NoMemory>() {
+                    history.runs.launching = None;
+                }
                 progress(format_args!("reconcile failed to launch: {error:#}"));
                 history
                     .runs
@@ -1349,12 +1484,14 @@ fn reconcile(
             "reconcile attempt {} launched",
             history.runs.attempts
         ));
+        history.runs.launching = None;
         history.runs.handles.push(handle.clone());
         history
             .launch_inputs
             .insert(handle.clone(), current.clone());
         state.set_reconcile(&history)?;
         let (_, reason) = wait_any(exe, &[handle.as_str()])?;
+        history.runs.collected = Some(handle.clone());
         if reason.as_deref().and_then(terminal_backend_reason) == Some("usage-limit") {
             progress("reconcile refused: usage limit");
             history.runs.failures.push("usage-limit refusal".to_owned());

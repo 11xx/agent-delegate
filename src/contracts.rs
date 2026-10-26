@@ -888,6 +888,11 @@ Afterwards, pickup prints a next block with absolute paths. The lead:
 4. Write the account or handoff.
 pickup does not resume implementation, approve, close a topic or discharge
 review debt.
+Recovery persists attempt identity before launch and binds only one exact
+retained run. Missing or ambiguous receipts refuse another launch.
+It classifies retained terminal outcomes before new launches, including
+quota stops. Unreadable retained state refuses recovery. A dry run preserves
+prior generated reread references when verified fact input cannot be read.
 
 Progress goes to stderr, one line as each lane launches and finishes and as
 verification and reconciliation run. A lane's count_mismatch means its scout
