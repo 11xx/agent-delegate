@@ -23,3 +23,8 @@ Routing's consumer lint enrolls emitted native definitions and compares their
 whole content with the roster template. Edit the routing template or route,
 then regenerate; hand-edited definitions fail lint. Harness deployment owns
 linking definitions and starting a session that loads them.
+
+Chat On Steroids workers are separate browser-managed ChatGPT conversations,
+not native Claude implementer definitions or `run --backend` processes. For
+optional delegation through its installed CLI, read
+`skills/cos-bridge/SKILL.md` and use `agent-delegate cos`.

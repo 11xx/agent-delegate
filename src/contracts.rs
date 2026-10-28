@@ -4,6 +4,21 @@ pub fn cli_guide() -> &'static str {
 Use this tool for bounded backend dispatches. The caller chooses the profile,
 backend and follow-up shape; the retained handle is the authority for one run.
 
+OPTIONAL CHAT ON STEROIDS WORKERS
+  agent-delegate cos health
+  agent-delegate cos delegate --request-file job.json
+  agent-delegate cos agents --request-file owner.json
+  agent-delegate cos reports --request-file owner.json
+  agent-delegate cos ack --request-file receipts.json
+  cos delegates through the installed cos-bridge CLI and CoS's local worker
+  broker. It never installs the CLI. Its worker identities, reports and
+  acknowledgements belong to CoS, not to run/swarm handles or Arc dispatches.
+  A worker spawn checks the recently observed ChatGPT model picker and the
+  CoS worker defaults: first non-Pro model offering xhigh, and xhigh effort.
+  If CoS does not match, it refuses before spawning. CoS Settings owns those
+  defaults; its external worker API cannot override them per task. Refresh
+  models when they change. See skills/cos-bridge/SKILL.md.
+
 MANAGED SWARMS
   swarm validate MANIFEST validates routes, dependencies, item ownership and
   Arc subjects without dispatching. swarm start MANIFEST retains a versioned
@@ -986,6 +1001,16 @@ pub fn backend_contracts() -> &'static str {
 task profile and whether to start, resume, or fork; agent-routing owns route
 policy, agent-status owns registry observations, and tapes owns transcript
 recovery.
+
+cos (optional; separate from run --backend)
+  agent-delegate cos <health|status|delegate|message|agents|reports|ack|inputs|sessions|session|updates> [--request-file JSON] [--data-dir DIR]
+  Forwards calls to the installed cos-bridge executable. CoS owns the browser
+  worker lifecycle, reports and acknowledgement. No agent-delegate run handle,
+  process supervision, Arc dispatch, routing profile or automatic fallback is
+  claimed. A spawn is admitted only while CoS's recently observed picker and
+  worker defaults agree on the first non-Pro model offering xhigh. No model ID
+  is pinned in the adapter. Change CoS worker settings when the model picker
+  changes; the external worker API cannot override model or effort per spawn.
 
 codex --codex-daemon
   Fresh run only: an existing shared daemon is reached with codex app-server

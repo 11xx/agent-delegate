@@ -7,6 +7,7 @@ mod codex;
 mod config;
 mod contracts;
 pub mod control;
+pub mod cos;
 mod cu;
 pub mod daemon;
 pub mod dash;

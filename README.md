@@ -16,6 +16,88 @@ Run metadata, controls, event logs and state snapshots must be regular files.
 Dashboard action validation rejects FIFOs and devices before reading, so a
 damaged run directory cannot occupy the shared validation worker indefinitely.
 
+## Chat On Steroids workers (optional)
+
+`agent-delegate cos` forwards to the separately installed
+[cos-bridge](https://github.com/abdulsalamgs/cos-bridge) CLI. It lets a local
+Claude, Codex or Pi lead create and reuse ChatGPT worker conversations through
+Chat On Steroids's loopback control API. No bridge installation or fallback
+occurs inside `agent-delegate`: a missing executable or disabled control API
+produces a diagnostic. `cos` commands leave cos-bridge's JSON Lines output and
+exit status unchanged.
+
+Enable **Local control API**, **Allow actions**, and **Workers** in Chat On
+Steroids. The API listens only on loopback, but its bearer token is readable
+by processes running as your user and authorizes reading local chat history;
+the second switch also allows those processes to send messages and spawn
+workers. Do not forward the listener or token to untrusted peers.
+
+```sh
+agent-delegate cos health
+agent-delegate cos delegate --request-file worker-job.json
+agent-delegate cos agents --request-file owner.json
+agent-delegate cos reports --request-file owner.json
+agent-delegate cos ack --request-file receipts.json
+```
+
+`worker-job.json` names a persistent lowercase UUID `ownerId` and one to eight
+workers. An optional `projectId` binds the CoS project and its workspace:
+
+```json
+{
+  "ownerId": "d9ad24ae-ae06-45df-b8e1-c818613cdbbf",
+  "context": "Project: /home/me/code/example. Read project instructions; report findings without editing.",
+  "workers": [{
+    "label": "Review",
+    "task": "Read the implementation and return file/line-specific findings."
+  }]
+}
+```
+
+`owner.json` contains just the same `ownerId` (and optionally `runId`), and
+the acknowledgement file adds the exact `messageIds` reported by `reports`.
+The caller retains the returned worker and run IDs, reads reports, and
+acknowledges only results it has actually consumed. Reports are redelivered
+until acknowledged. If acceptance is uncertain, inspect `agents` and
+`reports` before resubmitting. `delegate` returning success means the broker
+accepted work, **not** that the worker finished or that its result passed
+review. Use `message` to continue or wake an existing worker. The read-only
+`sessions`, `session`, `updates` and `inputs` operations inspect ordinary
+chat sessions without asserting worker completion. Ordinary chat creation via
+cos-bridge's `send` is deliberately not exposed here because it cannot impose
+the worker model policy.
+
+The external worker API cannot select a model or thinking level per spawn.
+For `cos delegate`, the adapter therefore checks the CoS worker settings
+**before** invoking cos-bridge. It reads the recent native model-picker
+observation (at most 72 hours old), selects the **first non-Pro model offering
+`xhigh`** in the picker's observed order, and requires CoS's **Worker model**
+and **Worker reasoning** preferences to name that model and Extra high.
+The adapter contains no model ID or release-specific ranking. The picker
+does not expose release dates, so its order is a preference proxy rather than
+proof of chronological recency. On an unavailable/stale catalogue or mismatched
+defaults the command refuses with the model and the settings to correct; it
+does not silently use Pro, a previous model or another effort. When ChatGPT
+adds a newer model, refresh **Available ChatGPT models** and update the two
+CoS preferences. The initial model choice is still configured in CoS, not by
+this CLI; automatic re-selection is not supported by its worker API.
+Continuing a sleeping worker preserves its existing conversation/model, so
+spawn a new worker rather than reviving an old one when that model changes.
+
+This is a separate browser-worker lifecycle, **not** `run --backend cos`:
+worker sessions do not have a local executor PID, a native backend recording,
+the `agent-delegate` run-store's wait/cancel/supervision, or automatic Arc
+dispatch/bind. Work remains subject to CoS's existing workspace access and
+worker-worktree configuration; Arc-managed tasks should leave CoS automatic
+worktree creation off and explicitly name the assigned worktree in the brief.
+This bridge also does not introduce a static `agent-routing` seat: its ChatGPT
+subscription models are discovered by CoS, and they do not have the route,
+quota and review-tier evidence required by the ordinary backend resolver.
+Treat a CoS report as auxiliary evidence until the lead verifies it.
+
+For request shapes, follow-up commands and local agent setup, see
+[`skills/cos-bridge/SKILL.md`](skills/cos-bridge/SKILL.md).
+
 ## Managed swarms
 
 `agent-delegate swarm` manages a durable queue of lanes declared in a JSON

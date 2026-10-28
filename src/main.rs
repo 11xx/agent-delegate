@@ -64,6 +64,8 @@ fn launch_help() -> String {
 enum Command {
     /// Manage a durable queue of delegated lanes with shared resource guards.
     Swarm(agent_delegate::swarm::SwarmArgs),
+    /// Use Chat On Steroids workers through the optional cos-bridge CLI.
+    Cos(CosArgs),
     /// Run a retained swarm controller.
     #[command(hide = true)]
     SwarmController {
@@ -262,6 +264,67 @@ enum Command {
     /// Internal detached writer of an adapter's delivery stages.
     #[command(name = "__record-stages", hide = true)]
     RecordStages(RecordStagesArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(
+    after_help = "CoS workers belong to CoS's browser broker, not agent-delegate's run store. See README.md and skills/cos-bridge/SKILL.md. This command does not install cos-bridge, register Arc changes or route a subscription model."
+)]
+struct CosArgs {
+    #[arg(value_enum)]
+    action: CosAction,
+    /// JSON request accepted by cos-bridge; required for worker actions and session reads.
+    #[arg(long, value_name = "FILE")]
+    request_file: Option<PathBuf>,
+    /// CoS user-data folder, when it is not in its usual location.
+    #[arg(long, value_name = "DIR")]
+    data_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CosAction {
+    Health,
+    Status,
+    Delegate,
+    Message,
+    Agents,
+    Reports,
+    Ack,
+    Inputs,
+    Sessions,
+    Session,
+    Updates,
+}
+
+impl CosAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Health => "health",
+            Self::Status => "status",
+            Self::Delegate => "delegate",
+            Self::Message => "message",
+            Self::Agents => "agents",
+            Self::Reports => "reports",
+            Self::Ack => "ack",
+            Self::Inputs => "inputs",
+            Self::Sessions => "sessions",
+            Self::Session => "session",
+            Self::Updates => "updates",
+        }
+    }
+
+    fn needs_request_file(self) -> bool {
+        matches!(
+            self,
+            Self::Delegate
+                | Self::Message
+                | Self::Agents
+                | Self::Reports
+                | Self::Ack
+                | Self::Session
+                | Self::Updates
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1254,6 +1317,20 @@ fn run_cli() -> Result<Option<i32>> {
         return Ok(None);
     };
     match command {
+        Command::Cos(args) => {
+            if args.action.needs_request_file() && args.request_file.is_none() {
+                bail!(
+                    "cos {} requires --request-file FILE containing its JSON request",
+                    args.action.as_str()
+                );
+            }
+            agent_delegate::cos::forward(
+                args.action.as_str(),
+                args.request_file.as_deref(),
+                args.data_dir.as_deref(),
+            )
+            .map(Some)
+        }
         Command::ComputerUse => {
             out!("{}", computer_use_contract());
             Ok(None)
