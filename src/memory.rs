@@ -834,14 +834,26 @@ fn run_hold(pool: &Pool, memory: &MemoryLimit, root: &Path) -> u64 {
     pool.held(memory.requested_bytes, current)
 }
 
+/// Whether the run record at `paths` has recorded an exit.
+fn recorded_exit(paths: &crate::RunPaths) -> bool {
+    matches!(paths.read_exit_stored(), Ok(Some(_)))
+}
+
+/// Whether the store at `root` recorded an exit for `handle`.
+fn recorded_exit_of(root: &Path, handle: &str) -> bool {
+    crate::RunStore::new(root)
+        .paths(handle)
+        .is_ok_and(|paths| recorded_exit(&paths))
+}
+
 /// The use of `pool` and what the live runs in it hold, with cgroups read
-/// beneath `root`. A run stays charged while any of its processes survives,
-/// in whichever store launched it: its supervisor, its scope's population or
-/// a process in its own group. A reservation whose launcher is alive holds its
-/// share until its run is live; one whose launcher is gone is stale and holds
-/// nothing. Reservations and registrations are shared by every store, so a
-/// launch here sees a launch elsewhere. `reap` removes stale reservations and
-/// retired registrations; status reads with it unset so it writes nothing.
+/// beneath `root`. A run stays charged while its scope, its supervisor before
+/// an exit or a process in its own group survives, in whichever store launched
+/// it. A reservation whose launcher is alive holds its share until its run is
+/// live; one whose launcher is gone is stale and holds nothing. Reservations
+/// and registrations are shared by every store, so a launch here sees a launch
+/// elsewhere. `reap` removes stale reservations and retired registrations;
+/// status reads with it unset so it writes nothing.
 fn usage_in(store: &crate::RunStore, pool: &Pool, root: &Path, reap: bool) -> Result<Usage> {
     let (working_set_bytes, unreadable) = pool_use(pool, root);
     let mut usage = Usage {
@@ -866,7 +878,7 @@ fn usage_in(store: &crate::RunStore, pool: &Pool, root: &Path, reap: bool) -> Re
             child: meta.child_pid.zip(meta.child_start_time_ticks),
             scope: memory.cgroup.as_deref(),
         };
-        if !processes.survive(&survivors) {
+        if !processes.survive(&survivors, recorded_exit(&paths)) {
             continue;
         }
         usage.runs += 1;
@@ -943,7 +955,10 @@ fn charge_registrations(
         if record.pool != key || !pool.counts_run(&record.memory) {
             continue;
         }
-        if !processes.survive(&record.survivors()) {
+        if !processes.survive(
+            &record.survivors(),
+            recorded_exit_of(&record.store, &record.handle),
+        ) {
             if reap {
                 let _ = fs::remove_file(&path);
             }
@@ -1037,14 +1052,17 @@ impl Processes {
         }
     }
 
-    /// Whether any process of the run still uses the pool. A supervisor writes
-    /// an exit record as soon as the backend exits, and can be killed while the
-    /// backend lives, so neither releases a hold: the scope's population, the
-    /// supervisor and the run's own process group each keep it.
-    fn survive(&self, survivors: &Survivors<'_>) -> bool {
-        if survivors
-            .supervisor
-            .is_some_and(|(pid, start)| crate::process::recorded_process_alive(pid, start))
+    /// Whether any process of the run still uses the pool. The supervisor
+    /// counts until the run records an exit, which is its own statement that
+    /// the backend is over. An exit record alone releases nothing, since a
+    /// descendant outlives it and a killed supervisor leaves a backend behind:
+    /// the scope's population and the run's own process group each keep the
+    /// hold.
+    fn survive(&self, survivors: &Survivors<'_>, exited: bool) -> bool {
+        if !exited
+            && survivors
+                .supervisor
+                .is_some_and(|(pid, start)| crate::process::recorded_process_alive(pid, start))
         {
             return true;
         }

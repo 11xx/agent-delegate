@@ -482,6 +482,25 @@ impl Fixture {
     }
 }
 
+/// Kills a fixture run's backend process group when the test ends, so a
+/// failed assertion leaves no backend behind to load the next test.
+struct BackendGroup(libc::pid_t);
+
+impl BackendGroup {
+    fn of(fixture: &Fixture, handle: &str) -> Self {
+        let meta = fixture.paths(handle).read_meta().unwrap();
+        Self(meta.child_pid.unwrap() as libc::pid_t)
+    }
+}
+
+impl Drop for BackendGroup {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            unsafe { libc::kill(-self.0, libc::SIGKILL) };
+        }
+    }
+}
+
 /// Wait until the run's supervising process has exited, so its own event
 /// writes cannot race a snapshot of the store.
 fn wait_supervisor_gone(fixture: &Fixture, handle: &str) {
@@ -1728,6 +1747,7 @@ fn a_runs_hold_lasts_until_its_processes_are_gone() {
     fixture.write_config(r#"{"memory_total":"8G"}"#);
     let (held, stderr) = fixture.run("wait", Some("6G"));
     assert!(!stderr.contains("memory overcommitted"), "{stderr}");
+    let _backend = BackendGroup::of(&fixture, &held);
     let meta = fixture.paths(&held).read_meta().unwrap();
     let supervisor = meta.supervisor_pid.unwrap();
     let backend = meta.child_pid.unwrap();
@@ -1802,6 +1822,7 @@ fn admission_charges_a_live_run_of_every_store() {
     let pool = ledger.root.join("pool");
     let (held, stderr) = launch_in(&ledger, &ledger.state, &pool, "wait", "6G");
     assert!(!stderr.contains("memory overcommitted"), "{stderr}");
+    let _ledger_backend = BackendGroup::of(&ledger, &held);
     wait_until(deadline, "the live run's reservation retired", || {
         reservations(&pool).is_empty()
     });
@@ -1825,6 +1846,7 @@ fn admission_charges_a_live_run_of_every_store() {
     let pool = accounting.root.join("pool");
     let (held, stderr) = launch_in(&accounting, &accounting.state, &pool, "wait", "1G");
     assert!(!stderr.contains("memory overcommitted"), "{stderr}");
+    let _accounting_backend = BackendGroup::of(&accounting, &held);
     wait_until(deadline, "the live run's reservation retired", || {
         reservations(&pool).is_empty()
     });
