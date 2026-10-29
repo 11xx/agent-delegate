@@ -1873,6 +1873,70 @@ fn admission_charges_a_live_run_of_every_store() {
     release(&accounting, &held, deadline);
 }
 
+/// Claim: a launch whose run cannot be registered keeps its room in the pool.
+/// A 6 GiB launch in store A whose registration write fails leaves its live
+/// backend charged through the reservation, so store B's 12 GiB launch
+/// against a 16 GiB ledger is refused. Rejects retiring the reservation with
+/// the failed registration, which leaves a live unregistered run invisible to
+/// every other store and admits 18 GiB into 16 GiB.
+#[test]
+fn a_failed_registration_keeps_the_live_runs_room() {
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(true);
+    fixture.write_config(r#"{"memory_total":"16G"}"#);
+    let (reached, release_signal) = hold_launch_in_spawn(&fixture);
+    let base = fixture.root.join("pool");
+    let first = spawn_in(&fixture, &fixture.state, &base, "wait", "6G");
+    wait_until(deadline, "the first launch reached its spawn", || {
+        reached.exists()
+    });
+    let pool = pool_directory(&base);
+    assert_eq!(reservations(&base).len(), 1, "the launch reserved its room");
+    // An ordinary directory obstruction where the registration goes, as a
+    // transient storage failure leaves it.
+    fs::write(pool.join("runs"), "registration directory obstructed\n").unwrap();
+    fs::write(&release_signal, "").unwrap();
+    let output = first.wait_with_output().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "the run did not start: {stderr}");
+    assert!(stderr.contains("pool-run-unregistered"), "{stderr}");
+    let handle = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: "))
+        .unwrap()
+        .to_owned();
+    let _backend = BackendGroup::of(&fixture, &handle);
+    // Recovering from the storage error restores the registration path.
+    fs::remove_file(pool.join("runs")).unwrap();
+
+    let second = launch_in_raw(
+        &fixture,
+        &fixture.root.join("state-b"),
+        &base,
+        "fast",
+        "12G",
+    );
+    let refused = String::from_utf8_lossy(&second.stderr).into_owned();
+    assert!(
+        !second.status.success(),
+        "a 12 GiB launch was admitted beside an unregistered live 6 GiB run: {refused}"
+    );
+    for expected in [
+        "memory admission refused",
+        "1 live or starting run is charged its whole request, 6.0 GiB",
+        "past the 16.0 GiB budget",
+    ] {
+        assert!(refused.contains(expected), "{expected}: {refused}");
+    }
+    assert_eq!(
+        reservations(&base).len(),
+        1,
+        "the live run's reservation is the pool's record of its charge"
+    );
+    release(&fixture, &handle, deadline);
+}
+
 /// Claim: the pool charges one launch once, from its reservation to the
 /// registration that takes over, whichever store reads it. A 6 GiB launch in
 /// store A whose retirement times out leaves its reservation beside its

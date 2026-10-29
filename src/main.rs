@@ -2553,10 +2553,12 @@ fn start_plan(
     };
     if let Some(reservation) = reservation {
         // The run is live, so the pool keeps what it holds for every store's
-        // launches; the reservation retires as the registration is published.
+        // launches. The registration takes that charge over from the
+        // reservation; one that cannot be written leaves the reservation
+        // charging the run.
         if let Err(error) = reservation.publish(store, &paths) {
             eprintln!(
-                "warning: pool-run-unregistered: run {}: {error:#}",
+                "warning: pool-run-unregistered: run {}: {error:#}; the pool keeps charging it through its reservation",
                 paths.handle
             );
         }

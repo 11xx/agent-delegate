@@ -899,7 +899,15 @@ fn usage_in(store: &crate::RunStore, pool: &Pool, root: &Path, reap: bool) -> Re
     // A registration is what every other store charges once a launch has
     // started, so it is read before the reservation it replaces.
     charge_registrations(pool, root, &processes, reap, &mut charged, &mut usage)?;
-    charge_reservations(pool, reap, &mine, &mut charged, &mut usage)?;
+    charge_reservations(
+        pool,
+        root,
+        &processes,
+        reap,
+        &mine,
+        &mut charged,
+        &mut usage,
+    )?;
     Ok(usage)
 }
 
@@ -953,12 +961,17 @@ fn charge_registrations(
     Ok(())
 }
 
-/// Charge each launch its reservation still stands for, and retire the
-/// reservations whose launching process is gone. A launch already charged
-/// through its run record or its registration is skipped, so the records that
-/// coexist while a launch publishes charge it once.
+/// Charge each launch its reservation still stands for, and retire the ones
+/// with nothing left. A reservation is the pool's only record of a launch
+/// until the registration of its run is visible, so a launch whose record is
+/// not charged already holds the run's charge through it, even where the
+/// registration could not be written. A launch already charged through its run
+/// record or its registration is skipped, so the records that coexist while a
+/// launch publishes charge it once.
 fn charge_reservations(
     pool: &Pool,
+    root: &Path,
+    processes: &Processes,
     reap: bool,
     mine: &Path,
     charged: &mut HashSet<Launch>,
@@ -991,14 +1004,14 @@ fn charge_reservations(
                 if already {
                     continue;
                 }
-                if !crate::process::recorded_process_alive(pending.pid, pending.start_time_ticks) {
+                let Some(held) = reservation_hold(pool, &pending, processes, root) else {
                     if reap {
                         let _ = fs::remove_file(&path);
                     }
                     continue;
-                }
+                };
                 usage.runs += 1;
-                usage.held_bytes += pool.held(pending.requested_bytes, None);
+                usage.held_bytes += held;
                 if let Some(identity) = identity {
                     charged.insert(identity);
                 }
@@ -1010,6 +1023,40 @@ fn charge_reservations(
         Err(_) => {}
     }
     Ok(())
+}
+
+/// What a reservation still charges the pool, or none once nothing of its
+/// launch remains. The survival of its run's processes is what lets a
+/// reservation stand in for a registration that could not be written; a
+/// launch that has recorded no process yet holds while its launching process
+/// lives.
+fn reservation_hold(
+    pool: &Pool,
+    pending: &Pending,
+    processes: &Processes,
+    root: &Path,
+) -> Option<u64> {
+    if let Some((meta, exited)) = pending.run_record() {
+        let survivors = Survivors {
+            supervisor: meta.supervisor_pid.zip(meta.supervisor_start_time_ticks),
+            child: meta.child_pid.zip(meta.child_start_time_ticks),
+            scope: meta
+                .memory
+                .as_ref()
+                .and_then(|memory| memory.cgroup.as_deref()),
+        };
+        if processes.survive(&survivors, exited) {
+            return Some(match meta.memory.as_ref() {
+                Some(memory) => run_hold(pool, memory, root),
+                None => pool.held(pending.requested_bytes, None),
+            });
+        }
+        if exited {
+            return None;
+        }
+    }
+    crate::process::recorded_process_alive(pending.pid, pending.start_time_ticks)
+        .then(|| pool.held(pending.requested_bytes, None))
 }
 
 /// A launch's claim on its pool from admission until its run is live.
@@ -1034,6 +1081,14 @@ impl Pending {
         self.store
             .as_ref()
             .map(|store| (canonical(store), self.handle.clone()))
+    }
+
+    /// The run record the launch has written, with whether it records an exit.
+    fn run_record(&self) -> Option<(crate::RunMeta, bool)> {
+        let store = self.store.as_deref()?;
+        let paths = crate::RunStore::new(store).paths(&self.handle).ok()?;
+        let meta = paths.read_meta().ok()?;
+        Some((meta, recorded_exit(&paths)))
     }
 }
 
@@ -1224,6 +1279,7 @@ impl AdmissionLock {
             path,
             lock: self.dir.with_file_name(ADMISSION_LOCK),
             pool: self.pool,
+            retire: true,
         })
     }
 }
@@ -1233,11 +1289,17 @@ impl AdmissionLock {
 /// became. The drop waits at most [`RETIRE_WAIT`] for that lock, so a stalled
 /// scan never holds a started launch; a reservation it cannot retire stays
 /// behind, where scans charge it once beside its live run and reap it once
-/// its launcher is gone. Its holder must hold no run-store lock when it drops.
+/// nothing of the run remains. A reservation whose run could not be registered
+/// is never retired: it is the pool's only record of that run's charge. Its
+/// holder must hold no run-store lock when it drops.
 pub struct Reservation {
     path: PathBuf,
     lock: PathBuf,
     pool: Pool,
+    /// Whether dropping retires the reservation. A started launch clears it
+    /// until its registration is visible, so a registration that fails keeps
+    /// the pool charging the run.
+    retire: bool,
 }
 
 /// How long retiring a reservation waits for the admission lock.
@@ -1246,11 +1308,16 @@ pub const RETIRE_WAIT: Duration = Duration::from_secs(2);
 impl Reservation {
     /// Publish the run this reservation became, so every store's launch
     /// charges it, and retire the reservation. The registration is written
-    /// before the reservation is unlinked, so a scan counts one or the other,
-    /// and a scan that meets both charges one run.
-    pub fn publish(self, store: &crate::RunStore, paths: &crate::RunPaths) -> Result<()> {
+    /// before the reservation is unlinked, so a scan counts one or the other;
+    /// a registration that cannot be written leaves the reservation charging
+    /// the run.
+    pub fn publish(mut self, store: &crate::RunStore, paths: &crate::RunPaths) -> Result<()> {
+        // The backend is live from here on, so the pool charges the run
+        // through this reservation until the registration carries it.
+        self.retire = false;
         let meta = paths.read_meta()?;
         let Some(memory) = meta.memory.clone() else {
+            self.retire = true;
             return Ok(());
         };
         let record = Active {
@@ -1274,12 +1341,17 @@ impl Reservation {
         let staging = dir.join(format!(".{name}"));
         fs::write(&staging, serde_json::to_vec(&record)?)
             .with_context(|| format!("write {}", staging.display()))?;
-        fs::rename(&staging, dir.join(&name)).with_context(|| format!("publish {name}"))
+        fs::rename(&staging, dir.join(&name)).with_context(|| format!("publish {name}"))?;
+        self.retire = true;
+        Ok(())
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
+        if !self.retire {
+            return;
+        }
         if let Ok(Some(_lock)) = try_lock_file(&self.lock, RETIRE_WAIT) {
             let _ = fs::remove_file(&self.path);
         }
@@ -1626,6 +1698,7 @@ mod tests {
             path: path.clone(),
             lock: lock.clone(),
             pool: pool.clone(),
+            retire: true,
         });
         let waited = started.elapsed();
         assert!(waited >= RETIRE_WAIT, "{waited:?}");
@@ -1639,6 +1712,7 @@ mod tests {
             path: path.clone(),
             lock,
             pool,
+            retire: true,
         });
         assert!(!path.exists(), "a free lock retires the reservation");
         let _ = fs::remove_dir_all(&dir);

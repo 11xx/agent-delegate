@@ -311,10 +311,13 @@ lives elsewhere. The reservation charges what the run holds from admission
 until the run is registered, and a launch that fails before its run starts
 retires it. A started run's registration takes that charge over, so a reading
 launch meets every starting run as its reservation or as its live run, never
-as neither, and meets one run where both records coexist. A started launch
-waits at most two seconds for that lock; a reservation it cannot retire then
-stays behind, charged once beside its live run. A reservation whose launching
-process is gone is stale and charges nothing. Codex daemon runs and queued
+as neither, and meets one run where both records coexist. A registration that
+cannot be written leaves the reservation charging the live run, and the
+launch warns `pool-run-unregistered` beside the run that started. A started
+launch waits at most two seconds for that lock; a reservation it cannot retire
+then stays behind, charged once beside its live run. A reservation whose
+launch recorded no process and whose launching process is gone is stale and
+charges nothing. Codex daemon runs and queued
 computer-use follow-ups skip admission. Supervisor scopes live outside the
 slice, under the user manager's default slice, and so does a backend whose
 memory scope could not start; only the host-headroom check sees their memory,
