@@ -192,11 +192,13 @@ request, before the scope starts, and does not describe effective enforcement.
 
 Bare `status` names the strongest mechanism that would bound a launch
 (`systemd`, `cgroup`, `accounting` or `ledger`), the capacity and its source,
-the working set, the live runs' holds, the memory pressure and whether
-per-run limits are enforced. Discovery reads the cgroup filesystem and asks
+the working set, the live runs' holds, the memory pressure and whether a
+per-run mechanism is available. Capacity is the smallest finite `memory.max`
+on the selected pool's visible ancestry, so a tighter enclosing limit clamps
+it. Discovery reads the cgroup filesystem and asks
 the user manager what it already reports; it starts no probe and writes no
-cgroup or run file. A run record carries the mechanism selected at launch,
-the stronger mechanisms it rejected with a reason category, and its
+cgroup or run-store file. A run record carries the mechanism selected at
+launch, the stronger mechanisms it rejected with a reason category, and its
 enclosing limit. Records written before those fields read as unrecorded.
 
 Under the `systemd` mechanism, every backend runs in a transient user scope
@@ -227,7 +229,8 @@ stalls. A `memory_high` at or above the budget would never throttle, so it
 gives way to the default share; `MemoryMax` wins. Every scoped launch sets both on the
 slice at runtime, so a value set on it by hand lasts only until the next run.
 `status` with no handle prints the mechanism, capacity and source, working
-set, live holds, pressure and per-run enforcement, then the host's headroom.
+set, live holds, pressure and whether a per-run mechanism is available, then
+the host's headroom.
 
 Before it records a run, `run` admits it against the budget by actual use:
 
@@ -1889,8 +1892,11 @@ caller's cgroup as `helper`, `unit` and `reason` under
 `signals.shared_helpers`, and the run's folded event
 state under `state`. It also carries `capacity` (mechanism, rejected stronger
 mechanisms, pool, memory and CPU facts), `admission` (the runs' holds,
-working set and host headroom) and `enforcement` (whether per-run limits are
-enforced, and the run's recorded mechanism, applied state and limits).
+working set and host headroom) and `enforcement` (the run's verified applied
+state, its mechanism and limits, and separately whether the pool's mechanism
+can enforce per-run limits). `enforcement.state` is `enforced`, `unenforced`
+or `unrecorded`; `enforcement.per_run_limits` is the applied state, null when
+the record established neither.
 `backend_session_file.state` is `found` with `path` and
 `age_secs` (seconds since its last write, or null when unreadable), `missing`
 with the `expected` path, `unavailable` with a `detail`, or `not-applicable`.

@@ -426,7 +426,7 @@ pub fn retained_runs(store: &RunStore) -> Result<RetainedRuns> {
                 continue;
             }
         };
-        let (exit, read_error) = match paths.read_exit() {
+        let (exit, read_error) = match paths.read_exit_stored() {
             Ok(exit) => (exit, None),
             Err(_) => {
                 retained.unmeasured.push(Unmeasured {
@@ -459,7 +459,7 @@ pub fn run_usage(paths: &RunPaths) -> Option<RunUsage> {
 
 /// [`run_usage`] read through the given session stores.
 pub fn run_usage_with(stores: &Stores, paths: &RunPaths) -> Option<RunUsage> {
-    let exit = match paths.read_exit() {
+    let exit = match paths.read_exit_stored() {
         Ok(Some(exit)) => exit,
         Ok(None) => return None,
         Err(_) => {

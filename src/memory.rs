@@ -520,7 +520,7 @@ fn usage_in(store: &crate::RunStore, slice: &str, root: &Path, reap: bool) -> Re
     };
     let mut live = std::collections::HashSet::new();
     for paths in store.list_paths()? {
-        if !matches!(paths.read_exit(), Ok(None)) {
+        if !matches!(paths.read_exit_stored(), Ok(None)) {
             continue;
         }
         let Ok(meta) = paths.read_meta() else {

@@ -1091,7 +1091,7 @@ pub fn read(paths: &RunPaths) -> Result<Vec<RunEvent>> {
 }
 
 /// Observe complete retained events without repairing snapshots or backfilling.
-pub(crate) fn read_recorded(paths: &RunPaths) -> Result<Vec<RunEvent>> {
+pub fn read_recorded(paths: &RunPaths) -> Result<Vec<RunEvent>> {
     if paths.events.exists() {
         Ok(Log::whole(paths)?.events.unwrap_or_default())
     } else {

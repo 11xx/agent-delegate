@@ -90,8 +90,9 @@ neither that no run is OOM-killed nor that the desktop never stalls. A
 memory_high at or above the budget gives way to the default share: MemoryMax
 wins. Every scoped launch sets both at runtime, replacing values set on the
 slice by hand. Bare status names the mechanism that would bound a launch,
-the capacity and its source, the working set, what live runs hold, the
-pressure and whether per-run limits are enforced, then the host's headroom.
+the capacity, clamped to every visible enclosing memory.max, and its source,
+the working set, what live runs hold, the pressure and whether a per-run
+mechanism is available, then the host's headroom.
 Admission counts use, not requests: a run starts only while the slice's
 memory.current, plus each live run's floor beyond its scope's
 memory.current, plus the new run's --memory-max fit the budget. A live run is
@@ -461,8 +462,8 @@ rejection reasons, and backend_session_file {state, path, age_secs} beside the r
 signals; read the session path there, never from signal prose. It also carries
 capacity (the discovered mechanism, its rejected stronger mechanisms, pool,
 memory and CPU facts), admission (the runs' holds and host headroom) and
-enforcement (whether the mechanism enforces per-run limits, and the run's
-recorded mechanism, applied state and limits). A finished
+enforcement (the run's verified applied state and mechanism, and separately
+the pool's per-run capability). A finished
 run's status --json, wait --json and follow summary carry usage: the backend
 session's tapes measurement with its accounting basis and coverage, token
 categories, served models and frontier; observation final, partial (a live,

@@ -219,9 +219,11 @@ fn status_json_reports_signals_and_folded_state() {
     assert!(object["capacity"].is_object(), "{object}");
     assert!(object["admission"].is_object(), "{object}");
     assert!(
-        object["enforcement"]["per_run_limits"].is_boolean(),
+        object["enforcement"]["per_run_limits"].is_boolean()
+            || object["enforcement"]["per_run_limits"].is_null(),
         "{object}"
     );
+    assert!(object["enforcement"]["state"].is_string(), "{object}");
     assert!(object["backend_session_file"]["state"].is_string());
     assert_eq!(object["signals"]["handle"], handle.as_str());
     assert!(object["signals"]["exit"].is_string());

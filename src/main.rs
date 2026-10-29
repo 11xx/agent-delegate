@@ -52,7 +52,7 @@ struct Cli {
     command: Option<Command>,
 }
 
-const MEMORY_HELP: &str = "Memory: each backend runs in the strongest mechanism verified on the host: a user systemd scope, a delegated cgroup subtree, the enclosing cgroup's limit, or only the cooperative ledger. Under systemd or a subtree, the per-run limit defaults to 6G or the slice budget when smaller, with swap disabled. The shared agent-delegate.slice carries MemoryMax (memory_total, default 16 GiB) and MemoryHigh (memory_high, default 90% of the budget), which reclaims before the kernel kills; reclaim throttles, and guarantees neither freedom from OOM kills nor from desktop stalls. Admission counts the slice's current use, each live run's floor (min(request, 1 GiB) beyond its scope's use) and the new run's --memory-max against the budget; it refuses past the budget or while host MemAvailable is below memory_host_reserve (default 6 GiB), unless --memory-overcommit is given. Bare status names the mechanism that would bound a launch, the capacity and its source, the working set, the live holds, the pressure and whether per-run limits are enforced. The scope helper is the supervisor's own executable, so a reinstall or another agent-delegate on PATH never rewrites the run record. Backend processes start with oom_score_adj=1000, so the kernel kills them before that helper, which lowers a positive score it inherits to 0. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a verified per-run mechanism, the run records the mechanism it fell back to, the stronger mechanisms it rejected and its enclosing limit; launch or first collection warns once on stderr, naming that mechanism.";
+const MEMORY_HELP: &str = "Memory: each backend runs in the strongest mechanism verified on the host: a user systemd scope, a delegated cgroup subtree, the enclosing cgroup's limit, or only the cooperative ledger. Under systemd or a subtree, the per-run limit defaults to 6G or the slice budget when smaller, with swap disabled. The shared agent-delegate.slice carries MemoryMax (memory_total, default 16 GiB) and MemoryHigh (memory_high, default 90% of the budget), which reclaims before the kernel kills; reclaim throttles, and guarantees neither freedom from OOM kills nor from desktop stalls. Admission counts the slice's current use, each live run's floor (min(request, 1 GiB) beyond its scope's use) and the new run's --memory-max against the budget; it refuses past the budget or while host MemAvailable is below memory_host_reserve (default 6 GiB), unless --memory-overcommit is given. Bare status names the mechanism that would bound a launch, the capacity and its source, the working set, the live holds, the pressure and whether a per-run mechanism is available. The scope helper is the supervisor's own executable, so a reinstall or another agent-delegate on PATH never rewrites the run record. Backend processes start with oom_score_adj=1000, so the kernel kills them before that helper, which lowers a positive score it inherits to 0. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a verified per-run mechanism, the run records the mechanism it fell back to, the stronger mechanisms it rejected and its enclosing limit; launch or first collection warns once on stderr, naming that mechanism.";
 
 const PROMPT_HELP: &str = "Claude, Pi and OpenCode prompts use plain-text stdin with no prompt argument at every size, including ordered follow-up batches and computer-use runtime context. Steerable runs use their stream protocol. A run whose dispatch records a caller hands its backend a prompt whose first line is `tapes-parent: <harness>:<session-id>`, naming that caller, with the brief after it; a run with no caller the marker can name hands over the brief as written.";
 
@@ -2939,29 +2939,17 @@ fn command_status(args: StatusArgs) -> Result<()> {
             );
             return Ok(());
         }
-        warn_unverified_memory_once(&paths);
-        let _ = reconcile_orphaned_computer_use_run(&paths);
-        let _ = agent_delegate::reconcile_lost_executor(&paths);
         let signals = inspect_status(&store, &paths.handle)?;
         let state = agent_delegate::events::RunState::fold(
             &paths.handle,
-            &agent_delegate::events::read(&paths)?,
+            &agent_delegate::events::read_recorded(&paths)?,
         )?;
         let usage = agent_delegate::usage::run_usage(&paths);
         let budget = memory::budget()?;
         let capacity = agent_delegate::capacity::discover(&budget.slice);
         let admission = memory::usage_status(&store, &budget.slice)?;
         let host = memory::host(budget.host_reserve_bytes);
-        let enforcement = serde_json::json!({
-            "mechanism": capacity.mechanism,
-            "per_run_limits": capacity.mechanism.enforces_per_run_limits(),
-            "run": signals.memory.as_ref().map(|memory| serde_json::json!({
-                "mechanism": memory.mechanism,
-                "applied": memory.applied,
-                "effective_bytes": memory.effective_bytes,
-                "enclosing_bytes": memory.enclosing_bytes,
-            })),
-        });
+        let enforcement = enforcement_status(&capacity, &signals);
         let admission = serde_json::json!({
             "runs": admission.runs,
             "held_bytes": admission.floor_bytes,
@@ -2994,7 +2982,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
                 Some(meta) => meta
                     .hosted
                     .is_some_and(|record| !record.effective().state.is_final()),
-                None => matches!(paths.read_exit(), Ok(None)),
+                None => matches!(paths.read_exit_stored(), Ok(None)),
             })
             .collect()
     };
@@ -3010,13 +2998,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
             );
             continue;
         }
-        warn_unverified_memory_once(&paths);
-        let _ = reconcile_orphaned_computer_use_run(&paths);
-        let _ = agent_delegate::reconcile_lost_executor(&paths);
         let inspection = inspect_status(&store, &paths.handle);
-        if let Ok(Some(exit)) = paths.read_exit() {
-            record_arc_end(&paths, &exit);
-        }
         match inspection {
             Ok(signals) => out!("{}", render_status(&signals)),
             Err(error) => outln!("handle: {}\nstatus: unavailable ({error:#})", paths.handle),
@@ -3024,7 +3006,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
         if let Some(usage) = agent_delegate::usage::run_usage(&paths) {
             outln!("{}", agent_delegate::usage::render_run_usage(&usage));
         }
-        if let Ok(state) = agent_delegate::events::read(&paths)
+        if let Ok(state) = agent_delegate::events::read_recorded(&paths)
             .and_then(|events| agent_delegate::events::RunState::fold(&paths.handle, &events))
         {
             if let Some(exit) = state.exit {
@@ -3042,6 +3024,38 @@ fn command_status(args: StatusArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What this run's own record verifies about per-run enforcement, kept apart
+/// from what discovery says the pool can enforce. A record that established
+/// neither reads as unrecorded.
+fn enforcement_status(
+    capacity: &agent_delegate::capacity::Capacity,
+    signals: &agent_delegate::StatusSignals,
+) -> serde_json::Value {
+    let memory = signals.memory.as_ref();
+    let applied = memory.and_then(|memory| memory.applied);
+    let state = match applied {
+        Some(true) => "enforced",
+        Some(false) => "unenforced",
+        None => "unrecorded",
+    };
+    serde_json::json!({
+        "state": state,
+        "mechanism": memory.and_then(|memory| memory.mechanism),
+        "applied": applied,
+        "per_run_limits": applied,
+        "pool": {
+            "mechanism": capacity.mechanism,
+            "per_run_limits": capacity.mechanism.enforces_per_run_limits(),
+        },
+        "run": memory.map(|memory| serde_json::json!({
+            "mechanism": memory.mechanism,
+            "applied": memory.applied,
+            "effective_bytes": memory.effective_bytes,
+            "enclosing_bytes": memory.enclosing_bytes,
+        })),
+    })
 }
 
 /// The mechanism that would bound the next launch, its capacity and

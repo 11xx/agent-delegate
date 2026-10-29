@@ -2006,15 +2006,16 @@ fn ordinary_lost_executor_is_recorded_once() {
         libc::kill(meta.supervisor_pid.unwrap() as i32, libc::SIGKILL);
         libc::kill(meta.child_pid.unwrap() as i32, libc::SIGKILL);
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while paths.read_exit().unwrap().is_none() && Instant::now() < deadline {
-        fixture
-            .command()
-            .args(["status", &paths.handle])
-            .output()
-            .unwrap();
-        thread::sleep(Duration::from_millis(20));
-    }
+    let output = fixture
+        .command()
+        .args(["wait", &paths.handle, "--timeout", "5"])
+        .output()
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("timeout"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     let exit = paths.read_exit().unwrap().unwrap();
     assert_eq!(exit.status, 1);
     assert!(exit.reason.unwrap().starts_with("executor-lost:"));
@@ -3512,12 +3513,8 @@ fn computer_use_pending_reservation_after_exit_is_reconciled() {
         })
         .unwrap();
 
-    let output = fixture
-        .command("ignored")
-        .args(["status", &handle])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
+    let waited = fixture.wait(&handle, 5);
+    assert!(waited.status.code().is_some(), "{waited:?}");
     assert_eq!(
         paths
             .read_meta()
@@ -3578,6 +3575,8 @@ fn isolated_stale_reservation_with_an_unreaped_supervisor_refuses_to_end_another
         })
         .unwrap();
 
+    let waited = fixture.wait(&handle, 5);
+    assert!(waited.status.code().is_some(), "{waited:?}");
     let output = fixture
         .command("ignored")
         .env("FAKE_CU_KEEP_DEAD", "1")
@@ -3743,6 +3742,8 @@ fn isolated_supervisor_crash_with_unreaped_processes_has_complete_cleanup() {
         pids
     });
 
+    let waited = fixture.wait(&handle, 5);
+    assert!(waited.status.code().is_some(), "{waited:?}");
     let output = fixture
         .command("ignored")
         .env("FAKE_CU_KEEP_DEAD", "1")

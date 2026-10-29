@@ -212,7 +212,7 @@ impl Capacity {
         ));
         if self.mechanism != Mechanism::Ledger {
             line.push_str(if self.mechanism.enforces_per_run_limits() {
-                "; per-run limits enforced"
+                "; per-run limits available"
             } else {
                 "; per-run limits not enforced"
             });
@@ -384,11 +384,15 @@ fn systemd_slice(slice: &str) -> std::result::Result<SliceFacts, RejectionReason
     } else {
         format!("/{path}")
     };
-    let dir = cgroup_root().join(path.trim_start_matches('/'));
+    let root = cgroup_root();
+    let dir = root.join(path.trim_start_matches('/'));
     let limit = match memory_max(&dir) {
         Ok(Some(limit)) => limit,
         _ => return Err(RejectionReason::SliceLimitUnreadable),
     };
+    let limit = effective_limit(&dir, &root)
+        .map_err(|()| RejectionReason::SliceLimitUnreadable)?
+        .unwrap_or(limit);
     Ok(SliceFacts {
         memory: memory_facts(&dir, Some(limit)),
         cpu: cpu_facts(&dir),
@@ -407,6 +411,9 @@ fn accounting() -> std::result::Result<(String, MemoryFacts, CpuFacts), Rejectio
     loop {
         match memory_max(current) {
             Ok(Some(limit)) => {
+                let limit = effective_limit(current, &root)
+                    .map_err(|()| RejectionReason::EnclosingUnreadable)?
+                    .unwrap_or(limit);
                 let memory = memory_facts(current, Some(limit));
                 if memory.current_bytes.is_none() || memory.inactive_file_bytes.is_none() {
                     return Err(RejectionReason::EnclosingUnreadable);
@@ -460,6 +467,30 @@ fn memory_max(cgroup: &Path) -> std::result::Result<Option<u64>, ()> {
         return Ok(None);
     }
     text.parse::<u64>().map(Some).map_err(|_| ())
+}
+
+/// The smallest finite `memory.max` from `start` up to `root`, so a selected
+/// pool never reports more capacity than a visible ancestor enforces. A
+/// missing file is an unbounded cgroup; an unreadable or malformed one leaves
+/// the clamp unknown.
+fn effective_limit(start: &Path, root: &Path) -> std::result::Result<Option<u64>, ()> {
+    if !start.starts_with(root) {
+        return Err(());
+    }
+    let mut cap = None;
+    let mut current = start;
+    loop {
+        if let Some(limit) = memory_max(current)? {
+            cap = Some(cap.map_or(limit, |value: u64| value.min(limit)));
+        }
+        if current == root {
+            return Ok(cap);
+        }
+        current = current
+            .parent()
+            .filter(|path| path.starts_with(root))
+            .ok_or(())?;
+    }
 }
 
 fn memory_facts(cgroup: &Path, limit: Option<u64>) -> MemoryFacts {

@@ -171,6 +171,17 @@ pub fn follow_up_outcomes(paths: &RunPaths) -> Result<Vec<ControlOutcome>> {
     outcomes(paths, None)
 }
 
+/// Retained automatic follow-up outcomes as recorded, without rejecting a
+/// pending launch whose keeper ended. Status observes; a mutating caller
+/// reconciles.
+pub fn follow_up_outcomes_stored(paths: &RunPaths) -> Result<Vec<ControlOutcome>> {
+    Ok(read_controls(paths)?
+        .follow_up
+        .iter()
+        .map(|command| result(paths, command))
+        .collect())
+}
+
 /// [`follow_up_outcomes`], waiting for the run's locks no later than
 /// `deadline`. A launch whose keeper ended is rejected only once its event is
 /// appended by then; a rejection that is not stays accepted for a later

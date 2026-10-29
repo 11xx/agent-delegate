@@ -510,7 +510,7 @@ fn a_fork_without_a_retained_origin_binds_without_inference() {
             });
         })
         .unwrap();
-    fixture.run(&["status", &child]);
+    fixture.run(&["wait", &child, "--timeout", "5"]);
     let log = fixture.arc_calls();
     assert_eq!(
         calls(&log, "bind"),
@@ -539,7 +539,7 @@ fn a_non_fork_never_binds_a_retained_fork_origin() {
             });
         })
         .unwrap();
-    fixture.run(&["status", &child]);
+    fixture.run(&["wait", &child, "--timeout", "5"]);
     let log = fixture.arc_calls();
     assert_eq!(
         calls(&log, "bind"),
@@ -653,7 +653,7 @@ fn an_arc_without_bind_or_journal_warns_and_never_fails_the_run() {
     // A refused bind keeps no claim: a later observer attempts it again.
     assert!(!fixture.run_dir(&handle).join(".arc-bind-claimed").exists());
     let attempts = calls(&fixture.arc_calls(), "bind").len();
-    fixture.run(&["status", &handle]);
+    fixture.run(&["wait", &handle, "--timeout", "5"]);
     assert_eq!(calls(&fixture.arc_calls(), "bind").len(), attempts + 1);
     assert!(output.status.success());
 }
@@ -925,7 +925,7 @@ fn a_failed_end_stays_retryable_and_a_later_observer_records_it() {
     assert_eq!(fixture.meta(&handle)["arc"]["end_recorded"], false);
 
     fixture.fail(false);
-    fixture.run(&["status", &handle]);
+    fixture.run(&["wait", &handle, "--timeout", "5"]);
     assert_eq!(calls(&fixture.arc_calls(), "end").len(), 2);
     assert_eq!(fixture.meta(&handle)["arc"]["end_recorded"], true);
     assert!(fixture.run_dir(&handle).join(".arc-end-claimed").is_file());
@@ -946,7 +946,7 @@ fn concurrent_observers_record_the_end_once() {
         .map(|_| {
             fixture
                 .command()
-                .args(["status", &handle])
+                .args(["wait", &handle, "--timeout", "5"])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -970,7 +970,7 @@ fn metadata_without_a_main_checkout_records_through_the_recorded_repo() {
     fixture.strip_main_checkout(&handle);
 
     fixture.fail(false);
-    fixture.run(&["status", &handle]);
+    fixture.run(&["wait", &handle, "--timeout", "5"]);
     assert_eq!(fixture.cwds("end"), [worktree.clone(), worktree]);
     assert_eq!(fixture.meta(&handle)["arc"]["end_recorded"], true);
     assert!(main.exists());
@@ -987,7 +987,7 @@ fn metadata_without_a_main_checkout_and_a_gone_repo_stays_retryable() {
     fs::remove_dir_all(&worktree).unwrap();
 
     fixture.fail(false);
-    let output = fixture.run(&["status", &handle]);
+    let output = fixture.run(&["wait", &handle, "--timeout", "5"]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("arc-command-unavailable"));
     assert_eq!(calls(&fixture.arc_calls(), "end").len(), 1);
     assert_eq!(fixture.meta(&handle)["arc"]["end_recorded"], false);
@@ -1004,7 +1004,7 @@ fn a_failed_bind_stays_retryable_and_a_later_observer_records_it() {
     assert!(fixture.meta(&handle)["arc"].get("bound_session").is_none());
 
     fixture.fail(false);
-    fixture.run(&["status", &handle]);
+    fixture.run(&["wait", &handle, "--timeout", "5"]);
     let meta = fixture.meta(&handle);
     assert_eq!(meta["arc"]["bound_session"], SESSION, "{meta}");
     assert_eq!(meta["arc"]["bind_event_id"], "01BIND");

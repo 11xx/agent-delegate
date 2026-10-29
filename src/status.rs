@@ -140,6 +140,8 @@ pub struct StatusSignals {
 }
 
 /// Inspect one run using live process, harness, and backend-session probes.
+/// It writes nothing: session and first-artifact evidence found here is
+/// reported from a local copy of the record, not persisted.
 pub fn inspect_status(store: &RunStore, handle: &str) -> Result<StatusSignals> {
     let paths = store.paths(handle)?;
     let mut meta = paths.read_meta()?;
@@ -155,11 +157,7 @@ pub fn inspect_status(store: &RunStore, handle: &str) -> Result<StatusSignals> {
                 _ => None,
             };
             if let Some(session_id) = session_id {
-                meta = paths.modify_meta(|stored| {
-                    if stored.session_id.is_none() {
-                        stored.session_id = Some(session_id.clone());
-                    }
-                })?;
+                meta.session_id = Some(session_id);
             }
         }
     }
@@ -172,19 +170,7 @@ pub fn inspect_status(store: &RunStore, handle: &str) -> Result<StatusSignals> {
         .unwrap_or(false);
     let harness = query_harness_status(&meta);
     let session_file = locate_session_file(&meta);
-    if meta.codex_daemon.is_none() {
-        remember_first_artifact(
-            &paths,
-            &meta,
-            &detect_first_artifact_since(
-                &paths,
-                Some(meta.start_timestamp),
-                &harness,
-                &session_file,
-            ),
-        )?;
-    }
-    inspect_status_with_observations(store, handle, process_alive, harness, session_file)
+    inspect_with_observations(&paths, meta, process_alive, harness, session_file)
 }
 
 /// Build a status report from supplied observations. Tests use this seam to
@@ -198,14 +184,28 @@ pub fn inspect_status_with_observations(
 ) -> Result<StatusSignals> {
     let paths = store.paths(handle)?;
     let meta = paths.read_meta()?;
-    let meta = remember_first_artifact(
-        &paths,
-        &meta,
-        &detect_first_artifact_since(&paths, Some(meta.start_timestamp), &harness, &session_file),
-    )?;
-    let exit = paths.read_exit()?;
+    inspect_with_observations(&paths, meta, process_alive, harness, session_file)
+}
+
+fn inspect_with_observations(
+    paths: &RunPaths,
+    mut meta: RunMeta,
+    process_alive: bool,
+    harness: HarnessObservation,
+    session_file: SessionFileObservation,
+) -> Result<StatusSignals> {
+    if meta.codex_daemon.is_none() {
+        if let FirstArtifactObservation::Found(artifact) =
+            detect_first_artifact_since(paths, Some(meta.start_timestamp), &harness, &session_file)
+        {
+            if meta.first_artifact.is_none() {
+                meta.first_artifact = Some(artifact);
+            }
+        }
+    }
+    let exit = paths.read_exit_stored()?;
     build_status_signals(
-        &paths,
+        paths,
         &meta,
         exit.as_ref(),
         process_alive,
@@ -389,7 +389,7 @@ fn build_status_signals(
             )
         }),
         completion_watch,
-        follow_up: crate::control::follow_up_outcomes(paths)?,
+        follow_up: crate::control::follow_up_outcomes_stored(paths)?,
         lifecycle: meta.lifecycle.as_ref().map(|lifecycle| {
             format!(
                 "state={} round={} deadline={} outcome={} cleanup={} cu-session={} cu-reservation-cleanup={}{}{}{}",

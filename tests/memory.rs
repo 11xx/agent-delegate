@@ -438,6 +438,25 @@ impl Fixture {
     }
 }
 
+/// Wait until the run's supervising process has exited, so its own event
+/// writes cannot race a snapshot of the store.
+fn wait_supervisor_gone(fixture: &Fixture, handle: &str) {
+    let meta = fixture.paths(handle).read_meta().unwrap();
+    let Some(pid) = meta.supervisor_pid else {
+        return;
+    };
+    wait_until(
+        Instant::now() + EVENT_WAIT,
+        "run supervisor exited",
+        || match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.split_whitespace().next() == Some("Z")),
+        },
+    );
+}
+
 /// The start time, in clock ticks since boot, of process `pid`.
 fn start_ticks(pid: u32) -> u64 {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
@@ -650,7 +669,7 @@ fn status_reports_accounting_from_the_enclosing_container_cgroup() {
 
 /// Claim: the user manager's reported slice ControlGroup is the `systemd`
 /// pool, and its MemoryMax is the capacity source with per-run limits
-/// enforced. Rejects using the path the code constructs instead of the one
+/// available. Rejects using the path the code constructs instead of the one
 /// systemd reports.
 #[test]
 fn status_reports_systemd_from_the_slices_actual_control_group() {
@@ -684,7 +703,7 @@ fn status_reports_systemd_from_the_slices_actual_control_group() {
         "{text}"
     );
     assert!(text.contains("working set 1.0 GiB"), "{text}");
-    assert!(text.contains("per-run limits enforced"), "{text}");
+    assert!(text.contains("per-run limits available"), "{text}");
     assert!(!text.contains("memory: accounting"), "{text}");
     assert!(!text.contains("memory: ledger"), "{text}");
 }
@@ -764,6 +783,287 @@ fn a_run_records_its_mechanism_and_enclosing_limit() {
             .any(|rejection| rejection["mechanism"] == "cgroup"
                 && rejection["reason"] == "subtree-not-configured"),
         "{rejected:?}"
+    );
+}
+
+/// Claim: a pool's capacity is the smallest finite `memory.max` on its visible
+/// ancestry, for the enclosing-cgroup pool and for a systemd slice's reported
+/// control group, and a launch records that clamped limit. Rejects returning
+/// the selected child's own larger limit, which reports a 15 GiB pool beneath
+/// a 4 GiB parent.
+#[test]
+fn capacity_is_clamped_to_a_tighter_ancestor() {
+    let tighter = 4 * GIB;
+    let fixture = Fixture::new(true);
+    fixture.cgroup_file("/", "memory.max", &format!("{tighter}\n"));
+    fixture.cgroup_file("/", "memory.current", "0\n");
+    fixture.cgroup_file("/", "memory.stat", "inactive_file 0\n");
+    fixture.cgroup_file("/container", "memory.max", &format!("{}\n", 15 * GIB));
+    fixture.cgroup_file("/container", "memory.current", "0\n");
+    fixture.cgroup_file("/container", "memory.stat", "inactive_file 0\n");
+    fs::write(fixture.root.join("proc-self-cgroup"), "0::/container\n").unwrap();
+
+    let output = fixture.command("fast").arg("status").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("memory: accounting in the enclosing cgroup /container"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "limit {} (enclosing cgroup)",
+            agent_delegate::memory::gib(tighter)
+        )),
+        "{text}"
+    );
+    assert!(
+        !text.contains(&format!(
+            "limit {} (enclosing cgroup)",
+            agent_delegate::memory::gib(15 * GIB)
+        )),
+        "{text}"
+    );
+
+    let (handle, stderr) = fixture.run("fast", Some("64M"));
+    assert!(
+        stderr.contains(&agent_delegate::memory::gib(tighter)),
+        "{stderr}"
+    );
+    let meta: Value =
+        serde_json::from_slice(&fs::read(fixture.paths(&handle).meta).unwrap()).unwrap();
+    assert_eq!(meta["memory"]["mechanism"], "accounting");
+    assert_eq!(meta["memory"]["enclosing_bytes"], tighter);
+
+    let systemd = Fixture::new(true);
+    let slice = "/fixture.slice";
+    executable::write_executable(
+        &systemd.bin.join("systemctl"),
+        format!("#!/bin/sh\ncase \"$*\" in *--value*) printf '%s\\n' '{slice}';; esac\nexit 0\n"),
+    );
+    systemd.cgroup_file("/", "memory.max", &format!("{tighter}\n"));
+    systemd.cgroup_file(slice, "memory.max", &format!("{}\n", 15 * GIB));
+    systemd.cgroup_file(slice, "memory.current", "0\n");
+    systemd.cgroup_file(slice, "memory.stat", "inactive_file 0\n");
+    let output = systemd.command("fast").arg("status").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains(&format!("memory: systemd in {slice}")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "limit {} (systemd slice)",
+            agent_delegate::memory::gib(tighter)
+        )),
+        "{text}"
+    );
+    assert!(
+        !text.contains(&format!(
+            "limit {} (systemd slice)",
+            agent_delegate::memory::gib(15 * GIB)
+        )),
+        "{text}"
+    );
+}
+
+/// Claim: per-run text and JSON status are read-only: every file in the run
+/// store and the cgroup tree keeps its bytes, including a completed run whose
+/// warning marker and retained first artifact were removed and a run whose
+/// supervisor disappeared. Rejects status that creates the warning marker,
+/// reconciles a lost executor into an exit record, or repairs state.json and
+/// .events-fold.json.
+#[test]
+fn per_run_status_is_read_only() {
+    let fixture = Fixture::new(true);
+    fixture.cgroup_file("/", "memory.max", &format!("{}\n", 15 * GIB));
+    fixture.cgroup_file("/", "memory.current", "0\n");
+    fixture.cgroup_file("/", "memory.stat", "inactive_file 0\n");
+    let (handle, stderr) = fixture.run("fast", Some("64M"));
+    assert!(
+        stderr.contains("per-run memory limit not enforced (accounting)"),
+        "{stderr}"
+    );
+    fixture.wait_exit(&handle, Instant::now() + EVENT_WAIT);
+    wait_supervisor_gone(&fixture, &handle);
+
+    let paths = fixture.paths(&handle);
+    let marker = paths.dir.join(".memory-warning-reported");
+    fs::remove_file(&marker).unwrap();
+    paths
+        .modify_meta(|meta| meta.first_artifact = None)
+        .unwrap();
+    let fold = paths.dir.join(".events-fold.json");
+    fs::remove_file(&fold).unwrap();
+
+    let tree = || (fixture_tree(&fixture.cgroups), fixture_tree(&fixture.state));
+    let before = tree();
+    let text = fixture
+        .command("fast")
+        .args(["status", &handle])
+        .output()
+        .unwrap();
+    assert!(
+        text.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    assert_eq!(before, tree(), "text status changed the run store");
+    let json = fixture
+        .command("fast")
+        .args(["status", &handle, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    assert_eq!(before, tree(), "JSON status changed the run store");
+    assert!(!marker.exists(), "status created its warning marker");
+    assert!(!fold.exists(), "status repaired the event checkpoint");
+
+    let mut gone = Command::new("sleep").arg("30").spawn().unwrap();
+    let supervisor = (gone.id(), start_ticks(gone.id()));
+    gone.kill().unwrap();
+    gone.wait().unwrap();
+    let stale = recorded_run(
+        &fixture,
+        "stale",
+        GIB,
+        Some(&fixture.slice),
+        supervisor,
+        false,
+        None,
+    );
+    let stale_paths = fixture.paths(&stale);
+    let before = tree();
+    let text = fixture
+        .command("fast")
+        .args(["status", &stale])
+        .output()
+        .unwrap();
+    assert!(
+        text.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    assert_eq!(before, tree(), "text status reconciled a stale executor");
+    assert!(!stale_paths.exit.exists(), "status wrote an exit record");
+    let json = fixture
+        .command("fast")
+        .args(["status", &stale, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    assert_eq!(before, tree(), "JSON status reconciled a stale executor");
+}
+
+/// Claim: `enforcement` reports what the inspected run's record verifies: its
+/// mechanism and applied state, with an explicit unrecorded state when the
+/// record does not say, while discovery keeps the pool's per-run capability
+/// separately. Rejects a systemd-capable pool making a ledger fallback read as
+/// enforced, and bare status claiming enforcement from a slice file alone.
+#[test]
+fn enforcement_comes_from_the_runs_applied_state() {
+    let fixture = Fixture::new(true);
+    let slice = "/fixture.slice";
+    executable::write_executable(
+        &fixture.bin.join("systemctl"),
+        format!("#!/bin/sh\ncase \"$*\" in *--value*) printf '%s\\n' '{slice}';; esac\nexit 0\n"),
+    );
+    executable::write_executable(&fixture.bin.join("systemd-run"), "#!/bin/sh\nexit 1\n");
+    fixture.cgroup_file(slice, "memory.max", &format!("{}\n", 16 * GIB));
+    fixture.cgroup_file(slice, "memory.current", "0\n");
+    fixture.cgroup_file(slice, "memory.stat", "inactive_file 0\n");
+
+    let (handle, stderr) = fixture.run("fast", Some("64M"));
+    assert!(
+        stderr.contains("per-run memory limit not enforced (ledger)"),
+        "{stderr}"
+    );
+    fixture.wait_exit(&handle, Instant::now() + EVENT_WAIT);
+    let output = fixture
+        .command("fast")
+        .args(["status", &handle, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["capacity"]["mechanism"], "systemd", "{status}");
+    assert_eq!(status["enforcement"]["mechanism"], "ledger", "{status}");
+    assert_eq!(status["enforcement"]["applied"], false, "{status}");
+    assert_eq!(status["enforcement"]["per_run_limits"], false, "{status}");
+    assert_eq!(status["enforcement"]["state"], "unenforced", "{status}");
+    assert_eq!(
+        status["enforcement"]["pool"]["mechanism"], "systemd",
+        "{status}"
+    );
+    assert_eq!(
+        status["enforcement"]["pool"]["per_run_limits"], true,
+        "{status}"
+    );
+
+    let bare = fixture.command("fast").arg("status").output().unwrap();
+    assert!(
+        bare.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bare.stderr)
+    );
+    let text = String::from_utf8(bare.stdout).unwrap();
+    assert!(!text.contains("per-run limits enforced"), "{text}");
+    assert!(text.contains("per-run limits available"), "{text}");
+
+    let legacy = recorded_run(
+        &fixture,
+        "legacy",
+        GIB,
+        Some(&fixture.slice),
+        (std::process::id(), start_ticks(std::process::id())),
+        true,
+        None,
+    );
+    fixture
+        .paths(&legacy)
+        .modify_meta(|meta| {
+            if let Some(memory) = meta.memory.as_mut() {
+                memory.applied = false;
+            }
+        })
+        .unwrap();
+    let output = fixture
+        .command("fast")
+        .args(["status", &legacy, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["enforcement"]["state"], "unrecorded", "{status}");
+    assert!(status["enforcement"]["mechanism"].is_null(), "{status}");
+    assert!(
+        status["enforcement"]["per_run_limits"].is_null(),
+        "{status}"
     );
 }
 
