@@ -824,12 +824,14 @@ fn run_hold(pool: &Pool, memory: &MemoryLimit, root: &Path) -> u64 {
     pool.held(memory.requested_bytes, current)
 }
 
-/// The use of `pool` and what `store`'s live runs in it hold, with cgroups
-/// read beneath `root`. A live run has no exit record and a live supervisor.
-/// A reservation whose launcher is alive holds its share until its run is
-/// live; one whose launcher is gone is stale and holds nothing. Reservations
-/// are shared by every store, so a launch here sees a launch elsewhere. `reap`
-/// removes stale reservations; status reads with it unset so it writes nothing.
+/// The use of `pool` and what the live runs in it hold, with cgroups read
+/// beneath `root`. A run stays charged while any of its processes survives,
+/// in whichever store launched it: its supervisor, its scope's population or
+/// a process in its own group. A reservation whose launcher is alive holds its
+/// share until its run is live; one whose launcher is gone is stale and holds
+/// nothing. Reservations and registrations are shared by every store, so a
+/// launch here sees a launch elsewhere. `reap` removes stale reservations and
+/// retired registrations; status reads with it unset so it writes nothing.
 fn usage_in(store: &crate::RunStore, pool: &Pool, root: &Path, reap: bool) -> Result<Usage> {
     let (working_set_bytes, unreadable) = pool_use(pool, root);
     let mut usage = Usage {
@@ -837,26 +839,24 @@ fn usage_in(store: &crate::RunStore, pool: &Pool, root: &Path, reap: bool) -> Re
         unreadable,
         ..Usage::default()
     };
+    let processes = Processes::new(root);
     let mut live = std::collections::HashSet::new();
     for paths in store.list_paths()? {
-        if !matches!(paths.read_exit_stored(), Ok(None)) {
-            continue;
-        }
         let Ok(meta) = paths.read_meta() else {
             continue;
         };
         let Some(memory) = meta.memory.as_ref() else {
             continue;
         };
-        let (Some(pid), Some(start)) = (meta.supervisor_pid, meta.supervisor_start_time_ticks)
-        else {
+        if meta.codex_daemon.is_some() || meta.hosted.is_some() || !pool.counts_run(memory) {
             continue;
+        }
+        let survivors = Survivors {
+            supervisor: meta.supervisor_pid.zip(meta.supervisor_start_time_ticks),
+            child: meta.child_pid.zip(meta.child_start_time_ticks),
+            scope: memory.cgroup.as_deref(),
         };
-        if meta.codex_daemon.is_some()
-            || meta.hosted.is_some()
-            || !pool.counts_run(memory)
-            || !crate::process::recorded_process_alive(pid, start)
-        {
+        if !processes.survive(&survivors) {
             continue;
         }
         usage.runs += 1;
@@ -865,12 +865,12 @@ fn usage_in(store: &crate::RunStore, pool: &Pool, root: &Path, reap: bool) -> Re
     }
     #[cfg(test)]
     tests::between_scans(store);
+    let key = pool.key();
     let entries = match fs::read_dir(reservations_dir(pool)?) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(usage),
         Err(error) => return Err(error).context("read memory reservations"),
     };
-    let key = pool.key();
     for entry in entries {
         let path = entry.context("read memory reservation entry")?.path();
         if path.extension().is_none_or(|extension| extension != "json") {
@@ -911,6 +911,74 @@ struct Pending {
 
 fn reservations_dir(pool: &Pool) -> Result<PathBuf> {
     Ok(pool.directory()?.join("reservations"))
+}
+
+/// The processes that keep a run's hold: the supervisor outside the run's
+/// scope, the backend's own process group, and the scope that group runs in.
+struct Survivors<'a> {
+    supervisor: Option<(u32, u64)>,
+    child: Option<(u32, u64)>,
+    scope: Option<&'a str>,
+}
+
+/// What still uses the pool physically, read from the cgroup tree and one
+/// `/proc` listing per scan.
+struct Processes {
+    root: PathBuf,
+    /// The process groups carrying a running process, read at most once, or
+    /// none when `/proc` cannot be listed; then a group is never called empty.
+    groups: std::cell::OnceCell<Option<std::collections::HashSet<i32>>>,
+}
+
+impl Processes {
+    fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            groups: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Whether any process of the run still uses the pool. A supervisor writes
+    /// an exit record as soon as the backend exits, and can be killed while the
+    /// backend lives, so neither releases a hold: the scope's population, the
+    /// supervisor and the run's own process group each keep it.
+    fn survive(&self, survivors: &Survivors<'_>) -> bool {
+        if survivors
+            .supervisor
+            .is_some_and(|(pid, start)| crate::process::recorded_process_alive(pid, start))
+        {
+            return true;
+        }
+        if let Some(populated) = self.scope_populated(survivors.scope) {
+            return populated;
+        }
+        let Some((group, start)) = survivors.child else {
+            return false;
+        };
+        if crate::process::process_start_time_ticks(group).is_some_and(|actual| actual != start) {
+            return false;
+        }
+        self.groups
+            .get_or_init(crate::process::running_process_groups)
+            .as_ref()
+            .is_none_or(|groups| groups.contains(&(group as i32)))
+    }
+
+    /// Whether the run's scope still counts a process, from its
+    /// `cgroup.events`; none when the run records no scope or the scope is
+    /// gone, leaving the run's process group as the evidence.
+    fn scope_populated(&self, scope: Option<&str>) -> Option<bool> {
+        let scope = scope?;
+        let events = self
+            .root
+            .join(scope.trim_start_matches('/'))
+            .join("cgroup.events");
+        let text = fs::read_to_string(events).ok()?;
+        text.lines().find_map(|line| {
+            let (name, value) = line.split_once(char::is_whitespace)?;
+            (name == "populated").then(|| value.trim() == "1")
+        })
+    }
 }
 
 /// The pool's admission lock. One launch at a time holds it from reading what

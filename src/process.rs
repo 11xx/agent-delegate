@@ -3215,6 +3215,47 @@ fn kill_owned_process(meta: &RunMeta) -> Result<StopAttempt> {
     )
 }
 
+/// Every process group that still carries a running process, from one
+/// `/proc` listing; none when `/proc` cannot be listed, so a caller then
+/// proves nothing about any group. A zombie holds nothing and keeps no group
+/// alive.
+pub(crate) fn running_process_groups() -> Option<std::collections::HashSet<i32>> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut groups = std::collections::HashSet::new();
+        for entry in fs::read_dir("/proc").ok()? {
+            let Ok(entry) = entry else { continue };
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some((_, fields)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let mut fields = fields.split_whitespace();
+            let state = fields.next();
+            // Fields after the state: ppid, pgrp.
+            let Some(pgrp) = fields.nth(1).and_then(|value| value.parse::<i32>().ok()) else {
+                continue;
+            };
+            if state != Some("Z") {
+                groups.insert(pgrp);
+            }
+        }
+        Some(groups)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// List the live processes whose process group is `group`.
 fn process_group_members(group: i32) -> Result<Vec<u32>> {
     #[cfg(target_os = "linux")]

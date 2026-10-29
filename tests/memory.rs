@@ -1115,8 +1115,9 @@ fn enforcement_comes_from_the_runs_applied_state() {
 /// beyond its scope's use, plus its own --memory-max passes the budget, and
 /// admitted when they fit. The refusal comes before anything is recorded and
 /// names the figures and the remedies, and --memory-overcommit starts the run
-/// with a warning. Runs that have exited, whose supervisor is gone, or that
-/// share another slice add no floor. The rejected behaviours are admitting on
+/// with a warning. A run holds its share while any of its processes survives;
+/// runs whose supervisor is gone and that leave no process, and runs of
+/// another slice, add no floor. The rejected behaviours are admitting on
 /// requests alone, which ignores what the slice already uses, and charging
 /// runs that no longer hold memory.
 #[test]
@@ -1138,7 +1139,15 @@ fn admission_refuses_a_run_past_the_slice_use_and_the_live_floors() {
     fixture.memory_current(&scope, GIB / 2);
     let live = Some(TEST_SLICE);
     recorded_run(&fixture, "live", 6 * GIB, live, me, false, Some(&scope));
-    recorded_run(&fixture, "exited", 6 * GIB, live, me, true, None);
+    recorded_run(
+        &fixture,
+        "exited",
+        6 * GIB,
+        live,
+        gone_supervisor,
+        true,
+        None,
+    );
     recorded_run(
         &fixture,
         "lost",
@@ -1651,6 +1660,79 @@ fn two_stores_racing_for_the_last_room_admit_one_launch() {
     ] {
         assert!(stderr.contains(expected), "{expected}: {stderr}");
     }
+}
+
+/// Claim: a run's hold lasts while any of its processes survives, not until
+/// its supervisor dies or an exit record appears. A run whose backend outlives
+/// its killed supervisor still holds its 6 GiB in an 8 GiB ledger, so a 3 GiB
+/// launch beside it is refused, with or without an exit record. Rejects
+/// releasing the hold when the supervisor dies or an exit record exists, which
+/// admits 9 GiB into an 8 GiB pool.
+#[test]
+fn a_runs_hold_lasts_until_its_processes_are_gone() {
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(true);
+    fixture.write_config(r#"{"memory_total":"8G"}"#);
+    let (held, stderr) = fixture.run("wait", Some("6G"));
+    assert!(!stderr.contains("memory overcommitted"), "{stderr}");
+    let meta = fixture.paths(&held).read_meta().unwrap();
+    let supervisor = meta.supervisor_pid.unwrap();
+    let backend = meta.child_pid.unwrap();
+    unsafe { libc::kill(supervisor as i32, libc::SIGKILL) };
+    wait_supervisor_gone(&fixture, &held);
+    assert_eq!(
+        fixture.paths(&held).read_exit().unwrap(),
+        None,
+        "the killed supervisor wrote no exit record"
+    );
+
+    let refused = fixture.launch("fast", &["--memory-max", "3G"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(
+        !refused.status.success(),
+        "a live backend's hold was released with its supervisor: {stderr}"
+    );
+    for expected in [
+        "memory admission refused",
+        "6.0 GiB",
+        "past the 8.0 GiB budget",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+
+    fixture
+        .paths(&held)
+        .write_exit(&agent_delegate::ExitRecord {
+            kind: None,
+            signal: Some(libc::SIGKILL),
+            status: 137,
+            end_timestamp: chrono::Utc::now(),
+            reason: None,
+        })
+        .unwrap();
+    let refused = fixture.launch("fast", &["--memory-max", "3G"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(
+        !refused.status.success(),
+        "an exit record released a surviving backend's hold: {stderr}"
+    );
+
+    unsafe { libc::kill(-(backend as i32), libc::SIGKILL) };
+    let admitted = loop {
+        let admitted = fixture.launch("fast", &["--memory-max", "3G"]);
+        if admitted.status.success() {
+            break admitted;
+        }
+        assert!(Instant::now() < deadline, "the hold never retired");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let stdout = String::from_utf8(admitted.stdout).unwrap();
+    let handle = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: "))
+        .unwrap()
+        .to_owned();
+    fixture.wait_exit(&handle, deadline);
 }
 
 /// The slice budget a run records is 16 GiB unless memory_total configures
