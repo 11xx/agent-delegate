@@ -190,9 +190,18 @@ precedence over a missing observation; exit 137 with a positive count has a
 `memory-limit` terminal reason. `state.dispatch.memory` records the initial
 request, before the scope starts, and does not describe effective enforcement.
 
-Every backend runs in a transient user systemd scope with `MemorySwapMax=0`
-and `OOMPolicy=continue`, so the scope helper survives when the kernel kills
-an over-limit process. Backend processes start with `oom_score_adj=1000`, so
+Bare `status` names the strongest mechanism that would bound a launch
+(`systemd`, `cgroup`, `accounting` or `ledger`), the capacity and its source,
+the working set, the live runs' holds, the memory pressure and whether
+per-run limits are enforced. Discovery reads the cgroup filesystem and asks
+the user manager what it already reports; it starts no probe and writes no
+cgroup or run file. A run record carries the mechanism selected at launch,
+the stronger mechanisms it rejected with a reason category, and its
+enclosing limit. Records written before those fields read as unrecorded.
+
+Under the `systemd` mechanism, every backend runs in a transient user scope
+with `MemorySwapMax=0` and `OOMPolicy=continue`, so the scope helper survives
+when the kernel kills an over-limit process. Backend processes start with `oom_score_adj=1000`, so
 the kernel kills any of them before the helper that records the kill; this
 also makes them the first candidates of a host-wide OOM. The helper lowers a
 positive score it inherits to 0, so a run launched from inside another run's
@@ -206,7 +215,8 @@ is smaller. `run`, `resume`, `fork`, and `rerun` accept `--memory-max SIZE`
 (bytes, `K`, `M`, or `G`). The selected per-run limit cannot exceed the
 shared budget.
 
-The shared `agent-delegate.slice` bounds every run together. Its `MemoryMax`
+Under `systemd`, the shared `agent-delegate.slice` bounds every run in it
+together. Its `MemoryMax`
 is the budget: `memory_total`, by default 16 GiB on any machine, since the
 machine's size says nothing about what its desktop, browsers and lead
 harnesses need. Its `MemoryHigh`, `memory_high` as a size or a percentage of
@@ -216,8 +226,8 @@ guarantees neither that no run is OOM-killed nor that the desktop never
 stalls. A `memory_high` at or above the budget would never throttle, so it
 gives way to the default share; `MemoryMax` wins. Every scoped launch sets both on the
 slice at runtime, so a value set on it by hand lasts only until the next run.
-`status` with no handle prints the effective budget, its source, the
-throttle, what admission charges against it and the host's headroom.
+`status` with no handle prints the mechanism, capacity and source, working
+set, live holds, pressure and per-run enforcement, then the host's headroom.
 
 Before it records a run, `run` admits it against the budget by actual use:
 
@@ -280,7 +290,9 @@ under which agent-delegate refuses to touch `agent-delegate.slice` and runs
 without a memory scope instead. It also sets `AGENT_DELEGATE_MEMINFO` to a
 fixture with ample `MemAvailable`, so whether a cargo-run test is admitted
 never depends on the machine's load; a test executable run directly reads
-the host's. Every test executable also carries a guard that runs before its
+the host's. `AGENT_DELEGATE_CGROUP_ROOT` and
+`AGENT_DELEGATE_PROC_SELF_CGROUP` name the cgroup root and this process's
+cgroup for tests that do not read the live hierarchy. Every test executable also carries a guard that runs before its
 tests, cargo or not: it sets the test slice when `AGENT_DELEGATE_SLICE` is
 unset, keeps a slice nested in it, and exits before any test on an empty
 value or any other slice.
@@ -293,11 +305,11 @@ Optional defaults live in
 ```
 
 The run record and dispatch event carry the selected cap. Cancellation still
-targets the scoped backend's process group. When a user systemd manager or
-delegated memory controller is unavailable, the
-backend has no verified per-run limit; inherited caps may still apply. The
-run record gives the reason and launch or
-first collection warns once on stderr.
+targets the scoped backend's process group. Without a verified per-run
+mechanism, the backend has no per-run limit. The run record names the
+mechanism it fell back to, the stronger mechanisms it rejected and its
+enclosing limit, with the reason; launch or first collection warns once on
+stderr, naming that mechanism.
 
 With no arguments, the CLI prints the workflow guide. Harness adapters use
 `attach --caller-session SESSION --consumer NAME --follow` to discover live and pending terminal
@@ -1869,13 +1881,16 @@ authority answered without this session. The status line identifies whether
 the backend reports, does not report, or has an unknown reporting expectation.
 
 `status HANDLE --json` prints one object with schema
-`agent-delegate-status/4`, the same observations under `signals`, the
+`agent-delegate-status/5`, the same observations under `signals`, the
 backend session file under `backend_session_file`, retained follow-up outcomes
 under `signals.follow_up`, the supervisor's `unit`, `cgroup` or
 `shared_reason` under `signals.supervisor_unit`, each helper sharing its
 caller's cgroup as `helper`, `unit` and `reason` under
 `signals.shared_helpers`, and the run's folded event
-state under `state`.
+state under `state`. It also carries `capacity` (mechanism, rejected stronger
+mechanisms, pool, memory and CPU facts), `admission` (the runs' holds,
+working set and host headroom) and `enforcement` (whether per-run limits are
+enforced, and the run's recorded mechanism, applied state and limits).
 `backend_session_file.state` is `found` with `path` and
 `age_secs` (seconds since its last write, or null when unreadable), `missing`
 with the `expected` path, `unavailable` with a `detail`, or `not-applicable`.
