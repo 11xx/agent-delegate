@@ -192,12 +192,12 @@ request, before the scope starts, and does not describe effective enforcement.
 
 Bare `status` names the strongest mechanism that would bound a launch
 (`systemd`, `cgroup`, `accounting` or `ledger`), the capacity and its source,
-the working set, the live runs' holds, the memory pressure and whether a
-per-run mechanism is available. Capacity is the smallest finite `memory.max`
-on the selected pool's visible ancestry, so a tighter enclosing limit clamps
-it. Discovery reads the cgroup filesystem and asks
-the user manager what it already reports; it starts no probe and writes no
-cgroup or run-store file. A run record carries the mechanism selected at
+the budget admission holds a launch to, the working set, the live runs' holds,
+the memory pressure and whether a per-run mechanism is available. Capacity is
+the smallest finite `memory.max` on the selected pool's visible ancestry, so a
+tighter enclosing limit clamps it. Discovery reads the cgroup filesystem and
+asks the user manager what it already reports; it starts no probe and writes
+no cgroup or run-store file. A run record carries the mechanism selected at
 launch, the stronger mechanisms it rejected with a reason category, and its
 enclosing limit. Records written before those fields read as unrecorded.
 
@@ -212,70 +212,103 @@ while the run is alive, the helper terminates the backend's process group:
 the run ends with exit status 137, a `memory-limit` terminal reason and the
 `oom_kill` count, whether the kernel killed the backend itself or a
 descendant that outlived the kill.
-The per-run `MemoryMax` defaults to 6 GiB, or to the slice budget when that
+The per-run `MemoryMax` defaults to 6 GiB, or to the pool's budget when that
 is smaller. `run`, `resume`, `fork`, and `rerun` accept `--memory-max SIZE`
 (bytes, `K`, `M`, or `G`). The selected per-run limit cannot exceed the
-shared budget.
+shared capacity.
 
 Under `systemd`, the shared `agent-delegate.slice` bounds every run in it
-together. Its `MemoryMax`
-is the budget: `memory_total`, by default 16 GiB on any machine, since the
-machine's size says nothing about what its desktop, browsers and lead
-harnesses need. Its `MemoryHigh`, `memory_high` as a size or a percentage of
-the budget and by default 90%, makes the kernel reclaim the runs' memory
+together, and its `MemoryMax`
+is the pool's capacity: `memory_total`, by default 16 GiB on any machine,
+since the machine's size says nothing about what its desktop, browsers and
+lead harnesses need. Its `MemoryHigh`, `memory_high` as a size or a percentage
+of the capacity and by default 90%, makes the kernel reclaim the runs' memory
 under pressure before it kills any of them. Reclaim throttles the runs; it
 guarantees neither that no run is OOM-killed nor that the desktop never
-stalls. A `memory_high` at or above the budget would never throttle, so it
+stalls. A `memory_high` at or above the capacity would never throttle, so it
 gives way to the default share; `MemoryMax` wins. Every scoped launch sets both on the
 slice at runtime, so a value set on it by hand lasts only until the next run.
-`status` with no handle prints the mechanism, capacity and source, working
-set, live holds, pressure and whether a per-run mechanism is available, then
-the host's headroom.
+`status` with no handle prints the mechanism, capacity and source, the budget,
+working set, live holds, pressure and whether a per-run mechanism is available,
+then the host's headroom.
 
-Before it records a run, `run` admits it against the budget by actual use:
+Admission is against the pool the mechanism names: the slice under `systemd`,
+the enclosing cgroup under `accounting`, and nothing measured under the
+`ledger`. The budget is what the pool leaves a launch:
 
 ```
-slice memory.current + Σ max(0, min(request, 1 GiB) − scope memory.current) + new request ≤ budget
+budget = min(capacity − memory_reserve, the pool's own memory.high)
 ```
 
-The sum runs over the store's live runs in the same slice, each with no
-exit record and a live supervisor. A run's floor, `min(request, 1 GiB)`,
-allows for a run that has not grown yet; it is not a reservation against
-later simultaneous growth, and a run whose scope already uses more than its
-floor adds nothing beyond that use. A scope cgroup that is unrecorded or
-cannot be read is charged its whole floor. A slice no scope has created
-yet counts as empty; an existing slice whose `memory.current` cannot be
-read or parsed refuses the run, naming the failure, unless
-`--memory-overcommit` is given, and status reports its use as unknown. A
-run that does not fit refuses with the slice's use, the
-floors, the request and the budget, and the remedies: a smaller
-`--memory-max`, waiting for a run to finish, or `--memory-overcommit`,
-which starts the run with a warning since the slice's `MemoryMax` still
-binds.
+An enclosing cgroup's capacity is its `memory.max`. Every other pool carries
+`memory_total`, or 16 GiB, clamped to any limit read above it. `memory_reserve`
+defaults to `max(1 GiB, 10% of the capacity)` where the pool is an enclosing
+cgroup, whose limit the host set, and to zero where it is not, since a pool
+agent-delegate throttles is budgeted at its own capacity.
 
-A run is also refused while the host's `MemAvailable`, from
-`/proc/meminfo`, is below `memory_host_reserve`, by default 6 GiB. Slice
-accounting cannot see pressure outside the slice, from the desktop,
-browsers and lead harnesses, and that pressure is what stalls the desktop.
-The refusal names `MemAvailable` and the reserve, and the remedies: free
-memory outside the slice, wait for a run to finish, lower
-`memory_host_reserve`, or pass `--memory-overcommit`, which overrides both
-checks. An unreadable `MemAvailable` refuses nothing.
+Before it records a run, `run` admits it against that budget by actual use:
 
-Admission never queues, and it is serialized per run store: a launch
-holds the store's admission lock while it reads what admission charges and
-writes a pending reservation, so two dispatches at the same moment see each
-other. The reservation charges the run's whole floor from admission until
-the run's scope exists or its launch fails. Retiring it takes the same
-lock, so a reading launch sees every starting run either as its reservation
-or as a live run, never as neither. A started launch waits at most two
-seconds for that lock; a reservation it cannot retire then stays behind,
-counted once beside its live run. A reservation whose launching process is
-gone is stale and charges nothing. Codex daemon runs and queued computer-use
-follow-ups skip admission. Supervisor scopes live outside the slice, under
-the user manager's default slice, and so does a backend whose memory scope
-could not start; only the host-headroom check sees their memory, as it sees
-the dispatching harness and its shells.
+```
+working set + Σ holds + new request ≤ budget
+```
+
+The working set is the pool's `memory.current` less its reclaimable
+`inactive_file`, the measure kubelet uses: page cache left behind by builds
+otherwise fills `memory.current` up to the limit, and the kernel can drop it.
+A pool whose `memory.stat` cannot be read is charged its whole
+`memory.current`. A hold is the part of a run's request admission charges
+before the run has grown into it, `min(request, 1 GiB)`. Under `systemd` a run
+is charged its hold beyond its scope's own `memory.current`, so a run whose
+scope already uses more than its hold adds nothing beyond that use; under
+`accounting` there is no per-run counter, so each run's whole hold is charged;
+under the `ledger` nothing is measured, so every live or starting run is
+charged its full request. The sum runs over the store's live runs in the
+pool, each with no exit record and a live supervisor, and over the pool's
+reservations.
+
+A counter nobody can read is never nothing. A scope cgroup that is unrecorded
+or cannot be read is charged the run's whole hold. A pool whose use cannot be
+read refuses the run, naming the failure, unless `--memory-overcommit` is
+given. A run that does not fit refuses with the pool's use, the holds, the
+request and the budget, and the remedies: a smaller `--memory-max`, waiting
+for a run to finish, or `--memory-overcommit`, which starts the run with a
+warning since the limits the kernel enforces on the pool still bind it.
+
+A run is refused while the pool's own `memory.pressure` reads `full avg10` at
+or above `memory_pressure_full`, by default 1%. A pool that is already
+stalling gains nothing from another run, and the brake holds new runs rather
+than killing any. Host-wide pressure is reported as host-wide and never
+brakes.
+
+A run is refused while the host's `MemAvailable`, from `/proc/meminfo`, is
+below `memory_host_reserve`. Pool accounting cannot see pressure outside the
+pool, from the desktop, browsers and lead harnesses, and that pressure is what
+stalls the desktop. The reserve defaults to 6 GiB where the pool is not itself
+a limit, and to 1 GiB where it is an enclosing cgroup, whose own limit already
+protects the host outside it. The refusal names `MemAvailable` and the reserve,
+and the remedies: free memory outside the pool, wait for a run to finish,
+lower `memory_host_reserve`, or pass `--memory-overcommit`, which overrides
+the budget, the headroom and the brake. An unreadable `MemAvailable` refuses
+nothing.
+
+Admission never queues, and it is serialized per pool: a launch holds the
+pool's admission lock while it reads what admission charges and writes a
+pending reservation, so two dispatches at the same moment see each other
+whatever store they come from. The lock and the reservations live in
+`${XDG_STATE_HOME:-$HOME/.local/state}/agent-delegate/pools/<pool>`, so every
+store under that state home shares one ledger for each pool, and
+`AGENT_DELEGATE_ADMISSION_DIR` names another directory for a store whose state
+lives elsewhere. The reservation charges what the run holds from admission
+until the run's scope exists or its launch fails. Retiring it takes the same
+lock, so a reading launch sees every starting run either as its reservation or
+as a live run, never as neither. A started launch waits at most two seconds
+for that lock; a reservation it cannot retire then stays behind, counted once
+beside its live run. A reservation whose launching process is gone is stale
+and charges nothing. Codex daemon runs and queued computer-use follow-ups skip
+admission. Supervisor scopes live outside the slice, under the user manager's
+default slice, and so does a backend whose memory scope could not start; only
+the host-headroom check sees their memory, as it sees the dispatching harness
+and its shells.
 
 Each memory scope is `agent-delegate-<handle>.scope`, after a start probe
 `agent-delegate-probe-<handle>.scope`. Both names are bounded like helper
@@ -292,10 +325,14 @@ whatever the invoking environment names, and sets `AGENT_DELEGATE_TESTING`,
 under which agent-delegate refuses to touch `agent-delegate.slice` and runs
 without a memory scope instead. It also sets `AGENT_DELEGATE_MEMINFO` to a
 fixture with ample `MemAvailable`, so whether a cargo-run test is admitted
-never depends on the machine's load; a test executable run directly reads
-the host's. `AGENT_DELEGATE_CGROUP_ROOT` and
+never depends on the machine's load, and points `AGENT_DELEGATE_CGROUP_ROOT`
+at a tree that carries no limit, so a cargo-run test is admitted against the
+ledger rather than against whatever scope it runs in; a test executable run
+directly reads the host's. `AGENT_DELEGATE_CGROUP_ROOT` and
 `AGENT_DELEGATE_PROC_SELF_CGROUP` name the cgroup root and this process's
-cgroup for tests that do not read the live hierarchy. Every test executable also carries a guard that runs before its
+cgroup for tests that do not read the live hierarchy, and
+`AGENT_DELEGATE_ADMISSION_DIR` the directory holding the pools' locks and
+reservations. Every test executable also carries a guard that runs before its
 tests, cargo or not: it sets the test slice when `AGENT_DELEGATE_SLICE` is
 unset, keeps a slice nested in it, and exits before any test on an empty
 value or any other slice.
@@ -304,7 +341,7 @@ Optional defaults live in
 `${XDG_CONFIG_HOME:-$HOME/.config}/agent-delegate/config.json`:
 
 ```json
-{"memory_max":"6G","memory_total":"16G","memory_high":"90%","memory_host_reserve":"6G"}
+{"memory_max":"6G","memory_total":"16G","memory_high":"90%","memory_host_reserve":"6G","memory_reserve":"1G","memory_pressure_full":"1%"}
 ```
 
 The run record and dispatch event carry the selected cap. Cancellation still

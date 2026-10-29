@@ -69,7 +69,7 @@ pub enum RejectionReason {
     NoUnifiedCgroup,
     /// No cgroup at or above this process carries a finite MemoryMax.
     NoEnclosingLimit,
-    /// The enclosing cgroup's counters cannot be read.
+    /// The enclosing cgroup's MemoryMax cannot be read.
     EnclosingUnreadable,
 }
 
@@ -133,7 +133,9 @@ pub struct Pressure {
     pub some_avg10: Option<f64>,
 }
 
-/// The pool's memory limit, throttle, counters and pressure.
+/// The pool's memory limit, throttle, counters and pressure. A counter that
+/// cannot be read is absent, never zero: its reader decides what an absent
+/// figure means.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 pub struct MemoryFacts {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -144,6 +146,8 @@ pub struct MemoryFacts {
     pub current_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inactive_file_bytes: Option<u64>,
+    /// `current_bytes` less `inactive_file_bytes`, the reclaimable share; the
+    /// whole current when the stat file leaves it unread.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub working_set_bytes: Option<u64>,
     pub pressure: Pressure,
@@ -172,33 +176,36 @@ pub struct Capacity {
 }
 
 impl Capacity {
-    /// The mechanism's pool, capacity source and limits, the working set, the
-    /// runs' holds and whether a per-run limit is enforced.
-    pub fn render_memory(&self, runs: usize, held_bytes: u64) -> String {
+    /// The mechanism's pool, capacity source and limits, the budget it leaves
+    /// admission, the working set, the runs' holds and whether a per-run limit
+    /// is enforced.
+    pub fn render_memory(&self, runs: usize, held_bytes: u64, budget_bytes: Option<u64>) -> String {
+        let budget =
+            budget_bytes.map_or_else(String::new, |bytes| format!(", budget {}", gib(bytes)));
         let mut line = match self.mechanism {
             Mechanism::Systemd => format!(
-                "memory: systemd in {}: limit {} (systemd slice){}; working set {}",
+                "memory: systemd in {}: limit {} (systemd slice){}{budget}; working set {}",
                 self.pool.path.as_deref().unwrap_or("no control group"),
                 self.limit(),
                 self.high(),
                 self.working_set(),
             ),
             Mechanism::Cgroup => format!(
-                "memory: cgroup in delegated subtree {}: limit {} (delegated subtree){}; working set {}",
+                "memory: cgroup in delegated subtree {}: limit {} (delegated subtree){}{budget}; working set {}",
                 self.pool.path.as_deref().unwrap_or("not configured"),
                 self.limit(),
                 self.high(),
                 self.working_set(),
             ),
             Mechanism::Accounting => format!(
-                "memory: accounting in the enclosing cgroup {} (no user systemd manager; no delegated subtree): limit {} (enclosing cgroup){}; working set {}",
+                "memory: accounting in the enclosing cgroup {} (no user systemd manager; no delegated subtree): limit {} (enclosing cgroup){}{budget}; working set {}",
                 self.pool.path.as_deref().unwrap_or("unknown"),
                 self.limit(),
                 self.high(),
                 self.working_set(),
             ),
             Mechanism::Ledger => format!(
-                "memory: ledger: no user systemd manager, no delegated subtree and no enclosing cgroup limit; capacity unknown; working set unknown; {}; per-run limits not enforced",
+                "memory: ledger: no user systemd manager, no delegated subtree and no enclosing cgroup limit; capacity unknown{budget}; working set unknown; {}; per-run limits not enforced",
                 self.pressure(),
             ),
         };
@@ -414,17 +421,13 @@ fn accounting() -> std::result::Result<(String, MemoryFacts, CpuFacts), Rejectio
                 let limit = effective_limit(current, &root)
                     .map_err(|()| RejectionReason::EnclosingUnreadable)?
                     .unwrap_or(limit);
-                let memory = memory_facts(current, Some(limit));
-                if memory.current_bytes.is_none() || memory.inactive_file_bytes.is_none() {
-                    return Err(RejectionReason::EnclosingUnreadable);
-                }
                 let path = current
                     .strip_prefix(&root)
                     .ok()
                     .map(|path| format!("/{}", path.display()))
                     .filter(|path| path != "/")
                     .unwrap_or_else(|| "/".to_owned());
-                return Ok((path, memory, cpu_facts(current)));
+                return Ok((path, memory_facts(current, Some(limit)), cpu_facts(current)));
             }
             Ok(None) => {}
             Err(()) => return Err(RejectionReason::EnclosingUnreadable),
@@ -510,9 +513,7 @@ fn memory_facts(cgroup: &Path, limit: Option<u64>) -> MemoryFacts {
                     .flatten()
             })
         });
-    let working_set = current
-        .zip(inactive_file)
-        .map(|(current, inactive)| current.saturating_sub(inactive));
+    let working_set = current.map(|current| current.saturating_sub(inactive_file.unwrap_or(0)));
     MemoryFacts {
         limit_bytes: limit,
         high_bytes: high,

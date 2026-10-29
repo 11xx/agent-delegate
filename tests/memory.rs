@@ -32,6 +32,7 @@ const QUERY_PIPE_LIMIT: usize = 64 * 1024;
 const TEST_SLICE: &str = "agent-delegate-test.slice";
 
 const GIB: u64 = 1024 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
 
 fn wait_until(deadline: Instant, awaited: &str, mut arrived: impl FnMut() -> bool) {
     while !arrived() {
@@ -356,6 +357,49 @@ impl Fixture {
         let dir = self.cgroups.join(cgroup.trim_start_matches('/'));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(file), contents).unwrap();
+    }
+
+    /// Make the host a desktop slice: a user manager that reports the test
+    /// slice's control group, and that slice carrying a limit, a throttle,
+    /// counters and pressure. `systemd-run` fails, so a launch sets the
+    /// slice's limits and then runs without a scope, never touching a real
+    /// user manager.
+    fn desktop_slice(&self, budget: u64) {
+        let slice = test_slice_cgroup();
+        executable::write_executable(
+            &self.bin.join("systemctl"),
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *--value*) printf '%s\\n' '{slice}' ;; esac\nexit 0\n"
+            ),
+        );
+        executable::write_executable(&self.bin.join("systemd-run"), "#!/bin/sh\nexit 1\n");
+        self.cgroup_file(&slice, "memory.max", &format!("{budget}\n"));
+        self.cgroup_file(&slice, "memory.high", &format!("{}\n", budget * 9 / 10));
+        self.cgroup_file(
+            &slice,
+            "memory.pressure",
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        );
+    }
+
+    /// Make the host a container: its own cgroup carries `limit` and
+    /// `throttle`, uses `current` bytes of which `inactive_file` is
+    /// reclaimable, and reports no pressure. No user manager answers, so the
+    /// enclosing cgroup is the strongest mechanism.
+    fn container_pool(&self, limit: u64, throttle: u64, current: u64, inactive_file: u64) {
+        self.cgroup_file("/", "memory.max", &format!("{limit}\n"));
+        self.cgroup_file("/", "memory.high", &format!("{throttle}\n"));
+        self.memory_current("/", current);
+        self.cgroup_file(
+            "/",
+            "memory.stat",
+            &format!("inactive_file {inactive_file}\n"),
+        );
+        self.cgroup_file(
+            "/",
+            "memory.pressure",
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        );
     }
 
     fn write_config(&self, config: &str) {
@@ -1080,6 +1124,7 @@ fn admission_refuses_a_run_past_the_slice_use_and_the_live_floors() {
     let deadline = Instant::now() + EVENT_WAIT;
     let fixture = Fixture::new(true);
     fixture.write_config(r#"{"memory_total":"16G"}"#);
+    fixture.desktop_slice(16 * GIB);
     let me = (std::process::id(), start_ticks(std::process::id()));
     let mut gone = Command::new("sleep").arg("30").spawn().unwrap();
     let gone_supervisor = (gone.id(), start_ticks(gone.id()));
@@ -1087,7 +1132,9 @@ fn admission_refuses_a_run_past_the_slice_use_and_the_live_floors() {
     gone.wait().unwrap();
     let slice = test_slice_cgroup();
     let scope = format!("{slice}/agent-delegate-test-live.scope");
-    fixture.memory_current(&slice, 10 * GIB);
+    // 10 GiB of working set above a GiB of reclaimable cache.
+    fixture.memory_current(&slice, 11 * GIB);
+    fixture.cgroup_file(&slice, "memory.stat", &format!("inactive_file {}\n", GIB));
     fixture.memory_current(&scope, GIB / 2);
     let live = Some(TEST_SLICE);
     recorded_run(&fixture, "live", 6 * GIB, live, me, false, Some(&scope));
@@ -1140,6 +1187,7 @@ fn a_run_past_its_floor_adds_nothing_beyond_its_use() {
     let deadline = Instant::now() + EVENT_WAIT;
     let fixture = Fixture::new(true);
     fixture.write_config(r#"{"memory_total":"16G"}"#);
+    fixture.desktop_slice(16 * GIB);
     let me = (std::process::id(), start_ticks(std::process::id()));
     let slice = test_slice_cgroup();
     let scope = format!("{slice}/agent-delegate-test-grown.scope");
@@ -1169,18 +1217,21 @@ fn a_run_past_its_floor_adds_nothing_beyond_its_use() {
     );
 }
 
-/// A user manager whose first query, from the launch that holds a
-/// reservation, waits until the test releases it. The launch is then past
-/// admission, with its run recorded but no supervisor started.
+/// A user manager that answers discovery and stalls the slice update of the
+/// launch that holds a reservation. The launch is then past admission, with
+/// its run recorded and its supervisor waiting, so a second launch sees the
+/// run and the pool is the desktop slice's.
 fn hold_launch_in_spawn(fixture: &Fixture) -> (PathBuf, PathBuf) {
     let reached = fixture.root.join("manager-reached");
     let release = fixture.root.join("manager-release");
+    let slice = test_slice_cgroup();
     executable::write_executable(
         &fixture.bin.join("systemctl"),
         format!(
-            "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.02; done\necho 'manager unavailable' >&2\nexit 1\n",
+            "#!/bin/sh\ncase \"$*\" in\n*set-property*)\n  : > '{}'\n  while [ ! -e '{}' ]; do sleep 0.02; done\n  exit 1;;\n*--value*) printf '%s\\n' '{}';;\nesac\nexit 0\n",
             reached.display(),
-            release.display()
+            release.display(),
+            slice
         ),
     );
     (reached, release)
@@ -1209,6 +1260,7 @@ fn racing_launches_see_each_others_reservation() {
     let deadline = Instant::now() + EVENT_WAIT;
     let fixture = Fixture::new(true);
     fixture.write_config(r#"{"memory_total":"1536M"}"#);
+    fixture.desktop_slice(1536 * MIB);
     let (reached, release) = hold_launch_in_spawn(&fixture);
     let first = spawn_launch(&fixture, "1G");
     wait_until(deadline, "the first launch reached its spawn", || {
@@ -1237,6 +1289,22 @@ fn racing_launches_see_each_others_reservation() {
     }
 }
 
+/// A user manager that never answers, so a launch stalls before any
+/// supervisor exists: killing it leaves a reservation and nothing else.
+fn stall_manager(fixture: &Fixture) -> (PathBuf, PathBuf) {
+    let reached = fixture.root.join("manager-reached");
+    let release = fixture.root.join("manager-release");
+    executable::write_executable(
+        &fixture.bin.join("systemctl"),
+        format!(
+            "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.02; done\necho 'manager unavailable' >&2\nexit 1\n",
+            reached.display(),
+            release.display()
+        ),
+    );
+    (reached, release)
+}
+
 /// A reservation whose launcher died before its run started is stale and
 /// charges nothing. The rejected behaviour is a killed launch holding its
 /// room until someone clears the store by hand.
@@ -1245,7 +1313,7 @@ fn a_stale_reservation_is_ignored() {
     let deadline = Instant::now() + EVENT_WAIT;
     let fixture = Fixture::new(true);
     fixture.write_config(r#"{"memory_total":"1536M"}"#);
-    let (reached, release) = hold_launch_in_spawn(&fixture);
+    let (reached, release) = stall_manager(&fixture);
     let mut killed = spawn_launch(&fixture, "1G");
     wait_until(deadline, "the killed launch reached its spawn", || {
         reached.exists()
@@ -1277,7 +1345,7 @@ fn admission_refuses_while_the_host_is_below_its_reserve() {
     assert!(!refused.status.success(), "run was admitted: {stderr}");
     for expected in [
         "memory admission refused: host MemAvailable is 4.0 GiB, below the 6.0 GiB memory_host_reserve.",
-        "Free memory outside the slice",
+        "Free memory outside the pool",
         "wait for a run to finish",
         "lower memory_host_reserve in config.json",
         "--memory-overcommit",
@@ -1301,30 +1369,29 @@ fn admission_refuses_while_the_host_is_below_its_reserve() {
     fixture.wait_exit(&admitted, deadline);
 }
 
-/// A slice no scope has created yet counts as empty, while an existing slice
-/// whose memory.current cannot be read or parsed refuses the run with the
-/// failure named, unless --memory-overcommit starts it with a warning. The
-/// rejected behaviour is charging an existing, unreadable slice as empty,
-/// which admits runs into a slice that may already be full.
+/// Claim: a pool whose counter cannot be read refuses the run with the failure
+/// named, unless --memory-overcommit starts it with a warning, while a host
+/// with no enclosing limit measures nothing and refuses no run for its use.
+/// Rejects charging an unreadable pool as empty, which admits runs into a pool
+/// that may already be full.
 #[test]
-fn an_unreadable_slice_refuses_and_an_absent_one_is_empty() {
+fn an_unreadable_pool_refuses_and_an_unmeasured_host_is_empty() {
     let deadline = Instant::now() + EVENT_WAIT;
     let fixture = Fixture::new(true);
-    let (absent, stderr) = fixture.run("fast", Some("64M"));
+    let (measured, stderr) = fixture.run("fast", Some("64M"));
     assert!(!stderr.contains("memory overcommitted"), "{stderr}");
-    fixture.wait_exit(&absent, deadline);
+    fixture.wait_exit(&measured, deadline);
 
-    let counter = fixture
-        .cgroups
-        .join(test_slice_cgroup().trim_start_matches('/'))
-        .join("memory.current");
+    fixture.container_pool(16 * GIB, 15 * GIB, GIB, 0);
+    let counter = fixture.cgroups.join("memory.current");
+    fs::remove_file(&counter).unwrap();
     fs::create_dir_all(&counter).unwrap();
     let recorded = run_count(&fixture);
     let refused = fixture.launch("fast", &["--memory-max", "64M"]);
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(!refused.status.success(), "run was admitted: {stderr}");
     for expected in [
-        "memory admission refused: agent-delegate-test.slice use is unknown: cannot read",
+        "memory admission refused: the enclosing cgroup / use is unknown: cannot read",
         "memory.current",
         "--memory-overcommit",
     ] {
@@ -1335,7 +1402,7 @@ fn an_unreadable_slice_refuses_and_an_absent_one_is_empty() {
     let (excess, stderr) =
         fixture.run_with("fast", &["--memory-max", "64M", "--memory-overcommit"]);
     assert!(
-        stderr.contains("memory overcommitted: agent-delegate-test.slice use is unknown"),
+        stderr.contains("memory overcommitted: the enclosing cgroup / use is unknown"),
         "{stderr}"
     );
     fixture.wait_exit(&excess, deadline);
@@ -1346,6 +1413,244 @@ fn an_unreadable_slice_refuses_and_an_absent_one_is_empty() {
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(!refused.status.success(), "run was admitted: {stderr}");
     assert!(stderr.contains("use is unknown: cannot parse"), "{stderr}");
+}
+
+/// Claim: inside an enclosing limit a launch is admitted while the pool's
+/// working set, what its runs hold and its own request fit the budget, which
+/// is the limit less the reserve and never above the limit's own throttle.
+/// Reclaimable cache is not use: the same request is refused once
+/// `inactive_file` drops, because those bytes are then held rather than
+/// reclaimable. Rejects counting `memory.current` as use, which refuses the
+/// run the pool has room for, and measuring nothing, which admits it into a
+/// pool that is full.
+#[test]
+fn admission_measures_the_pools_working_set_against_its_budget() {
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(true);
+    // A container at 15.07 GiB with a 13.56 GiB throttle, 12 GiB committed of
+    // which 6 GiB is reclaimable page cache.
+    let limit = 16_184_336_384;
+    let throttle = limit * 9 / 10;
+    fixture.container_pool(limit, throttle, 12 * GIB, 6 * GIB);
+
+    let (fits, stderr) = fixture.run("fast", Some("6G"));
+    assert!(!stderr.contains("memory overcommitted"), "{stderr}");
+    assert_eq!(requested_bytes(&fixture, &fits), 6 * GIB);
+    fixture.wait_exit(&fits, deadline);
+
+    let text = fixture.command("fast").arg("status").output().unwrap();
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.contains(&format!("budget {}", agent_delegate::memory::gib(throttle))),
+        "{text}"
+    );
+    let object = fixture
+        .command("fast")
+        .args(["status", &fits, "--json"])
+        .output()
+        .unwrap();
+    assert!(object.status.success());
+    let object: Value = serde_json::from_slice(&object.stdout).unwrap();
+    assert_eq!(object["admission"]["pool"]["kind"], "enclosing-cgroup");
+    assert_eq!(object["admission"]["pool"]["path"], "/");
+    assert_eq!(object["admission"]["pool"]["budget_bytes"], throttle);
+    assert_eq!(object["admission"]["pool"]["reserve_bytes"], limit / 10);
+
+    fixture.cgroup_file("/", "memory.stat", "inactive_file 0\n");
+    let refused = fixture.launch("fast", &["--memory-max", "6G"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "run was admitted: {stderr}");
+    for expected in [
+        "memory admission refused: the enclosing cgroup / uses 12.0 GiB",
+        "this run's 6.0 GiB would bring it to 18.0 GiB, past the 13.6 GiB budget",
+        "Pass a smaller --memory-max, wait for a run to finish, or pass --memory-overcommit",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+    assert!(
+        !stderr.contains("iB memory_host_reserve"),
+        "the reserve that held was the pool's: {stderr}"
+    );
+}
+
+/// Claim: while the pool's own `memory.pressure` reads `full avg10` at or
+/// above `memory_pressure_full`, a launch is refused and
+/// `--memory-overcommit` starts it with a warning; a threshold above the
+/// reading admits it. Rejects admitting work into a pool that is already
+/// stalling, which deepens the stall rather than relieving it, and rejecting
+/// on host-wide pressure, which is not the pool's.
+#[test]
+fn admission_refuses_while_the_pools_pressure_is_full() {
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(true);
+    fixture.container_pool(16 * GIB, 15 * GIB, GIB, 0);
+    fixture.cgroup_file(
+        "/",
+        "memory.pressure",
+        "some avg10=3.00 avg60=2.00 avg300=1.00 total=1\nfull avg10=2.00 avg60=1.00 avg300=0.50 total=1\n",
+    );
+    let recorded = run_count(&fixture);
+    let refused = fixture.launch("fast", &["--memory-max", "64M"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "run was admitted: {stderr}");
+    for expected in [
+        "memory admission refused: the enclosing cgroup / memory.pressure full avg10 is 2.0%, at or above the 1% memory_pressure_full.",
+        "Wait for the pool's memory pressure to fall, wait for a run to finish, or pass --memory-overcommit",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+    assert!(!stderr.contains("budget"), "the pool had room: {stderr}");
+    assert_eq!(run_count(&fixture), recorded, "a refused run left a record");
+
+    let (excess, stderr) =
+        fixture.run_with("fast", &["--memory-max", "64M", "--memory-overcommit"]);
+    assert!(
+        stderr.contains(
+            "memory overcommitted: the enclosing cgroup / memory.pressure full avg10 is 2.0%"
+        ),
+        "{stderr}"
+    );
+    fixture.wait_exit(&excess, deadline);
+
+    fixture.write_config(r#"{"memory_pressure_full":"5%"}"#);
+    let (admitted, stderr) = fixture.run("fast", Some("64M"));
+    assert!(!stderr.contains("memory overcommitted"), "{stderr}");
+    fixture.wait_exit(&admitted, deadline);
+}
+
+/// Claim: the host reserve defaults to 1 GiB while the pool is an enclosing
+/// cgroup, whose own limit protects the host outside it, and to 6 GiB while
+/// it is not. With 4 GiB available the run is admitted inside an enclosing
+/// limit and refused without one. Rejects one reserve for both, which either
+/// wastes the container's room or lets a host with no limit of its own run
+/// into its last 4 GiB.
+#[test]
+fn the_host_reserve_follows_whether_the_pool_is_the_hosts_limit() {
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(true);
+    fixture.container_pool(16 * GIB, 15 * GIB, GIB, 0);
+    fixture.host_memory(32 * GIB, 4 * GIB);
+
+    let (admitted, stderr) = fixture.run("fast", Some("64M"));
+    assert!(!stderr.contains("memory overcommitted"), "{stderr}");
+    fixture.wait_exit(&admitted, deadline);
+
+    fs::remove_file(fixture.cgroups.join("memory.max")).unwrap();
+    let recorded = run_count(&fixture);
+    let refused = fixture.launch("fast", &["--memory-max", "64M"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "run was admitted: {stderr}");
+    assert!(
+        stderr.contains(
+            "memory admission refused: host MemAvailable is 4.0 GiB, below the 6.0 GiB memory_host_reserve."
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("budget"), "the ledger had room: {stderr}");
+    assert_eq!(run_count(&fixture), recorded, "a refused run left a record");
+
+    let (excess, stderr) =
+        fixture.run_with("fast", &["--memory-max", "64M", "--memory-overcommit"]);
+    assert!(
+        stderr.contains("memory overcommitted: host MemAvailable is 4.0 GiB"),
+        "{stderr}"
+    );
+    fixture.wait_exit(&excess, deadline);
+
+    fixture.write_config(r#"{"memory_host_reserve":"2G"}"#);
+    let (lowered, stderr) = fixture.run("fast", Some("64M"));
+    assert!(!stderr.contains("memory overcommitted"), "{stderr}");
+    fixture.wait_exit(&lowered, deadline);
+}
+
+/// Claim: under the ledger, which measures nothing, every live and starting
+/// run is charged its whole request against the configured total. Three live
+/// 6 GiB runs therefore leave no room for a fourth in a 16 GiB budget.
+/// Rejects the floor-only arithmetic, which charges 1 GiB each and admits the
+/// fourth on a host that bounds nothing.
+#[test]
+fn the_ledger_charges_every_run_its_whole_request() {
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(true);
+    fixture.write_config(r#"{"memory_total":"16G"}"#);
+    let me = (std::process::id(), start_ticks(std::process::id()));
+    for label in ["one", "two", "three"] {
+        recorded_run(&fixture, label, 6 * GIB, None, me, false, None);
+    }
+    let recorded = run_count(&fixture);
+    let refused = fixture.launch("fast", &["--memory-max", "6G"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "run was admitted: {stderr}");
+    for expected in [
+        "memory admission refused: 3 live or starting runs are charged their whole requests, 18.0 GiB",
+        "this run's 6.0 GiB would bring it to 24.0 GiB, past the 16.0 GiB budget",
+        "--memory-overcommit",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+    assert_eq!(run_count(&fixture), recorded, "a refused run left a record");
+
+    fixture.write_config(r#"{"memory_total":"32G"}"#);
+    let (admitted, stderr) = fixture.run("fast", Some("6G"));
+    assert!(!stderr.contains("memory overcommitted"), "{stderr}");
+    assert_eq!(requested_bytes(&fixture, &admitted), 6 * GIB);
+    fixture.wait_exit(&admitted, deadline);
+}
+
+/// Claim: two launches from two separate run stores that name one pool
+/// directory race for the last room in that pool and only one is admitted,
+/// because the pool's lock and reservations belong to the pool rather than to
+/// either store. The rejected behaviour is a pool ledger per store, which lets
+/// each launch find the room the other is about to take.
+#[test]
+fn two_stores_racing_for_the_last_room_admit_one_launch() {
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(true);
+    fixture.write_config(r#"{"memory_total":"1536M"}"#);
+    let (reached, release) = hold_launch_in_spawn(&fixture);
+    let pool = fixture.root.join("pool");
+    let launch = |state: PathBuf| {
+        let mut command = fixture.command("fast");
+        command
+            .env("XDG_STATE_HOME", state)
+            .env("AGENT_DELEGATE_ADMISSION_DIR", &pool)
+            .args(["run", "--profile", "extract", "--backend", "pi", "--repo"])
+            .arg(&fixture.repo)
+            .arg("--brief")
+            .arg(&fixture.brief)
+            .args(["--memory-max", "1G"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    let first = launch(fixture.root.join("state-b")).spawn().unwrap();
+    wait_until(
+        deadline,
+        "the first launch reached its slice update",
+        || reached.exists(),
+    );
+
+    let second = launch(fixture.root.join("state-c")).output().unwrap();
+    let stderr = String::from_utf8_lossy(&second.stderr).into_owned();
+    fs::write(&release, "").unwrap();
+    let first = first.wait_with_output().unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(
+        !second.status.success(),
+        "the second store's launch was admitted: {stderr}"
+    );
+    for expected in [
+        "memory admission refused",
+        "1 live or starting run is charged its whole request, 1.0 GiB",
+        "this run's 1.0 GiB would bring it to 2.0 GiB, past the 1.5 GiB budget",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
 }
 
 /// The slice budget a run records is 16 GiB unless memory_total configures

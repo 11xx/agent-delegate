@@ -52,7 +52,7 @@ struct Cli {
     command: Option<Command>,
 }
 
-const MEMORY_HELP: &str = "Memory: each backend runs in the strongest mechanism verified on the host: a user systemd scope, a delegated cgroup subtree, the enclosing cgroup's limit, or only the cooperative ledger. Under systemd or a subtree, the per-run limit defaults to 6G or the slice budget when smaller, with swap disabled. The shared agent-delegate.slice carries MemoryMax (memory_total, default 16 GiB) and MemoryHigh (memory_high, default 90% of the budget), which reclaims before the kernel kills; reclaim throttles, and guarantees neither freedom from OOM kills nor from desktop stalls. Admission counts the slice's current use, each live run's floor (min(request, 1 GiB) beyond its scope's use) and the new run's --memory-max against the budget; it refuses past the budget or while host MemAvailable is below memory_host_reserve (default 6 GiB), unless --memory-overcommit is given. Bare status names the mechanism that would bound a launch, the capacity and its source, the working set, the live holds, the pressure and whether a per-run mechanism is available. The scope helper is the supervisor's own executable, so a reinstall or another agent-delegate on PATH never rewrites the run record. Backend processes start with oom_score_adj=1000, so the kernel kills them before that helper, which lowers a positive score it inherits to 0. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a verified per-run mechanism, the run records the mechanism it fell back to, the stronger mechanisms it rejected and its enclosing limit; launch or first collection warns once on stderr, naming that mechanism.";
+const MEMORY_HELP: &str = "Memory: each backend runs in the strongest mechanism verified on the host: a user systemd scope, a delegated cgroup subtree, the enclosing cgroup's limit, or only the cooperative ledger. Under systemd or a subtree, the per-run limit defaults to 6G or the slice budget when smaller, with swap disabled. The shared agent-delegate.slice carries MemoryMax (memory_total, default 16 GiB) and MemoryHigh (memory_high, default 90% of the budget), which reclaims before the kernel kills; reclaim throttles, and guarantees neither freedom from OOM kills nor from desktop stalls. Admission charges the pool's working set (memory.current less inactive_file), each live run's hold (min(request, 1 GiB), beyond its own counter where the mechanism has one, whole where it has none, and the full request under the ledger) and the new run's --memory-max against the budget, which is the capacity less memory_reserve and, for an enclosing cgroup, never above its memory.high; it refuses past the budget, while the pool's memory.pressure full avg10 is at or above memory_pressure_full (default 1%), or while host MemAvailable is below memory_host_reserve (default 6 GiB, or 1 GiB for an enclosing cgroup), unless --memory-overcommit is given. Bare status names the mechanism that would bound a launch, the capacity and its source, the working set, the live holds, the pressure and whether a per-run mechanism is available. The scope helper is the supervisor's own executable, so a reinstall or another agent-delegate on PATH never rewrites the run record. Backend processes start with oom_score_adj=1000, so the kernel kills them before that helper, which lowers a positive score it inherits to 0. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a verified per-run mechanism, the run records the mechanism it fell back to, the stronger mechanisms it rejected and its enclosing limit; launch or first collection warns once on stderr, naming that mechanism.";
 
 const PROMPT_HELP: &str = "Claude, Pi and OpenCode prompts use plain-text stdin with no prompt argument at every size, including ordered follow-up batches and computer-use runtime context. Steerable runs use their stream protocol. A run whose dispatch records a caller hands its backend a prompt whose first line is `tapes-parent: <harness>:<session-id>`, naming that caller, with the brief after it; a run with no caller the marker can name hands over the brief as written.";
 
@@ -1253,6 +1253,9 @@ struct LaunchPlan {
     attachments: Vec<PathBuf>,
     codex_daemon: bool,
     memory: MemoryLimit,
+    /// The configured budget `memory` was resolved from, so admission reads
+    /// the configuration once per launch.
+    budget: memory::Budget,
     /// Start even when memory admission would refuse the run.
     memory_overcommit: bool,
     caller: Option<agent_delegate::events::Caller>,
@@ -1637,10 +1640,12 @@ fn command_run(args: RunArgs) -> Result<Option<i32>> {
         args.options.caller_harness.as_deref(),
         args.options.caller_session.as_deref(),
     );
+    let (memory, budget) = memory::selected(args.options.memory_max.as_deref())?;
     let plan = LaunchPlan {
         attachments: args.options.attachments.clone(),
         codex_daemon: args.options.codex_daemon,
-        memory: memory::selected(args.options.memory_max.as_deref())?,
+        memory,
+        budget,
         memory_overcommit: args.options.memory_overcommit,
         caller,
         caller_candidates,
@@ -1924,10 +1929,12 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
         false,
         &agent_delegate::codex_images(&original_meta.argv),
     )?;
+    let (memory, budget) = memory::selected(args.memory_max.as_deref())?;
     let plan = LaunchPlan {
         attachments,
         codex_daemon: false,
-        memory: memory::selected(args.memory_max.as_deref())?,
+        memory,
+        budget,
         memory_overcommit: args.memory_overcommit,
         caller,
         caller_candidates,
@@ -2140,10 +2147,12 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         args.options.caller_harness.as_deref(),
         args.options.caller_session.as_deref(),
     );
+    let (memory, budget) = memory::selected(args.options.memory_max.as_deref())?;
     let plan = LaunchPlan {
         attachments: args.options.attachments.clone(),
         codex_daemon: false,
-        memory: memory::selected(args.options.memory_max.as_deref())?,
+        memory,
+        budget,
         memory_overcommit: args.options.memory_overcommit,
         caller,
         caller_candidates,
@@ -2243,10 +2252,12 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         args.options.caller_harness.as_deref(),
         args.options.caller_session.as_deref(),
     );
+    let (memory, budget) = memory::selected(args.options.memory_max.as_deref())?;
     let plan = LaunchPlan {
         attachments: args.options.attachments.clone(),
         codex_daemon: false,
-        memory: memory::selected(args.options.memory_max.as_deref())?,
+        memory,
+        budget,
         memory_overcommit: args.options.memory_overcommit,
         caller,
         caller_candidates,
@@ -2298,14 +2309,22 @@ fn start_plan(
     plan.attachments =
         agent_delegate::resolve_codex_images(plan.backend, plan.steerable, &plan.attachments)?;
     let admission = if !plan.codex_daemon && plan.queue_parent.is_none() {
-        let lock = memory::lock_admission(store)?;
-        let usage = memory::usage(store, plan.memory.slice())?;
+        let capacity = agent_delegate::capacity::discover(plan.memory.slice());
+        let pool = memory::pool(&capacity, &plan.budget)?;
+        let lock = memory::lock_admission(&pool)?;
+        let usage = memory::usage(store, &pool)?;
         let host = memory::host(
             plan.memory
                 .host_reserve_bytes
-                .unwrap_or(memory::DEFAULT_HOST_RESERVE_BYTES),
+                .unwrap_or_else(|| pool.default_host_reserve_bytes()),
         );
-        if let Some(warning) = memory::admit(&plan.memory, &usage, &host, plan.memory_overcommit)? {
+        if let Some(warning) = memory::admit(
+            &pool,
+            &usage,
+            &host,
+            plan.memory.requested_bytes,
+            plan.memory_overcommit,
+        )? {
             eprintln!("agent-delegate: {warning}");
         }
         Some(lock)
@@ -2316,7 +2335,7 @@ fn start_plan(
     // Held until the run's scope exists or its launch fails, when the run
     // itself is what admission charges.
     let reservation = admission
-        .map(|lock| lock.reserve(&paths.handle, &plan.memory))
+        .map(|lock| lock.reserve(&paths.handle, plan.memory.requested_bytes))
         .transpose()?;
     let brief = match plan.context.as_ref() {
         Some(context) => with_computer_use_context(&brief, context)?,
@@ -2947,15 +2966,20 @@ fn command_status(args: StatusArgs) -> Result<()> {
         let usage = agent_delegate::usage::run_usage(&paths);
         let budget = memory::budget()?;
         let capacity = agent_delegate::capacity::discover(&budget.slice);
-        let admission = memory::usage_status(&store, &budget.slice)?;
-        let host = memory::host(budget.host_reserve_bytes);
+        let pool = memory::pool(&capacity, &budget)?;
+        let admission = memory::usage_status(&store, &pool)?;
+        let host = memory::host(
+            budget
+                .host_reserve_bytes
+                .unwrap_or_else(|| pool.default_host_reserve_bytes()),
+        );
         let enforcement = enforcement_status(&capacity, &signals);
         let admission = serde_json::json!({
+            "pool": pool,
             "runs": admission.runs,
-            "held_bytes": admission.floor_bytes,
-            "slice_bytes": admission.slice_bytes,
-            "working_set_bytes": capacity.memory.working_set_bytes,
-            "unreadable": admission.slice_unreadable,
+            "held_bytes": admission.held_bytes,
+            "working_set_bytes": admission.working_set_bytes,
+            "unreadable": admission.unreadable,
             "host": host,
         });
         let object = serde_json::json!({
@@ -3064,11 +3088,16 @@ fn render_memory_budget(store: &RunStore) -> String {
     let rendered = (|| -> Result<String> {
         let budget = memory::budget()?;
         let capacity = agent_delegate::capacity::discover(&budget.slice);
-        let usage = memory::usage_status(store, &budget.slice)?;
-        let host = memory::host(budget.host_reserve_bytes);
+        let pool = memory::pool(&capacity, &budget)?;
+        let usage = memory::usage_status(store, &pool)?;
+        let host = memory::host(
+            budget
+                .host_reserve_bytes
+                .unwrap_or_else(|| pool.default_host_reserve_bytes()),
+        );
         Ok(format!(
             "{}; {}\n{}",
-            capacity.render_memory(usage.runs, usage.floor_bytes),
+            capacity.render_memory(usage.runs, usage.held_bytes, Some(pool.budget_bytes)),
             host.render(),
             capacity.render_cpu()
         ))

@@ -9,11 +9,23 @@ const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 
 pub const DEFAULT_RUN_BYTES: u64 = 6 * GIB;
-/// The slice budget unless `memory_total` names another.
+/// The pool's capacity unless `memory_total` names another, for the pools
+/// whose limit agent-delegate carries itself.
 pub const DEFAULT_TOTAL_BYTES: u64 = 16 * GIB;
 /// The host `MemAvailable` below which a run is refused, unless
-/// `memory_host_reserve` names another.
+/// `memory_host_reserve` names another, for a pool that is not itself a
+/// limit: nothing else keeps the host outside it clear.
 pub const DEFAULT_HOST_RESERVE_BYTES: u64 = 6 * GIB;
+/// The host `MemAvailable` below which a run is refused, unless
+/// `memory_host_reserve` names another, for a pool that is an enclosing
+/// cgroup: that limit already protects the host outside it.
+pub const ENCLOSED_HOST_RESERVE_BYTES: u64 = GIB;
+/// The share of an enclosing limit left free for growth, used as the pool's
+/// reserve when `memory_reserve` names none.
+const ENCLOSING_RESERVE_PERCENT: u64 = 10;
+/// The pool's `memory.pressure` `full avg10`, in percent, at or above which
+/// admission refuses new runs, unless `memory_pressure_full` names another.
+pub const DEFAULT_PRESSURE_FULL_PERCENT: f64 = 1.0;
 /// The slice's MemoryHigh as a percentage of its MemoryMax, unless
 /// `memory_high` names a lower one.
 pub const DEFAULT_HIGH_PERCENT: u64 = 90;
@@ -33,6 +45,10 @@ pub const CGROUP_ROOT_VARIABLE: &str = "AGENT_DELEGATE_CGROUP_ROOT";
 /// Test seam: names the file read in place of `/proc/meminfo` for the host's
 /// `MemAvailable`.
 pub const MEMINFO_VARIABLE: &str = "AGENT_DELEGATE_MEMINFO";
+/// Names the directory holding the pools' locks and reservations, in place of
+/// the one derived from the user's state home. Stores that keep their state
+/// elsewhere name one directory here so that they share one ledger per pool.
+pub const ADMISSION_DIR_VARIABLE: &str = "AGENT_DELEGATE_ADMISSION_DIR";
 /// A per-launch CPU percentage retained beside the memory scope. Swarm
 /// controllers set it before dispatch; an absent value adds no CPU quota.
 pub const CPU_QUOTA_VARIABLE: &str = "AGENT_DELEGATE_CPU_QUOTA_PERCENT";
@@ -53,7 +69,7 @@ pub struct MemoryLimit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice: Option<String>,
     /// The host `MemAvailable` below which admission refuses the run;
-    /// absent means [`DEFAULT_HOST_RESERVE_BYTES`].
+    /// absent means the default for the pool the launch meets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_reserve_bytes: Option<u64>,
     /// The mechanism selected when the run launched; absent in records
@@ -234,7 +250,7 @@ pub fn parse_size(value: &str) -> Result<u64> {
 }
 
 /// The slice's budget and throttle, and where they came from.
-#[derive(Debug, Clone, Serialize, Eq, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Budget {
     pub slice: String,
     pub total_bytes: u64,
@@ -245,8 +261,17 @@ pub struct Budget {
     /// way to the default share.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub high_corrected_from: Option<u64>,
-    /// The host `MemAvailable` below which a run is refused.
-    pub host_reserve_bytes: u64,
+    /// The configured `memory_total`; absent means [`DEFAULT_TOTAL_BYTES`].
+    pub configured_total_bytes: Option<u64>,
+    /// The host `MemAvailable` below which a run is refused; absent means the
+    /// default for the pool the launch meets.
+    pub host_reserve_bytes: Option<u64>,
+    /// What admission keeps free inside the pool; absent means the default
+    /// for the pool the launch meets.
+    pub reserve_bytes: Option<u64>,
+    /// The pool's `memory.pressure` `full avg10` at or above which admission
+    /// refuses new runs.
+    pub pressure_full_percent: f64,
 }
 
 impl Budget {
@@ -342,16 +367,44 @@ fn budget_from(config: &crate::config::Config) -> Result<Budget> {
         .as_deref()
         .map(parse_size)
         .transpose()
-        .context("invalid memory_host_reserve")?
-        .unwrap_or(DEFAULT_HOST_RESERVE_BYTES);
+        .context("invalid memory_host_reserve")?;
+    let reserve_bytes = config
+        .memory_reserve
+        .as_deref()
+        .map(parse_size)
+        .transpose()
+        .context("invalid memory_reserve")?;
+    let pressure_full_percent = config
+        .memory_pressure_full
+        .as_deref()
+        .map(parse_percent)
+        .transpose()
+        .context("invalid memory_pressure_full")?
+        .unwrap_or(DEFAULT_PRESSURE_FULL_PERCENT);
     Ok(Budget {
         slice: slice_name()?,
         total_bytes,
         high_bytes,
         configured: configured_total.is_some(),
         high_corrected_from,
+        configured_total_bytes: configured_total,
         host_reserve_bytes,
+        reserve_bytes,
+        pressure_full_percent,
     })
+}
+
+/// A percentage from configuration, with or without its `%`.
+fn parse_percent(value: &str) -> Result<f64> {
+    let value = value.trim().trim_end_matches('%').trim();
+    let percent: f64 = value
+        .parse()
+        .ok()
+        .filter(|percent: &f64| percent.is_finite() && *percent > 0.0 && *percent <= 100.0)
+        .with_context(|| {
+            format!("invalid percentage {value:?}; use a value above 0 and at most 100")
+        })?;
+    Ok(percent)
 }
 
 /// The slice budget under the operator's configuration.
@@ -359,7 +412,9 @@ pub fn budget() -> Result<Budget> {
     budget_from(&crate::config::load()?)
 }
 
-pub fn selected(run: Option<&str>) -> Result<MemoryLimit> {
+/// The run's limit and the configured budget it was resolved from. A launch
+/// carries both, so admission reads the configuration once.
+pub fn selected(run: Option<&str>) -> Result<(MemoryLimit, Budget)> {
     let config = crate::config::load()?;
     let budget = budget_from(&config)?;
     let requested = run
@@ -372,13 +427,13 @@ pub fn selected(run: Option<&str>) -> Result<MemoryLimit> {
             gib(budget.total_bytes)
         );
     }
-    Ok(MemoryLimit {
+    let limit = MemoryLimit {
         requested_bytes: requested.unwrap_or(DEFAULT_RUN_BYTES.min(budget.total_bytes)),
         total_bytes: budget.total_bytes,
         cpu_quota_percent: selected_cpu_quota()?,
         high_bytes: Some(budget.high_bytes),
-        slice: Some(budget.slice),
-        host_reserve_bytes: Some(budget.host_reserve_bytes),
+        slice: Some(budget.slice.clone()),
+        host_reserve_bytes: budget.host_reserve_bytes,
         mechanism: None,
         rejected: Vec::new(),
         enclosing_bytes: None,
@@ -389,7 +444,8 @@ pub fn selected(run: Option<&str>) -> Result<MemoryLimit> {
         oom_kill: 0,
         oom_kill_observed: false,
         effective_bytes: None,
-    })
+    };
+    Ok((limit, budget))
 }
 
 fn selected_cpu_quota() -> Result<Option<u32>> {
@@ -431,21 +487,268 @@ fn cgroup_root() -> PathBuf {
         .map_or_else(|| PathBuf::from("/sys/fs/cgroup"), PathBuf::from)
 }
 
-/// The cgroup of the user manager's `slice`, relative to the cgroup root.
-/// systemd nests a slice inside the slice of each dash-separated prefix of
-/// its name, so `agent-delegate-test.slice` sits in `agent-delegate.slice`,
-/// which sits in `agent.slice`.
-fn slice_cgroup(slice: &str) -> PathBuf {
-    let uid = unsafe { libc::getuid() };
-    let mut path = PathBuf::from(format!("user.slice/user-{uid}.slice/user@{uid}.service"));
-    let stem = slice.trim_end_matches(".slice");
-    for (end, _) in stem
-        .match_indices('-')
-        .chain(std::iter::once((stem.len(), "")))
-    {
-        path.push(format!("{}.slice", &stem[..end]));
+/// The pool runs share, what bounds it and what admission may add to it.
+///
+/// A pool whose own limit agent-delegate sets is budgeted at its capacity,
+/// because the throttle it applies is its own. A pool the host owns is
+/// budgeted at whichever of its limit less the reserve and its throttle is
+/// lower: the kernel throttles at the throttle before it kills at the limit.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Pool {
+    pub kind: crate::capacity::PoolKind,
+    /// The pool's cgroup path relative to the cgroup root; absent for the
+    /// ledger, which has no cgroup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The slice a run joins under a slice or subtree pool.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slice: Option<String>,
+    /// The pool's limit: its own readable one, or the configured total for a
+    /// pool that carries none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_bytes: Option<u64>,
+    pub source: crate::capacity::CapacitySource,
+    /// A host-owned pool's own throttle, which caps the budget below its
+    /// limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub high_bytes: Option<u64>,
+    /// What the budget keeps free for growth inside the pool.
+    pub reserve_bytes: u64,
+    pub budget_bytes: u64,
+    /// The pool's own `memory.pressure` `full avg10`; absent when the pool
+    /// has no cgroup, and so no pressure of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pressure_full_avg10: Option<f64>,
+    /// The reading at or above which admission refuses new runs.
+    pub pressure_full_percent: f64,
+}
+
+/// What admission charges each live run and each starting launch.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum Charge {
+    /// A run's hold beyond its own counter, which the pool's use already
+    /// holds.
+    BeyondUse,
+    /// A run's whole hold, for a pool with no per-run counter.
+    WholeHold,
+    /// A run's full request, for a pool that measures nothing.
+    Request,
+}
+
+impl Pool {
+    /// The pool as a refusal names it.
+    pub fn name(&self) -> String {
+        match self.kind {
+            crate::capacity::PoolKind::SystemdSlice => {
+                self.slice.clone().unwrap_or_else(|| "the slice".to_owned())
+            }
+            crate::capacity::PoolKind::Subtree => format!(
+                "the delegated subtree {}",
+                self.path.as_deref().unwrap_or("unknown")
+            ),
+            crate::capacity::PoolKind::EnclosingCgroup => format!(
+                "the enclosing cgroup {}",
+                self.path.as_deref().unwrap_or("unknown")
+            ),
+            crate::capacity::PoolKind::Ledger => "the ledger".to_owned(),
+        }
     }
-    path
+
+    fn charge(&self) -> Charge {
+        match self.kind {
+            crate::capacity::PoolKind::Ledger => Charge::Request,
+            crate::capacity::PoolKind::EnclosingCgroup => Charge::WholeHold,
+            crate::capacity::PoolKind::SystemdSlice | crate::capacity::PoolKind::Subtree => {
+                Charge::BeyondUse
+            }
+        }
+    }
+
+    /// Whether the pool is the slice a run records, so that runs of another
+    /// slice are charged elsewhere.
+    fn counts_run(&self, memory: &MemoryLimit) -> bool {
+        match self.kind {
+            crate::capacity::PoolKind::SystemdSlice => self
+                .slice
+                .as_deref()
+                .is_some_and(|slice| memory.slice() == slice),
+            _ => true,
+        }
+    }
+
+    /// What one run or starting launch adds to the pool's use.
+    fn held(&self, requested: u64, current: Option<u64>) -> u64 {
+        match self.charge() {
+            Charge::Request => requested,
+            Charge::WholeHold => floor(requested),
+            Charge::BeyondUse => floor(requested).saturating_sub(current.unwrap_or(0)),
+        }
+    }
+
+    /// The host `MemAvailable` below which admission refuses a run.
+    pub fn default_host_reserve_bytes(&self) -> u64 {
+        match self.kind {
+            crate::capacity::PoolKind::EnclosingCgroup => ENCLOSED_HOST_RESERVE_BYTES,
+            _ => DEFAULT_HOST_RESERVE_BYTES,
+        }
+    }
+
+    /// What keeps the runs bounded whatever admission decides.
+    fn kernel_bound(&self) -> &'static str {
+        match self.kind {
+            crate::capacity::PoolKind::SystemdSlice => {
+                "the slice's MemoryMax still bounds every run together"
+            }
+            crate::capacity::PoolKind::Subtree => {
+                "the subtree's limit still bounds every run together"
+            }
+            crate::capacity::PoolKind::EnclosingCgroup => {
+                "the enclosing cgroup's limit still bounds every run together"
+            }
+            crate::capacity::PoolKind::Ledger => "no kernel limit bounds the runs together",
+        }
+    }
+
+    /// The pool's identity: the same on every store and launch of this user
+    /// that shares it.
+    fn key(&self) -> String {
+        let of = |kind: &str| match &self.path {
+            Some(path) => format!("{kind}:{path}"),
+            None => match &self.slice {
+                Some(slice) => format!("{kind}:{slice}"),
+                None => kind.to_owned(),
+            },
+        };
+        match self.kind {
+            crate::capacity::PoolKind::SystemdSlice => of("slice"),
+            crate::capacity::PoolKind::Subtree => of("subtree"),
+            crate::capacity::PoolKind::EnclosingCgroup => of("enclosing"),
+            crate::capacity::PoolKind::Ledger => "ledger".to_owned(),
+        }
+    }
+
+    /// Where the pool's lock and reservations live. The directory comes from
+    /// the user's state home rather than from a store, so every store that
+    /// user runs shares one ledger per pool; a store whose state lives
+    /// elsewhere names [`ADMISSION_DIR_VARIABLE`].
+    fn directory(&self) -> Result<PathBuf> {
+        let base = match std::env::var_os(ADMISSION_DIR_VARIABLE) {
+            Some(value) if !value.is_empty() => PathBuf::from(value),
+            _ => {
+                let state_home = match std::env::var_os("XDG_STATE_HOME") {
+                    Some(value) if !value.is_empty() => PathBuf::from(value),
+                    _ => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
+                        .join(".local/state"),
+                };
+                state_home.join("agent-delegate/pools")
+            }
+        };
+        Ok(base.join(pool_slug(&self.key())))
+    }
+}
+
+/// A directory name for a pool's identity: a readable prefix and a digest of
+/// the whole, so two pools whose paths share a prefix stay apart within a
+/// file name's length.
+fn pool_slug(key: &str) -> String {
+    let prefix: String = key
+        .chars()
+        .take(64)
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let mut digest = 0xcbf2_9ce4_8422_2325u64;
+    for byte in key.as_bytes() {
+        digest ^= u64::from(*byte);
+        digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{prefix}-{digest:016x}")
+}
+
+/// The pool `capacity` describes, budgeted under `budget`.
+pub fn pool(capacity: &crate::capacity::Capacity, budget: &Budget) -> Result<Pool> {
+    use crate::capacity::{CapacitySource, Mechanism, PoolKind};
+    let (kind, source) = match capacity.mechanism {
+        Mechanism::Systemd => (PoolKind::SystemdSlice, CapacitySource::SystemdSlice),
+        Mechanism::Cgroup => (PoolKind::Subtree, CapacitySource::DelegatedSubtree),
+        Mechanism::Accounting => (PoolKind::EnclosingCgroup, CapacitySource::EnclosingCgroup),
+        Mechanism::Ledger => (PoolKind::Ledger, CapacitySource::Unknown),
+    };
+    // An enclosing cgroup's capacity is the limit the host set. Every other
+    // pool carries its own, which any limit read above it still clamps.
+    let capacity_bytes = match capacity.mechanism {
+        Mechanism::Accounting => capacity
+            .memory
+            .limit_bytes
+            .context("the enclosing cgroup carries the pool's capacity")?,
+        _ => budget
+            .configured_total_bytes
+            .unwrap_or(DEFAULT_TOTAL_BYTES)
+            .min(capacity.memory.limit_bytes.unwrap_or(u64::MAX)),
+    };
+    let reserve_bytes = budget.reserve_bytes.unwrap_or_else(|| match kind {
+        PoolKind::EnclosingCgroup => GIB.max(share(capacity_bytes, ENCLOSING_RESERVE_PERCENT)),
+        _ => 0,
+    });
+    let high_bytes = match kind {
+        PoolKind::EnclosingCgroup => capacity.memory.high_bytes,
+        _ => None,
+    };
+    let budget_bytes = high_bytes.map_or_else(
+        || capacity_bytes.saturating_sub(reserve_bytes),
+        |high| capacity_bytes.saturating_sub(reserve_bytes).min(high),
+    );
+    Ok(Pool {
+        kind,
+        path: capacity.pool.path.clone(),
+        slice: match kind {
+            PoolKind::Ledger | PoolKind::EnclosingCgroup => None,
+            _ => budget.slice.clone().into(),
+        },
+        limit_bytes: match kind {
+            PoolKind::Ledger => None,
+            _ => Some(capacity_bytes),
+        },
+        source,
+        high_bytes,
+        reserve_bytes,
+        budget_bytes,
+        pressure_full_avg10: match kind {
+            PoolKind::Ledger => None,
+            _ => capacity.memory.pressure.full_avg10,
+        },
+        pressure_full_percent: budget.pressure_full_percent,
+    })
+}
+
+/// What admission charges in one pool.
+#[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
+pub struct Usage {
+    /// The pool's working set, `memory.current` less the reclaimable
+    /// `inactive_file`; absent when the pool measures nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_set_bytes: Option<u64>,
+    /// Why the pool's counters could not be read. Admission refuses while it
+    /// is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<String>,
+    /// The store's live runs in the pool and its launches that hold a
+    /// reservation for one.
+    pub runs: usize,
+    /// What they hold beyond the pool's working set.
+    pub held_bytes: u64,
+}
+
+impl Usage {
+    /// The pool's use plus what its runs hold.
+    pub fn charged_bytes(&self) -> u64 {
+        self.working_set_bytes.unwrap_or(0) + self.held_bytes
+    }
+}
+
+/// A run's floor: the part of its request admission charges before the run
+/// has grown into it.
+fn floor(requested: u64) -> u64 {
+    requested.min(FLOOR_BYTES)
 }
 
 fn memory_current(cgroup: &Path) -> Option<u64> {
@@ -456,66 +759,82 @@ fn memory_current(cgroup: &Path) -> Option<u64> {
         .ok()
 }
 
-/// The slice's `memory.current` at `cgroup`: zero for a slice no scope has
-/// created yet, an error naming the failure for one that exists but cannot
-/// be read.
-fn slice_current(cgroup: &Path) -> std::result::Result<u64, String> {
-    let path = cgroup.join("memory.current");
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+/// The pool's working set, and why it could not be read.
+///
+/// `inactive_file` is the reclaimable share of `memory.current`, so counting
+/// it as used would refuse runs the kernel has room for. A pool that cannot
+/// report it is charged its whole `memory.current`: a counter nobody can read
+/// is never nothing. A slice no scope has created yet is empty.
+fn pool_use(pool: &Pool, root: &Path) -> (Option<u64>, Option<String>) {
+    let Some(path) = pool.path.as_deref() else {
+        return (None, None);
     };
-    text.trim()
-        .parse()
-        .map_err(|_| format!("cannot parse {} {:?}", path.display(), text.trim()))
-}
-
-/// What admission charges the runs of one slice.
-#[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
-pub struct Usage {
-    /// The slice's `memory.current`; zero for a slice no scope has created
-    /// yet, and for one that cannot be read.
-    pub slice_bytes: u64,
-    /// Why an existing slice's `memory.current` could not be read. Admission
-    /// refuses while it is set.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub slice_unreadable: Option<String>,
-    /// The store's live runs in the slice and its launches that hold a
-    /// reservation for one.
-    pub runs: usize,
-    /// What their floors add beyond their scopes' current use.
-    pub floor_bytes: u64,
-}
-
-impl Usage {
-    /// The slice's use plus the runs' floors.
-    pub fn charged_bytes(&self) -> u64 {
-        self.slice_bytes + self.floor_bytes
-    }
-}
-
-/// A run's floor: the part of its request admission charges before the run
-/// has grown into it.
-fn floor(requested: u64) -> u64 {
-    requested.min(FLOOR_BYTES)
-}
-
-/// The use of `slice` and the floors of `store`'s live runs in it, with
-/// cgroups read beneath `root`. A live run has no exit record and a live
-/// supervisor. It adds `max(0, floor - scope use)`, and its whole floor when
-/// its scope cgroup is unrecorded or cannot be read. A reservation whose
-/// launcher is alive adds its whole floor until its run is live; one whose
-/// launcher is gone is stale and adds nothing. `reap` removes stale
-/// reservations; status reads with it unset so it writes nothing.
-fn usage_in(store: &crate::RunStore, slice: &str, root: &Path, reap: bool) -> Result<Usage> {
-    let (slice_bytes, slice_unreadable) = match slice_current(&root.join(slice_cgroup(slice))) {
-        Ok(bytes) => (bytes, None),
-        Err(reason) => (0, Some(reason)),
+    let dir = root.join(path.trim_start_matches('/'));
+    let counter = dir.join("memory.current");
+    let current = match fs::read_to_string(&counter) {
+        Ok(text) => match text.trim().parse::<u64>() {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return (
+                    None,
+                    Some(format!(
+                        "cannot parse {} {:?}",
+                        counter.display(),
+                        text.trim()
+                    )),
+                )
+            }
+        },
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && pool.kind == crate::capacity::PoolKind::SystemdSlice =>
+        {
+            return (Some(0), None)
+        }
+        Err(error) => {
+            return (
+                None,
+                Some(format!("cannot read {}: {error}", counter.display())),
+            )
+        }
     };
+    let inactive_file = fs::read_to_string(dir.join("memory.stat"))
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let mut fields = line.split_whitespace();
+                (fields.next()? == "inactive_file")
+                    .then(|| fields.next()?.parse::<u64>().ok())
+                    .flatten()
+            })
+        })
+        .unwrap_or(0);
+    (Some(current.saturating_sub(inactive_file)), None)
+}
+
+/// What one live run or starting launch holds in `pool`.
+fn run_hold(pool: &Pool, memory: &MemoryLimit, root: &Path) -> u64 {
+    let current = match pool.charge() {
+        Charge::BeyondUse => memory
+            .cgroup
+            .as_deref()
+            .and_then(|cgroup| memory_current(&root.join(cgroup.trim_start_matches('/')))),
+        _ => None,
+    };
+    pool.held(memory.requested_bytes, current)
+}
+
+/// The use of `pool` and what `store`'s live runs in it hold, with cgroups
+/// read beneath `root`. A live run has no exit record and a live supervisor.
+/// A reservation whose launcher is alive holds its share until its run is
+/// live; one whose launcher is gone is stale and holds nothing. Reservations
+/// are shared by every store, so a launch here sees a launch elsewhere. `reap`
+/// removes stale reservations; status reads with it unset so it writes nothing.
+fn usage_in(store: &crate::RunStore, pool: &Pool, root: &Path, reap: bool) -> Result<Usage> {
+    let (working_set_bytes, unreadable) = pool_use(pool, root);
     let mut usage = Usage {
-        slice_bytes,
-        slice_unreadable,
+        working_set_bytes,
+        unreadable,
         ..Usage::default()
     };
     let mut live = std::collections::HashSet::new();
@@ -535,27 +854,23 @@ fn usage_in(store: &crate::RunStore, slice: &str, root: &Path, reap: bool) -> Re
         };
         if meta.codex_daemon.is_some()
             || meta.hosted.is_some()
-            || memory.slice() != slice
+            || !pool.counts_run(memory)
             || !crate::process::recorded_process_alive(pid, start)
         {
             continue;
         }
-        let current = memory
-            .cgroup
-            .as_deref()
-            .and_then(|cgroup| memory_current(&root.join(cgroup.trim_start_matches('/'))))
-            .unwrap_or(0);
         usage.runs += 1;
-        usage.floor_bytes += floor(memory.requested_bytes).saturating_sub(current);
+        usage.held_bytes += run_hold(pool, memory, root);
         live.insert(paths.handle);
     }
     #[cfg(test)]
     tests::between_scans(store);
-    let entries = match fs::read_dir(reservations_dir(store)) {
+    let entries = match fs::read_dir(reservations_dir(pool)?) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(usage),
         Err(error) => return Err(error).context("read memory reservations"),
     };
+    let key = pool.key();
     for entry in entries {
         let path = entry.context("read memory reservation entry")?.path();
         if path.extension().is_none_or(|extension| extension != "json") {
@@ -573,45 +888,51 @@ fn usage_in(store: &crate::RunStore, slice: &str, root: &Path, reap: bool) -> Re
             }
             continue;
         }
-        if pending.slice != slice || live.contains(&pending.handle) {
+        if pending.pool != key || live.contains(&pending.handle) {
             continue;
         }
         usage.runs += 1;
-        usage.floor_bytes += floor(pending.requested_bytes);
+        usage.held_bytes += pool.held(pending.requested_bytes, None);
     }
     Ok(usage)
 }
 
-/// A launch's claim on its slice from admission until its run is live.
+/// A launch's claim on its pool from admission until its run is live.
 #[derive(Debug, Deserialize, Serialize)]
 struct Pending {
     handle: String,
-    slice: String,
+    /// The pool's identity, which every store's launches agree on.
+    pool: String,
     requested_bytes: u64,
     /// The launching process, whose exit makes the reservation stale.
     pid: u32,
     start_time_ticks: u64,
 }
 
-fn reservations_dir(store: &crate::RunStore) -> PathBuf {
-    store.root().join("memory-reservations")
+fn reservations_dir(pool: &Pool) -> Result<PathBuf> {
+    Ok(pool.directory()?.join("reservations"))
 }
 
-/// The store's admission lock. One launch at a time holds it from reading
-/// what admission charges until its reservation is written, so concurrent
-/// launches cannot each find the room only one of them fits in.
+/// The pool's admission lock. One launch at a time holds it from reading what
+/// admission charges until its reservation is written, so concurrent
+/// launches cannot each find the room only one of them fits in. Every store
+/// that shares the pool takes the same lock.
 pub struct AdmissionLock {
     _file: fs::File,
     dir: PathBuf,
+    pool: Pool,
 }
 
-/// Wait for the store's admission lock.
-pub fn lock_admission(store: &crate::RunStore) -> Result<AdmissionLock> {
-    fs::create_dir_all(store.root())
-        .with_context(|| format!("create run store {}", store.root().display()))?;
+/// Wait for the admission lock of `pool`.
+pub fn lock_admission(pool: &Pool) -> Result<AdmissionLock> {
+    let dir = reservations_dir(pool)?;
+    let lock = dir.with_file_name(ADMISSION_LOCK);
+    fs::create_dir_all(lock.parent().context("the pool directory has a parent")?)
+        .with_context(|| format!("create pool directory {}", dir.display()))?;
     Ok(AdmissionLock {
-        _file: lock_file(&store.root().join(ADMISSION_LOCK))?,
-        dir: reservations_dir(store),
+        _file: lock_file(&lock)?,
+        dir,
+        pool: pool.clone(),
     })
 }
 
@@ -632,13 +953,14 @@ fn lock_file(path: &Path) -> Result<fs::File> {
 }
 
 impl AdmissionLock {
-    /// Reserve `limit`'s floor for run `handle` and release the lock.
-    pub fn reserve(self, handle: &str, limit: &MemoryLimit) -> Result<Reservation> {
+    /// Reserve what `requested_bytes` holds for run `handle` and release the
+    /// lock.
+    pub fn reserve(self, handle: &str, requested_bytes: u64) -> Result<Reservation> {
         let pid = std::process::id();
         let pending = Pending {
             handle: handle.to_owned(),
-            slice: limit.slice().to_owned(),
-            requested_bytes: limit.requested_bytes,
+            pool: self.pool.key(),
+            requested_bytes,
             pid,
             start_time_ticks: crate::process::process_start_time_ticks(pid)
                 .context("read this launch's start time")?,
@@ -709,18 +1031,18 @@ fn try_lock_file(path: &Path, wait: Duration) -> Result<Option<fs::File>> {
     }
 }
 
-/// What admission charges `slice` in `store`.
-pub fn usage(store: &crate::RunStore, slice: &str) -> Result<Usage> {
-    usage_in(store, slice, &cgroup_root(), true)
+/// What admission charges in `pool` for `store`.
+pub fn usage(store: &crate::RunStore, pool: &Pool) -> Result<Usage> {
+    usage_in(store, pool, &cgroup_root(), true)
 }
 
-/// What `slice` holds in `store`, read without reaping stale reservations.
-pub fn usage_status(store: &crate::RunStore, slice: &str) -> Result<Usage> {
-    usage_in(store, slice, &cgroup_root(), false)
+/// What `pool` holds for `store`, read without reaping stale reservations.
+pub fn usage_status(store: &crate::RunStore, pool: &Pool) -> Result<Usage> {
+    usage_in(store, pool, &cgroup_root(), false)
 }
 
-/// The host's memory headroom: pressure outside the slice, from the
-/// desktop, browsers and lead harnesses, that slice accounting cannot see.
+/// The host's memory headroom: pressure outside the pool, from the desktop,
+/// browsers and lead harnesses, that pool accounting cannot see.
 #[derive(Debug, Clone, Serialize, Eq, PartialEq)]
 pub struct Host {
     /// `MemAvailable`, or none when it cannot be read.
@@ -765,35 +1087,48 @@ pub fn host(reserve_bytes: u64) -> Host {
     }
 }
 
-/// Admit a run requesting `limit` beside `usage` on `host`. A run refuses
-/// when its request would take the slice's use plus the live runs' floors
-/// past the slice budget, while an existing slice's use cannot be read, or
+/// Admit a run requesting `request_bytes` beside `usage` in `pool`. A run
+/// refuses when its request would take the pool's working set plus what the
+/// runs hold past the pool's budget, while the pool's use cannot be read,
+/// while the pool's own memory pressure is at or above its threshold, or
 /// while the host's `MemAvailable` is below its reserve; an unreadable
-/// `MemAvailable` refuses nothing. With `overcommit`
-/// it returns the warning to print instead, since the slice's MemoryMax
-/// still bounds every run.
+/// `MemAvailable` refuses nothing. With `overcommit` it returns the warning
+/// to print instead, since the limits the kernel enforces on the pool still
+/// bind every run.
 pub fn admit(
-    limit: &MemoryLimit,
+    pool: &Pool,
     usage: &Usage,
     host: &Host,
+    request_bytes: u64,
     overcommit: bool,
 ) -> Result<Option<String>> {
-    let after = usage.charged_bytes() + limit.requested_bytes;
-    let over_budget = after > limit.total_bytes;
+    let after = usage.charged_bytes() + request_bytes;
+    let over_budget = after > pool.budget_bytes;
     let short = host
         .available_bytes
         .filter(|available| *available < host.reserve_bytes);
-    if !over_budget && short.is_none() && usage.slice_unreadable.is_none() {
+    let pressed = pool
+        .pressure_full_avg10
+        .filter(|full| *full >= pool.pressure_full_percent);
+    if !over_budget && short.is_none() && pressed.is_none() && usage.unreadable.is_none() {
         return Ok(None);
     }
     let mut reasons = Vec::new();
     let mut remedies = Vec::new();
-    if let Some(reason) = &usage.slice_unreadable {
-        reasons.push(format!("{} use is unknown: {reason}", limit.slice()));
+    if let Some(reason) = &usage.unreadable {
+        reasons.push(format!("{} use is unknown: {reason}", pool.name()));
     }
     if over_budget {
-        reasons.push(budget_account(limit, usage, after));
+        reasons.push(budget_account(pool, usage, request_bytes, after));
         remedies.push("pass a smaller --memory-max");
+    }
+    if let Some(full) = pressed {
+        reasons.push(format!(
+            "{} memory.pressure full avg10 is {full:.1}%, at or above the {}% memory_pressure_full",
+            pool.name(),
+            pool.pressure_full_percent
+        ));
+        remedies.push("wait for the pool's memory pressure to fall");
     }
     if let Some(available) = short {
         reasons.push(format!(
@@ -801,7 +1136,7 @@ pub fn admit(
             gib(available),
             gib(host.reserve_bytes)
         ));
-        remedies.push("free memory outside the slice");
+        remedies.push("free memory outside the pool");
     }
     remedies.push("wait for a run to finish");
     if short.is_some() {
@@ -810,32 +1145,50 @@ pub fn admit(
     let reasons = reasons.join("; ");
     if overcommit {
         return Ok(Some(format!(
-            "memory overcommitted: {reasons}; the slice's MemoryMax still bounds every run together"
+            "memory overcommitted: {reasons}; {}",
+            pool.kernel_bound()
         )));
     }
     let remedies = remedies.join(", ");
     let mut remedies = remedies.chars();
     let first = remedies.next().map(|c| c.to_ascii_uppercase());
     bail!(
-        "{ADMISSION_REFUSED}: {reasons}. {}{}, or pass --memory-overcommit to start it anyway under the shared MemoryMax",
+        "{ADMISSION_REFUSED}: {reasons}. {}{}, or pass --memory-overcommit to start it anyway",
         first.map(String::from).unwrap_or_default(),
         remedies.as_str()
     )
 }
 
-fn budget_account(limit: &MemoryLimit, usage: &Usage, after: u64) -> String {
+/// What the pool used, what its runs hold and what this run asks for, against
+/// its budget.
+fn budget_account(pool: &Pool, usage: &Usage, request_bytes: u64, after: u64) -> String {
+    let mut used = Vec::new();
+    if let Some(working_set) = usage.working_set_bytes {
+        used.push(format!("{} uses {}", pool.name(), gib(working_set)));
+    }
+    if usage.runs > 0 {
+        let held = gib(usage.held_bytes);
+        let one = usage.runs == 1;
+        let noun = if one { "run" } else { "runs" };
+        let charge = match (pool.charge(), one) {
+            (Charge::BeyondUse, true) => format!("holds {held} more of its floor"),
+            (Charge::BeyondUse, false) => format!("hold {held} more of their floors"),
+            (Charge::WholeHold, true) => format!("holds {held} more of its hold"),
+            (Charge::WholeHold, false) => format!("hold {held} more of their holds"),
+            (Charge::Request, true) => format!("is charged its whole request, {held}"),
+            (Charge::Request, false) => format!("are charged their whole requests, {held}"),
+        };
+        used.push(format!("{} live or starting {noun} {charge}", usage.runs));
+    }
+    let used = match used.is_empty() {
+        true => String::new(),
+        false => format!("{}, so ", used.join(" and ")),
+    };
     format!(
-        "{} uses {} and {} live or starting {} {} {} more of {}, so this run's {} would bring it to {}, past the {} budget",
-        limit.slice(),
-        gib(usage.slice_bytes),
-        usage.runs,
-        if usage.runs == 1 { "run" } else { "runs" },
-        if usage.runs == 1 { "holds" } else { "hold" },
-        gib(usage.floor_bytes),
-        if usage.runs == 1 { "its floor" } else { "their floors" },
-        gib(limit.requested_bytes),
+        "{used}this run's {} would bring it to {}, past the {} budget",
+        gib(request_bytes),
         gib(after),
-        gib(limit.total_bytes),
+        gib(pool.budget_bytes),
     )
 }
 
@@ -1095,56 +1448,215 @@ mod tests {
         }
     }
 
-    /// The cgroup of a slice nests inside the slice of each dash-separated
-    /// prefix of its name, beneath the user manager. The rejected behaviour
-    /// is reading a slice path systemd never creates, which counts a full
-    /// slice as empty.
+    /// The pool's budget leaves its reserve free and, for a pool the host
+    /// owns, stays under that pool's own throttle. The rejected behaviour is
+    /// a budget at the limit, which leaves the kernel no room to reclaim
+    /// before it kills, and a configured budget that ignores a lower limit
+    /// above it.
     #[test]
-    fn slice_cgroups_nest_inside_their_prefixes() {
-        let uid = unsafe { libc::getuid() };
-        let manager = format!("user.slice/user-{uid}.slice/user@{uid}.service");
+    fn the_pool_budget_leaves_its_reserve_and_throttle() {
+        let enclosing = crate::capacity::Capacity {
+            mechanism: crate::capacity::Mechanism::Accounting,
+            rejected: Vec::new(),
+            pool: crate::capacity::Pool {
+                kind: crate::capacity::PoolKind::EnclosingCgroup,
+                path: Some("/container".into()),
+                source: crate::capacity::CapacitySource::EnclosingCgroup,
+            },
+            memory: crate::capacity::MemoryFacts {
+                limit_bytes: Some(15 * GIB),
+                high_bytes: Some(9 * GIB),
+                ..Default::default()
+            },
+            cpu: Default::default(),
+        };
+        let budget = budget_from(&config(Some("16G"), None)).unwrap();
+        let enclosed = pool(&enclosing, &budget).unwrap();
+        assert_eq!(enclosed.limit_bytes, Some(15 * GIB));
+        assert_eq!(enclosed.reserve_bytes, GIB.max(15 * GIB / 10));
         assert_eq!(
-            slice_cgroup("agent-delegate.slice"),
-            PathBuf::from(format!("{manager}/agent.slice/agent-delegate.slice"))
+            enclosed.budget_bytes,
+            9 * GIB,
+            "the throttle caps the budget"
         );
         assert_eq!(
-            slice_cgroup("agent-delegate-test.slice"),
-            PathBuf::from(format!(
-                "{manager}/agent.slice/agent-delegate.slice/agent-delegate-test.slice"
-            ))
+            enclosed.default_host_reserve_bytes(),
+            ENCLOSED_HOST_RESERVE_BYTES
+        );
+        assert_eq!(enclosed.high_bytes, Some(9 * GIB));
+
+        let untrottled = crate::capacity::Capacity {
+            memory: crate::capacity::MemoryFacts {
+                limit_bytes: Some(15 * GIB),
+                ..Default::default()
+            },
+            ..enclosing.clone()
+        };
+        assert_eq!(
+            pool(&untrottled, &budget).unwrap().budget_bytes,
+            15 * GIB - GIB.max(15 * GIB / 10)
+        );
+
+        let configured = crate::config::Config {
+            memory_reserve: Some("2G".into()),
+            memory_pressure_full: Some("5%".into()),
+            ..Default::default()
+        };
+        let reserved = pool(&enclosing, &budget_from(&configured).unwrap()).unwrap();
+        assert_eq!(reserved.reserve_bytes, 2 * GIB);
+        assert_eq!(reserved.pressure_full_percent, 5.0);
+        assert!(budget_from(&config(None, Some("0%"))).is_err());
+        assert!(budget_from(&config(None, Some("101%"))).is_err());
+
+        let ledger = crate::capacity::Capacity {
+            mechanism: crate::capacity::Mechanism::Ledger,
+            rejected: Vec::new(),
+            pool: crate::capacity::Pool {
+                kind: crate::capacity::PoolKind::Ledger,
+                path: None,
+                source: crate::capacity::CapacitySource::Unknown,
+            },
+            memory: crate::capacity::MemoryFacts {
+                pressure: crate::capacity::Pressure {
+                    full_avg10: Some(0.0),
+                    some_avg10: Some(0.0),
+                },
+                ..Default::default()
+            },
+            cpu: Default::default(),
+        };
+        let empty = pool(&ledger, &budget).unwrap();
+        assert_eq!(empty.limit_bytes, None);
+        assert_eq!(empty.budget_bytes, 16 * GIB);
+        assert_eq!(empty.reserve_bytes, 0);
+        assert_eq!(
+            empty.pressure_full_avg10, None,
+            "host pressure is not the pool's"
         );
         assert_eq!(
-            slice_cgroup("runs.slice"),
-            PathBuf::from(format!("{manager}/runs.slice"))
+            empty.default_host_reserve_bytes(),
+            DEFAULT_HOST_RESERVE_BYTES
+        );
+
+        let slice = crate::capacity::Capacity {
+            mechanism: crate::capacity::Mechanism::Systemd,
+            rejected: Vec::new(),
+            pool: crate::capacity::Pool {
+                kind: crate::capacity::PoolKind::SystemdSlice,
+                path: Some("/user.slice/agent-delegate-test.slice".into()),
+                source: crate::capacity::CapacitySource::SystemdSlice,
+            },
+            memory: crate::capacity::MemoryFacts {
+                limit_bytes: Some(12 * GIB),
+                ..Default::default()
+            },
+            cpu: Default::default(),
+        };
+        let managed = pool(&slice, &budget).unwrap();
+        assert_eq!(
+            managed.limit_bytes,
+            Some(12 * GIB),
+            "a readable limit clamps"
+        );
+        assert_eq!(managed.budget_bytes, 12 * GIB);
+        assert_eq!(managed.slice.as_deref(), Some(budget.slice.as_str()));
+        assert_eq!(
+            managed.high_bytes, None,
+            "a pool agent-delegate throttles is not capped by its own throttle"
         );
     }
 
-    /// The refusal names the slice's use, the live runs' floors, the
-    /// request, the budget and the remedies; overcommit turns it into a
-    /// warning.
+    /// The pool's working set is its `memory.current` less the reclaimable
+    /// `inactive_file`, and its whole current when that stat cannot be read.
+    /// The rejected behaviour is counting reclaimable cache as used, which
+    /// refuses runs the kernel has room for, and counting an unreadable stat
+    /// as idle, which refuses nothing.
+    #[test]
+    fn the_working_set_leaves_reclaimable_cache_out() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/working-set-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("container");
+        fs::create_dir_all(&dir).unwrap();
+        let pool = Pool {
+            kind: crate::capacity::PoolKind::EnclosingCgroup,
+            path: Some("/container".into()),
+            slice: None,
+            limit_bytes: Some(16 * GIB),
+            source: crate::capacity::CapacitySource::EnclosingCgroup,
+            high_bytes: None,
+            reserve_bytes: 0,
+            budget_bytes: 16 * GIB,
+            pressure_full_avg10: None,
+            pressure_full_percent: DEFAULT_PRESSURE_FULL_PERCENT,
+        };
+        fs::write(dir.join("memory.current"), format!("{}\n", 12 * GIB)).unwrap();
+        fs::write(
+            dir.join("memory.stat"),
+            format!("inactive_file {}\n", 6 * GIB),
+        )
+        .unwrap();
+        assert_eq!(pool_use(&pool, &root), (Some(6 * GIB), None));
+        fs::write(dir.join("memory.stat"), format!("anon {}\n", 12 * GIB)).unwrap();
+        assert_eq!(pool_use(&pool, &root), (Some(12 * GIB), None));
+        fs::remove_file(dir.join("memory.current")).unwrap();
+        assert!(
+            pool_use(&pool, &root).1.is_some(),
+            "a missing counter is not zero"
+        );
+        let slice = Pool {
+            kind: crate::capacity::PoolKind::SystemdSlice,
+            path: Some("/slice".into()),
+            ..pool.clone()
+        };
+        assert_eq!(
+            pool_use(&slice, &root),
+            (Some(0), None),
+            "an uncreated slice is empty"
+        );
+        let ledger = Pool {
+            kind: crate::capacity::PoolKind::Ledger,
+            path: None,
+            ..pool
+        };
+        assert_eq!(pool_use(&ledger, &root), (None, None));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The refusal names the pool's use, the live runs' holds, the request,
+    /// the budget and the remedies; overcommit turns it into a warning.
     #[test]
     fn admission_refusal_names_the_figures_and_the_remedies() {
-        let limit = MemoryLimit {
-            requested_bytes: 8 * GIB,
-            total_bytes: 16 * GIB,
-            ..selected_fixture()
+        let pool = Pool {
+            kind: crate::capacity::PoolKind::SystemdSlice,
+            path: Some("/user.slice/agent-delegate.slice".into()),
+            slice: Some("agent-delegate.slice".into()),
+            limit_bytes: Some(16 * GIB),
+            source: crate::capacity::CapacitySource::SystemdSlice,
+            high_bytes: None,
+            reserve_bytes: 0,
+            budget_bytes: 16 * GIB,
+            pressure_full_avg10: Some(0.0),
+            pressure_full_percent: DEFAULT_PRESSURE_FULL_PERCENT,
         };
         let fits = Usage {
-            slice_bytes: 6 * GIB,
+            working_set_bytes: Some(6 * GIB),
             runs: 2,
-            floor_bytes: 2 * GIB,
-            slice_unreadable: None,
+            held_bytes: 2 * GIB,
+            unreadable: None,
         };
         let roomy = Host {
             available_bytes: Some(20 * GIB),
             reserve_bytes: DEFAULT_HOST_RESERVE_BYTES,
         };
-        assert_eq!(admit(&limit, &fits, &roomy, false).unwrap(), None);
+        assert_eq!(admit(&pool, &fits, &roomy, 8 * GIB, false).unwrap(), None);
         let full = Usage {
-            slice_bytes: 7 * GIB,
+            working_set_bytes: Some(7 * GIB),
             ..fits.clone()
         };
-        let refusal = admit(&limit, &full, &roomy, false).unwrap_err().to_string();
+        let refusal = admit(&pool, &full, &roomy, 8 * GIB, false)
+            .unwrap_err()
+            .to_string();
         for expected in [
             "agent-delegate.slice uses 7.0 GiB",
             "2 live or starting runs hold 2.0 GiB more of their floors",
@@ -1156,19 +1668,23 @@ mod tests {
             assert!(refusal.contains(expected), "{expected}: {refusal}");
         }
         assert!(!refusal.contains("memory_host_reserve"), "{refusal}");
-        let warning = admit(&limit, &full, &roomy, true).unwrap().unwrap();
+        let warning = admit(&pool, &full, &roomy, 8 * GIB, true).unwrap().unwrap();
         assert!(warning.contains("memory overcommitted"), "{warning}");
+        assert!(
+            warning.contains("the slice's MemoryMax still bounds every run together"),
+            "{warning}"
+        );
 
         let pressed = Host {
             available_bytes: Some(4 * GIB),
             ..roomy
         };
-        let refusal = admit(&limit, &full, &pressed, false)
+        let refusal = admit(&pool, &full, &pressed, 8 * GIB, false)
             .unwrap_err()
             .to_string();
         for expected in [
             "past the 16.0 GiB budget; host MemAvailable is 4.0 GiB, below the 6.0 GiB memory_host_reserve",
-            "Pass a smaller --memory-max, free memory outside the slice, wait for a run to finish, lower memory_host_reserve in config.json, or pass --memory-overcommit",
+            "Pass a smaller --memory-max, free memory outside the pool, wait for a run to finish, lower memory_host_reserve in config.json, or pass --memory-overcommit",
         ] {
             assert!(refusal.contains(expected), "{expected}: {refusal}");
         }
@@ -1176,7 +1692,63 @@ mod tests {
             available_bytes: None,
             ..roomy
         };
-        assert_eq!(admit(&limit, &fits, &unreadable, false).unwrap(), None);
+        assert_eq!(
+            admit(&pool, &fits, &unreadable, 8 * GIB, false).unwrap(),
+            None
+        );
+    }
+
+    /// New runs are refused while the pool's own `memory.pressure` is at or
+    /// above its threshold, and overcommit starts one with a warning. The
+    /// rejected behaviour is admitting work into a pool that is already
+    /// stalling, which deepens the stall instead of relieving it.
+    #[test]
+    fn admission_refuses_while_the_pool_is_pressured() {
+        let pool = Pool {
+            kind: crate::capacity::PoolKind::EnclosingCgroup,
+            path: Some("/container".into()),
+            slice: None,
+            limit_bytes: Some(16 * GIB),
+            source: crate::capacity::CapacitySource::EnclosingCgroup,
+            high_bytes: None,
+            reserve_bytes: 0,
+            budget_bytes: 16 * GIB,
+            pressure_full_avg10: Some(2.0),
+            pressure_full_percent: DEFAULT_PRESSURE_FULL_PERCENT,
+        };
+        let empty = Usage {
+            working_set_bytes: Some(GIB),
+            ..Usage::default()
+        };
+        let host = Host {
+            available_bytes: Some(20 * GIB),
+            reserve_bytes: ENCLOSED_HOST_RESERVE_BYTES,
+        };
+        let refusal = admit(&pool, &empty, &host, GIB, false)
+            .unwrap_err()
+            .to_string();
+        for expected in [
+            "the enclosing cgroup /container memory.pressure full avg10 is 2.0%, at or above the 1% memory_pressure_full",
+            "Wait for the pool's memory pressure to fall",
+        ] {
+            assert!(refusal.contains(expected), "{expected}: {refusal}");
+        }
+        let warning = admit(&pool, &empty, &host, GIB, true).unwrap().unwrap();
+        assert!(warning.contains("memory overcommitted"), "{warning}");
+        assert!(
+            warning.contains("the enclosing cgroup's limit still bounds every run together"),
+            "{warning}"
+        );
+        let calm = Pool {
+            pressure_full_avg10: Some(0.5),
+            ..pool.clone()
+        };
+        assert_eq!(admit(&calm, &empty, &host, GIB, false).unwrap(), None);
+        let unreadable = Pool {
+            pressure_full_avg10: None,
+            ..calm
+        };
+        assert_eq!(admit(&unreadable, &empty, &host, GIB, false).unwrap(), None);
     }
 
     /// The host reserve is 6 GiB unless memory_host_reserve sizes another,
@@ -1189,14 +1761,14 @@ mod tests {
         assert_eq!(mem_available(meminfo), Some(14463312 * 1024));
         assert_eq!(mem_available("MemTotal: 1 kB\n"), None);
         let budget = budget_from(&config(None, None)).unwrap();
-        assert_eq!(budget.host_reserve_bytes, 6 * GIB);
+        assert_eq!(budget.host_reserve_bytes, None);
         let configured = crate::config::Config {
             memory_host_reserve: Some("2G".into()),
             ..Default::default()
         };
         assert_eq!(
             budget_from(&configured).unwrap().host_reserve_bytes,
-            2 * GIB
+            Some(2 * GIB)
         );
         let invalid = crate::config::Config {
             memory_host_reserve: Some("lots".into()),
@@ -1266,17 +1838,23 @@ mod tests {
             .join(format!("target/memory-handoff-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let store = crate::RunStore::new(&root);
-        let limit = MemoryLimit {
-            requested_bytes: GIB,
-            total_bytes: 3 * GIB / 2,
+        let pool = Pool {
+            kind: crate::capacity::PoolKind::SystemdSlice,
+            path: Some("/user.slice/agent-delegate-test.slice".into()),
             slice: Some("agent-delegate-test.slice".into()),
-            ..selected_fixture()
+            limit_bytes: Some(3 * GIB / 2),
+            source: crate::capacity::CapacitySource::SystemdSlice,
+            high_bytes: None,
+            reserve_bytes: 0,
+            budget_bytes: 3 * GIB / 2,
+            pressure_full_avg10: None,
+            pressure_full_percent: DEFAULT_PRESSURE_FULL_PERCENT,
         };
         let launch = store.create_run(Some("handoff"), "pi").unwrap();
         write_run_meta(&launch, None);
-        let reservation = lock_admission(&store)
+        let reservation = lock_admission(&pool)
             .unwrap()
-            .reserve(&launch.handle, &limit)
+            .reserve(&launch.handle, GIB)
             .unwrap();
 
         let (paused, pause_reached) = std::sync::mpsc::channel();
@@ -1290,14 +1868,15 @@ mod tests {
         ));
         let scanning = store.clone();
         let cgroups = root.join("cgroups");
+        let scanned = pool.clone();
         let scan = std::thread::spawn(move || {
-            let _lock = lock_admission(&scanning).unwrap();
-            usage_in(&scanning, "agent-delegate-test.slice", &cgroups, true).unwrap()
+            let _lock = lock_admission(&scanned).unwrap();
+            usage_in(&scanning, &scanned, &cgroups, true).unwrap()
         });
         pause_reached.recv().unwrap();
         write_run_meta(&launch, Some(std::process::id()));
+        let lock = scanned_lock(&pool);
         let retire = std::thread::spawn(move || drop(reservation));
-        let lock = root.join(ADMISSION_LOCK);
         while !retire.is_finished() && !lock_waited_on(&lock) {
             std::thread::yield_now();
         }
@@ -1307,13 +1886,20 @@ mod tests {
         assert_eq!(
             usage,
             Usage {
-                slice_bytes: 0,
+                working_set_bytes: Some(0),
                 runs: 1,
-                floor_bytes: GIB,
-                slice_unreadable: None,
+                held_bytes: GIB,
+                unreadable: None,
             }
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The pool's admission lock file, beside its reservations.
+    fn scanned_lock(pool: &Pool) -> PathBuf {
+        reservations_dir(pool)
+            .unwrap()
+            .with_file_name(ADMISSION_LOCK)
     }
 
     #[test]

@@ -20,6 +20,13 @@ pub(crate) struct Config {
     /// The host MemAvailable below which a run is refused.
     #[serde(default)]
     pub memory_host_reserve: Option<String>,
+    /// What admission keeps free inside the pool, below the budget.
+    #[serde(default)]
+    pub memory_reserve: Option<String>,
+    /// The pool's `memory.pressure` `full avg10`, in percent, at or above
+    /// which admission refuses new runs.
+    #[serde(default)]
+    pub memory_pressure_full: Option<String>,
     /// The provider adapter a hosted run invokes. It must be absolute.
     #[serde(default)]
     pub hosted_adapter: Option<PathBuf>,

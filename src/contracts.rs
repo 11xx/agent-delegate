@@ -80,46 +80,44 @@ least the maximum Bash timeout, including for follow-ups.
 
 run, resume, fork and rerun accept --memory-max SIZE (bytes, K, M or G).
 Under the systemd mechanism, each backend runs in a user scope with MemoryMax
-(default 6G, or the slice budget when that is smaller), MemorySwapMax=0 and
-OOMPolicy=continue. agent-delegate.slice bounds all runs in it together. Its
-MemoryMax is the budget:
-memory_total, by default 16 GiB. Its MemoryHigh, memory_high as a size or a
-percentage of the budget (default 90%), makes the kernel reclaim the runs'
-memory under pressure before it kills one; reclaim throttles, and guarantees
-neither that no run is OOM-killed nor that the desktop never stalls. A
-memory_high at or above the budget gives way to the default share: MemoryMax
-wins. Every scoped launch sets both at runtime, replacing values set on the
-slice by hand. Bare status names the mechanism that would bound a launch,
-the capacity, clamped to every visible enclosing memory.max, and its source,
-the working set, what live runs hold, the pressure and whether a per-run
-mechanism is available, then the host's headroom.
-Admission counts use, not requests: a run starts only while the slice's
-memory.current, plus each live run's floor beyond its scope's
-memory.current, plus the new run's --memory-max fit the budget. A live run is
-one of the store's runs in the slice with no exit record and a live
-supervisor; its floor is min(request, 1 GiB), all of it charged while its
-scope is unrecorded or unreadable. A slice no scope has created yet counts
-as empty; an existing slice whose memory.current cannot be read or parsed
-refuses the run, naming the failure, unless --memory-overcommit is given. The
-floor allows for runs that have not grown yet; it does not
+(default 6G, or the pool's budget when that is smaller), MemorySwapMax=0 and
+OOMPolicy=continue. agent-delegate.slice bounds all runs in it together, and
+its MemoryMax is the pool's capacity: memory_total, by default 16 GiB. Its
+MemoryHigh, memory_high as a size or a percentage of the capacity (default
+90%), makes the kernel reclaim the runs' memory under pressure before it
+kills one; reclaim throttles, and guarantees neither that no run is
+OOM-killed nor that the desktop never stalls. A memory_high at or above the
+capacity gives way to the default share: MemoryMax wins. Every scoped launch
+sets both at runtime, replacing values set on the slice by hand. Bare status
+names the mechanism that would bound a launch, the capacity, clamped to every
+visible enclosing memory.max, and its source, the budget, the working set,
+what live runs hold, the pressure and whether a per-run mechanism is
+available, then the host's headroom.
 reserve memory against later simultaneous growth. A refused run records
 nothing and the refusal names the figures: pass a smaller --memory-max, wait
 for a run to finish, or pass --memory-overcommit to start it with a warning,
-still under the slice's MemoryMax. A run is also refused while the host's
-MemAvailable (from /proc/meminfo) is below memory_host_reserve, by default
-6 GiB: pressure outside the slice, from the desktop, browsers and lead
-harnesses, is what slice accounting cannot see. That refusal names
-MemAvailable and the reserve; free memory, wait for a run, lower the reserve
-or pass --memory-overcommit, which overrides both checks. An unreadable
-MemAvailable refuses nothing. Nothing queues. Admission is serialized
-per store: a launch holds the store's lock while it reads the slice and
-writes a reservation, which charges its floor until the run's scope exists or
-the launch fails. Retiring a reservation takes the same lock, so a launch
-reading the store sees each starting run as a reservation or a live run. A
-reservation whose launching process is gone is stale and
-charges nothing. Codex daemon runs and queued computer-use follow-ups skip
-admission. Supervisor scopes sit outside the slice, as does a backend whose
-memory scope could not start.
+still under the limits the kernel enforces on the pool. A run is also refused
+while the pool's own memory.pressure full avg10 is at or above
+memory_pressure_full (default 1%): the brake holds new runs and kills
+nothing, and host-wide pressure never brakes. A run is also refused while the
+host's MemAvailable (from /proc/meminfo) is below memory_host_reserve, 6 GiB
+by default where the pool is not itself a limit and 1 GiB where it is an
+enclosing cgroup, whose limit already protects the host outside it: pressure
+outside the pool, from the desktop, browsers and lead harnesses, is what pool
+accounting cannot see. That refusal names MemAvailable and the reserve; free
+memory, wait for a run, lower the reserve or pass --memory-overcommit, which
+overrides the budget, the headroom and the brake. An unreadable MemAvailable
+refuses nothing. Nothing queues. Admission is serialized per pool rather than
+per store: a launch holds the pool's lock while it reads what admission
+charges and writes a reservation, which charges the run's hold until the run's
+scope exists or the launch fails. The lock and the reservations live under
+the user's state home (AGENT_DELEGATE_ADMISSION_DIR names another directory),
+so separate stores on one host share one ledger per pool. Retiring a
+reservation takes the same lock, so a launch reading the pool sees each
+starting run as a reservation or a live run. A reservation whose launching
+process is gone is stale and charges nothing. Codex daemon runs and queued
+computer-use follow-ups skip admission. Supervisor scopes sit outside the
+slice, as does a backend whose memory scope could not start.
 Memory scopes and their start probes are agent-delegate-<handle> and
 agent-delegate-probe-<handle>, bounded like helper units, with the helper's
 arguments verbatim; systemd collects them once they end, failed or not. The
@@ -130,9 +128,12 @@ after it (agent-delegate-test-<handle>). The repository's cargo
 configuration forces it on every process cargo starts, tests included, sets
 AGENT_DELEGATE_TESTING, under which agent-delegate.slice is refused and the
 run starts without a memory scope, and points AGENT_DELEGATE_MEMINFO at a
-fixture with ample MemAvailable. AGENT_DELEGATE_CGROUP_ROOT and
+fixture with ample MemAvailable and AGENT_DELEGATE_CGROUP_ROOT at a tree that
+carries no limit, so a cargo-run test is admitted against the ledger rather
+than against whatever scope it runs in. AGENT_DELEGATE_CGROUP_ROOT and
 AGENT_DELEGATE_PROC_SELF_CGROUP name the cgroup root and this process's
-cgroup in tests.
+cgroup in tests, and AGENT_DELEGATE_ADMISSION_DIR the directory holding the
+pools' locks and reservations.
 The scope's helper is the supervisor's own executable,
 so another agent-delegate on PATH never rewrites the run record. Backend
 processes start with oom_score_adj=1000, so the kernel kills them, here or in
@@ -140,7 +141,8 @@ a host-wide OOM, before the helper that records the kill. The helper lowers a
 positive score it inherits to 0, so a run launched from inside another run's
 backend keeps that order.
 Defaults come from ${XDG_CONFIG_HOME:-$HOME/.config}/agent-delegate/config.json:
-  {"memory_max":"6G","memory_total":"16G","memory_high":"90%","memory_host_reserve":"6G"}
+  {"memory_max":"6G","memory_total":"16G","memory_high":"90%","memory_host_reserve":"6G",
+   "memory_reserve":"1G","memory_pressure_full":"1%"}
 Without a verified per-run mechanism, the backend has no per-run limit.
 The run record names the mechanism it fell back to, the stronger mechanisms
 it rejected and its enclosing limit, with the reason; launch or first
@@ -461,7 +463,8 @@ carries retained automatic follow-up outcomes under signals.follow_up, including
 rejection reasons, and backend_session_file {state, path, age_secs} beside the rendered
 signals; read the session path there, never from signal prose. It also carries
 capacity (the discovered mechanism, its rejected stronger mechanisms, pool,
-memory and CPU facts), admission (the runs' holds and host headroom) and
+memory and CPU facts), admission (the pool with its capacity, reserve and
+budget, the runs' holds, the working set and the host headroom) and
 enforcement (the run's verified applied state and mechanism, and separately
 the pool's per-run capability). A finished
 run's status --json, wait --json and follow summary carry usage: the backend
