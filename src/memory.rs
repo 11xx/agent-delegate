@@ -52,10 +52,12 @@ pub const MEMINFO_VARIABLE: &str = "AGENT_DELEGATE_MEMINFO";
 pub const ADMISSION_DIR_VARIABLE: &str = "AGENT_DELEGATE_ADMISSION_DIR";
 /// A per-launch CPU percentage retained beside the memory scope. Swarm
 /// controllers set it before dispatch; an absent value adds no CPU quota.
+/// A run records it and clears it from its backend's environment.
 pub const CPU_QUOTA_VARIABLE: &str = "AGENT_DELEGATE_CPU_QUOTA_PERCENT";
 /// Set to `1` beside [`CPU_QUOTA_VARIABLE`] when the quota is a swarm's
 /// default guard. A best-effort quota is recorded as unenforced where no
-/// verified scope applies it; an unmarked quota refuses such a launch.
+/// verified scope applies it; an unmarked quota refuses such a launch. The
+/// designation belongs to the run that read it and never reaches its backend.
 pub const CPU_QUOTA_BEST_EFFORT_VARIABLE: &str = "AGENT_DELEGATE_CPU_QUOTA_BEST_EFFORT";
 /// The words that open a refusal from [`admit`].
 pub const ADMISSION_REFUSED: &str = "memory admission refused";

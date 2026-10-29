@@ -117,6 +117,7 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
         .args(&meta.argv)
         .current_dir(&meta.cwd)
         .process_group(0);
+    scrub_launch_quota_env(&mut command);
     // The helper shares the scope's memory limit and records its OOM kills, so
     // the kernel must pick any backend process over it.
     unsafe {
@@ -350,6 +351,14 @@ fn scrub_caller_private_env(command: &mut Command) {
     for name in CALLER_PRIVATE_ENV {
         command.env_remove(name);
     }
+}
+
+/// A launch's CPU quota and its best-effort designation are recorded in the
+/// run's memory settings. Clearing their transport keeps a backend from
+/// treating its parent's request as its own.
+fn scrub_launch_quota_env(command: &mut Command) {
+    command.env_remove(crate::memory::CPU_QUOTA_VARIABLE);
+    command.env_remove(crate::memory::CPU_QUOTA_BEST_EFFORT_VARIABLE);
 }
 
 /// Spawn the Rust supervisor and return the backend child pid without waiting
@@ -1336,6 +1345,7 @@ pub(crate) fn backend_command(
         Stdio::null()
     });
     scrub_caller_private_env(&mut command);
+    scrub_launch_quota_env(&mut command);
     if let Some(timeouts) = meta.claude_bash_timeouts {
         command.env("BASH_DEFAULT_TIMEOUT_MS", timeouts.default_ms.to_string());
         command.env("BASH_MAX_TIMEOUT_MS", timeouts.max_ms.to_string());

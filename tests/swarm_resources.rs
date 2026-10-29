@@ -416,3 +416,96 @@ fn explicit_cpu_quota_still_refuses_an_unverified_scope() {
         "a refused quota is not recorded as enforced or unenforced: {memory}"
     );
 }
+
+/// Claim: the best-effort designation belongs to the lane launch that asked
+/// for it. A backend's ordinary nested run with an explicit quota still
+/// refuses an unverified scope. Rejects inheriting the parent's marker, which
+/// lets the nested explicit quota run unenforced.
+#[test]
+fn default_guard_best_effort_does_not_leak_into_a_nested_explicit_quota() {
+    let fixture = swarm_fixture::Fixture::new();
+    let mut manifest = fixture.write(vec![fixture.lane("a", "success")]);
+    manifest["guards"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cpu_quota_percent");
+    fixture.write_value(&manifest);
+    let nested_brief = fixture.root.join("nested.md");
+    fs::write(&nested_brief, "nested explicit quota\n").unwrap();
+    let backend_quota = fixture.root.join("backend-quota-percent");
+    let backend_best_effort = fixture.root.join("backend-best-effort");
+    let nested_started = fixture.root.join("nested-started");
+    let nested_log = fixture.root.join("nested.log");
+    let nested_rc = fixture.root.join("nested-rc");
+    let backend = format!(
+        r#"#!/bin/sh
+if [ "${{FIXTURE_NESTED:-}}" = "1" ]; then
+  : > {nested_started}
+  exit 0
+fi
+printf '%s\n' "${{AGENT_DELEGATE_CPU_QUOTA_PERCENT:-absent}}" > {backend_quota}
+printf '%s\n' "${{AGENT_DELEGATE_CPU_QUOTA_BEST_EFFORT:-absent}}" > {backend_best_effort}
+AGENT_DELEGATE_CPU_QUOTA_PERCENT=50 FIXTURE_NESTED=1 {agent} run --profile execute --backend pi --repo {repo} --brief {nested_brief} --memory-max 64M > {nested_log} 2>&1
+printf '%s\n' "$?" > {nested_rc}
+exit 0
+"#,
+        nested_started = quote(&nested_started.display().to_string()),
+        backend_quota = quote(&backend_quota.display().to_string()),
+        backend_best_effort = quote(&backend_best_effort.display().to_string()),
+        agent = quote(env!("CARGO_BIN_EXE_agent-delegate")),
+        repo = quote(&fixture.repo.display().to_string()),
+        nested_brief = quote(&nested_brief.display().to_string()),
+        nested_log = quote(&nested_log.display().to_string()),
+        nested_rc = quote(&nested_rc.display().to_string()),
+    );
+    executable::write_executable(&fixture.root.join("bin/pi"), &backend);
+    let output = fixture.start();
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let state = fixture.state();
+    assert_eq!(state["lanes"]["a"]["phase"], "succeeded");
+    let log = fs::read_to_string(&nested_log).unwrap();
+    assert_ne!(
+        fs::read_to_string(&nested_rc).unwrap().trim(),
+        "0",
+        "the nested explicit quota must be refused: {log}"
+    );
+    assert!(
+        !nested_started.exists(),
+        "the nested backend must not start under a quota nothing enforces: {log}"
+    );
+    let store = RunStore::new(fixture.root.join("state/agent-delegate"));
+    let nested = store
+        .list_paths()
+        .unwrap()
+        .into_iter()
+        .find(|paths| {
+            let meta: serde_json::Value =
+                serde_json::from_slice(&fs::read(&paths.meta).unwrap()).unwrap();
+            meta["memory"]["cpu_quota"]["percent"] == 50
+        })
+        .expect("the nested run must be recorded");
+    let exit: serde_json::Value = serde_json::from_slice(&fs::read(&nested.exit).unwrap()).unwrap();
+    assert_eq!(exit["kind"], "launch-failed", "{log}");
+    assert!(
+        exit["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("requested CPU quota requires a verified resource scope"),
+        "{exit}"
+    );
+    assert_eq!(
+        fs::read_to_string(&backend_quota).unwrap().trim(),
+        "absent",
+        "the lane's quota request must not reach its backend"
+    );
+    assert_eq!(
+        fs::read_to_string(&backend_best_effort).unwrap().trim(),
+        "absent",
+        "the lane's best-effort designation must not reach its backend"
+    );
+}

@@ -146,6 +146,7 @@ print('complete',flush=True)
             .env_remove("ARC_SESSION")
             .env_remove("ARC_SESSION_LINK")
             .env_remove("AGENT_DELEGATE_CPU_QUOTA_PERCENT")
+            .env_remove("AGENT_DELEGATE_CPU_QUOTA_BEST_EFFORT")
             .current_dir(&self.repo);
         command
     }
