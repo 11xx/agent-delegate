@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::capacity;
 use crate::cu::{self, BoundaryError, Reservation};
 use crate::memory;
 use crate::store::{
@@ -898,19 +899,44 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
         None
     };
 
+    let mut prepare_failure = None;
     let scope = initial_meta.memory.as_ref().and_then(|limit| {
         match memory::prepare(limit, &paths.handle) {
             Ok(scope) => Some(scope),
             Err(reason) => {
-                let _ = paths.modify_meta(|meta| {
-                    if let Some(memory) = meta.memory.as_mut() {
-                        memory.unavailable_reason = Some(reason.clone());
-                    }
-                });
+                prepare_failure = Some(reason);
                 None
             }
         }
     });
+    if let Some(reason) = prepare_failure {
+        let category = if reason.contains("manager unavailable") {
+            capacity::RejectionReason::ManagerUnavailable
+        } else {
+            capacity::RejectionReason::ScopeUnavailable
+        };
+        let fallback = capacity::without_systemd(category);
+        let _ = paths.modify_meta(|meta| {
+            if let Some(memory) = meta.memory.as_mut() {
+                memory.mechanism = Some(fallback.mechanism);
+                memory.rejected = fallback.rejected.clone();
+                memory.enclosing_bytes = fallback.memory.limit_bytes;
+                memory.unavailable_reason = Some(reason.clone());
+            }
+        });
+    } else if scope.is_some() {
+        if let Some(limit) = initial_meta.memory.as_ref() {
+            let enclosing =
+                capacity::systemd_enclosing_limit(limit.slice()).or(Some(limit.total_bytes));
+            let _ = paths.modify_meta(|meta| {
+                if let Some(memory) = meta.memory.as_mut() {
+                    memory.mechanism = Some(capacity::Mechanism::Systemd);
+                    memory.rejected.clear();
+                    memory.enclosing_bytes = enclosing;
+                }
+            });
+        }
+    }
     if scope.is_none()
         && initial_meta
             .memory
@@ -1020,6 +1046,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             memory::stop(unit);
             let reason =
                 "memory scope startup unavailable; backend launched without a verified per-run limit".to_owned();
+            let fallback = capacity::without_systemd(capacity::RejectionReason::ScopeUnavailable);
             paths.modify_meta(|meta| {
                 if let Some(memory) = meta.memory.as_mut() {
                     memory.applied = false;
@@ -1027,6 +1054,9 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
                     memory.effective_bytes = None;
                     memory.oom_kill = 0;
                     memory.oom_kill_observed = false;
+                    memory.mechanism = Some(fallback.mechanism);
+                    memory.rejected = fallback.rejected.clone();
+                    memory.enclosing_bytes = fallback.memory.limit_bytes;
                     memory.unavailable_reason = Some(reason.clone());
                 }
             })?;
@@ -4076,6 +4106,9 @@ mod tests {
             high_bytes: None,
             slice: None,
             host_reserve_bytes: None,
+            mechanism: None,
+            rejected: Vec::new(),
+            enclosing_bytes: None,
             applied: false,
             unavailable_reason: None,
             unit: None,

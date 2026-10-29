@@ -4,6 +4,7 @@ mod executable;
 mod slice_guard;
 use agent_delegate::RunStore;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
@@ -282,6 +283,7 @@ impl Fixture {
 
         let cgroups = root.join("cgroups");
         fs::create_dir_all(&cgroups).unwrap();
+        fs::write(root.join("proc-self-cgroup"), "0::/\n").unwrap();
         fs::write(root.join("meminfo"), meminfo(64 * GIB, 48 * GIB)).unwrap();
         Self {
             root,
@@ -315,6 +317,10 @@ impl Fixture {
             .env("MEMORY_FIXTURE_CHILD", self.root.join("child.pid"))
             .env("AGENT_DELEGATE_SLICE", &self.slice)
             .env("AGENT_DELEGATE_CGROUP_ROOT", &self.cgroups)
+            .env(
+                "AGENT_DELEGATE_PROC_SELF_CGROUP",
+                self.root.join("proc-self-cgroup"),
+            )
             .env("AGENT_DELEGATE_MEMINFO", self.root.join("meminfo"));
         command
     }
@@ -341,9 +347,15 @@ impl Fixture {
     /// Write `bytes` as the `memory.current` of `cgroup` in the fixture's
     /// cgroup tree.
     fn memory_current(&self, cgroup: &str, bytes: u64) {
+        self.cgroup_file(cgroup, "memory.current", &format!("{bytes}\n"));
+    }
+
+    /// Write `contents` to `file` in `cgroup` beneath the fixture's cgroup
+    /// root, creating the directory.
+    fn cgroup_file(&self, cgroup: &str, file: &str, contents: &str) {
         let dir = self.cgroups.join(cgroup.trim_start_matches('/'));
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("memory.current"), format!("{bytes}\n")).unwrap();
+        fs::write(dir.join(file), contents).unwrap();
     }
 
     fn write_config(&self, config: &str) {
@@ -516,6 +528,243 @@ fn requested_bytes(fixture: &Fixture, handle: &str) -> u64 {
         .memory
         .unwrap()
         .requested_bytes
+}
+
+/// Every file beneath `root`, by relative path, with its bytes or, for a
+/// symlink, its target. Directories are implied by the files they hold.
+fn fixture_tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                walk(root, &path, files);
+            } else if kind.is_symlink() {
+                files.insert(
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    fs::read_link(&path)
+                        .unwrap()
+                        .to_string_lossy()
+                        .as_bytes()
+                        .to_vec(),
+                );
+            } else if kind.is_file() {
+                files.insert(
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    fs::read(&path).unwrap(),
+                );
+            }
+        }
+    }
+    let mut files = BTreeMap::new();
+    walk(root, root, &mut files);
+    files
+}
+
+/// Claim: on a root with no controllers and no enclosing limit, status names
+/// `ledger`, says capacity is unknown and reports that per-run limits are not
+/// enforced; reading it changes no file. Rejects today's false slice budget
+/// and a discovery that probes by creating cgroup files.
+#[test]
+fn status_reports_ledger_without_writing_to_a_gak_like_cgroup_root() {
+    let fixture = Fixture::new(true);
+    fixture.cgroup_file(
+        "/",
+        "memory.pressure",
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    );
+    fixture.cgroup_file(
+        "/",
+        "cpu.pressure",
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    );
+    let before = (fixture_tree(&fixture.cgroups), fixture_tree(&fixture.state));
+    let output = fixture.command("fast").arg("status").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("memory: ledger"), "{text}");
+    assert!(text.contains("capacity unknown"), "{text}");
+    assert!(text.contains("per-run limits not enforced"), "{text}");
+    assert!(!text.contains("MemoryMax"), "{text}");
+    assert!(!text.contains("the slice uses"), "{text}");
+    assert_eq!(
+        before,
+        (fixture_tree(&fixture.cgroups), fixture_tree(&fixture.state)),
+        "status changed the fixture tree"
+    );
+}
+
+/// Claim: an enclosing container cgroup with a finite MemoryMax is the
+/// `accounting` pool, and status names its limit as its capacity source.
+/// Rejects reading only the user slice, which finds no limit inside a
+/// container and reports the default budget instead.
+#[test]
+fn status_reports_accounting_from_the_enclosing_container_cgroup() {
+    let fixture = Fixture::new(true);
+    let limit = 15 * GIB + 75 * 1024 * 1024;
+    fixture.cgroup_file("/", "memory.max", &format!("{limit}\n"));
+    fixture.cgroup_file("/", "memory.high", &format!("{}\n", limit * 9 / 10));
+    fixture.memory_current("/", 6 * GIB);
+    fixture.cgroup_file("/", "memory.stat", &format!("inactive_file {}\n", 2 * GIB));
+    fixture.cgroup_file(
+        "/",
+        "memory.pressure",
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    );
+    fixture.cgroup_file("/", "cpu.max", "533333 100000\n");
+    fixture.cgroup_file(
+        "/",
+        "cpu.pressure",
+        "some avg10=1.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    );
+    let output = fixture.command("fast").arg("status").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("memory: accounting"), "{text}");
+    assert!(text.contains("enclosing cgroup /"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "limit {} (enclosing cgroup)",
+            agent_delegate::memory::gib(limit)
+        )),
+        "{text}"
+    );
+    assert!(text.contains("working set 4.0 GiB"), "{text}");
+    assert!(text.contains("per-run limits not enforced"), "{text}");
+    assert!(text.contains("5.33 CPUs"), "{text}");
+    assert!(!text.contains("memory: ledger"), "{text}");
+}
+
+/// Claim: the user manager's reported slice ControlGroup is the `systemd`
+/// pool, and its MemoryMax is the capacity source with per-run limits
+/// enforced. Rejects using the path the code constructs instead of the one
+/// systemd reports.
+#[test]
+fn status_reports_systemd_from_the_slices_actual_control_group() {
+    let fixture = Fixture::new(true);
+    let slice = test_slice_cgroup();
+    executable::write_executable(
+        &fixture.bin.join("systemctl"),
+        format!("#!/bin/sh\nprintf '%s\\n' '{slice}'\n"),
+    );
+    let limit = 16 * GIB;
+    fixture.cgroup_file(&slice, "memory.max", &format!("{limit}\n"));
+    fixture.cgroup_file(&slice, "memory.high", &format!("{}\n", limit * 9 / 10));
+    fixture.cgroup_file(&slice, "memory.current", &format!("{}\n", 2 * GIB));
+    fixture.cgroup_file(&slice, "memory.stat", &format!("inactive_file {}\n", GIB));
+    let output = fixture.command("fast").arg("status").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains(&format!("memory: systemd in {slice}")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "limit {} (systemd slice)",
+            agent_delegate::memory::gib(limit)
+        )),
+        "{text}"
+    );
+    assert!(text.contains("working set 1.0 GiB"), "{text}");
+    assert!(text.contains("per-run limits enforced"), "{text}");
+    assert!(!text.contains("memory: accounting"), "{text}");
+    assert!(!text.contains("memory: ledger"), "{text}");
+}
+
+/// Claim: a run record written before mechanism fields existed reads as
+/// unrecorded rather than borrowing the host's current mechanism. Rejects
+/// inferring a mechanism for an old record.
+#[test]
+fn a_legacy_run_record_reads_as_unrecorded_capacity() {
+    let fixture = Fixture::new(true);
+    let supervisor = (std::process::id(), start_ticks(std::process::id()));
+    let handle = recorded_run(&fixture, "legacy", GIB, None, supervisor, false, None);
+    let output = fixture
+        .command("fast")
+        .args(["status", &handle, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["schema"], "agent-delegate-status/5");
+    let memory = &status["signals"]["memory"];
+    assert!(memory.get("mechanism").is_some(), "{memory}");
+    assert!(memory["mechanism"].is_null(), "{memory}");
+    assert!(memory.get("enclosing_bytes").is_some(), "{memory}");
+    assert!(memory["enclosing_bytes"].is_null(), "{memory}");
+
+    let text = fixture
+        .command("fast")
+        .args(["status", &handle])
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("mechanism=unrecorded"), "{text}");
+    assert!(text.contains("enclosing limit=unrecorded"), "{text}");
+}
+
+/// Claim: a launch records the mechanism it fell back to, the stronger
+/// mechanisms it rejected and its enclosing limit, and its warning names
+/// that mechanism. Rejects a record that leaves the mechanism unrecorded
+/// and a warning that only says the inherited limit is unknown.
+#[test]
+fn a_run_records_its_mechanism_and_enclosing_limit() {
+    let fixture = Fixture::new(true);
+    let limit = 15 * GIB + 75 * 1024 * 1024;
+    fixture.cgroup_file("/", "memory.max", &format!("{limit}\n"));
+    fixture.memory_current("/", GIB);
+    fixture.cgroup_file("/", "memory.stat", "inactive_file 0\n");
+    let (handle, stderr) = fixture.run("fast", Some("64M"));
+    assert!(
+        stderr.contains("per-run memory limit not enforced (accounting)"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&agent_delegate::memory::gib(limit)),
+        "{stderr}"
+    );
+    let meta: Value =
+        serde_json::from_slice(&fs::read(fixture.paths(&handle).meta).unwrap()).unwrap();
+    assert_eq!(meta["memory"]["mechanism"], "accounting");
+    assert_eq!(meta["memory"]["enclosing_bytes"], limit);
+    let rejected = meta["memory"]["rejected"].as_array().unwrap();
+    assert!(
+        rejected
+            .iter()
+            .any(|rejection| rejection["mechanism"] == "systemd"
+                && rejection["reason"] == "manager-unavailable"),
+        "{rejected:?}"
+    );
+    assert!(
+        rejected
+            .iter()
+            .any(|rejection| rejection["mechanism"] == "cgroup"
+                && rejection["reason"] == "subtree-not-configured"),
+        "{rejected:?}"
+    );
 }
 
 /// A run is refused when the slice's current use, plus each live run's floor
@@ -1062,7 +1311,7 @@ fn status_reports_retained_oom_evidence_separately_from_the_dispatch_request() {
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
     let status = inspect();
-    assert_eq!(status["schema"], "agent-delegate-status/4");
+    assert_eq!(status["schema"], "agent-delegate-status/5");
     assert_eq!(status["state"]["dispatch"]["memory"]["applied"], false);
     assert_eq!(status["signals"]["memory"]["applied"], true);
     assert_eq!(
@@ -1089,7 +1338,7 @@ fn status_reports_retained_oom_evidence_separately_from_the_dispatch_request() {
 }
 
 #[test]
-fn unavailable_manager_records_unknown_inherited_enforcement() {
+fn unavailable_manager_records_the_ledger_mechanism() {
     let deadline = Instant::now() + EVENT_WAIT;
     let fixture = Fixture::new(true);
     let config = fixture.root.join("config/agent-delegate");
@@ -1102,15 +1351,24 @@ fn unavailable_manager_records_unknown_inherited_enforcement() {
     let (handle, stderr) = fixture.run("fast", None);
     let exit = fixture.wait_exit(&handle, deadline);
     assert_eq!(exit["status"], 0);
-    assert_eq!(stderr.matches("inherited limit unknown").count(), 1);
+    assert_eq!(
+        stderr
+            .matches("per-run memory limit not enforced (ledger)")
+            .count(),
+        1
+    );
     let inspected = fixture
         .command("fast")
         .args(["status", &handle])
         .output()
         .unwrap();
     assert!(inspected.status.success());
-    assert!(!String::from_utf8_lossy(&inspected.stderr).contains("inherited limit unknown"));
+    assert!(
+        !String::from_utf8_lossy(&inspected.stderr).contains("per-run memory limit not enforced")
+    );
     let paths = fixture.paths(&handle);
+    let meta: Value = serde_json::from_slice(&fs::read(&paths.meta).unwrap()).unwrap();
+    assert_eq!(meta["memory"]["mechanism"], "ledger");
     let memory = paths.read_meta().unwrap().memory.unwrap();
     assert_eq!(memory.requested_bytes, 48 * 1024 * 1024);
     assert_eq!(memory.total_bytes, 1024 * 1024 * 1024);

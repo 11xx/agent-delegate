@@ -56,6 +56,16 @@ pub struct MemoryLimit {
     /// absent means [`DEFAULT_HOST_RESERVE_BYTES`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_reserve_bytes: Option<u64>,
+    /// The mechanism selected when the run launched; absent in records
+    /// written before mechanisms were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanism: Option<crate::capacity::Mechanism>,
+    /// The stronger mechanisms launch rejected, with their reason categories.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<crate::capacity::Rejection>,
+    /// The finite memory limit above the run at launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing_bytes: Option<u64>,
     #[serde(default)]
     pub applied: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,6 +85,26 @@ pub struct MemoryLimit {
 impl MemoryLimit {
     pub fn slice(&self) -> &str {
         self.slice.as_deref().unwrap_or(SLICE)
+    }
+
+    /// The one launch warning for a run whose per-run limit was not verified.
+    pub fn unenforced_warning(&self, reason: &str) -> String {
+        match self.mechanism {
+            Some(crate::capacity::Mechanism::Accounting) => format!(
+                "per-run memory limit not enforced (accounting): the run shares the enclosing cgroup's {} limit: {reason}",
+                self.enclosing_bytes.map_or_else(|| "unknown".to_owned(), gib)
+            ),
+            Some(crate::capacity::Mechanism::Ledger) => format!(
+                "per-run memory limit not enforced (ledger): no mechanism measured or bounded the run: {reason}"
+            ),
+            Some(mechanism) => format!(
+                "per-run memory limit not enforced ({}): no verified per-run bound: {reason}",
+                mechanism.as_str()
+            ),
+            None => format!(
+                "per-run memory limit not enforced (unrecorded): no verified per-run bound: {reason}"
+            ),
+        }
     }
 
     /// The MemoryHigh `prepare` sets: the recorded one while it sits below
@@ -101,6 +131,9 @@ pub struct MemoryObservation {
     pub effective_bytes: Option<u64>,
     pub oom_kill: Option<u64>,
     pub terminal_reason: Option<String>,
+    /// The recorded launch mechanism; null in records written before it.
+    pub mechanism: Option<crate::capacity::Mechanism>,
+    pub enclosing_bytes: Option<u64>,
 }
 
 pub(crate) fn effective_limit(root: &Path, scope: &Path) -> Option<u64> {
@@ -173,6 +206,8 @@ pub fn observe(
         effective_bytes,
         oom_kill,
         terminal_reason,
+        mechanism: memory.mechanism,
+        enclosing_bytes: memory.enclosing_bytes,
     })
 }
 
@@ -344,6 +379,9 @@ pub fn selected(run: Option<&str>) -> Result<MemoryLimit> {
         high_bytes: Some(budget.high_bytes),
         slice: Some(budget.slice),
         host_reserve_bytes: Some(budget.host_reserve_bytes),
+        mechanism: None,
+        rejected: Vec::new(),
+        enclosing_bytes: None,
         applied: false,
         unavailable_reason: None,
         unit: None,
@@ -468,8 +506,9 @@ fn floor(requested: u64) -> u64 {
 /// supervisor. It adds `max(0, floor - scope use)`, and its whole floor when
 /// its scope cgroup is unrecorded or cannot be read. A reservation whose
 /// launcher is alive adds its whole floor until its run is live; one whose
-/// launcher is gone is stale, adds nothing and is removed.
-fn usage_in(store: &crate::RunStore, slice: &str, root: &Path) -> Result<Usage> {
+/// launcher is gone is stale and adds nothing. `reap` removes stale
+/// reservations; status reads with it unset so it writes nothing.
+fn usage_in(store: &crate::RunStore, slice: &str, root: &Path, reap: bool) -> Result<Usage> {
     let (slice_bytes, slice_unreadable) = match slice_current(&root.join(slice_cgroup(slice))) {
         Ok(bytes) => (bytes, None),
         Err(reason) => (0, Some(reason)),
@@ -529,7 +568,9 @@ fn usage_in(store: &crate::RunStore, slice: &str, root: &Path) -> Result<Usage> 
             continue;
         };
         if !crate::process::recorded_process_alive(pending.pid, pending.start_time_ticks) {
-            let _ = fs::remove_file(&path);
+            if reap {
+                let _ = fs::remove_file(&path);
+            }
             continue;
         }
         if pending.slice != slice || live.contains(&pending.handle) {
@@ -670,7 +711,12 @@ fn try_lock_file(path: &Path, wait: Duration) -> Result<Option<fs::File>> {
 
 /// What admission charges `slice` in `store`.
 pub fn usage(store: &crate::RunStore, slice: &str) -> Result<Usage> {
-    usage_in(store, slice, &cgroup_root())
+    usage_in(store, slice, &cgroup_root(), true)
+}
+
+/// What `slice` holds in `store`, read without reaping stale reservations.
+pub fn usage_status(store: &crate::RunStore, slice: &str) -> Result<Usage> {
+    usage_in(store, slice, &cgroup_root(), false)
 }
 
 /// The host's memory headroom: pressure outside the slice, from the
@@ -994,6 +1040,9 @@ mod tests {
             high_bytes: Some(20 * GIB),
             slice: None,
             host_reserve_bytes: None,
+            mechanism: None,
+            rejected: Vec::new(),
+            enclosing_bytes: None,
             applied: false,
             unavailable_reason: None,
             unit: None,
@@ -1033,6 +1082,9 @@ mod tests {
             high_bytes: None,
             slice: None,
             host_reserve_bytes: None,
+            mechanism: None,
+            rejected: Vec::new(),
+            enclosing_bytes: None,
             applied: false,
             unavailable_reason: None,
             unit: None,
@@ -1240,7 +1292,7 @@ mod tests {
         let cgroups = root.join("cgroups");
         let scan = std::thread::spawn(move || {
             let _lock = lock_admission(&scanning).unwrap();
-            usage_in(&scanning, "agent-delegate-test.slice", &cgroups).unwrap()
+            usage_in(&scanning, "agent-delegate-test.slice", &cgroups, true).unwrap()
         });
         pause_reached.recv().unwrap();
         write_run_meta(&launch, Some(std::process::id()));

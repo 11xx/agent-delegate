@@ -234,7 +234,13 @@ pub fn render_status(signals: &StatusSignals) -> String {
     }
     if let Some(memory) = &signals.memory {
         report.push_str(&format!(
-            "memory: effective MemoryMax={} bytes; oom_kill={}\n",
+            "memory: mechanism={}; enclosing limit={}; effective MemoryMax={} bytes; oom_kill={}\n",
+            memory
+                .mechanism
+                .map_or("unrecorded", |mechanism| mechanism.as_str()),
+            memory
+                .enclosing_bytes
+                .map_or_else(|| "unrecorded".into(), |value| format!("{value} bytes")),
             memory
                 .effective_bytes
                 .map_or_else(|| "unknown".into(), |value| value.to_string()),

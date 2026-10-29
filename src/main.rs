@@ -52,7 +52,7 @@ struct Cli {
     command: Option<Command>,
 }
 
-const MEMORY_HELP: &str = "Memory: each backend runs in a user systemd scope (default 6G per run) under agent-delegate.slice, with swap disabled. The slice's MemoryMax is the budget (default 16 GiB) and its MemoryHigh (default 90% of the budget) makes the kernel reclaim before it kills, which throttles but guarantees neither freedom from OOM kills nor from desktop stalls. A run whose --memory-max plus the slice's current use and the live runs' floors (each the part of min(request, 1 GiB) its scope has not yet used) passes the budget, or that starts while host MemAvailable is below memory_host_reserve (default 6 GiB), refuses unless --memory-overcommit is given; bare status prints the budget, that use and the host headroom. The scope helper is the supervisor's own executable, so a reinstall or another agent-delegate on PATH never rewrites the run record. Backend processes start with oom_score_adj=1000, so the kernel kills them before that helper, which lowers a positive score it inherits to 0. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a user systemd memory controller, the run records an unavailable per-run limit; inherited caps may still apply.";
+const MEMORY_HELP: &str = "Memory: each backend runs in the strongest mechanism verified on the host: a user systemd scope, a delegated cgroup subtree, the enclosing cgroup's limit, or only the cooperative ledger. Under systemd or a subtree, the per-run limit defaults to 6G or the slice budget when smaller, with swap disabled. The shared agent-delegate.slice carries MemoryMax (memory_total, default 16 GiB) and MemoryHigh (memory_high, default 90% of the budget), which reclaims before the kernel kills; reclaim throttles, and guarantees neither freedom from OOM kills nor from desktop stalls. Admission counts the slice's current use, each live run's floor (min(request, 1 GiB) beyond its scope's use) and the new run's --memory-max against the budget; it refuses past the budget or while host MemAvailable is below memory_host_reserve (default 6 GiB), unless --memory-overcommit is given. Bare status names the mechanism that would bound a launch, the capacity and its source, the working set, the live holds, the pressure and whether per-run limits are enforced. The scope helper is the supervisor's own executable, so a reinstall or another agent-delegate on PATH never rewrites the run record. Backend processes start with oom_score_adj=1000, so the kernel kills them before that helper, which lowers a positive score it inherits to 0. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a verified per-run mechanism, the run records the mechanism it fell back to, the stronger mechanisms it rejected and its enclosing limit; launch or first collection warns once on stderr, naming that mechanism.";
 
 const PROMPT_HELP: &str = "Claude, Pi and OpenCode prompts use plain-text stdin with no prompt argument at every size, including ordered follow-up batches and computer-use runtime context. Steerable runs use their stream protocol. A run whose dispatch records a caller hands its backend a prompt whose first line is `tapes-parent: <harness>:<session-id>`, naming that caller, with the brief after it; a run with no caller the marker can name hands over the brief as written.";
 
@@ -631,7 +631,7 @@ struct StatusArgs {
     /// Print retained follow-up outcomes, including rejection reasons, and the
     /// run's signals, its structured backend session file, its
     /// folded event state and, once it has finished, the usage its backend
-    /// session recorded as one agent-delegate-status/4 JSON object.
+    /// session recorded as one agent-delegate-status/5 JSON object.
     /// usage.measurement is the session's figure; a run sharing its session
     /// with other runs also carries run_span, its own requests from its start
     /// to its terminal record, and split, every run's span and the remainder
@@ -2908,24 +2908,21 @@ fn print_started(
 }
 
 fn warn_unverified_memory_once(paths: &RunPaths) {
-    let reason = paths
-        .read_meta()
-        .ok()
-        .and_then(|meta| meta.memory.and_then(|memory| memory.unavailable_reason));
-    let Some(reason) = reason else { return };
+    let memory = paths.read_meta().ok().and_then(|meta| meta.memory);
+    let Some(memory) = memory else { return };
+    let Some(reason) = memory.unavailable_reason.as_deref() else {
+        return;
+    };
+    let warning = memory.unenforced_warning(reason);
     let marker = paths.dir.join(".memory-warning-reported");
     match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(marker)
     {
-        Ok(_) => eprintln!(
-            "agent-delegate: per-run memory limit unavailable; inherited limit unknown: {reason}"
-        ),
+        Ok(_) => eprintln!("agent-delegate: {warning}"),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(_) => {
-            eprintln!("agent-delegate: per-run memory limit unavailable; inherited limit unknown: {reason}")
-        }
+        Err(_) => eprintln!("agent-delegate: {warning}"),
     }
 }
 
@@ -2951,8 +2948,33 @@ fn command_status(args: StatusArgs) -> Result<()> {
             &agent_delegate::events::read(&paths)?,
         )?;
         let usage = agent_delegate::usage::run_usage(&paths);
+        let budget = memory::budget()?;
+        let capacity = agent_delegate::capacity::discover(&budget.slice);
+        let admission = memory::usage_status(&store, &budget.slice)?;
+        let host = memory::host(budget.host_reserve_bytes);
+        let enforcement = serde_json::json!({
+            "mechanism": capacity.mechanism,
+            "per_run_limits": capacity.mechanism.enforces_per_run_limits(),
+            "run": signals.memory.as_ref().map(|memory| serde_json::json!({
+                "mechanism": memory.mechanism,
+                "applied": memory.applied,
+                "effective_bytes": memory.effective_bytes,
+                "enclosing_bytes": memory.enclosing_bytes,
+            })),
+        });
+        let admission = serde_json::json!({
+            "runs": admission.runs,
+            "held_bytes": admission.floor_bytes,
+            "slice_bytes": admission.slice_bytes,
+            "working_set_bytes": capacity.memory.working_set_bytes,
+            "unreadable": admission.slice_unreadable,
+            "host": host,
+        });
         let object = serde_json::json!({
-            "schema": "agent-delegate-status/4",
+            "schema": "agent-delegate-status/5",
+            "capacity": capacity,
+            "admission": admission,
+            "enforcement": enforcement,
             "signals": signals,
             "backend_session_file": signals.backend_session,
             "state": state,
@@ -3022,25 +3044,21 @@ fn command_status(args: StatusArgs) -> Result<()> {
     Ok(())
 }
 
-/// The slice budget and throttle in effect for the next run, and what
-/// admission charges against it.
+/// The mechanism that would bound the next launch, its capacity and
+/// enforcement, what the live runs hold, and the host headroom.
 fn render_memory_budget(store: &RunStore) -> String {
-    let rendered = memory::budget().and_then(|budget| {
-        let usage = memory::usage(store, &budget.slice)?;
-        let slice_use = usage.slice_unreadable.as_ref().map_or_else(
-            || memory::gib(usage.slice_bytes),
-            |reason| format!("an unknown amount ({reason})"),
-        );
+    let rendered = (|| -> Result<String> {
+        let budget = memory::budget()?;
+        let capacity = agent_delegate::capacity::discover(&budget.slice);
+        let usage = memory::usage_status(store, &budget.slice)?;
+        let host = memory::host(budget.host_reserve_bytes);
         Ok(format!(
-            "memory: {}; the slice uses {} and {} live or starting run{} hold {} more of floors; {}",
-            budget.render(),
-            slice_use,
-            usage.runs,
-            if usage.runs == 1 { "" } else { "s" },
-            memory::gib(usage.floor_bytes),
-            memory::host(budget.host_reserve_bytes).render()
+            "{}; {}\n{}",
+            capacity.render_memory(usage.runs, usage.floor_bytes),
+            host.render(),
+            capacity.render_cpu()
         ))
-    });
+    })();
     rendered.unwrap_or_else(|error| format!("memory: unavailable ({error:#})"))
 }
 

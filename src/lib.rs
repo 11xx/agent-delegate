@@ -3,6 +3,7 @@ mod arc;
 mod background;
 #[cfg(test)]
 mod build_version;
+pub mod capacity;
 mod codex;
 mod config;
 mod contracts;

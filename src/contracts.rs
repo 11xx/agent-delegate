@@ -79,17 +79,19 @@ with these budgets. meta.json and status expose claude_bash_timeouts
 least the maximum Bash timeout, including for follow-ups.
 
 run, resume, fork and rerun accept --memory-max SIZE (bytes, K, M or G).
-Each backend runs in a user systemd scope with MemoryMax (default 6G, or the
-slice budget when that is smaller), MemorySwapMax=0 and OOMPolicy=continue.
-agent-delegate.slice bounds all runs together. Its MemoryMax is the budget:
+Under the systemd mechanism, each backend runs in a user scope with MemoryMax
+(default 6G, or the slice budget when that is smaller), MemorySwapMax=0 and
+OOMPolicy=continue. agent-delegate.slice bounds all runs in it together. Its
+MemoryMax is the budget:
 memory_total, by default 16 GiB. Its MemoryHigh, memory_high as a size or a
 percentage of the budget (default 90%), makes the kernel reclaim the runs'
 memory under pressure before it kills one; reclaim throttles, and guarantees
 neither that no run is OOM-killed nor that the desktop never stalls. A
 memory_high at or above the budget gives way to the default share: MemoryMax
 wins. Every scoped launch sets both at runtime, replacing values set on the
-slice by hand. Bare status prints the effective budget, throttle, what
-admission charges against it and the host's headroom.
+slice by hand. Bare status names the mechanism that would bound a launch,
+the capacity and its source, the working set, what live runs hold, the
+pressure and whether per-run limits are enforced, then the host's headroom.
 Admission counts use, not requests: a run starts only while the slice's
 memory.current, plus each live run's floor beyond its scope's
 memory.current, plus the new run's --memory-max fit the budget. A live run is
@@ -127,7 +129,9 @@ after it (agent-delegate-test-<handle>). The repository's cargo
 configuration forces it on every process cargo starts, tests included, sets
 AGENT_DELEGATE_TESTING, under which agent-delegate.slice is refused and the
 run starts without a memory scope, and points AGENT_DELEGATE_MEMINFO at a
-fixture with ample MemAvailable.
+fixture with ample MemAvailable. AGENT_DELEGATE_CGROUP_ROOT and
+AGENT_DELEGATE_PROC_SELF_CGROUP name the cgroup root and this process's
+cgroup in tests.
 The scope's helper is the supervisor's own executable,
 so another agent-delegate on PATH never rewrites the run record. Backend
 processes start with oom_score_adj=1000, so the kernel kills them, here or in
@@ -136,12 +140,13 @@ positive score it inherits to 0, so a run launched from inside another run's
 backend keeps that order.
 Defaults come from ${XDG_CONFIG_HOME:-$HOME/.config}/agent-delegate/config.json:
   {"memory_max":"6G","memory_total":"16G","memory_high":"90%","memory_host_reserve":"6G"}
-On a host without a user systemd manager or delegated memory controller,
-the backend has no verified per-run limit; inherited caps may still apply.
-The run record names the reason, and launch or
-first collection warns once on stderr. A rising scope memory.events oom_kill
-count ends the run with exit status 137, the memory-limit reason and the
-count, whether the kernel killed the backend or a descendant.
+Without a verified per-run mechanism, the backend has no per-run limit.
+The run record names the mechanism it fell back to, the stronger mechanisms
+it rejected and its enclosing limit, with the reason; launch or first
+collection warns once on stderr, naming that mechanism. A rising scope
+memory.events oom_kill count ends the run with exit status 137, the
+memory-limit reason and the count, whether the kernel killed the backend or a
+descendant.
 
 A run whose dispatch records a caller hands its backend a prompt whose
 first line is tapes' launch-parent marker naming that caller, with the brief
@@ -450,10 +455,14 @@ admitted prompt opened (turn-correlation-unrecorded), for another harness
 
 Harness adapters read JSON: status HANDLE --json, wait --json, watch --json,
 list --caller-session SESSION, and list --summary [--consumer NAME] --json for
-running, ready and stalled counts. status --json (agent-delegate-status/4)
+running, ready and stalled counts. status --json (agent-delegate-status/5)
 carries retained automatic follow-up outcomes under signals.follow_up, including
 rejection reasons, and backend_session_file {state, path, age_secs} beside the rendered
-signals; read the session path there, never from signal prose. A finished
+signals; read the session path there, never from signal prose. It also carries
+capacity (the discovered mechanism, its rejected stronger mechanisms, pool,
+memory and CPU facts), admission (the runs' holds and host headroom) and
+enforcement (whether the mechanism enforces per-run limits, and the run's
+recorded mechanism, applied state and limits). A finished
 run's status --json, wait --json and follow summary carry usage: the backend
 session's tapes measurement with its accounting basis and coverage, token
 categories, served models and frontier; observation final, partial (a live,
