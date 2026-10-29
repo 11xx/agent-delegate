@@ -111,6 +111,11 @@ while [ -e '{}' ]; do sleep 0.05; done
         );
         executable::write_executable(&bin.join("codex"), FAKE_CODEX);
         let calls = root.join("codex-calls");
+        // Room for the several live runs a watch arms: this host shares one
+        // ledger and charges each run its whole request.
+        let config = root.join("config/agent-delegate");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("config.json"), r#"{"memory_total":"64G"}"#).unwrap();
         Self {
             root,
             bin,
@@ -133,6 +138,7 @@ while [ -e '{}' ]; do sleep 0.05; done
             .env("PATH", path)
             .env("HOME", self.root.join("home"))
             .env("XDG_STATE_HOME", &self.state)
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_DATA_HOME", self.root.join("xdg-data"))
             .env("CLAUDE_CONFIG_DIR", self.state.join("claude"))
             .env("CODEX_HOME", self.root.join("codex-home"))

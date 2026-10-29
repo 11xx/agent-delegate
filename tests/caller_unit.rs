@@ -37,6 +37,8 @@ struct Fixture {
     state: PathBuf,
     repo: PathBuf,
     brief: PathBuf,
+    /// The cgroup tree admission reads in place of the host's.
+    cgroups: PathBuf,
 }
 
 impl Fixture {
@@ -63,6 +65,8 @@ impl Fixture {
         .unwrap();
         let brief = root.join("brief.md");
         fs::write(&brief, "caller unit fixture").unwrap();
+        let cgroups = root.join("cgroups");
+        fs::create_dir_all(&cgroups).unwrap();
         executable::write_executable(&bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"pi\",\"effort\":\"low\",\"model\":\"fixture\",\"profile\":\"extract\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n");
         executable::write_executable(
             &bin.join("pi"),
@@ -74,6 +78,7 @@ impl Fixture {
             state,
             repo,
             brief,
+            cgroups,
         }
     }
 
@@ -120,6 +125,9 @@ impl Fixture {
                 "AGENT_DELEGATE_MEMINFO",
                 test_variable("AGENT_DELEGATE_MEMINFO"),
             ),
+            // No cgroup above these runs carries a limit, so admission reads
+            // the ledger rather than whatever scope the test host runs in.
+            ("AGENT_DELEGATE_CGROUP_ROOT", self.cgroups.clone().into()),
             (
                 "AGENT_DELEGATE_TESTING",
                 test_variable("AGENT_DELEGATE_TESTING"),

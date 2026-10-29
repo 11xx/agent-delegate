@@ -65,6 +65,11 @@ impl Fixture {
         executable::write_executable(&bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"claude\",\"effort\":\"low\",\"model\":\"fixture-model\",\"profile\":\"implement\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n");
         executable::write_executable(&bin.join("claude"), "#!/bin/sh\nif [ -n \"${EVENT_GATE:-}\" ]; then while [ ! -e \"$EVENT_GATE\" ]; do sleep 0.02; done; fi\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"00000000-0000-4000-8000-000000000001\"}' '{\"type\":\"result\",\"session_id\":\"00000000-0000-4000-8000-000000000001\",\"result\":\"done\"}'\n");
         executable::write_executable(&bin.join("arc"), "#!/bin/sh\nexit 0\n");
+        // Room for the several live runs a snapshot renders: this host shares
+        // one ledger and charges each run its whole request.
+        let config = root.join("config/agent-delegate");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("config.json"), r#"{"memory_total":"64G"}"#).unwrap();
 
         Self {
             root,
@@ -83,6 +88,7 @@ impl Fixture {
         command
             .env("PATH", path)
             .env("XDG_STATE_HOME", &self.state)
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("CLAUDE_CONFIG_DIR", self.state.join("claude"))
             .env("CODEX_HOME", self.state.join("codex"))
             .env("PI_CODING_AGENT_DIR", self.state.join("pi"))

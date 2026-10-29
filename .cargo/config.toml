@@ -9,7 +9,13 @@
 # They also read the host's MemAvailable from a fixture with ample headroom,
 # so whether a test run is admitted never depends on what else the machine is
 # running. Tests of the host-headroom check name their own fixture.
+#
+# Their cgroup tree carries no limit either, so a launch is admitted against
+# the ledger rather than against the scope the suite happens to run in. Tests
+# of the enclosing-cgroup and slice pools name trees of their own; a path that
+# does not exist has no limits, and nothing creates it.
 [env]
 AGENT_DELEGATE_SLICE = { value = "agent-delegate-test.slice", force = true }
 AGENT_DELEGATE_TESTING = { value = "1", force = true }
 AGENT_DELEGATE_MEMINFO = { value = "tests/fixtures/meminfo-ample", relative = true }
+AGENT_DELEGATE_CGROUP_ROOT = { value = "tests/fixtures/cgroups-none", relative = true }
