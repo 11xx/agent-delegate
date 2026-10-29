@@ -46,10 +46,11 @@ MANAGED SWARMS
   builders. A declared memory floor holds a lane before anything launches;
   an omitted one leaves host headroom to the run's own admission, which
   holds it to the reserve of the pool its mechanism names. Frozen lanes
-  return running seats while retaining their
-  memory and build leases. CPU quotas bind before backend work; unavailable
-  enforcement refuses a configured quota. AGENT_DELEGATE_CPU_QUOTA_PERCENT
-  supplies the corresponding optional ordinary-run limit.
+  return running seats while retaining their memory and build leases. CPU
+  quotas bind before backend work. The default swarm quota is best effort:
+  without a verified scope the lane launches and records it unenforced,
+  while a quota stated in the manifest, caps or
+  AGENT_DELEGATE_CPU_QUOTA_PERCENT refuses an unenforceable launch.
   Replacing CPU or build-job caps governs subsequent launches.
   The controller persists dependencies, launch intent, handles, resource
   leases and structured outcomes. Launch uncertainty holds a lane instead

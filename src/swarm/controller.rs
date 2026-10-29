@@ -653,8 +653,12 @@ pub fn launch_worker(dir: &Path, lane_id: &str, attempt: u32) -> Result<()> {
         )
         .env("MAKEFLAGS", format!("-j{}", state.guards.build_jobs));
     command.env_remove(crate::memory::CPU_QUOTA_VARIABLE);
-    if let Some(cpu) = state.guards.cpu_quota_percent {
-        command.env(crate::memory::CPU_QUOTA_VARIABLE, cpu.to_string());
+    command.env_remove(crate::memory::CPU_QUOTA_BEST_EFFORT_VARIABLE);
+    if let Some(quota) = state.guards.cpu_quota_percent {
+        command.env(crate::memory::CPU_QUOTA_VARIABLE, quota.percent.to_string());
+        if !quota.required {
+            command.env(crate::memory::CPU_QUOTA_BEST_EFFORT_VARIABLE, "1");
+        }
     }
     if let Some(change) = &lane.subject.change {
         command.args(["--change", change]);

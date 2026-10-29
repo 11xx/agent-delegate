@@ -79,8 +79,8 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
     {
         anyhow::bail!("scoped memory and swap limits do not match the requested budgets");
     }
-    if let Some(percent) = memory.cpu_quota_percent {
-        memory::verify_cpu_quota(&path, percent)?;
+    if let Some(quota) = memory.cpu_quota {
+        memory::verify_cpu_quota(&path, quota.percent)?;
     }
     let effective_bytes = memory::effective_limit(Path::new("/sys/fs/cgroup"), &path);
     paths.modify_meta(|meta| {
@@ -88,6 +88,9 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
             memory.applied = true;
             memory.cgroup = Some(cgroup.clone());
             memory.effective_bytes = effective_bytes;
+            if let Some(quota) = memory.cpu_quota.as_mut() {
+                quota.enforced = Some(true);
+            }
         }
     })?;
     // Publish atomically: the supervisor may poll the file at any time, and
@@ -922,6 +925,11 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
                 memory.rejected = fallback.rejected.clone();
                 memory.enclosing_bytes = fallback.memory.limit_bytes;
                 memory.unavailable_reason = Some(reason.clone());
+                if let Some(quota) = memory.cpu_quota.as_mut() {
+                    if !quota.required {
+                        quota.enforced = Some(false);
+                    }
+                }
             }
         });
     } else if scope.is_some() {
@@ -941,7 +949,8 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
         && initial_meta
             .memory
             .as_ref()
-            .is_some_and(|limit| limit.cpu_quota_percent.is_some())
+            .and_then(|limit| limit.cpu_quota)
+            .is_some_and(|quota| quota.required)
     {
         let error = anyhow::anyhow!("requested CPU quota requires a verified resource scope");
         finish_startup_failure(paths, &error)?;
@@ -1058,6 +1067,11 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
                     memory.rejected = fallback.rejected.clone();
                     memory.enclosing_bytes = fallback.memory.limit_bytes;
                     memory.unavailable_reason = Some(reason.clone());
+                    if let Some(quota) = memory.cpu_quota.as_mut() {
+                        if !quota.required {
+                            quota.enforced = Some(false);
+                        }
+                    }
                 }
             })?;
             let _ = child.kill();
@@ -1065,7 +1079,8 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             if initial_meta
                 .memory
                 .as_ref()
-                .is_some_and(|limit| limit.cpu_quota_percent.is_some())
+                .and_then(|limit| limit.cpu_quota)
+                .is_some_and(|quota| quota.required)
             {
                 let error = anyhow::anyhow!(
                     "requested CPU quota could not be verified; refusing unscoped backend"
@@ -4143,7 +4158,7 @@ mod tests {
         meta.memory = Some(memory::MemoryLimit {
             requested_bytes: 1024,
             total_bytes: 2048,
-            cpu_quota_percent: None,
+            cpu_quota: None,
             high_bytes: None,
             slice: None,
             host_reserve_bytes: None,

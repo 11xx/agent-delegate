@@ -53,16 +53,76 @@ pub const ADMISSION_DIR_VARIABLE: &str = "AGENT_DELEGATE_ADMISSION_DIR";
 /// A per-launch CPU percentage retained beside the memory scope. Swarm
 /// controllers set it before dispatch; an absent value adds no CPU quota.
 pub const CPU_QUOTA_VARIABLE: &str = "AGENT_DELEGATE_CPU_QUOTA_PERCENT";
+/// Set to `1` beside [`CPU_QUOTA_VARIABLE`] when the quota is a swarm's
+/// default guard. A best-effort quota is recorded as unenforced where no
+/// verified scope applies it; an unmarked quota refuses such a launch.
+pub const CPU_QUOTA_BEST_EFFORT_VARIABLE: &str = "AGENT_DELEGATE_CPU_QUOTA_BEST_EFFORT";
 /// The words that open a refusal from [`admit`].
 pub const ADMISSION_REFUSED: &str = "memory admission refused";
 const PROBE_LIMIT_BYTES: u64 = 16 * MIB;
+
+/// The CPU quota a launch asked for and what the host enforced.
+#[derive(Debug, Clone, Copy, Serialize, Eq, PartialEq)]
+pub struct CpuQuota {
+    pub percent: u32,
+    /// A required quota refuses a launch no verified scope can enforce.
+    pub required: bool,
+    /// `Some(false)` records a best-effort quota the host did not apply;
+    /// `None` records a launch that never reached a scope decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enforced: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for CpuQuota {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Json {
+            /// A record written before the quota carried its enforcement.
+            Percent(u32),
+            Record {
+                percent: u32,
+                #[serde(default = "required")]
+                required: bool,
+                #[serde(default)]
+                enforced: Option<bool>,
+            },
+        }
+        fn required() -> bool {
+            true
+        }
+        Ok(match Json::deserialize(deserializer)? {
+            Json::Percent(percent) => Self {
+                percent,
+                required: true,
+                enforced: None,
+            },
+            Json::Record {
+                percent,
+                required,
+                enforced,
+            } => Self {
+                percent,
+                required,
+                enforced,
+            },
+        })
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
 pub struct MemoryLimit {
     pub requested_bytes: u64,
     pub total_bytes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_quota_percent: Option<u32>,
+    #[serde(
+        default,
+        alias = "cpu_quota_percent",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cpu_quota: Option<CpuQuota>,
     /// The slice's MemoryHigh, below `total_bytes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high_bytes: Option<u64>,
@@ -431,7 +491,7 @@ pub fn selected(run: Option<&str>) -> Result<(MemoryLimit, Budget)> {
     let limit = MemoryLimit {
         requested_bytes: requested.unwrap_or(DEFAULT_RUN_BYTES.min(budget.total_bytes)),
         total_bytes: budget.total_bytes,
-        cpu_quota_percent: selected_cpu_quota()?,
+        cpu_quota: selected_cpu_quota()?,
         high_bytes: Some(budget.high_bytes),
         slice: Some(budget.slice.clone()),
         host_reserve_bytes: budget.host_reserve_bytes,
@@ -449,20 +509,24 @@ pub fn selected(run: Option<&str>) -> Result<(MemoryLimit, Budget)> {
     Ok((limit, budget))
 }
 
-fn selected_cpu_quota() -> Result<Option<u32>> {
-    match std::env::var(CPU_QUOTA_VARIABLE) {
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Ok(raw) => {
-            let quota: u32 = raw
-                .parse()
-                .context("CPU quota must be a positive integer percentage")?;
-            if quota == 0 {
-                bail!("CPU quota must be greater than zero");
-            }
-            Ok(Some(quota))
-        }
-        Err(error) => Err(error).context("CPU quota is not UTF-8"),
+fn selected_cpu_quota() -> Result<Option<CpuQuota>> {
+    let raw = match std::env::var(CPU_QUOTA_VARIABLE) {
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Ok(raw) => raw,
+        Err(error) => return Err(error).context("CPU quota is not UTF-8"),
+    };
+    let percent: u32 = raw
+        .parse()
+        .context("CPU quota must be a positive integer percentage")?;
+    if percent == 0 {
+        bail!("CPU quota must be greater than zero");
     }
+    let required = !std::env::var(CPU_QUOTA_BEST_EFFORT_VARIABLE).is_ok_and(|value| value == "1");
+    Ok(Some(CpuQuota {
+        percent,
+        required,
+        enforced: None,
+    }))
 }
 
 pub(crate) fn verify_cpu_quota(cgroup: &Path, percent: u32) -> Result<()> {
@@ -1648,8 +1712,8 @@ pub fn scope_command(
             "-p",
             "OOMPolicy=continue",
         ]);
-    if let Some(percent) = limit.cpu_quota_percent {
-        command.args(["-p", &format!("CPUQuota={percent}%")]);
+    if let Some(quota) = limit.cpu_quota {
+        command.args(["-p", &format!("CPUQuota={}%", quota.percent)]);
     }
     command.arg("--");
     command
@@ -1752,7 +1816,7 @@ mod tests {
         let mut limit = MemoryLimit {
             requested_bytes: GIB,
             total_bytes: total,
-            cpu_quota_percent: None,
+            cpu_quota: None,
             high_bytes: Some(20 * GIB),
             slice: None,
             host_reserve_bytes: None,
@@ -1794,7 +1858,7 @@ mod tests {
         MemoryLimit {
             requested_bytes: GIB,
             total_bytes: 2 * GIB,
-            cpu_quota_percent: None,
+            cpu_quota: None,
             high_bytes: None,
             slice: None,
             host_reserve_bytes: None,
@@ -2394,6 +2458,15 @@ mod tests {
             "slice":"agent-delegate-test.slice","applied":false
         }))
         .unwrap();
+        assert_eq!(
+            limit.cpu_quota,
+            Some(CpuQuota {
+                percent: 200,
+                required: true,
+                enforced: None
+            }),
+            "a record written with a bare percentage still required enforcement"
+        );
         let scope = Scope {
             unit: "fixture".into(),
             verbatim: None,
@@ -2420,7 +2493,7 @@ mod tests {
             .expect("CPU quota must be applied at scope creation");
         assert!(quota < separator);
         assert_eq!(arguments[quota - 1], "-p");
-        limit.cpu_quota_percent = None;
+        limit.cpu_quota = None;
         let mut ordinary = Command::new("systemd-run");
         scope_command(
             &mut ordinary,

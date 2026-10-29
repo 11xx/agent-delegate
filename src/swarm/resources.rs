@@ -18,6 +18,45 @@ use crate::{memory, RunPaths};
 const GIB: u64 = 1024 * 1024 * 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A lane CPU quota. The built-in guard is best effort; a quota stated in a
+/// manifest or caps document must be enforced.
+#[derive(Debug, Clone, Copy, Serialize, Eq, PartialEq)]
+pub struct CpuQuota {
+    pub percent: u32,
+    /// A required quota refuses a launch no verified scope can enforce.
+    pub required: bool,
+}
+
+impl<'de> Deserialize<'de> for CpuQuota {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Json {
+            /// The manifest and caps spelling: a value stated here is required.
+            Percent(u32),
+            /// The retained guard spelling, which also carries the requirement.
+            Guard {
+                percent: u32,
+                #[serde(default = "required")]
+                required: bool,
+            },
+        }
+        fn required() -> bool {
+            true
+        }
+        Ok(match Json::deserialize(deserializer)? {
+            Json::Percent(percent) => Self {
+                percent,
+                required: true,
+            },
+            Json::Guard { percent, required } => Self { percent, required },
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ResourceLimits {
@@ -27,7 +66,7 @@ pub struct ResourceLimits {
     pub per_repository: BTreeMap<String, usize>,
     pub build_slots: usize,
     pub build_jobs: usize,
-    pub cpu_quota_percent: Option<u32>,
+    pub cpu_quota_percent: Option<CpuQuota>,
     /// The host `MemAvailable` a lane needs before dispatch. An absent floor
     /// leaves host headroom to the run's own admission, which holds it to the
     /// reserve of the pool the mechanism names; a declared one holds the lane
@@ -46,7 +85,10 @@ impl Default for ResourceLimits {
             per_repository: BTreeMap::new(),
             build_slots: 1,
             build_jobs: 2,
-            cpu_quota_percent: Some(200),
+            cpu_quota_percent: Some(CpuQuota {
+                percent: 200,
+                required: false,
+            }),
             memory_floor_bytes: None,
             disk_floor_bytes: 20 * GIB,
         }
@@ -58,7 +100,10 @@ impl ResourceLimits {
         if self.build_jobs == 0 {
             bail!("swarm build_jobs must be greater than zero");
         }
-        if self.cpu_quota_percent == Some(0) {
+        if self
+            .cpu_quota_percent
+            .is_some_and(|quota| quota.percent == 0)
+        {
             bail!("swarm cpu_quota_percent must be greater than zero");
         }
         for (kind, limits) in [

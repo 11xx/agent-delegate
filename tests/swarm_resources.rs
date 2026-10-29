@@ -1,13 +1,15 @@
 //! Swarm seats, build leases and scope controls retain their resource authority.
 
-#[path = "common/executable.rs"]
-mod executable;
 #[path = "common/slice_guard.rs"]
 mod slice_guard;
+#[path = "common/swarm_fixture.rs"]
+mod swarm_fixture;
+
+use swarm_fixture::executable;
 
 use agent_delegate::swarm::resources::{
-    admit_at, observe_run_frozen_using, set_run_frozen_using, LaneResources, ResourceLimits,
-    ResourceSnapshot, ResourceUse,
+    admit_at, observe_run_frozen_using, set_run_frozen_using, CpuQuota, LaneResources,
+    ResourceLimits, ResourceSnapshot, ResourceUse,
 };
 use agent_delegate::{memory, user_unit, RunPaths, RunStore};
 use serde_json::json;
@@ -300,7 +302,7 @@ fn configured_cpu_quota_refuses_an_unbounded_backend() {
     let mut meta: serde_json::Value =
         serde_json::from_slice(&fs::read(&fixture.paths.meta).unwrap()).unwrap();
     meta["memory"]["applied"] = json!(false);
-    meta["memory"]["cpu_quota_percent"] = json!(200);
+    meta["memory"]["cpu_quota"] = json!({"percent":200,"required":true});
     meta["program"] = json!(backend);
     fs::write(&fixture.paths.meta, serde_json::to_vec(&meta).unwrap()).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_agent-delegate"))
@@ -316,4 +318,101 @@ fn configured_cpu_quota_refuses_an_unbounded_backend() {
         "{stderr}"
     );
     assert!(!fixture.root.join("backend-started").exists());
+}
+
+/// Claim: the built-in 200% quota is best effort, a quota stated in a manifest
+/// is required, and retained guards keep that distinction. Rejects reading the
+/// default back as an explicit quota that must refuse an unverified scope.
+#[test]
+fn guard_cpu_quota_distinguishes_the_default_from_an_explicit_one() {
+    let default = ResourceLimits::default();
+    assert_eq!(
+        default.cpu_quota_percent,
+        Some(CpuQuota {
+            percent: 200,
+            required: false
+        })
+    );
+    let explicit: ResourceLimits =
+        serde_json::from_value(json!({"cpu_quota_percent": 200})).unwrap();
+    assert_eq!(
+        explicit.cpu_quota_percent,
+        Some(CpuQuota {
+            percent: 200,
+            required: true
+        })
+    );
+    let retained: ResourceLimits =
+        serde_json::from_value(serde_json::to_value(&default).unwrap()).unwrap();
+    assert_eq!(retained, default);
+}
+
+fn only_run_memory(root: &Path) -> serde_json::Value {
+    let store = RunStore::new(root.join("state/agent-delegate"));
+    let runs = store.list_paths().unwrap();
+    assert_eq!(runs.len(), 1, "the lane must own exactly one run");
+    let meta: serde_json::Value =
+        serde_json::from_slice(&fs::read(&runs[0].meta).unwrap()).unwrap();
+    meta["memory"].clone()
+}
+
+/// Claim: a manifest that leaves `cpu_quota_percent` unset launches where no
+/// verified resource scope exists, and the lane's record says its quota is
+/// unenforced. Rejects the base, which refuses that lane at startup.
+#[test]
+fn default_cpu_quota_launches_with_the_quota_unenforced() {
+    let fixture = swarm_fixture::Fixture::new();
+    let mut manifest = fixture.write(vec![fixture.lane("a", "success")]);
+    manifest["guards"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cpu_quota_percent");
+    fixture.write_value(&manifest);
+    let output = fixture.start();
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let state = fixture.state();
+    assert_eq!(state["lanes"]["a"]["phase"], "succeeded");
+    assert!(fixture.root.join("a.started").exists());
+    let memory = only_run_memory(&fixture.root);
+    assert_eq!(memory["cpu_quota"]["percent"], 200);
+    assert_eq!(memory["cpu_quota"]["required"], false);
+    assert_eq!(memory["cpu_quota"]["enforced"], false);
+    assert_eq!(memory["applied"], false);
+}
+
+/// Claim: a quota stated in the manifest still refuses a host with no verified
+/// scope, before its backend starts. Rejects a variant that treats every quota
+/// as best effort.
+#[test]
+fn explicit_cpu_quota_still_refuses_an_unverified_scope() {
+    let fixture = swarm_fixture::Fixture::new();
+    let mut manifest = fixture.write(vec![fixture.lane("a", "success")]);
+    manifest["guards"]["cpu_quota_percent"] = json!(200);
+    fixture.write_value(&manifest);
+    let output = fixture.start();
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let state = fixture.state();
+    assert_eq!(state["lanes"]["a"]["phase"], "failed");
+    let reason = state["lanes"]["a"]["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("requested CPU quota requires a verified resource scope"),
+        "{reason}"
+    );
+    assert!(!fixture.root.join("a.started").exists());
+    let memory = only_run_memory(&fixture.root);
+    assert_eq!(memory["cpu_quota"]["required"], true);
+    assert!(
+        memory["cpu_quota"].get("enforced").is_none(),
+        "a refused quota is not recorded as enforced or unenforced: {memory}"
+    );
 }

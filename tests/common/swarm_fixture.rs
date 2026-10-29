@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 #[path = "executable.rs"]
-mod executable;
+pub mod executable;
 
 use serde_json::{json, Value};
 use std::fs;

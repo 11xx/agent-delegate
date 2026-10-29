@@ -135,10 +135,12 @@ build jobs and a 200% CPU quota per lane. The ordinary memory admission
 remains authoritative: a `memory_floor_bytes` guard holds a lane before
 anything launches, and an omitted one leaves host headroom to the run's own
 admission, which holds it to the reserve of the pool its mechanism names.
-Builders also need 20 GiB free disk. A configured CPU
-quota is applied before backend work and refuses startup if enforcement is
-unavailable. The optional ordinary-run setting is
-`AGENT_DELEGATE_CPU_QUOTA_PERCENT`.
+The default quota is best effort: where the host has no verified resource
+scope to apply it, the run launches and its record says the quota is
+unenforced. A quota stated in the manifest or a caps document, and the
+ordinary-run setting, must be enforced; startup refuses when nothing can
+apply it. Builders also need 20 GiB free disk. The optional ordinary-run
+setting is `AGENT_DELEGATE_CPU_QUOTA_PERCENT`.
 Changes to CPU and build-job caps apply to subsequent launches.
 
 The central event feed and per-lane outcome/handoff records survive the
