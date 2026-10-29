@@ -1735,6 +1735,151 @@ fn a_runs_hold_lasts_until_its_processes_are_gone() {
     fixture.wait_exit(&handle, deadline);
 }
 
+/// Claim: the pool charges every live run in it, whichever store launched it,
+/// for as long as the run's processes survive. A 6 GiB run live in one store
+/// leaves no room for a 12 GiB request from another store in a 16 GiB ledger,
+/// and under accounting a 1 GiB hold in one store is charged to a 2 GiB request
+/// in another. Rejects one store's launch charging only its own live runs,
+/// which admits 18 GiB into a 16 GiB ledger and 10 GiB into a 9 GiB budget.
+#[test]
+fn admission_charges_a_live_run_of_every_store() {
+    let deadline = Instant::now() + EVENT_WAIT;
+    let ledger = Fixture::new(true);
+    ledger.write_config(r#"{"memory_total":"16G"}"#);
+    let pool = ledger.root.join("pool");
+    let (held, stderr) = launch_in(&ledger, &ledger.state, &pool, "wait", "6G");
+    assert!(!stderr.contains("memory overcommitted"), "{stderr}");
+    wait_until(deadline, "the live run's reservation retired", || {
+        reservations(&pool).is_empty()
+    });
+    let refused = launch_in_raw(&ledger, &ledger.root.join("state-b"), &pool, "fast", "12G");
+    let stderr = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(
+        !refused.status.success(),
+        "the second store was admitted beside a live run: {stderr}"
+    );
+    for expected in [
+        "memory admission refused",
+        "1 live or starting run is charged its whole request, 6.0 GiB",
+        "this run's 12.0 GiB would bring it to 18.0 GiB, past the 16.0 GiB budget",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+    release(&ledger, &held, deadline);
+
+    let accounting = Fixture::new(true);
+    accounting.container_pool(10 * GIB, 10 * GIB, 7 * GIB, 0);
+    let pool = accounting.root.join("pool");
+    let (held, stderr) = launch_in(&accounting, &accounting.state, &pool, "wait", "1G");
+    assert!(!stderr.contains("memory overcommitted"), "{stderr}");
+    wait_until(deadline, "the live run's reservation retired", || {
+        reservations(&pool).is_empty()
+    });
+    let refused = launch_in_raw(
+        &accounting,
+        &accounting.root.join("state-b"),
+        &pool,
+        "fast",
+        "2G",
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(
+        !refused.status.success(),
+        "the second store was admitted beside another store's hold: {stderr}"
+    );
+    for expected in [
+        "memory admission refused",
+        "the enclosing cgroup / uses 7.0 GiB",
+        "1 live or starting run holds 1.0 GiB more of its hold",
+        "past the 9.0 GiB budget",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+    release(&accounting, &held, deadline);
+}
+
+/// Launch `mode` in `state`, sharing `pool` with every other store, and
+/// return the handle and stderr of a launch that started.
+fn launch_in(
+    fixture: &Fixture,
+    state: &Path,
+    pool: &Path,
+    mode: &str,
+    cap: &str,
+) -> (String, String) {
+    let mut command = fixture.command(mode);
+    command
+        .env("XDG_STATE_HOME", state)
+        .env("AGENT_DELEGATE_ADMISSION_DIR", pool);
+    command
+        .args(["run", "--profile", "extract", "--backend", "pi", "--repo"])
+        .arg(&fixture.repo)
+        .arg("--brief")
+        .arg(&fixture.brief)
+        .args(["--memory-max", cap]);
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let handle = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: "))
+        .unwrap()
+        .to_owned();
+    (handle, String::from_utf8(output.stderr).unwrap())
+}
+
+/// Launch in `state` without judging the result.
+fn launch_in_raw(
+    fixture: &Fixture,
+    state: &Path,
+    pool: &Path,
+    mode: &str,
+    cap: &str,
+) -> std::process::Output {
+    let mut command = fixture.command(mode);
+    command
+        .env("XDG_STATE_HOME", state)
+        .env("AGENT_DELEGATE_ADMISSION_DIR", pool);
+    command
+        .args(["run", "--profile", "extract", "--backend", "pi", "--repo"])
+        .arg(&fixture.repo)
+        .arg("--brief")
+        .arg(&fixture.brief)
+        .args(["--memory-max", cap]);
+    command.output().unwrap()
+}
+
+/// The pool's pending reservations.
+fn reservations(pool: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(pool.join("reservations")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect()
+}
+
+/// End a fixture run whose backend outlives its supervisor.
+fn release(fixture: &Fixture, handle: &str, deadline: Instant) {
+    let backend = fixture
+        .paths(handle)
+        .read_meta()
+        .unwrap()
+        .child_pid
+        .unwrap();
+    unsafe { libc::kill(-(backend as i32), libc::SIGKILL) };
+    fixture.wait_exit(handle, deadline);
+}
+
 /// The slice budget a run records is 16 GiB unless memory_total configures
 /// another, whatever the host's MemTotal. The rejected behaviour is a budget
 /// derived from MemTotal, which says nothing about what the desktop needs.

@@ -656,12 +656,22 @@ fn pool_slug(key: &str) -> String {
         .take(64)
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
+    format!("{prefix}-{:016x}", digest(key))
+}
+
+fn digest(key: &str) -> u64 {
     let mut digest = 0xcbf2_9ce4_8422_2325u64;
     for byte in key.as_bytes() {
         digest ^= u64::from(*byte);
         digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!("{prefix}-{digest:016x}")
+    digest
+}
+
+/// `path` with symlinks resolved where the filesystem allows it, so two
+/// spellings of one directory compare equal.
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The pool `capacity` describes, budgeted under `budget`.
@@ -866,35 +876,86 @@ fn usage_in(store: &crate::RunStore, pool: &Pool, root: &Path, reap: bool) -> Re
     #[cfg(test)]
     tests::between_scans(store);
     let key = pool.key();
-    let entries = match fs::read_dir(reservations_dir(pool)?) {
+    match fs::read_dir(reservations_dir(pool)?) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry.context("read memory reservation entry")?.path();
+                if path.extension().is_none_or(|extension| extension != "json") {
+                    continue;
+                }
+                let Some(pending) = fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Pending>(&bytes).ok())
+                else {
+                    continue;
+                };
+                if !crate::process::recorded_process_alive(pending.pid, pending.start_time_ticks) {
+                    if reap {
+                        let _ = fs::remove_file(&path);
+                    }
+                    continue;
+                }
+                if pending.pool != key || live.contains(&pending.handle) {
+                    continue;
+                }
+                usage.runs += 1;
+                usage.held_bytes += pool.held(pending.requested_bytes, None);
+            }
+        }
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).context("read memory reservations")
+        }
+        Err(_) => {}
+    }
+    charge_registrations(store, pool, root, &processes, reap, &mut usage)?;
+    Ok(usage)
+}
+
+/// Charge what the pool's registrations hold for other stores, and retire the
+/// ones whose runs have no process left. A registration is the only thing that
+/// keeps a live run's hold visible to another store's launch.
+fn charge_registrations(
+    store: &crate::RunStore,
+    pool: &Pool,
+    root: &Path,
+    processes: &Processes,
+    reap: bool,
+    usage: &mut Usage,
+) -> Result<()> {
+    let entries = match fs::read_dir(active_dir(pool)?) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(usage),
-        Err(error) => return Err(error).context("read memory reservations"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("read pool run registrations"),
     };
+    let mine = canonical(store.root());
+    let key = pool.key();
     for entry in entries {
-        let path = entry.context("read memory reservation entry")?.path();
+        let path = entry.context("read pool run registration entry")?.path();
         if path.extension().is_none_or(|extension| extension != "json") {
             continue;
         }
-        let Some(pending) = fs::read(&path)
+        let Some(record) = fs::read(&path)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<Pending>(&bytes).ok())
+            .and_then(|bytes| serde_json::from_slice::<Active>(&bytes).ok())
         else {
             continue;
         };
-        if !crate::process::recorded_process_alive(pending.pid, pending.start_time_ticks) {
+        if record.pool != key || !pool.counts_run(&record.memory) {
+            continue;
+        }
+        if !processes.survive(&record.survivors()) {
             if reap {
                 let _ = fs::remove_file(&path);
             }
             continue;
         }
-        if pending.pool != key || live.contains(&pending.handle) {
+        if record.store == mine {
             continue;
         }
         usage.runs += 1;
-        usage.held_bytes += pool.held(pending.requested_bytes, None);
+        usage.held_bytes += run_hold(pool, &record.memory, root);
     }
-    Ok(usage)
+    Ok(())
 }
 
 /// A launch's claim on its pool from admission until its run is live.
@@ -911,6 +972,44 @@ struct Pending {
 
 fn reservations_dir(pool: &Pool) -> Result<PathBuf> {
     Ok(pool.directory()?.join("reservations"))
+}
+
+/// Where the pool keeps the runs it charges, beside its reservations.
+fn active_dir(pool: &Pool) -> Result<PathBuf> {
+    Ok(pool.directory()?.join("runs"))
+}
+
+/// A live run as the pool keeps it: what it holds, which store owns the run
+/// record, and the processes its hold lasts for. Registrations live in the
+/// pool's own directory, so a launch in any store charges the same runs.
+#[derive(Debug, Deserialize, Serialize)]
+struct Active {
+    /// The pool's identity, so a registration that names another pool is not
+    /// charged to this one.
+    pool: String,
+    /// The store holding the run record, so the store that launched the run
+    /// does not charge it twice.
+    store: PathBuf,
+    handle: String,
+    memory: MemoryLimit,
+    #[serde(default)]
+    supervisor_pid: Option<u32>,
+    #[serde(default)]
+    supervisor_start_time_ticks: Option<u64>,
+    #[serde(default)]
+    child_pid: Option<u32>,
+    #[serde(default)]
+    child_start_time_ticks: Option<u64>,
+}
+
+impl Active {
+    fn survivors(&self) -> Survivors<'_> {
+        Survivors {
+            supervisor: self.supervisor_pid.zip(self.supervisor_start_time_ticks),
+            child: self.child_pid.zip(self.child_start_time_ticks),
+            scope: self.memory.cgroup.as_deref(),
+        }
+    }
 }
 
 /// The processes that keep a run's hold: the supervisor outside the run's
@@ -1048,6 +1147,7 @@ impl AdmissionLock {
         Ok(Reservation {
             path,
             lock: self.dir.with_file_name(ADMISSION_LOCK),
+            pool: self.pool,
         })
     }
 }
@@ -1061,10 +1161,47 @@ impl AdmissionLock {
 pub struct Reservation {
     path: PathBuf,
     lock: PathBuf,
+    pool: Pool,
 }
 
 /// How long retiring a reservation waits for the admission lock.
 pub const RETIRE_WAIT: Duration = Duration::from_secs(2);
+
+impl Reservation {
+    /// Publish the run this reservation became, so every store's launch
+    /// charges it, and retire the reservation. The registration is written
+    /// before the reservation is unlinked, so a scan counts one or the other,
+    /// and a registration outlives an unretired reservation without being
+    /// counted twice.
+    pub fn publish(self, store: &crate::RunStore, paths: &crate::RunPaths) -> Result<()> {
+        let meta = paths.read_meta()?;
+        let Some(memory) = meta.memory.clone() else {
+            return Ok(());
+        };
+        let record = Active {
+            pool: self.pool.key(),
+            store: canonical(store.root()),
+            handle: paths.handle.clone(),
+            memory,
+            supervisor_pid: meta.supervisor_pid,
+            supervisor_start_time_ticks: meta.supervisor_start_time_ticks,
+            child_pid: meta.child_pid,
+            child_start_time_ticks: meta.child_start_time_ticks,
+        };
+        let dir = active_dir(&self.pool)?;
+        fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        // Named for the store and handle, so a long handle cannot overflow a
+        // file name; the record itself names the run.
+        let name = format!(
+            "{:016x}.json",
+            digest(&format!("{}\0{}", record.store.display(), record.handle))
+        );
+        let staging = dir.join(format!(".{name}"));
+        fs::write(&staging, serde_json::to_vec(&record)?)
+            .with_context(|| format!("write {}", staging.display()))?;
+        fs::rename(&staging, dir.join(&name)).with_context(|| format!("publish {name}"))
+    }
+}
 
 impl Drop for Reservation {
     fn drop(&mut self) {
@@ -1402,11 +1539,13 @@ mod tests {
         let lock = dir.join(ADMISSION_LOCK);
         let path = dir.join("reservation.json");
         fs::write(&path, b"{}").unwrap();
+        let pool = test_pool();
         let held = lock_file(&lock).unwrap();
         let started = Instant::now();
         drop(Reservation {
             path: path.clone(),
             lock: lock.clone(),
+            pool: pool.clone(),
         });
         let waited = started.elapsed();
         assert!(waited >= RETIRE_WAIT, "{waited:?}");
@@ -1419,6 +1558,7 @@ mod tests {
         drop(Reservation {
             path: path.clone(),
             lock,
+            pool,
         });
         assert!(!path.exists(), "a free lock retires the reservation");
         let _ = fs::remove_dir_all(&dir);
@@ -1859,6 +1999,22 @@ mod tests {
         };
         if let Some(pause) = pause {
             pause();
+        }
+    }
+
+    /// A ledger pool, whose retirement and publication paths touch no cgroup.
+    fn test_pool() -> Pool {
+        Pool {
+            kind: crate::capacity::PoolKind::Ledger,
+            path: None,
+            slice: None,
+            limit_bytes: None,
+            source: crate::capacity::CapacitySource::Unknown,
+            high_bytes: None,
+            reserve_bytes: 0,
+            budget_bytes: 16 * GIB,
+            pressure_full_avg10: None,
+            pressure_full_percent: DEFAULT_PRESSURE_FULL_PERCENT,
         }
     }
 

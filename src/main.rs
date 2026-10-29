@@ -2551,7 +2551,16 @@ fn start_plan(
         let _ = recorded;
         Some(child_pid)
     };
-    drop(reservation);
+    if let Some(reservation) = reservation {
+        // The run is live, so the pool keeps what it holds for every store's
+        // launches; the reservation retires as the registration is published.
+        if let Err(error) = reservation.publish(store, &paths) {
+            eprintln!(
+                "warning: pool-run-unregistered: run {}: {error:#}",
+                paths.handle
+            );
+        }
+    }
     let mut recorded_meta = paths.read_meta()?;
     if let Some(reason) = recorded_meta
         .supervisor_unit
