@@ -1573,6 +1573,59 @@ fn the_host_reserve_follows_whether_the_pool_is_the_hosts_limit() {
     fixture.wait_exit(&lowered, deadline);
 }
 
+/// Claim: the swarm's default guards leave host headroom to the run's own
+/// admission, which holds an enclosing-cgroup pool to its 1 GiB reserve. With
+/// 4 GiB available the default guard admits an idle non-build lane and the
+/// launch inside the container starts; the same launch on a host with no
+/// enclosing limit is refused against 6 GiB. Rejects a default guard holding
+/// every lane to the desktop floor, which leaves the container's room unused.
+#[test]
+fn the_default_swarm_guard_defers_headroom_to_the_runs_admission() {
+    use agent_delegate::swarm::resources::{
+        admit_at, LaneResources, ResourceLimits, ResourceSnapshot,
+    };
+
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(true);
+    fixture.container_pool(16 * GIB, 15 * GIB, GIB, 0);
+    fixture.host_memory(32 * GIB, 4 * GIB);
+    let lane = LaneResources {
+        backend: "pi".into(),
+        model: "fixture".into(),
+        repository: "fixture".into(),
+        builds: false,
+        memory_bytes: 6 * GIB,
+    };
+    let observed = ResourceSnapshot {
+        host_available_bytes: Some(4 * GIB),
+        repository_free_bytes: None,
+        disk_error: None,
+    };
+    assert_eq!(
+        admit_at(&ResourceLimits::default(), &lane, &[], &observed).unwrap(),
+        None,
+        "the default guards held a lane the pool has room for"
+    );
+
+    let (admitted, stderr) = fixture.run("fast", Some("64M"));
+    assert!(!stderr.contains("memory overcommitted"), "{stderr}");
+    fixture.wait_exit(&admitted, deadline);
+
+    fs::remove_file(fixture.cgroups.join("memory.max")).unwrap();
+    let recorded = run_count(&fixture);
+    let refused = fixture.launch("fast", &["--memory-max", "64M"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success(),
+        "the host with no limit admitted it: {stderr}"
+    );
+    assert!(
+        stderr.contains("host MemAvailable is 4.0 GiB, below the 6.0 GiB memory_host_reserve."),
+        "{stderr}"
+    );
+    assert_eq!(run_count(&fixture), recorded, "a refused run left a record");
+}
+
 /// Claim: under the ledger, which measures nothing, every live and starting
 /// run is charged its whole request against the configured total. Three live
 /// 6 GiB runs therefore leave no room for a fourth in a 16 GiB budget.

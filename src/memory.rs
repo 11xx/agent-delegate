@@ -1277,6 +1277,11 @@ fn mem_available(meminfo: &str) -> Option<u64> {
     kib.checked_mul(1024)
 }
 
+/// This host's `MemAvailable`: the headroom outside every pool.
+pub fn available() -> Option<u64> {
+    host(0).available_bytes
+}
+
 /// This host's headroom against `reserve_bytes`, from [`MEMINFO_VARIABLE`]
 /// when set and `/proc/meminfo` otherwise.
 pub fn host(reserve_bytes: u64) -> Host {

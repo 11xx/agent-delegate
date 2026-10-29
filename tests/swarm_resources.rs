@@ -9,7 +9,7 @@ use agent_delegate::swarm::resources::{
     admit_at, observe_run_frozen_using, set_run_frozen_using, LaneResources, ResourceLimits,
     ResourceSnapshot, ResourceUse,
 };
-use agent_delegate::{user_unit, RunPaths, RunStore};
+use agent_delegate::{memory, user_unit, RunPaths, RunStore};
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -102,11 +102,14 @@ fn every_live_cap_controls_its_own_dimension() {
         .starts_with("running cap:"));
 }
 
-/// Freezing does not free host memory. Observed headroom still controls a
-/// launch, and an unreadable declared guard must not fabricate free space.
+/// Freezing does not free host memory. A declared host memory floor still
+/// holds a launch, and an unreadable one must not fabricate free space.
 #[test]
 fn frozen_memory_and_unknown_measurements_still_hold_admission() {
-    let limits = ResourceLimits::default();
+    let limits = ResourceLimits {
+        memory_floor_bytes: Some(memory::DEFAULT_HOST_RESERVE_BYTES),
+        ..ResourceLimits::default()
+    };
     let uses = [usage(true, false)];
     let observed = ResourceSnapshot {
         host_available_bytes: Some(GIB),
@@ -137,6 +140,51 @@ fn frozen_memory_and_unknown_measurements_still_hold_admission() {
         admit_at(&limits, &lane(false), &[], &observed).unwrap(),
         None
     );
+}
+
+/// Claim: the default guards declare no host memory floor, so a lane with 4 GiB
+/// available is not held here: the run's own admission holds the host to the
+/// reserve of the pool its mechanism names, which is 1 GiB inside an enclosing
+/// cgroup and 6 GiB where the host carries no limit. An explicit floor of
+/// either size still holds the lane. Rejects the default guard holding every
+/// lane to the desktop's 6 GiB inside a container the decision intends to
+/// admit.
+#[test]
+fn the_default_swarm_guard_leaves_host_headroom_to_admission() {
+    let limits = ResourceLimits::default();
+    assert_eq!(
+        limits.memory_floor_bytes, None,
+        "the default guards declare no floor of their own"
+    );
+    let observed = ResourceSnapshot {
+        host_available_bytes: Some(4 * GIB),
+        ..roomy()
+    };
+    assert_eq!(
+        admit_at(&limits, &lane(false), &[], &observed).unwrap(),
+        None,
+        "4 GiB available must not hold a default lane"
+    );
+    for floor in [
+        memory::ENCLOSED_HOST_RESERVE_BYTES,
+        memory::DEFAULT_HOST_RESERVE_BYTES,
+    ] {
+        let declared = ResourceLimits {
+            memory_floor_bytes: Some(floor),
+            ..ResourceLimits::default()
+        };
+        let short = ResourceSnapshot {
+            host_available_bytes: Some(floor - 1),
+            ..roomy()
+        };
+        assert!(
+            admit_at(&declared, &lane(false), &[], &short)
+                .unwrap()
+                .unwrap()
+                .starts_with("host memory floor:"),
+            "a declared {floor}-byte floor must hold the lane"
+        );
+    }
 }
 
 struct Fixture {

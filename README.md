@@ -132,7 +132,10 @@ both the manifest's opt-in and `start --allow-quota-burn`.
 
 Default guards permit four running lanes and one building lane, with two
 build jobs and a 200% CPU quota per lane. The ordinary memory admission
-remains authoritative; builders also need 20 GiB free disk. A configured CPU
+remains authoritative: a `memory_floor_bytes` guard holds a lane before
+anything launches, and an omitted one leaves host headroom to the run's own
+admission, which holds it to the reserve of the pool its mechanism names.
+Builders also need 20 GiB free disk. A configured CPU
 quota is applied before backend work and refuses startup if enforcement is
 unavailable. The optional ordinary-run setting is
 `AGENT_DELEGATE_CPU_QUOTA_PERCENT`.

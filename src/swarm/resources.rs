@@ -28,7 +28,12 @@ pub struct ResourceLimits {
     pub build_slots: usize,
     pub build_jobs: usize,
     pub cpu_quota_percent: Option<u32>,
-    pub memory_floor_bytes: u64,
+    /// The host `MemAvailable` a lane needs before dispatch. An absent floor
+    /// leaves host headroom to the run's own admission, which holds it to the
+    /// reserve of the pool the mechanism names; a declared one holds the lane
+    /// before anything launches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_floor_bytes: Option<u64>,
     pub disk_floor_bytes: u64,
 }
 
@@ -42,7 +47,7 @@ impl Default for ResourceLimits {
             build_slots: 1,
             build_jobs: 2,
             cpu_quota_percent: Some(200),
-            memory_floor_bytes: memory::DEFAULT_HOST_RESERVE_BYTES,
+            memory_floor_bytes: None,
             disk_floor_bytes: 20 * GIB,
         }
     }
@@ -105,10 +110,10 @@ pub struct ResourceSnapshot {
 
 /// Read the same host-memory authority as ordinary run admission. The run's
 /// launch still takes the memory admission lock and reserves its own floor.
-pub fn snapshot(lane: &LaneResources, limits: &ResourceLimits) -> ResourceSnapshot {
+pub fn snapshot(lane: &LaneResources) -> ResourceSnapshot {
     let disk = free_bytes(Path::new(&lane.repository));
     ResourceSnapshot {
-        host_available_bytes: memory::host(limits.memory_floor_bytes).available_bytes,
+        host_available_bytes: memory::available(),
         repository_free_bytes: disk.as_ref().ok().copied(),
         disk_error: disk.err().map(|error| format!("{error:#}")),
     }
@@ -119,7 +124,7 @@ pub fn admit(
     lane: &LaneResources,
     uses: &[ResourceUse],
 ) -> Result<Option<String>> {
-    admit_at(limits, lane, uses, &snapshot(lane, limits))
+    admit_at(limits, lane, uses, &snapshot(lane))
 }
 
 /// A hold names the limiting resource without reserving or changing it. The
@@ -186,13 +191,12 @@ pub fn admit_at(
             )));
         }
     }
-    if limits.memory_floor_bytes > 0 {
+    if let Some(floor) = limits.memory_floor_bytes.filter(|floor| *floor > 0) {
         match observed.host_available_bytes {
-            Some(bytes) if bytes >= limits.memory_floor_bytes => {}
+            Some(bytes) if bytes >= floor => {}
             Some(bytes) => {
                 return Ok(Some(format!(
-                    "host memory floor: {bytes} bytes available, {} required",
-                    limits.memory_floor_bytes
+                    "host memory floor: {bytes} bytes available, {floor} required"
                 )))
             }
             None => return Ok(Some("host memory floor: MemAvailable is unreadable".into())),

@@ -42,8 +42,11 @@ MANAGED SWARMS
   explicit resume --clear-quota; quota exhaustion is never retried. Capacity
   retries resume the same session with bounded backoff while warm.
   Guards default to four running lanes, one build slot, two build jobs,
-  200% CPU quota per lane, the ordinary host-memory reserve, and 20 GiB free
-  disk for builders. Frozen lanes return running seats while retaining their
+  200% CPU quota per lane, no host-memory floor, and 20 GiB free disk for
+  builders. A declared memory floor holds a lane before anything launches;
+  an omitted one leaves host headroom to the run's own admission, which
+  holds it to the reserve of the pool its mechanism names. Frozen lanes
+  return running seats while retaining their
   memory and build leases. CPU quotas bind before backend work; unavailable
   enforcement refuses a configured quota. AGENT_DELEGATE_CPU_QUOTA_PERCENT
   supplies the corresponding optional ordinary-run limit.
