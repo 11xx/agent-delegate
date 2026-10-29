@@ -317,11 +317,11 @@ launch warns `pool-run-unregistered` beside the run that started. A started
 launch waits at most two seconds for that lock; a reservation it cannot retire
 then stays behind, charged once beside its live run. A reservation whose
 launch recorded no process and whose launching process is gone is stale and
-charges nothing. Codex daemon runs and queued
-computer-use follow-ups skip admission. Supervisor scopes live outside the
-slice, under the user manager's default slice, and so does a backend whose
-memory scope could not start; only the host-headroom check sees their memory,
-as it sees the dispatching harness and its shells.
+charges nothing. Codex daemon runs and queued computer-use follow-ups skip
+admission. Supervisor scopes live outside the slice, under the user manager's
+default slice, and so does a backend whose memory scope could not start; only
+the host-headroom check sees their memory, as it sees the dispatching harness
+and its shells.
 
 Each memory scope is `agent-delegate-<handle>.scope`, after a start probe
 `agent-delegate-probe-<handle>.scope`. Both names are bounded like helper

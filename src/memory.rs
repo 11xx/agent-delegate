@@ -856,12 +856,13 @@ type Launch = (PathBuf, String);
 /// The use of `pool` and what the live runs in it hold, with cgroups read
 /// beneath `root`. A run stays charged while its scope, its supervisor before
 /// an exit or a process in its own group survives, in whichever store launched
-/// it. A reservation whose launcher is alive holds its share until its run is
-/// live; one whose launcher is gone is stale and holds nothing. Reservations
-/// and registrations are shared by every store, so a launch here sees a launch
-/// elsewhere, and each launch is charged once however many of its records a
-/// scan finds. `reap` removes stale reservations and retired registrations;
-/// status reads with it unset so it writes nothing.
+/// it. A reservation holds a launch's share while any process of its run
+/// survives, and while its launcher lives before it has recorded one; it holds
+/// nothing once neither remains. Reservations and registrations are shared by
+/// every store, so a launch here sees a launch elsewhere, and each launch is
+/// charged once however many of its records a scan finds. `reap` removes spent
+/// reservations and retired registrations; status reads with it unset so it
+/// writes nothing.
 fn usage_in(store: &crate::RunStore, pool: &Pool, root: &Path, reap: bool) -> Result<Usage> {
     let (working_set_bytes, unreadable) = pool_use(pool, root);
     let mut usage = Usage {
@@ -1059,7 +1060,7 @@ fn reservation_hold(
         .then(|| pool.held(pending.requested_bytes, None))
 }
 
-/// A launch's claim on its pool from admission until its run is live.
+/// A launch's claim on its pool, from admission until its run is registered.
 #[derive(Debug, Deserialize, Serialize)]
 struct Pending {
     handle: String,

@@ -2332,8 +2332,8 @@ fn start_plan(
         None
     };
     let paths = store.create_run(Some(&plan.label), plan.backend.as_str())?;
-    // Held until the run's scope exists or its launch fails, when the run
-    // itself is what admission charges.
+    // Held from admission until the run is registered, when the pool charges
+    // the run itself; a launch that fails before its run starts releases it.
     let reservation = admission
         .map(|lock| lock.reserve(store, &paths.handle, plan.memory.requested_bytes))
         .transpose()?;
