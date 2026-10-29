@@ -501,6 +501,18 @@ impl Drop for BackendGroup {
     }
 }
 
+/// The backend of the only run in `state`'s store, so a fixture whose
+/// assertion fails before it reads the launch's handle still leaves nothing
+/// running.
+fn recorded_backend(state: &Path) -> Option<BackendGroup> {
+    let store = RunStore::new(state.join("agent-delegate"));
+    let paths = store.list_paths().ok()?;
+    let paths = paths.first()?;
+    Some(BackendGroup(
+        paths.read_meta().ok()?.child_pid? as libc::pid_t,
+    ))
+}
+
 /// Wait until the run's supervising process has exited, so its own event
 /// writes cannot race a snapshot of the store.
 fn wait_supervisor_gone(fixture: &Fixture, handle: &str) {
@@ -1899,6 +1911,7 @@ fn a_failed_registration_keeps_the_live_runs_room() {
     let output = first.wait_with_output().unwrap();
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
+    let _backend = recorded_backend(&fixture.state);
     assert!(output.status.success(), "the run did not start: {stderr}");
     assert!(stderr.contains("pool-run-unregistered"), "{stderr}");
     let handle = stdout
@@ -1906,7 +1919,6 @@ fn a_failed_registration_keeps_the_live_runs_room() {
         .find_map(|line| line.strip_prefix("handle: "))
         .unwrap()
         .to_owned();
-    let _backend = BackendGroup::of(&fixture, &handle);
     // Recovering from the storage error restores the registration path.
     fs::remove_file(pool.join("runs")).unwrap();
 
@@ -1970,6 +1982,7 @@ fn a_launch_publishing_its_registration_is_charged_once() {
         1,
         "the reservation waits at the held lock"
     );
+    let _backend = recorded_backend(&fixture.state);
     let status = status_in(&fixture, &fixture.root.join("state-b"), &base);
     assert!(
         status.contains("1 live run hold 6.0 GiB more"),
@@ -1987,7 +2000,6 @@ fn a_launch_publishing_its_registration_is_charged_once() {
         .find_map(|line| line.strip_prefix("handle: "))
         .unwrap()
         .to_owned();
-    let _backend = BackendGroup::of(&fixture, &handle);
     drop(lock);
     assert_eq!(reservations(&base).len(), 1);
     assert_eq!(registrations(&base).len(), 1);
