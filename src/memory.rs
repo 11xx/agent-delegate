@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -741,8 +742,8 @@ pub struct Usage {
     /// is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unreadable: Option<String>,
-    /// The store's live runs in the pool and its launches that hold a
-    /// reservation for one.
+    /// The live runs in the pool, whichever store launched them, and the
+    /// launches of any store still holding a reservation for one.
     pub runs: usize,
     /// What they hold beyond the pool's working set.
     pub held_bytes: u64,
@@ -846,13 +847,20 @@ fn recorded_exit_of(root: &Path, handle: &str) -> bool {
         .is_ok_and(|paths| recorded_exit(&paths))
 }
 
+/// A launch as the pool identifies it: the store holding its run record and
+/// the handle naming it there. A scan meets one launch as that store's run
+/// record, as the registration it publishes and, until the registration is
+/// visible, as its reservation; all three name one run.
+type Launch = (PathBuf, String);
+
 /// The use of `pool` and what the live runs in it hold, with cgroups read
 /// beneath `root`. A run stays charged while its scope, its supervisor before
 /// an exit or a process in its own group survives, in whichever store launched
 /// it. A reservation whose launcher is alive holds its share until its run is
 /// live; one whose launcher is gone is stale and holds nothing. Reservations
 /// and registrations are shared by every store, so a launch here sees a launch
-/// elsewhere. `reap` removes stale reservations and retired registrations;
+/// elsewhere, and each launch is charged once however many of its records a
+/// scan finds. `reap` removes stale reservations and retired registrations;
 /// status reads with it unset so it writes nothing.
 fn usage_in(store: &crate::RunStore, pool: &Pool, root: &Path, reap: bool) -> Result<Usage> {
     let (working_set_bytes, unreadable) = pool_use(pool, root);
@@ -862,7 +870,8 @@ fn usage_in(store: &crate::RunStore, pool: &Pool, root: &Path, reap: bool) -> Re
         ..Usage::default()
     };
     let processes = Processes::new(root);
-    let mut live = std::collections::HashSet::new();
+    let mine = canonical(store.root());
+    let mut charged: HashSet<Launch> = HashSet::new();
     for paths in store.list_paths()? {
         let Ok(meta) = paths.read_meta() else {
             continue;
@@ -883,55 +892,27 @@ fn usage_in(store: &crate::RunStore, pool: &Pool, root: &Path, reap: bool) -> Re
         }
         usage.runs += 1;
         usage.held_bytes += run_hold(pool, memory, root);
-        live.insert(paths.handle);
+        charged.insert((mine.clone(), paths.handle.clone()));
     }
     #[cfg(test)]
     tests::between_scans(store);
-    let key = pool.key();
-    match fs::read_dir(reservations_dir(pool)?) {
-        Ok(entries) => {
-            for entry in entries {
-                let path = entry.context("read memory reservation entry")?.path();
-                if path.extension().is_none_or(|extension| extension != "json") {
-                    continue;
-                }
-                let Some(pending) = fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Pending>(&bytes).ok())
-                else {
-                    continue;
-                };
-                if !crate::process::recorded_process_alive(pending.pid, pending.start_time_ticks) {
-                    if reap {
-                        let _ = fs::remove_file(&path);
-                    }
-                    continue;
-                }
-                if pending.pool != key || live.contains(&pending.handle) {
-                    continue;
-                }
-                usage.runs += 1;
-                usage.held_bytes += pool.held(pending.requested_bytes, None);
-            }
-        }
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(error).context("read memory reservations")
-        }
-        Err(_) => {}
-    }
-    charge_registrations(store, pool, root, &processes, reap, &mut usage)?;
+    // A registration is what every other store charges once a launch has
+    // started, so it is read before the reservation it replaces.
+    charge_registrations(pool, root, &processes, reap, &mut charged, &mut usage)?;
+    charge_reservations(pool, reap, &mine, &mut charged, &mut usage)?;
     Ok(usage)
 }
 
 /// Charge what the pool's registrations hold for other stores, and retire the
 /// ones whose runs have no process left. A registration is the only thing that
-/// keeps a live run's hold visible to another store's launch.
+/// keeps a live run's hold visible to another store's launch, and a launch
+/// whose store-recorded run is already charged is one run, not two.
 fn charge_registrations(
-    store: &crate::RunStore,
     pool: &Pool,
     root: &Path,
     processes: &Processes,
     reap: bool,
+    charged: &mut HashSet<Launch>,
     usage: &mut Usage,
 ) -> Result<()> {
     let entries = match fs::read_dir(active_dir(pool)?) {
@@ -939,7 +920,6 @@ fn charge_registrations(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error).context("read pool run registrations"),
     };
-    let mine = canonical(store.root());
     let key = pool.key();
     for entry in entries {
         let path = entry.context("read pool run registration entry")?.path();
@@ -964,11 +944,70 @@ fn charge_registrations(
             }
             continue;
         }
-        if record.store == mine {
+        if !charged.insert((record.store.clone(), record.handle.clone())) {
             continue;
         }
         usage.runs += 1;
         usage.held_bytes += run_hold(pool, &record.memory, root);
+    }
+    Ok(())
+}
+
+/// Charge each launch its reservation still stands for, and retire the
+/// reservations whose launching process is gone. A launch already charged
+/// through its run record or its registration is skipped, so the records that
+/// coexist while a launch publishes charge it once.
+fn charge_reservations(
+    pool: &Pool,
+    reap: bool,
+    mine: &Path,
+    charged: &mut HashSet<Launch>,
+    usage: &mut Usage,
+) -> Result<()> {
+    let key = pool.key();
+    match fs::read_dir(reservations_dir(pool)?) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry.context("read memory reservation entry")?.path();
+                if path.extension().is_none_or(|extension| extension != "json") {
+                    continue;
+                }
+                let Some(pending) = fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Pending>(&bytes).ok())
+                else {
+                    continue;
+                };
+                if pending.pool != key {
+                    continue;
+                }
+                let identity = pending.identity();
+                let already = match &identity {
+                    Some(identity) => charged.contains(identity),
+                    // A reservation written before its store was recorded
+                    // names its launch by handle alone.
+                    None => charged.contains(&(mine.to_path_buf(), pending.handle.clone())),
+                };
+                if already {
+                    continue;
+                }
+                if !crate::process::recorded_process_alive(pending.pid, pending.start_time_ticks) {
+                    if reap {
+                        let _ = fs::remove_file(&path);
+                    }
+                    continue;
+                }
+                usage.runs += 1;
+                usage.held_bytes += pool.held(pending.requested_bytes, None);
+                if let Some(identity) = identity {
+                    charged.insert(identity);
+                }
+            }
+        }
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).context("read memory reservations")
+        }
+        Err(_) => {}
     }
     Ok(())
 }
@@ -979,10 +1018,23 @@ struct Pending {
     handle: String,
     /// The pool's identity, which every store's launches agree on.
     pool: String,
+    /// The store whose run record this launch writes. Absent in a reservation
+    /// written before the store was recorded.
+    #[serde(default)]
+    store: Option<PathBuf>,
     requested_bytes: u64,
     /// The launching process, whose exit makes the reservation stale.
     pid: u32,
     start_time_ticks: u64,
+}
+
+impl Pending {
+    /// The launch this reservation belongs to, as every scan names it.
+    fn identity(&self) -> Option<Launch> {
+        self.store
+            .as_ref()
+            .map(|store| (canonical(store), self.handle.clone()))
+    }
 }
 
 fn reservations_dir(pool: &Pool) -> Result<PathBuf> {
@@ -1138,13 +1190,19 @@ fn lock_file(path: &Path) -> Result<fs::File> {
 }
 
 impl AdmissionLock {
-    /// Reserve what `requested_bytes` holds for run `handle` and release the
-    /// lock.
-    pub fn reserve(self, handle: &str, requested_bytes: u64) -> Result<Reservation> {
+    /// Reserve what `requested_bytes` holds for run `handle` of `store` and
+    /// release the lock.
+    pub fn reserve(
+        self,
+        store: &crate::RunStore,
+        handle: &str,
+        requested_bytes: u64,
+    ) -> Result<Reservation> {
         let pid = std::process::id();
         let pending = Pending {
             handle: handle.to_owned(),
             pool: self.pool.key(),
+            store: Some(canonical(store.root())),
             requested_bytes,
             pid,
             start_time_ticks: crate::process::process_start_time_ticks(pid)
@@ -1174,7 +1232,7 @@ impl AdmissionLock {
 /// so a scan in progress sees either the reservation or the live run it
 /// became. The drop waits at most [`RETIRE_WAIT`] for that lock, so a stalled
 /// scan never holds a started launch; a reservation it cannot retire stays
-/// behind, where scans count it once beside its live run and reap it once
+/// behind, where scans charge it once beside its live run and reap it once
 /// its launcher is gone. Its holder must hold no run-store lock when it drops.
 pub struct Reservation {
     path: PathBuf,
@@ -1189,8 +1247,7 @@ impl Reservation {
     /// Publish the run this reservation became, so every store's launch
     /// charges it, and retire the reservation. The registration is written
     /// before the reservation is unlinked, so a scan counts one or the other,
-    /// and a registration outlives an unretired reservation without being
-    /// counted twice.
+    /// and a scan that meets both charges one run.
     pub fn publish(self, store: &crate::RunStore, paths: &crate::RunPaths) -> Result<()> {
         let meta = paths.read_meta()?;
         let Some(memory) = meta.memory.clone() else {
@@ -2101,7 +2158,7 @@ mod tests {
         write_run_meta(&launch, None);
         let reservation = lock_admission(&pool)
             .unwrap()
-            .reserve(&launch.handle, GIB)
+            .reserve(&store, &launch.handle, GIB)
             .unwrap();
 
         let (paused, pause_reached) = std::sync::mpsc::channel();

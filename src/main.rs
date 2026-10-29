@@ -2335,7 +2335,7 @@ fn start_plan(
     // Held until the run's scope exists or its launch fails, when the run
     // itself is what admission charges.
     let reservation = admission
-        .map(|lock| lock.reserve(&paths.handle, plan.memory.requested_bytes))
+        .map(|lock| lock.reserve(store, &paths.handle, plan.memory.requested_bytes))
         .transpose()?;
     let brief = match plan.context.as_ref() {
         Some(context) => with_computer_use_context(&brief, context)?,

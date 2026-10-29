@@ -1873,6 +1873,157 @@ fn admission_charges_a_live_run_of_every_store() {
     release(&accounting, &held, deadline);
 }
 
+/// Claim: the pool charges one launch once, from its reservation to the
+/// registration that takes over, whichever store reads it. A 6 GiB launch in
+/// store A whose retirement times out leaves its reservation beside its
+/// registration; store B reads one live run there and admits a further 8 GiB
+/// against a 16 GiB ledger. Rejects counting both records, which reads the
+/// launch as two runs holding 12 GiB and refuses a request that fits.
+#[test]
+fn a_launch_publishing_its_registration_is_charged_once() {
+    let deadline = Instant::now() + EVENT_WAIT;
+    let fixture = Fixture::new(true);
+    fixture.write_config(r#"{"memory_total":"16G"}"#);
+    let (reached, release_signal) = hold_launch_in_spawn(&fixture);
+    let base = fixture.root.join("pool");
+    let first = spawn_in(&fixture, &fixture.state, &base, "wait", "6G");
+    wait_until(deadline, "the first launch reached its spawn", || {
+        reached.exists()
+    });
+    let pool = pool_directory(&base);
+    assert_eq!(reservations(&base).len(), 1, "the launch reserved its room");
+    // A reader of the pool holds the admission lock across the launch's
+    // publication, so its retirement times out and leaves both records.
+    let lock = hold_admission_lock(&pool);
+    fs::write(&release_signal, "").unwrap();
+    wait_until(
+        deadline,
+        "the first launch published its registration",
+        || !registrations(&base).is_empty(),
+    );
+    assert_eq!(
+        reservations(&base).len(),
+        1,
+        "the reservation waits at the held lock"
+    );
+    let status = status_in(&fixture, &fixture.root.join("state-b"), &base);
+    assert!(
+        status.contains("1 live run hold 6.0 GiB more"),
+        "store B read one launch as more than one run: {status}"
+    );
+    let output = first.wait_with_output().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let handle = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: "))
+        .unwrap()
+        .to_owned();
+    let _backend = BackendGroup::of(&fixture, &handle);
+    drop(lock);
+    assert_eq!(reservations(&base).len(), 1);
+    assert_eq!(registrations(&base).len(), 1);
+
+    let second = launch_in_raw(&fixture, &fixture.root.join("state-b"), &base, "fast", "8G");
+    let stderr = String::from_utf8_lossy(&second.stderr).into_owned();
+    assert!(
+        second.status.success(),
+        "a 6 GiB live run left no room for 8 GiB in a 16 GiB ledger: {stderr}"
+    );
+    let second_stdout = String::from_utf8(second.stdout).unwrap();
+    let second_handle = second_stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: "))
+        .unwrap();
+    wait_exit_record(
+        &RunStore::new(fixture.root.join("state-b/agent-delegate"))
+            .paths(second_handle)
+            .unwrap(),
+        deadline,
+    );
+    release(&fixture, &handle, deadline);
+}
+
+/// Launch `mode` in `state` sharing `pool`, without waiting for it to end.
+fn spawn_in(
+    fixture: &Fixture,
+    state: &Path,
+    pool: &Path,
+    mode: &str,
+    cap: &str,
+) -> std::process::Child {
+    let mut command = fixture.command(mode);
+    command
+        .env("XDG_STATE_HOME", state)
+        .env("AGENT_DELEGATE_ADMISSION_DIR", pool)
+        .args(["run", "--profile", "extract", "--backend", "pi", "--repo"])
+        .arg(&fixture.repo)
+        .arg("--brief")
+        .arg(&fixture.brief)
+        .args(["--memory-max", cap])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.spawn().unwrap()
+}
+
+/// What `status` reports to a store in `state` that shares `pool`.
+fn status_in(fixture: &Fixture, state: &Path, pool: &Path) -> String {
+    let output = fixture
+        .command("fast")
+        .env("XDG_STATE_HOME", state)
+        .env("AGENT_DELEGATE_ADMISSION_DIR", pool)
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// The one pool directory the launchers under `base` share.
+fn pool_directory(base: &Path) -> PathBuf {
+    let mut pools: Vec<PathBuf> = fs::read_dir(base)
+        .unwrap_or_else(|error| panic!("read {}: {error}", base.display()))
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(
+        pools.len(),
+        1,
+        "one pool under {}: {pools:?}",
+        base.display()
+    );
+    pools.pop().unwrap()
+}
+
+/// Hold `pool`'s admission lock until the returned file is dropped.
+fn hold_admission_lock(pool: &Path) -> fs::File {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(pool.join("memory-admission.lock"))
+        .unwrap();
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    assert_eq!(locked, 0, "lock the pool's admission");
+    file
+}
+
+/// Wait for the run record at `paths` to hold its exit.
+fn wait_exit_record(paths: &agent_delegate::RunPaths, deadline: Instant) {
+    wait_until(deadline, "the run wrote its exit record", || {
+        paths.read_exit().unwrap().is_some()
+    });
+}
+
 /// Launch `mode` in `state`, sharing `pool` with every other store, and
 /// return the handle and stderr of a launch that started.
 fn launch_in(
@@ -1928,19 +2079,33 @@ fn launch_in_raw(
     command.output().unwrap()
 }
 
-/// The pool's pending reservations.
-fn reservations(pool: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(pool.join("reservations")) else {
+/// The pending reservations in the pools under `base`, named for the pools'
+/// directories rather than for `base` itself.
+fn reservations(base: &Path) -> Vec<PathBuf> {
+    record_files(base, "reservations")
+}
+
+/// The run registrations in the pools under `base`.
+fn registrations(base: &Path) -> Vec<PathBuf> {
+    record_files(base, "runs")
+}
+
+/// The `*.json` records under `kind` in every pool directory beneath `base`.
+fn record_files(base: &Path, kind: &str) -> Vec<PathBuf> {
+    let Ok(pools) = fs::read_dir(base) else {
         return Vec::new();
     };
-    entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
+    let mut records = Vec::new();
+    for pool in pools.flatten() {
+        let Ok(entries) = fs::read_dir(pool.path().join(kind)) else {
+            continue;
+        };
+        records.extend(entries.flatten().map(|entry| entry.path()).filter(|path| {
             path.extension()
                 .is_some_and(|extension| extension == "json")
-        })
-        .collect()
+        }));
+    }
+    records
 }
 
 /// End a fixture run whose backend outlives its supervisor.

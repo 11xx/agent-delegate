@@ -308,16 +308,17 @@ whatever store they come from. The lock and the reservations live in
 store under that state home shares one ledger for each pool, and
 `AGENT_DELEGATE_ADMISSION_DIR` names another directory for a store whose state
 lives elsewhere. The reservation charges what the run holds from admission
-until the run's scope exists or its launch fails. Retiring it takes the same
-lock, so a reading launch sees every starting run either as its reservation or
-as a live run, never as neither. A started launch waits at most two seconds
-for that lock; a reservation it cannot retire then stays behind, counted once
-beside its live run. A reservation whose launching process is gone is stale
-and charges nothing. Codex daemon runs and queued computer-use follow-ups skip
-admission. Supervisor scopes live outside the slice, under the user manager's
-default slice, and so does a backend whose memory scope could not start; only
-the host-headroom check sees their memory, as it sees the dispatching harness
-and its shells.
+until the run is registered, and a launch that fails before its run starts
+retires it. A started run's registration takes that charge over, so a reading
+launch meets every starting run as its reservation or as its live run, never
+as neither, and meets one run where both records coexist. A started launch
+waits at most two seconds for that lock; a reservation it cannot retire then
+stays behind, charged once beside its live run. A reservation whose launching
+process is gone is stale and charges nothing. Codex daemon runs and queued
+computer-use follow-ups skip admission. Supervisor scopes live outside the
+slice, under the user manager's default slice, and so does a backend whose
+memory scope could not start; only the host-headroom check sees their memory,
+as it sees the dispatching harness and its shells.
 
 Each memory scope is `agent-delegate-<handle>.scope`, after a start probe
 `agent-delegate-probe-<handle>.scope`. Both names are bounded like helper
