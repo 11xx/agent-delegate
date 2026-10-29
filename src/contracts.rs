@@ -117,7 +117,9 @@ scope exists or the launch fails. The lock and the reservations live under
 the user's state home (AGENT_DELEGATE_ADMISSION_DIR names another directory),
 so separate stores on one host share one ledger per pool. Retiring a
 reservation takes the same lock, so a launch reading the pool sees each
-starting run as a reservation or a live run. A reservation whose launching
+starting run as a reservation or a live run. A live run of any store stays
+charged while any of its processes survives: its supervisor, a populated
+scope, or a process in its own process group. A reservation whose launching
 process is gone is stale and charges nothing. Codex daemon runs and queued
 computer-use follow-ups skip admission. Supervisor scopes sit outside the
 slice, as does a backend whose memory scope could not start.

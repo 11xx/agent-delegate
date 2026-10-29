@@ -265,9 +265,14 @@ is charged its hold beyond its scope's own `memory.current`, so a run whose
 scope already uses more than its hold adds nothing beyond that use; under
 `accounting` there is no per-run counter, so each run's whole hold is charged;
 under the `ledger` nothing is measured, so every live or starting run is
-charged its full request. The sum runs over the store's live runs in the
-pool, each with no exit record and a live supervisor, and over the pool's
-reservations.
+charged its full request. The sum runs over the pool's live runs, whichever
+store launched them, and over its reservations. A run is live while any of its
+processes survives: its supervisor, a populated scope, or a process in its own
+process group. Neither an exit record nor a dead supervisor ends it, because a
+supervisor records an exit as soon as the backend exits and a killed
+supervisor's backend can outlive it. A launch registers its run in the pool's
+own directory, so another store's launch charges it, and a scan retires that
+registration only once the run has no process left.
 
 A counter nobody can read is never nothing. A scope cgroup that is unrecorded
 or cannot be read is charged the run's whole hold. A pool whose use cannot be
