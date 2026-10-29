@@ -96,30 +96,52 @@ names the mechanism that would bound a launch, the capacity, clamped to every
 visible enclosing memory.max, and its source, the budget, the working set,
 what live runs hold, the pressure and whether a per-run mechanism is
 available, then the host's headroom.
-reserve memory against later simultaneous growth. A refused run records
-nothing and the refusal names the figures: pass a smaller --memory-max, wait
-for a run to finish, or pass --memory-overcommit to start it with a warning,
-still under the limits the kernel enforces on the pool. A run is also refused
-while the pool's own memory.pressure full avg10 is at or above
-memory_pressure_full (default 1%): the brake holds new runs and kills
-nothing, and host-wide pressure never brakes. A run is also refused while the
-host's MemAvailable (from /proc/meminfo) is below memory_host_reserve, 6 GiB
-by default where the pool is not itself a limit and 1 GiB where it is an
-enclosing cgroup, whose limit already protects the host outside it: pressure
-outside the pool, from the desktop, browsers and lead harnesses, is what pool
-accounting cannot see. That refusal names MemAvailable and the reserve; free
-memory, wait for a run, lower the reserve or pass --memory-overcommit, which
-overrides the budget, the headroom and the brake. An unreadable MemAvailable
-refuses nothing. Nothing queues. Admission is serialized per pool rather than
-per store: a launch holds the pool's lock while it reads what admission
-charges and writes a reservation, which charges the run's hold until the run's
-scope exists or the launch fails. The lock and the reservations live under
-the user's state home (AGENT_DELEGATE_ADMISSION_DIR names another directory),
-so separate stores on one host share one ledger per pool. Retiring a
-reservation takes the same lock, so a launch reading the pool sees each
-starting run as a reservation or a live run. A live run of any store stays
-charged while its scope or its own process group holds a process, and while
-its supervisor runs before the run records an exit. A reservation whose launching
+Admission counts use, not requests. It is against the pool the mechanism
+names: the slice under systemd, the enclosing cgroup under accounting, and
+nothing measured under the ledger. The budget is the pool's capacity less
+memory_reserve, clamped to the pool's own memory.high where the host owns it:
+memory_reserve defaults to max(1 GiB, 10% of the capacity) for an enclosing
+cgroup and to zero elsewhere, since a pool agent-delegate throttles is
+budgeted at its own capacity. A run starts only while the pool's working set,
+memory.current less the reclaimable inactive_file (the whole current while
+memory.stat leaves it unread), plus the runs' holds, plus the new run's
+--memory-max fit the budget. A hold is min(request, 1 GiB): charged beyond its
+scope's memory.current under systemd, wholly under accounting, which has no
+per-run counter, and as its full request under the ledger, which measures
+nothing. A counter that cannot be read is never zero: an unrecorded or
+unreadable scope charges the whole hold, and a pool whose use cannot be read
+refuses the run, naming the failure, unless --memory-overcommit is given. A
+slice no scope has created yet counts as empty. A hold allows for runs that
+have not grown yet; it does not reserve memory against later simultaneous
+growth. A refused run records nothing and the refusal names the figures: pass
+a smaller --memory-max, wait for a run to finish, or pass --memory-overcommit
+to start it with a warning, still under the limits the kernel enforces on the
+pool. A run is also refused while the pool's own memory.pressure full avg10 is
+at or above memory_pressure_full (default 1%): the brake holds new runs and
+kills nothing, and host-wide pressure never brakes. A run is also refused
+while the host's MemAvailable (from /proc/meminfo) is below
+memory_host_reserve, 6 GiB by default where the pool is not itself a limit and
+1 GiB where it is an enclosing cgroup, whose limit already protects the host
+outside it: pressure outside the pool, from the desktop, browsers and lead
+harnesses, is what pool accounting cannot see. That refusal names MemAvailable
+and the reserve; free memory, wait for a run, lower the reserve or pass
+--memory-overcommit, which overrides the budget, the headroom and the brake.
+An unreadable MemAvailable refuses nothing. Nothing queues. Admission is
+serialized per pool rather than per store: a launch holds the pool's lock
+while it reads what admission charges and writes a reservation, which charges
+the run's hold from admission until the run is registered, and a launch that
+fails before its run starts retires it. The lock and the reservations live
+under the user's state home (AGENT_DELEGATE_ADMISSION_DIR names another
+directory), so separate stores on one host share one ledger per pool. A
+started run is registered under the pool, for every store to charge, and
+retiring its reservation takes the same lock, so a launch reading the pool
+meets each starting run as a reservation or as a live run, and meets one run
+while both records exist: the registration takes that charge over. A
+registration that cannot be written leaves the reservation charging the live
+run, and the launch warns pool-run-unregistered beside the run that started.
+A run of any store stays charged while its scope or its own process group
+holds a process, and while its supervisor runs before the run records an
+exit. A reservation whose launch recorded no process and whose launching
 process is gone is stale and charges nothing. Codex daemon runs and queued
 computer-use follow-ups skip admission. Supervisor scopes sit outside the
 slice, as does a backend whose memory scope could not start.
