@@ -332,7 +332,7 @@ fn steer_support(paths: &RunPaths, meta: Option<&RunMeta>, ended: bool) -> Steer
         return blocked("run metadata is unreadable");
     };
     if crate::control::steer_support(meta).is_none() {
-        return blocked("run was not started --steerable");
+        return blocked("live input is disabled for this run");
     }
     match crate::control::steer_unavailable(paths) {
         Ok(None) => SteerSupport::Ready,

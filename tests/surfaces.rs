@@ -1848,7 +1848,7 @@ fn empty_report_collection_bounds_and_normalizes_logs_without_changing_exit_or_a
             &fixture.bin.join("claude"),
             r#"#!/usr/bin/env python3
 import json, sys
-sys.stdin.read()
+sys.stdin.readline() if '--input-format' in sys.argv else sys.stdin.read()
 print(json.dumps({'type':'assistant','message':{'content':[{'type':'thinking','thinking':'opaque','signature':'signature-'+('x'*200000)}]}}))
 print(json.dumps({'type':'assistant','message':{'content':[{'type':'text','text':'useful diagnostic'}, {'type':'tool_use','input':{'payload':'verbose-tool-payload'}}, {'type':'thinking','signature':'hidden-signature'}]}}))
 print('error: executor ended')

@@ -218,7 +218,7 @@ const SLEEPING_BACKEND: &str = "#!/bin/sh\nexec sleep 120\n";
 
 fn exiting_backend(session: &str) -> String {
     format!(
-        "#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{session}\"}}' '{{\"type\":\"result\",\"session_id\":\"{session}\",\"result\":\"done\"}}'\n"
+        "#!/bin/sh\nhead -n 1 > /dev/null\nprintf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{session}\"}}' '{{\"type\":\"result\",\"session_id\":\"{session}\",\"result\":\"done\"}}'\n"
     )
 }
 

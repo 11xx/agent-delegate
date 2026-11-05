@@ -743,7 +743,15 @@ PID. cancel-requested carries command_id, requester and reason. cancelled
 carries command_id and confirmed_by with its exit fields. executor-lost
 carries the recorded supervisor and child identities as evidence.
 steer HANDLE (--message TEXT | --brief FILE) [--command-id ID] [--json]
-delivers to a running --steerable Codex, Claude or Pi run. A terminal run
+delivers to a running run with live input enabled. Ordinary local Claude
+runs enable live input by default; --no-steerable selects plain stdin.
+Codex and Pi require --steerable. OpenCode, hosted and computer-use runs
+keep their own launch paths without live input. The default applies to run,
+resume, fork, rerun and automatic follow-ups. Explicit --steerable and
+--no-steerable conflict. Dispatch receipts and status report steering
+enabled/disabled and current availability with a reason; status JSON carries
+signals.steering {enabled, available, reason}. A disabled run can queue a
+brief with follow-up. A terminal run
 rejects it and names resume.
 follow-up HANDLE --brief FILE [--command-id ID] [--supersedes COMMAND-ID] [--json]
 retains queued briefs in submission order while a run is active. After the run
@@ -751,8 +759,8 @@ ends and host cleanup finishes, one resumed child receives all pending briefs,
 each labeled with its command id. The keeper and the resume it launches run
 the accepting agent-delegate's own executable image, so a reinstall still
 delivers and another agent-delegate on PATH never writes the resumed record.
-Claude, Pi and OpenCode batches use
-plain-text stdin without a prompt argument. On a terminal run it dispatches immediately,
+Claude batches use stream-json input; Pi and OpenCode batches use plain-text
+stdin, all without a prompt argument. On a terminal run it dispatches immediately,
 including any still-pending briefs. --supersedes replaces only its named queued
 command under that parent; an unknown, dispatched or terminal command is rejected.
 The replacement takes its own submission position in the queue.
@@ -1127,7 +1135,8 @@ codex
   'session id:' header.
 
 claude
-  steer: supported with run --steerable (stream-json input)
+  steer: enabled by default for ordinary local runs (stream-json input);
+         --no-steerable selects plain stdin
   follow-up: supported (supervised resume after exit)
   Fresh: claude -p --model <model> --effort <effort>
          --output-format stream-json --verbose --disable-slash-commands
@@ -1135,15 +1144,16 @@ claude
          --permission-mode bypassPermissions
          --append-system-prompt <headless-notice>[ <read-only-instruction>]
          --settings <bash-timeout-settings>
-         --
-  The brief is on plain-text stdin. Claude has no -C flag, so the child cwd is the repository. Every run uses
+         --input-format stream-json
+  The brief is a stream-json user message on stdin. Claude has no -C flag, so the child cwd is the repository. Every run uses
   bypassPermissions and has unfenced user access. A read-only profile, or an
   explicit --sandbox read-only, appends the read-only instruction to the
   system prompt; implement, execute and computer-use omit it, and a run
   without it requires an explicit --repo. A record carrying Claude's plan
   permission mode reads as read-only, and its follow-ups launch with
   bypassPermissions and the instruction.
-  Prompts use plain-text stdin with no prompt argument at every size,
+  Prompts use stdin with no prompt argument at every size. Ordinary local
+  runs use stream-json; --no-steerable and computer-use rounds use plain text,
   including follow-up batches and computer-use runtime context. Resume uses --resume <id>; fork adds
   --fork-session. Slash commands, Chrome, and the Agent tool are disabled so
   an executor cannot delegate onward; bypassPermissions still leaves Bash,

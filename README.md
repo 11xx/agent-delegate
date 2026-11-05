@@ -826,7 +826,7 @@ refuses it; none falls back to local-process behavior. `events --pending
 --run HANDLE` reads a hosted run's recorded event log as it does a local
 run's and calls no provider; a hosted run whose terminal event is not yet
 recorded is not pending. Selection by caller session leaves hosted runs out. Options that shape a local
-process (`--steerable`, `--memory-max`, `--sandbox`, `--attach` and the
+process (`--steerable`, `--no-steerable`, `--memory-max`, `--sandbox`, `--attach` and the
 others) refuse with `--hosted`.
 
 `--arc` refuses with `--hosted`. An Arc run dispatch binds a native executor
@@ -971,8 +971,19 @@ Codex resume or fork. Only a lead on the daemon with `multi_agent_v2` can
 use its native thread waiting; completion watches remain available to other
 leads.
 
-Steering delivers one message to a running run's input channel when launched
-with `--steerable`. Codex uses a dedicated `codex app-server` process and
+Ordinary local Claude runs accept live input by default. `--no-steerable`
+selects plain stdin; it conflicts with `--steerable`. This default applies to
+`run`, `resume`, `fork`, `rerun` and automatic follow-ups. Codex and Pi require
+`--steerable`; OpenCode, hosted runs and computer-use rounds keep their own
+launch paths without live input. Codex `--attach` prompts use exec.
+
+Dispatch receipts and `status` report whether steering is enabled and currently
+available, with the reason when unavailable. JSON status includes
+`signals.steering` with `enabled`, `available` and nullable `reason`. Startup
+failures retain the brief and terminal outcome. A disabled run can queue a
+brief with `follow-up`.
+
+Steering delivers one message to a running run's enabled input channel. Codex uses a dedicated `codex app-server` process and
 `turn/steer` with the live turn ID; Claude uses stream-json input and Pi uses
 RPC input. Codex rejects steering without a live turn, including between
 turns. Its thread retains the selected model, effort, cwd, sandbox and
@@ -1027,8 +1038,8 @@ stays accepted for another reader to reject.
 After the run exits and host cleanup finishes, one
 resumed child receives an ordered batch, with each brief labeled by its command
 ID. A terminal run dispatches immediately,
-including any pending briefs. Claude, Pi and OpenCode batches use
-plain-text stdin so the ordered batch fits the backend transport.
+including any pending briefs. Claude batches use stream-json input; Pi and OpenCode batches use plain-text
+stdin so the ordered batch fits the backend transport.
 
 Use `--supersedes COMMAND-ID` to withdraw one queued command under the same
 parent when submitting its replacement. The withdrawn command has outcome
@@ -2621,7 +2632,7 @@ Keys:
 - `s` steers: it opens `$EDITOR` (default `vi`) on an empty message and
   delivers what was written with `steer` into the running run. The key is
   offered where the control layer supports the invocation, the supervisor
-  is alive and the input channel is open: Claude or Pi started `--steerable`,
+  is alive and the input channel is open: Claude with live input enabled, Pi started `--steerable`,
   or a Codex app-server run with a live turn. Control-file changes refresh
   the hint, and reachability is checked again before the editor opens.
   Elsewhere it says why not. The message file is opened without waiting and
@@ -3038,15 +3049,16 @@ A same-backend `rerun` preserves the original images. Other backends and
 
 ## Backend contract
 
-Claude, Pi and OpenCode prompts use plain-text stdin with no prompt argument
-at every size, including ordered follow-up batches and computer-use runtime
-context. Steerable runs use their stream protocol.
+Prompts use stdin with no prompt argument at every size, including ordered
+follow-up batches and computer-use runtime context. Ordinary local Claude
+runs use stream-json; `--no-steerable` and computer-use rounds use plain text.
+Pi and OpenCode use plain text unless Pi explicitly selects `--steerable`.
 
 | Backend | Fresh invocation | Repository and isolation | Follow-up and session facts |
 | --- | --- | --- | --- |
 | `codex` | Without `--steerable`: `codex exec -s <sandbox> -C <repo> [--add-dir <git-common-dir>] -m <model> -c model_reasoning_effort="<effort>" [-o <report>] -` | The sandbox defaults to `danger-full-access`, the same unfenced user access every Claude and Pi run has, and a full-access run requires `--repo`; `--sandbox read-only`, `workspace-write` or `approve-for-me` narrows it. All exec runs pass `--skip-git-repo-check`, so task directories need not be Git work trees, including under `workspace-write`. The brief is on stdin through the final `-`. A workspace-write linked worktree automatically receives exactly one canonical Git common directory through `--add-dir` so Git objects, refs, and the Arc store remain writable, while read-only runs and ordinary repositories whose Git directory is inside the workspace receive no additional root. Under workspace-write, Codex keeps every writable root's `.git` read-only, and for a linked worktree it also keeps the per-worktree Git directory that the `.git` pointer resolves to, which holds the index and HEAD. The executor therefore cannot stage or commit; the caller commits its changes. | Global flags precede `resume` or `fork`; resume accepts an ID or `--last`, fork accepts an ID; the same root rule applies to fresh, raw-session, and stored-handle follow-ups; the session ID is printed in a `session id:` header. |
 | `codex --steerable` | `codex app-server` with stdio JSON-RPC | `initialize`, `thread/start`, and `turn/start` carry the brief and recorded settings; approval policy is `never`, or `on-request` with `approvalsReviewer=auto_review` for `approve-for-me`. The sandbox and linked-worktree writable roots match exec. `turn/steer` requires the live turn ID and a server receipt. The returned thread establishes activity identity; its pre-brief rollout position and the confirmed turn's matching native start/end records bound activity independently of timestamps. A persistent native rollout provides session and activity evidence; the final agent message supplies the report. The run supervisor owns memory limits and cancellation. | `thread/resume` and `thread/fork` select the recorded thread; a run without a live turn rejects steering. |
-| `claude` | `claude -p --model <model> --effort <effort> --output-format stream-json --verbose --disable-slash-commands --no-chrome --disallowedTools Agent --permission-mode bypassPermissions --append-system-prompt <headless-notice>[ <read-only-instruction>] --settings <bash-timeout-settings> --` | The child cwd is the explicit repository. Every run uses `bypassPermissions` and has unfenced user access. A read-only profile, or an explicit `--sandbox read-only`, appends the read-only instruction to the system prompt; `implement`, `execute`, and `computer-use` omit it and require `--repo`. Slash commands, Chrome, and the Agent tool are disabled; `bypassPermissions` still leaves Bash. The appended system prompt says the session is non-interactive and ends with its turn, so commands run in the foreground and a turn never ends on background work; every launch and follow-up carries it. A record carrying Claude's `plan` permission mode reads as read-only, and its follow-ups launch with `bypassPermissions` and the instruction. The end-of-options marker keeps a brief opening with a Markdown list or frontmatter from being read as a flag. | Resume uses `--resume <id>`; fork adds `--fork-session`; stream-json supplies the session ID and final report, while the native session file and agent-status provide liveness evidence. |
+| `claude` | `claude -p --model <model> --effort <effort> --output-format stream-json --verbose --disable-slash-commands --no-chrome --disallowedTools Agent --permission-mode bypassPermissions --append-system-prompt <headless-notice>[ <read-only-instruction>] --settings <bash-timeout-settings> --input-format stream-json` | The brief is a stream-json user message on stdin. `--no-steerable` and computer-use rounds use plain stdin with the trailing `--` marker. The child cwd is the explicit repository. Every run uses `bypassPermissions` and has unfenced user access. A read-only profile, or an explicit `--sandbox read-only`, appends the read-only instruction to the system prompt; `implement`, `execute`, and `computer-use` omit it and require `--repo`. Slash commands, Chrome, and the Agent tool are disabled; `bypassPermissions` still leaves Bash. The appended system prompt says the session is non-interactive and ends with its turn, so commands run in the foreground and a turn never ends on background work; every launch and follow-up carries it. A record carrying Claude's `plan` permission mode reads as read-only, and its follow-ups launch with `bypassPermissions` and the instruction. | Resume uses `--resume <id>`; fork adds `--fork-session`; stream-json supplies the session ID and final report, while the native session file and agent-status provide liveness evidence. |
 | `claude --hosted` | `<hosted-adapter> session create --dispatch <run>/dispatch.json --request-id agent-delegate-<handle> --checkout <repo>` | No local backend process: the adapter runs from an argv in the checkout with stdin closed, in its own process group, under `--hosted-timeout`. The run record is reserved and synced, then the attempt, before it runs. See [Hosted runs](#hosted-runs). | No resume, fork, follow-up, steering or cancellation; `reconcile` runs `session find --request-id <id>` and never creates; `wait`, `follow` and `events --run` run `session observe --session-id <id> --after <cursor>`. |
 | `pi` | `pi -p --provider <provider> --model <model> --thinking <effort> --session-id <caller-minted-id> [isolation flags] [--append-system-prompt <read-only-instruction>] --` | The child cwd is the repository because Pi has no `-C`. Every run keeps Pi's default tools and has full user access. When `--sandbox` is omitted, `implement`, `execute`, and `computer-use` use write mode and every other profile passes the read-only instruction with `--append-system-prompt`; an explicit `--sandbox` override wins and a profile mismatch is warned before launch. Every invocation excludes the `subagent` tool with `--exclude-tools subagent` while retaining default extensions for registry reporting. Write mode requires an explicit `--repo`; clean-room mode adds `--no-extensions`, `--no-skills`, and `--no-context-files`. A record carrying a tool allowlist drawn only from `read`, `grep`, `find` and `ls` reads as read-only, and its follow-ups launch with the instruction and no allowlist. | Resume uses `--session`; fork uses `--fork`; the provider is always explicit. |
 | `opencode` | `opencode2 run -m <provider>/<model> --` | OpenCode v2 has no `--dir` flag, so the child working directory is the repository; it has no OS sandbox. The `OpenCode Go` auth entry from `opencode2 auth list` is required before launch. The provider declares no variants, so a `default` route omits `#variant`; every effort currently resolved by `agent-routing` is concrete (`low` or `max`) and is refused before launch. No routing profile names this backend; reinstating one needs the provider to declare those variants, `agent-routing` to add a variant with `backends = ["opencode"]`, and an unattended-approval answer, because a permission prompt ends a non-interactive run with exit 0 and no verdict. The brief is on stdin with no message argument, so OpenCode records it as written; `opencode2 run` wraps each message argument holding a space in quotes. | Resume uses `--session <id>`; fork uses `--session <id> --fork`. |

@@ -104,6 +104,7 @@ impl FirstArtifactObservation {
 /// for progress, and an unregistered harness session cannot stand in for death.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct StatusSignals {
+    pub steering: crate::control::SteeringStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<crate::memory::MemoryObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -226,6 +227,7 @@ pub fn render_status(signals: &StatusSignals) -> String {
         signals.backend_session_file,
         signals.exit,
     );
+    report.push_str(&format!("steering: {}\n", signals.steering.render()));
     if let Some(placement) = &signals.supervisor_unit {
         report.push_str(&format!("supervisor unit: {}\n", placement.render()));
     }
@@ -367,6 +369,7 @@ fn build_status_signals(
         .map(crate::watch::render_completion_watch);
 
     Ok(StatusSignals {
+        steering: crate::control::steering_status(paths, meta),
         memory,
         claude_bash_timeouts: meta.claude_bash_timeouts,
         codex_daemon: meta.codex_daemon.clone(),

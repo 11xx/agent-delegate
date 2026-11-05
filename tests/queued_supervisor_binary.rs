@@ -103,7 +103,7 @@ esac
 /// A Claude worker that holds its first turn open until the gate exists.
 const CLAUDE: &str = r#"#!/usr/bin/env python3
 import json, os, sys, time
-sys.stdin.read()
+sys.stdin.readline() if '--input-format' in sys.argv else sys.stdin.read()
 session = '00000000-0000-4000-8000-000000000001'
 print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': session}), flush=True)
 while not os.path.exists(os.environ['FAKE_GATE']):

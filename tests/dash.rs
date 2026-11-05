@@ -319,7 +319,7 @@ fn rows_say_whether_steer_can_reach_the_run() {
     let fixture = Fixture::new();
     let gate = fixture.root.join("gate");
     let steerable = fixture.launch_with("s", Some(&gate), &["--steerable"]);
-    let plain = fixture.launch("s", Some(&gate));
+    let plain = fixture.launch_with("s", Some(&gate), &["--no-steerable"]);
     let finished = fixture.launch("s", None);
     fixture.await_exit(&finished, deadline);
 
@@ -334,7 +334,7 @@ fn rows_say_whether_steer_can_reach_the_run() {
     assert_eq!(steer_of(&steerable), SteerSupport::Ready);
     assert_eq!(
         steer_of(&plain),
-        SteerSupport::Blocked("run was not started --steerable".into())
+        SteerSupport::Blocked("live input is disabled for this run".into())
     );
     assert_eq!(
         steer_of(&finished),

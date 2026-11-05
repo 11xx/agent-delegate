@@ -543,6 +543,37 @@ pub fn steer_support(meta: &RunMeta) -> Option<&'static str> {
     }
 }
 
+/// Configured input transport and its current reachability.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+pub struct SteeringStatus {
+    pub enabled: bool,
+    pub available: bool,
+    pub reason: Option<String>,
+}
+
+impl SteeringStatus {
+    pub fn render(&self) -> String {
+        let configured = if self.enabled { "enabled" } else { "disabled" };
+        match &self.reason {
+            Some(reason) => format!("{configured}; unavailable: {reason}"),
+            None => format!("{configured}; available"),
+        }
+    }
+}
+
+pub fn steering_status(paths: &RunPaths, meta: &RunMeta) -> SteeringStatus {
+    let reason = read_controls(paths)
+        .and_then(|controls| steer_reason(paths, meta, &controls))
+        .unwrap_or_else(|_| {
+            Some("steering state is unreadable; live input cannot be verified".into())
+        });
+    SteeringStatus {
+        enabled: steer_support(meta).is_some(),
+        available: reason.is_none(),
+        reason,
+    }
+}
+
 /// Why the current run cannot receive live input, or `None` when reachable.
 /// This is a read-only observation; delivery rechecks under the run lock.
 pub fn steer_unavailable(paths: &RunPaths) -> Result<Option<String>> {
@@ -552,7 +583,7 @@ pub fn steer_unavailable(paths: &RunPaths) -> Result<Option<String>> {
 }
 
 fn steer_reason(paths: &RunPaths, meta: &RunMeta, controls: &Controls) -> Result<Option<String>> {
-    Ok(if paths.read_exit()?.is_some() {
+    Ok(if paths.read_exit_stored()?.is_some() {
         Some("run is terminal; use resume".to_owned())
     } else if controls.input_closed {
         Some("backend input closed; use resume".to_owned())
@@ -560,7 +591,7 @@ fn steer_reason(paths: &RunPaths, meta: &RunMeta, controls: &Controls) -> Result
         Some("run supervisor is unavailable; live input cannot be verified".to_owned())
     } else if steer_support(meta).is_none() {
         Some(format!(
-            "live steering is unsupported for {} or this run was not started --steerable",
+            "live steering is unsupported for {} or disabled for this run; use follow-up to queue a brief",
             meta.backend
         ))
     } else if crate::codex::is_app_server(meta) && controls.codex_live_turn.is_none() {

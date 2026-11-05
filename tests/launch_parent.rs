@@ -64,7 +64,15 @@ set -eu
 if [ "${{1:-}}" = auth ]; then printf 'OpenCode Go\n'; exit 0; fi
 stem="$PROMPTS/{name}-$(date +%s%N)-$$"
 printf '%s\n' "$@" > "$stem.argv.tmp"
-if [ "${{FAKE_STREAM:-0}}" = 1 ]; then head -n 1 > "$stem.stdin.tmp"; else cat > "$stem.stdin.tmp"; fi
+case " $* " in
+  *" --input-format stream-json "*)
+    if [ "${{FAKE_STREAM:-0}}" = 1 ]; then
+      head -n 1 > "$stem.stdin.tmp"
+    else
+      python3 -c 'import json,sys; sys.stdout.write("".join(part["text"] for part in json.loads(sys.stdin.readline())["message"]["content"]))' > "$stem.stdin.tmp"
+    fi ;;
+  *) cat > "$stem.stdin.tmp" ;;
+esac
 mv "$stem.argv.tmp" "$stem.argv"
 mv "$stem.stdin.tmp" "$stem.stdin"
 [ "${{FAKE_SILENT:-0}}" = 1 ] || {answer}
@@ -524,6 +532,12 @@ fn a_rerun_names_only_the_session_that_dispatched_the_rerun() {
     );
 
     let received = fixture.received("claude", 4);
+    for rerun in [&received[1], &received[3]] {
+        assert!(rerun
+            .argv
+            .windows(2)
+            .any(|pair| pair == ["--input-format", "stream-json"]));
+    }
     for original in [&received[0], &received[2]] {
         assert_eq!(original.stdin, marked("claude", CLAUDE_CALLER, BRIEF));
     }

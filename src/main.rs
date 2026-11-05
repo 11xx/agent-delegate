@@ -54,7 +54,7 @@ struct Cli {
 
 const MEMORY_HELP: &str = "Memory: each backend runs in the strongest mechanism verified on the host: a user systemd scope, a delegated cgroup subtree, the enclosing cgroup's limit, or only the cooperative ledger. Under systemd or a subtree, the per-run limit defaults to 6G or the slice budget when smaller, with swap disabled. The shared agent-delegate.slice carries MemoryMax (memory_total, default 16 GiB) and MemoryHigh (memory_high, default 90% of the budget), which reclaims before the kernel kills; reclaim throttles, and guarantees neither freedom from OOM kills nor from desktop stalls. Admission charges the pool's working set (memory.current less inactive_file), each live run's hold (min(request, 1 GiB), beyond its own counter where the mechanism has one, whole where it has none, and the full request under the ledger) and the new run's --memory-max against the budget, which is the capacity less memory_reserve and, for an enclosing cgroup, never above its memory.high; it refuses past the budget, while the pool's memory.pressure full avg10 is at or above memory_pressure_full (default 1%), or while host MemAvailable is below memory_host_reserve (default 6 GiB, or 1 GiB for an enclosing cgroup), unless --memory-overcommit is given. Bare status names the mechanism that would bound a launch, the capacity and its source, the working set, the live holds, the pressure and whether a per-run mechanism is available. The scope helper is the supervisor's own executable, so a reinstall or another agent-delegate on PATH never rewrites the run record. Backend processes start with oom_score_adj=1000, so the kernel kills them before that helper, which lowers a positive score it inherits to 0. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a verified per-run mechanism, the run records the mechanism it fell back to, the stronger mechanisms it rejected and its enclosing limit; launch or first collection warns once on stderr, naming that mechanism.";
 
-const PROMPT_HELP: &str = "Claude, Pi and OpenCode prompts use plain-text stdin with no prompt argument at every size, including ordered follow-up batches and computer-use runtime context. Steerable runs use their stream protocol. A run whose dispatch records a caller hands its backend a prompt whose first line is `tapes-parent: <harness>:<session-id>`, naming that caller, with the brief after it; a run with no caller the marker can name hands over the brief as written.";
+const PROMPT_HELP: &str = "Prompts use stdin with no prompt argument at every size, including ordered follow-up batches and computer-use runtime context. Ordinary local Claude runs use stream-json input by default; --no-steerable selects plain text. Codex and Pi require --steerable; OpenCode and computer-use rounds keep plain input. A run whose dispatch records a caller hands its backend a prompt whose first line is `tapes-parent: <harness>:<session-id>`, naming that caller, with the brief after it; a run with no caller the marker can name hands over the brief as written.";
 
 fn launch_help() -> String {
     format!("{MEMORY_HELP}\n\n{PROMPT_HELP}")
@@ -102,7 +102,7 @@ enum Command {
     Reconcile(ReconcileArgs),
     /// Cancel a delegated run by its retained handle.
     Cancel(CancelArgs),
-    /// Steer a live Codex, Claude, or Pi run started with --steerable.
+    /// Steer a live run that accepts input (Claude defaults to enabled).
     Steer(SteerArgs),
     /// Resume when a run ends, or resume a terminal run immediately.
     /// The keeper and its resume run this executable's own image. Status and
@@ -438,7 +438,7 @@ struct LaunchOptions {
     #[arg(long = "attach", value_name = "FILE", conflicts_with = "steerable")]
     attachments: Vec<PathBuf>,
     /// Run a fresh Codex thread on the existing shared daemon. Cancellation is logical.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_steerable")]
     codex_daemon: bool,
     /// Diff author model#effort for review profiles and variants. Without it,
     /// review independence is unverified. Cannot accompany a directed tuple.
@@ -453,8 +453,12 @@ struct LaunchOptions {
     #[arg(long)]
     memory_overcommit: bool,
     /// Enable live input: Codex app-server, Claude stream-json, or Pi RPC.
-    #[arg(long)]
+    /// Ordinary local Claude runs enable it by default.
+    #[arg(long, conflicts_with = "no_steerable")]
     steerable: bool,
+    /// Disable live input and use the backend's plain prompt transport.
+    #[arg(long)]
+    no_steerable: bool,
     /// Harness of the session dispatching this run, overriding the harness
     /// session variables.
     #[arg(long, requires = "caller_session")]
@@ -544,8 +548,12 @@ struct FollowOptions {
     #[arg(long)]
     memory_overcommit: bool,
     /// Enable live input: Codex app-server, Claude stream-json, or Pi RPC.
-    #[arg(long)]
+    /// Ordinary local Claude runs enable it by default.
+    #[arg(long, conflicts_with = "no_steerable")]
     steerable: bool,
+    /// Disable live input and use the backend's plain prompt transport.
+    #[arg(long)]
+    no_steerable: bool,
     /// Harness of the session dispatching this run, overriding the harness
     /// session variables.
     #[arg(long, requires = "caller_session")]
@@ -789,6 +797,12 @@ enum StallAction {
 #[derive(Debug, Args)]
 #[command(after_help = launch_help())]
 struct RerunArgs {
+    /// Enable live input; ordinary local Claude runs enable it by default.
+    #[arg(long, conflicts_with = "no_steerable")]
+    steerable: bool,
+    /// Disable live input and use the backend's plain prompt transport.
+    #[arg(long)]
+    no_steerable: bool,
     /// Limit this run's memory (bytes, K, M, or G; default 6G).
     #[arg(long, value_name = "SIZE")]
     memory_max: Option<String>,
@@ -1279,6 +1293,7 @@ struct LaunchPlan {
     queue_parent: Option<String>,
     supersedes: Option<String>,
     steerable: bool,
+    no_steerable: bool,
     /// Arm a completion watch for a Codex caller once the run is launched.
     arm_watch: bool,
 }
@@ -1679,6 +1694,7 @@ fn command_run(args: RunArgs) -> Result<Option<i32>> {
         queue_parent: None,
         supersedes: None,
         steerable: args.options.steerable || args.options.codex_daemon,
+        no_steerable: args.options.no_steerable,
         arm_watch: !args.options.no_watch,
     };
     start_plan(
@@ -1699,6 +1715,7 @@ fn refuse_local_options(options: &LaunchOptions) -> Result<()> {
         ("--memory-max", options.memory_max.is_some()),
         ("--memory-overcommit", options.memory_overcommit),
         ("--steerable", options.steerable),
+        ("--no-steerable", options.no_steerable),
         ("--sandbox", options.sandbox.is_some()),
         ("--clean-room", options.clean_room),
         (
@@ -1956,7 +1973,8 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
         context: original_paths.read_context()?,
         queue_parent: None,
         supersedes: None,
-        steerable: false,
+        steerable: args.steerable,
+        no_steerable: args.no_steerable,
         arm_watch: !args.no_watch,
     };
 
@@ -2181,6 +2199,7 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         queue_parent,
         supersedes: args.options.supersedes.clone(),
         steerable: args.options.steerable,
+        no_steerable: args.options.no_steerable,
         arm_watch: !args.options.no_watch,
     };
     start_plan(
@@ -2283,6 +2302,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         queue_parent: None,
         supersedes: None,
         steerable: args.options.steerable,
+        no_steerable: args.options.no_steerable,
         arm_watch: !args.options.no_watch,
     };
     start_plan(
@@ -2306,6 +2326,10 @@ fn start_plan(
     {
         bail!("live steering is unsupported for this backend or computer-use round");
     }
+    plan.steerable |= !plan.no_steerable
+        && plan.backend == Backend::Claude
+        && plan.round_timeout_secs.is_none()
+        && plan.attachments.is_empty();
     plan.attachments =
         agent_delegate::resolve_codex_images(plan.backend, plan.steerable, &plan.attachments)?;
     let admission = if !plan.codex_daemon && plan.queue_parent.is_none() {
@@ -2804,6 +2828,10 @@ fn print_started(
         one_line(&meta.route.stability),
         one_line(&meta.route.route_version),
         one_line(&meta.backend)
+    );
+    outln!(
+        "steering: {}",
+        agent_delegate::control::steering_status(paths, meta).render()
     );
     outln!("log: {}", one_line(&paths.log.display().to_string()));
     outln!("brief: {}", one_line(&paths.brief.display().to_string()));

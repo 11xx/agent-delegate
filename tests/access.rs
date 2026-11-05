@@ -65,7 +65,10 @@ printf '{"backend":"%s","effort":"low","model":"fixture-model","profile":"%s","p
             "#!/bin/sh\nprintf '{\"threads\":[]}\\n'\n",
         );
         for name in ["pi", "codex", "claude"] {
-            executable::write_executable(&bin.join(name), "#!/bin/sh\ncat > /dev/null\nexit 0\n");
+            executable::write_executable(
+                &bin.join(name),
+                "#!/bin/sh\nhead -n 1 > /dev/null\nexit 0\n",
+            );
         }
         let brief = root.join("brief.md");
         fs::write(&brief, "Do the access fixture task.\n").unwrap();
@@ -298,7 +301,7 @@ fn failed_claude_fork_never_adopts_the_echoed_parent_identity() {
     let fixture = AccessFixture::new();
     let parent = "11111111-1111-4111-8111-111111111111";
     executable::write_executable(&fixture.bin.join("claude"),
-        "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"result\",\"is_error\":true,\"session_id\":\"11111111-1111-4111-8111-111111111111\",\"errors\":[\"fork failed\"]}'\nexit 1\n");
+        "#!/bin/sh\nhead -n 1 >/dev/null\nprintf '%s\\n' '{\"type\":\"result\",\"is_error\":true,\"session_id\":\"11111111-1111-4111-8111-111111111111\",\"errors\":[\"fork failed\"]}'\nexit 1\n");
     let output = fixture
         .command()
         .args([

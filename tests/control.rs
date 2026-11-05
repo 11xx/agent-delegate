@@ -56,8 +56,9 @@ if '--input-format' in args:
     first = json.loads(sys.stdin.readline())
     with open(os.environ['FAKE_INPUT_LOG'], 'a') as f: f.write(json.dumps(first) + '\n')
     print(json.dumps({'type':'system','subtype':'init','session_id':'00000000-0000-4000-8000-000000000001'}), flush=True)
-    second = json.loads(sys.stdin.readline())
-    with open(os.environ['FAKE_INPUT_LOG'], 'a') as f: f.write(json.dumps(second) + '\n')
+    if '--resume' not in args or os.environ.get('FAKE_STEER_FOLLOW') == '1':
+        second = json.loads(sys.stdin.readline())
+        with open(os.environ['FAKE_INPUT_LOG'], 'a') as f: f.write(json.dumps(second) + '\n')
     print(json.dumps({'type':'result','session_id':'00000000-0000-4000-8000-000000000001','result':'done'}), flush=True)
 else:
     text = sys.stdin.read()
@@ -232,6 +233,17 @@ for line in sys.stdin:
     }
 
     fn run(&self, backend: &str, steerable: bool) -> String {
+        self.run_with(
+            backend,
+            &[if steerable {
+                "--steerable"
+            } else {
+                "--no-steerable"
+            }],
+        )
+    }
+
+    fn run_with(&self, backend: &str, flags: &[&str]) -> String {
         let mut cmd = self.command();
         cmd.args([
             "run",
@@ -244,22 +256,21 @@ for line in sys.stdin:
         .arg(&self.repo)
         .arg("--brief")
         .arg(&self.brief);
-        if steerable {
-            cmd.arg("--steerable");
-        }
+        cmd.args(flags);
         let output = cmd.output().unwrap();
         assert!(
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let handle = String::from_utf8(output.stdout)
-            .unwrap()
+        let receipt = String::from_utf8(output.stdout).unwrap();
+        fs::write(self.root.join("last-receipt"), &receipt).unwrap();
+        let handle = receipt
             .lines()
             .find_map(|line| line.strip_prefix("handle: "))
             .unwrap()
             .to_owned();
-        if backend == "pi" && steerable {
+        if backend == "pi" && flags.contains(&"--steerable") {
             let paths = self.paths(&handle);
             run_wait::until(&paths, "pi activity", || {
                 events::read(&paths)
@@ -395,6 +406,134 @@ fn launch_config(diagnostic: Option<&str>) -> String {
     .to_string()
 }
 
+// Claim: an ordinary Claude dispatch accepts a correction without an opt-in.
+// Rejects the plain-stdin default that makes a live correction undeliverable.
+#[test]
+fn claude_default_accepts_live_input_and_reports_availability() {
+    let fixture = Fixture::new("claude");
+    let handle = fixture.run_with("claude", &[]);
+    let paths = fixture.paths(&handle);
+    assert!(fs::read_to_string(fixture.root.join("last-receipt"))
+        .unwrap()
+        .contains("steering: enabled"));
+    let status = fixture.control(&["status", &handle]);
+    assert_eq!(status["signals"]["steering"]["available"], true);
+    let outcome = fixture.control(&[
+        "steer",
+        &handle,
+        "--message",
+        "default-correction",
+        "--command-id",
+        "default",
+    ]);
+    fs::write(&fixture.gate, "ready").unwrap();
+    assert!(
+        outcome["outcome"] == "accepted" || outcome["outcome"] == "applied",
+        "{outcome}"
+    );
+    run_wait::until(&paths, "exit", || paths.read_exit().unwrap().is_some());
+    assert_eq!(paths.read_exit().unwrap().unwrap().status, 0);
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("input.jsonl"))
+            .unwrap()
+            .matches("default-correction")
+            .count(),
+        1
+    );
+    let status = fixture.control(&["status", &handle]);
+    assert_eq!(status["signals"]["steering"]["enabled"], true);
+    assert_eq!(status["signals"]["steering"]["available"], false);
+    assert!(status["signals"]["steering"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("terminal"));
+}
+
+// Claim: raw-session and stored-handle follow-ups use the ordinary default.
+// Rejects resume or fork silently selecting the plain transport.
+#[test]
+fn claude_default_follow_ups_accept_live_input() {
+    for operation in ["resume", "fork"] {
+        for stored in [false, true] {
+            let fixture = Fixture::new("claude");
+            let parent = if stored {
+                let parent = fixture.run_with("claude", &["--no-steerable"]);
+                fs::write(&fixture.gate, "ready").unwrap();
+                let paths = fixture.paths(&parent);
+                run_wait::until(&paths, "parent exit", || {
+                    paths.read_exit().unwrap().is_some()
+                });
+                parent
+            } else {
+                "00000000-0000-4000-8000-000000000001".to_owned()
+            };
+            let mut command = fixture.command();
+            command
+                .env("FAKE_STEER_FOLLOW", "1")
+                .args([operation, &parent, "--brief"])
+                .arg(&fixture.brief);
+            if !stored {
+                command
+                    .args(["--backend", "claude", "--profile", "extract", "--repo"])
+                    .arg(&fixture.repo);
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let receipt = String::from_utf8(output.stdout).unwrap();
+            let handle = receipt
+                .lines()
+                .find_map(|line| line.strip_prefix("handle: "))
+                .unwrap();
+            let result = fixture.control(&["steer", handle, "--message", "follow-correction"]);
+            assert!(
+                result["outcome"] == "accepted" || result["outcome"] == "applied",
+                "{result}"
+            );
+            let paths = fixture.paths(handle);
+            run_wait::until(&paths, "follow-up exit", || {
+                paths.read_exit().unwrap().is_some()
+            });
+            assert_eq!(paths.read_exit().unwrap().unwrap().status, 0);
+        }
+    }
+}
+
+// Claim: callers can choose the plain transport and receive an honest refusal.
+// Rejects an opt-out that still delivers input to the backend.
+#[test]
+fn claude_opt_out_rejects_live_input() {
+    let fixture = Fixture::new("claude");
+    let handle = fixture.run_with("claude", &["--no-steerable"]);
+    let status = fixture.control(&["status", &handle]);
+    assert_eq!(status["signals"]["steering"]["enabled"], false);
+    assert_eq!(status["signals"]["steering"]["available"], false);
+    let outcome = fixture.control(&["steer", &handle, "--message", "undeliverable"]);
+    fs::write(&fixture.gate, "ready").unwrap();
+    assert_eq!(outcome["outcome"], "rejected");
+    let paths = fixture.paths(&handle);
+    run_wait::until(&paths, "exit", || paths.read_exit().unwrap().is_some());
+    assert!(!fs::read_to_string(fixture.root.join("input.jsonl"))
+        .unwrap()
+        .contains("undeliverable"));
+}
+
+// Claim: a stream backend that fails at startup leaves its brief and failure.
+// Rejects a dispatch whose terminal state or initial task disappears.
+#[test]
+fn claude_default_startup_failure_retains_brief_and_exit() {
+    let fixture = Fixture::new("claude");
+    executable::write_executable(&fixture.bin.join("claude"), "#!/bin/sh\nexit 17\n");
+    let handle = fixture.run_with("claude", &[]);
+    let paths = fixture.paths(&handle);
+    run_wait::until(&paths, "exit", || paths.read_exit().unwrap().is_some());
+    assert_eq!(paths.read_exit().unwrap().unwrap().status, 17);
+    assert_eq!(paths.read_brief().unwrap(), "initial brief");
+    assert_eq!(
+        agent_delegate::control::steer_support(&paths.read_meta().unwrap()),
+        Some("claude")
+    );
+}
+
 #[test]
 fn terminal_steer_rejects_and_names_resume() {
     let fixture = Fixture::new("claude");
@@ -426,7 +565,14 @@ fn terminal_steer_rejects_and_names_resume() {
 #[test]
 fn unsupported_backend_rejects_without_delivery() {
     let fixture = Fixture::new("codex");
-    let handle = fixture.run("codex", false);
+    let handle = fixture.run_with("codex", &[]);
+    assert!(fs::read_to_string(fixture.root.join("last-receipt"))
+        .unwrap()
+        .contains("steering: disabled"));
+    assert_eq!(
+        fixture.control(&["status", &handle])["signals"]["steering"]["enabled"],
+        false
+    );
     assert_eq!(
         agent_delegate::control::steer_support(
             &RunStore::new(fixture.state.join("agent-delegate"))
@@ -1392,7 +1538,7 @@ fn assert_queued_stdin_batch(backend: &str, bytes: usize) {
     let worker = r#"#!/usr/bin/env python3
 import json, os, sys, time
 args = sys.argv[1:]
-text = args[-1] if args[-1] != '--' else sys.stdin.read()
+text = ''.join(part['text'] for part in json.loads(sys.stdin.readline())['message']['content']) if '--input-format' in args else sys.stdin.read()
 with open(os.environ['FAKE_LAUNCH_LOG'], 'a') as f: f.write(json.dumps({'args': args, 'prompt': text}) + '\n')
 sid = '00000000-0000-4000-8000-000000000001'
 if '--session-id' in args: sid = args[args.index('--session-id') + 1]
