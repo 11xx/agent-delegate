@@ -17,6 +17,63 @@ pub(crate) struct LiveTurn {
     pub turn_id: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupPhase {
+    Initialize,
+    Thread,
+    Turn,
+    Running,
+}
+
+impl std::fmt::Display for StartupPhase {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Initialize => "initialize",
+            Self::Thread => "thread",
+            Self::Turn => "turn",
+            Self::Running => "running",
+        })
+    }
+}
+
+#[derive(Debug)]
+struct StartupFailure(StartupPhase);
+
+impl std::fmt::Display for StartupFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Codex startup failed during {}", self.0)
+    }
+}
+
+impl std::error::Error for StartupFailure {}
+
+pub(crate) fn startup_failure_phase(error: &anyhow::Error) -> Option<StartupPhase> {
+    error
+        .downcast_ref::<StartupFailure>()
+        .map(|failure| failure.0)
+}
+
+struct Startup {
+    phase: StartupPhase,
+    deadline: Instant,
+}
+
+impl Startup {
+    fn new() -> Self {
+        Self {
+            phase: StartupPhase::Initialize,
+            deadline: Instant::now() + Duration::from_secs(30),
+        }
+    }
+
+    fn check_deadline(&self) -> Result<()> {
+        if self.phase != StartupPhase::Running && Instant::now() >= self.deadline {
+            bail!("app-server startup timed out during {}", self.phase);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn is_app_server(meta: &RunMeta) -> bool {
     meta.backend == "codex" && meta.argv.first().is_some_and(|a| a == "app-server")
 }
@@ -215,7 +272,14 @@ pub(crate) fn supervise(
         }
     });
     let mut sent = BTreeMap::new();
-    let result = drive(paths, &mut stdin, &rx, &stop, &mut sent);
+    let mut startup = Startup::new();
+    let result = drive(paths, &mut stdin, &rx, &stop, &mut sent, &mut startup).map_err(|error| {
+        if startup.phase == StartupPhase::Running {
+            error
+        } else {
+            error.context(StartupFailure(startup.phase))
+        }
+    });
     let sealed = crate::control::seal_codex_input(paths);
     drop(stdin);
     let mut drained = Ok(());
@@ -227,9 +291,7 @@ pub(crate) fn supervise(
     }
     let _ = reader.join();
     let closed = crate::control::close_codex_input(paths);
-    sealed?;
-    closed?;
-    result.and(drained)
+    result.and(sealed).and(drained).and(closed)
 }
 
 fn drive(
@@ -238,6 +300,7 @@ fn drive(
     rx: &mpsc::Receiver<Result<Value>>,
     stop: &AtomicBool,
     pending: &mut BTreeMap<String, SentSteer>,
+    startup: &mut Startup,
 ) -> Result<()> {
     let meta = paths.read_meta()?;
     let requested_thread = paths.read_codex_thread_request()?;
@@ -252,7 +315,6 @@ fn drive(
         ),
     )?;
     let mut state = TurnState::default();
-    let mut startup_deadline = Some(Instant::now() + Duration::from_secs(30));
     loop {
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(record) => {
@@ -274,6 +336,7 @@ fn drive(
                     }
                     match id {
                         1 => {
+                            startup.phase = StartupPhase::Thread;
                             send(stdin, &json!({"method":"initialized"}))?;
                             send(stdin, &thread_request(&meta, requested_thread.as_deref())?)?;
                         }
@@ -281,6 +344,7 @@ fn drive(
                             let id = record["result"]["thread"]["id"]
                                 .as_str()
                                 .context("thread response has no id")?;
+                            startup.phase = StartupPhase::Turn;
                             state.thread_id = Some(id.into());
                             let confirmed =
                                 paths.modify_meta(|m| m.session_id = Some(id.into()))?;
@@ -322,12 +386,14 @@ fn drive(
                                 thread_id: state.thread_id.clone().context("turn has no thread")?,
                                 turn_id: id.into(),
                             });
-                            startup_deadline = None;
                         }
                         _ => {}
                     }
                 }
                 let finished = state.observe(&record);
+                if state.live.is_some() {
+                    startup.phase = StartupPhase::Running;
+                }
                 if state.live != previous_live {
                     if let Some(turn) = &state.live {
                         crate::activity::start_codex_turn(paths, turn)?;
@@ -350,9 +416,7 @@ fn drive(
                 }
             }
         }
-        if startup_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            bail!("app-server initialization timed out");
-        }
+        startup.check_deadline()?;
         for (id, text) in crate::control::pending_codex_steers(paths)? {
             if pending.contains_key(&id) {
                 continue;
@@ -392,6 +456,31 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    // Claim: the startup deadline names the pending phase and cannot expire an active turn.
+    // Rejects blaming initialization after it completed or timing out confirmed work.
+    #[test]
+    fn startup_deadline_names_its_phase_and_excludes_running_turns() {
+        for (phase, name) in [
+            (StartupPhase::Thread, "thread"),
+            (StartupPhase::Turn, "turn"),
+            (StartupPhase::Initialize, "initialize"),
+        ] {
+            let startup = Startup {
+                phase,
+                deadline: Instant::now(),
+            };
+            assert_eq!(
+                startup.check_deadline().unwrap_err().to_string(),
+                format!("app-server startup timed out during {name}")
+            );
+        }
+        let startup = Startup {
+            phase: StartupPhase::Running,
+            deadline: Instant::now(),
+        };
+        assert!(startup.check_deadline().is_ok());
     }
 
     #[test]

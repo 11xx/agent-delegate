@@ -993,7 +993,14 @@ turns. Its thread retains the selected model, effort, cwd, sandbox and
 evidence, the final agent message supplies the report, and memory limits and
 cancellation apply to the app-server process. Runs with `--no-steerable` or `--attach` use
 `codex exec`. Requested context is retained separately from the executor
-identity confirmed by the thread response. An unconfirmed app-server run
+identity confirmed by the thread response. Startup has a 30-second budget
+covering initialization, thread setup and the first turn. A failure before the
+first confirmed turn records `launch-failed` and `codex-startup-failed: phase=initialize|thread|turn`;
+`wait`, `follow` and `wait-any` return 126 while retaining the backend status.
+A timeout names its pending phase. Either `turn/started` or the `turn/start`
+response confirms the first turn; a failure after that is an ordinary exit.
+Backend error categories, memory-limit outcomes and confirmed cancellation
+retain their meaning and precedence. An unconfirmed app-server run
 has no executor session, native session file or harness registry match.
 
 A command ID deduplicates retries. `accepted` means the input was handed to

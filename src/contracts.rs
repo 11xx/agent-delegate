@@ -1101,6 +1101,12 @@ codex
   position and the confirmed turn's matching native start/end records.
   Inherited history is excluded independently of record timestamps. The process
   stays under the run's memory and cancellation supervision.
+  Startup has a 30-second budget through the first confirmed turn. Failures
+  before that turn record launch-failed and a codex-startup-failed reason with
+  phase=initialize, thread or turn. Timeouts name the pending phase. A
+  turn/started notification or turn/start response confirms the first turn;
+  later failed turns remain ordinary exits. Backend error categories, memory
+  limits and confirmed cancellation keep their meaning and precedence.
   Runs with --no-steerable or --attach use codex exec.
   follow-up: supported (supervised resume after exit)
   Plain: codex exec -s <sandbox> -C <repo>

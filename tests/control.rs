@@ -134,14 +134,17 @@ for line in sys.stdin:
     method = r['method']
     if method == 'initialized': continue
     if method == 'initialize':
-        if scenario == 'init-fail':
-            emit({'id':r['id'],'error':{'code':-32600,'message':'initialization failed'}})
+        if scenario in ['init-fail', 'quota-init-fail']:
+            emit({'id':r['id'],'error':{'code':-32600,'message':"You've hit your usage limit" if scenario == 'quota-init-fail' else 'initialization failed'}})
             sys.exit(0)
         if scenario == 'unconfirmed-header':
             print('session id: 00000000-0000-4000-8000-000000000002', flush=True)
             sys.exit(0)
         result = {}
     elif method in ['thread/start', 'thread/resume', 'thread/fork']:
+        if scenario == 'thread-fail':
+            emit({'id':r['id'],'error':{'code':-32600,'message':'thread startup failed'}})
+            sys.exit(0)
         if method == 'thread/fork' and scenario == 'fork-fail':
             emit({'id':r['id'],'error':{'code':-32600,'message':'fork failed'}})
             sys.exit(0)
@@ -166,6 +169,9 @@ for line in sys.stdin:
         tid = 'turn-1' if sid.endswith('002') else 'turn-' + sid[-1]
         result = {'thread':{'id':sid,'path':rollout}}
     elif method == 'turn/start':
+        if scenario == 'turn-refused':
+            emit({'id':r['id'],'error':{'code':-32600,'message':'initial turn refused'}})
+            sys.exit(0)
         if scenario == 'idle':
             while not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
         if scenario == 'disconnect': sys.exit(0)
@@ -1335,6 +1341,59 @@ fn codex_startup_uses_the_confirmed_rollout_path() {
     assert_eq!(fs::read_to_string(paths.report).unwrap(), "steered report");
 }
 
+// Claim: a failure before the first turn is a retained startup failure with its phase.
+// Rejects ordinary-exit classification and losing the initial brief or failure reason.
+#[test]
+fn codex_startup_failures_retain_the_phase_and_brief() {
+    for (scenario, phase) in [
+        ("init-fail", "initialize"),
+        ("quota-init-fail", "initialize"),
+        ("thread-fail", "thread"),
+        ("turn-refused", "turn"),
+        ("disconnect", "turn"),
+    ] {
+        let fixture = Fixture::new("codex");
+        fs::write(fixture.root.join("scenario"), scenario).unwrap();
+        let handle = fixture.run_with("codex", &[]);
+        let paths = fixture.paths(&handle);
+        run_wait::until(&paths, "startup failure", || {
+            paths.read_exit().unwrap().is_some()
+        });
+        let exit = paths.read_exit().unwrap().unwrap();
+        assert_eq!(
+            exit.kind.as_deref(),
+            Some("launch-failed"),
+            "{scenario}: {exit:?}"
+        );
+        assert_eq!(exit.status, 1);
+        if scenario == "quota-init-fail" {
+            assert!(exit
+                .reason
+                .as_deref()
+                .unwrap()
+                .starts_with("terminal backend error: usage-limit:"));
+        }
+        assert!(
+            exit.reason
+                .as_deref()
+                .unwrap()
+                .contains(&format!("codex-startup-failed: phase={phase}")),
+            "{exit:?}"
+        );
+        assert_eq!(paths.read_brief().unwrap(), "initial brief");
+        let output = fixture
+            .command()
+            .args(["wait", &handle, "--timeout", "1", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(126));
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["terminal"], "launch-failed");
+        assert_eq!(result["reason"], exit.reason.unwrap());
+        assert_eq!(result["report_available"], false);
+    }
+}
+
 #[test]
 fn codex_failed_turn_and_protocol_disconnect_have_failed_exits() {
     for scenario in ["failed", "disconnect"] {
@@ -1362,7 +1421,16 @@ fn codex_failed_turn_and_protocol_disconnect_have_failed_exits() {
             );
         }
         fixture.wait_for(|| paths.read_exit().unwrap().is_some());
-        assert_eq!(paths.read_exit().unwrap().unwrap().status, 1);
+        let exit = paths.read_exit().unwrap().unwrap();
+        assert_eq!(exit.status, 1);
+        assert_eq!(
+            exit.kind.as_deref(),
+            Some(if scenario == "failed" {
+                "exited"
+            } else {
+                "launch-failed"
+            })
+        );
     }
 }
 

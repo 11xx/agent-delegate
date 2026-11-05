@@ -1194,6 +1194,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
     let stream_stop = Arc::new(AtomicBool::new(false));
     let codex_app_server = crate::codex::is_app_server(&initial_meta);
     let protocol_failed = Arc::new(AtomicBool::new(false));
+    let (startup_failure_tx, startup_failure_rx) = mpsc::channel();
     let protocol_stdout = if codex_app_server {
         Some(child.stdout.take().context("capture app-server stdout")?)
     } else {
@@ -1210,6 +1211,9 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             let failed = Arc::clone(&protocol_failed);
             thread::spawn(move || {
                 if let Err(error) = crate::codex::supervise(&writer_paths, stdin, stdout, stop) {
+                    if let Some(phase) = crate::codex::startup_failure_phase(&error) {
+                        let _ = startup_failure_tx.send(phase);
+                    }
                     failed.store(true, Ordering::Release);
                     if let Ok(mut log) = OpenOptions::new()
                         .append(true)
@@ -1310,7 +1314,12 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
         } else {
             status
         };
-        finish_run_observed(paths, status, observed_at)
+        finish_run_observed(
+            paths,
+            status,
+            observed_at,
+            startup_failure_rx.try_recv().ok(),
+        )
     }
 }
 
@@ -2249,20 +2258,21 @@ fn annotate_exit_with_playground_uncertainty(paths: &RunPaths, detail: &str) -> 
 }
 
 fn finish_run(paths: &RunPaths, status: ExitStatus) -> Result<()> {
-    finish_run_observed(paths, status, Utc::now())
+    finish_run_observed(paths, status, Utc::now(), None)
 }
 
 fn finish_run_observed(
     paths: &RunPaths,
     status: ExitStatus,
     observed_at: chrono::DateTime<Utc>,
+    startup_failure: Option<crate::codex::StartupPhase>,
 ) -> Result<()> {
     if paths.read_meta()?.lifecycle.is_none() {
         paths.with_cancel_lock_bounded(Duration::from_secs(10), || {
-            finish_run_locked(paths, status, observed_at)
+            finish_run_locked(paths, status, observed_at, startup_failure)
         })
     } else {
-        finish_run_locked(paths, status, observed_at)
+        finish_run_locked(paths, status, observed_at, startup_failure)
     }
 }
 
@@ -2270,6 +2280,7 @@ fn finish_run_locked(
     paths: &RunPaths,
     status: ExitStatus,
     observed_at: chrono::DateTime<Utc>,
+    startup_failure: Option<crate::codex::StartupPhase>,
 ) -> Result<()> {
     let log_output = read_log(&paths.log)?;
     if !log_output.is_empty() {
@@ -2321,6 +2332,13 @@ fn finish_run_locked(
             )
             .map(|error| format!("terminal backend error: {}", error.reason()))
         });
+    let reason = match (startup_failure, reason) {
+        (Some(phase), Some(detail)) => {
+            Some(format!("{detail}; codex-startup-failed: phase={phase}"))
+        }
+        (Some(phase), None) => Some(format!("codex-startup-failed: phase={phase}")),
+        (None, reason) => reason,
+    };
     let cancelled = meta
         .cancel_signal_sent
         .as_ref()
@@ -2345,6 +2363,10 @@ fn finish_run_locked(
         },
         if cancelled.is_some() && memory_oom_reason(&meta, exit_status_code(status)).is_none() {
             "cancelled"
+        } else if startup_failure.is_some()
+            && memory_oom_reason(&meta, exit_status_code(status)).is_none()
+        {
+            "launch-failed"
         } else {
             "exited"
         },
