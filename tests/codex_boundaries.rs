@@ -158,6 +158,7 @@ impl Fixture {
         self.command()
             .args([
                 "run",
+                "--no-steerable",
                 "--profile",
                 "implement",
                 "--backend",
@@ -173,7 +174,15 @@ impl Fixture {
 
     fn run_pi(&self, repo: &Path) -> Output {
         self.command()
-            .args(["run", "--profile", "implement", "--backend", "pi", "--repo"])
+            .args([
+                "run",
+                "--no-steerable",
+                "--profile",
+                "implement",
+                "--backend",
+                "pi",
+                "--repo",
+            ])
             .arg(repo)
             .arg("--brief")
             .arg(&self.brief)
@@ -183,7 +192,7 @@ impl Fixture {
 
     fn follow_handle(&self, mode: &str, handle: &str) -> Output {
         self.command()
-            .args([mode, handle, "--brief"])
+            .args([mode, handle, "--no-steerable", "--brief"])
             .arg(&self.brief)
             .output()
             .unwrap()
@@ -194,6 +203,7 @@ impl Fixture {
             .args([
                 mode,
                 session,
+                "--no-steerable",
                 "--backend",
                 "codex",
                 "--profile",
@@ -445,7 +455,7 @@ fn rerun_preserves_images_in_a_stored_non_git_workspace() {
         .unwrap();
     let output = fixture
         .command()
-        .args(["rerun", &paths.handle])
+        .args(["rerun", "--no-steerable", &paths.handle])
         .output()
         .unwrap();
     let handle = assert_workspace_round(&fixture, &output, &fixture.plain);

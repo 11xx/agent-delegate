@@ -72,21 +72,29 @@ import json, os, sys, datetime, time
 args = sys.argv[1:]
 with open(os.environ['FAKE_LAUNCH_LOG'], 'a') as f: f.write(json.dumps(args) + '\n')
 sid = args[args.index('--session-id') + 1]
+if '--mode' not in args:
+    with open(os.environ['FAKE_INPUT_LOG'], 'a') as f: f.write(sys.stdin.read())
+    while not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
+    sys.exit(0)
+late = os.path.exists(os.environ['FAKE_SCENARIO']) and open(os.environ['FAKE_SCENARIO']).read() == 'pi-late-recording'
 first = json.loads(sys.stdin.readline())
 with open(os.environ['FAKE_INPUT_LOG'], 'a') as f: f.write(json.dumps(first) + '\n')
 slug = '--' + os.getcwd().strip('/').replace('/', '-') + '--'
 directory = os.path.join(os.environ['HOME'], '.pi', 'agent', 'sessions', slug)
 os.makedirs(directory, exist_ok=True)
 recording = os.path.join(directory, '2026-01-01T10-00-00_' + sid + '.jsonl')
-with open(recording, 'w') as f:
-    f.write(json.dumps({'type':'session','version':3,'id':sid,'timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),'cwd':os.getcwd()}) + '\n')
-    f.write(json.dumps({'type':'message','timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),'message':{'role':'user','content':[{'type':'text','text':first['message']}]}}) + '\n')
+def initial_recording():
+    with open(recording, 'w') as f:
+        f.write(json.dumps({'type':'session','version':3,'id':sid,'timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),'cwd':os.getcwd()}) + '\n')
+        f.write(json.dumps({'type':'message','timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),'message':{'role':'user','content':[{'type':'text','text':first['message']}]}}) + '\n')
+if not late: initial_recording()
 second = json.loads(sys.stdin.readline())
+if late: initial_recording()
 with open(os.environ['FAKE_INPUT_LOG'], 'a') as f: f.write(json.dumps(second) + '\n')
 with open(recording, 'a') as f:
     f.write(json.dumps({'type':'message','timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),'message':{'role':'user','content':[{'type':'text','text':second['message']}]}}) + '\n')
 print(json.dumps({'type':'response','id':second['id'],'command':'steer','success':True}), flush=True)
-while not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
+while not late and not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
 print(json.dumps({'type':'agent_settled'}), flush=True)
 "#;
         let codex = r#"#!/usr/bin/env python3
@@ -453,6 +461,144 @@ fn claude_default_accepts_live_input_and_reports_availability() {
         .contains("terminal"));
 }
 
+fn assert_default_backend_steering(backend: &str) {
+    let fixture = Fixture::new(backend);
+    if backend == "pi" {
+        fs::write(fixture.root.join("scenario"), "pi-late-recording").unwrap();
+    }
+    let handle = fixture.run_with(
+        backend,
+        &[
+            "--caller-harness",
+            "claude",
+            "--caller-session",
+            "30000000-0000-4000-8000-000000000001",
+            "--no-watch",
+        ],
+    );
+    let paths = fixture.paths(&handle);
+    assert_eq!(
+        agent_delegate::control::steer_support(&paths.read_meta().unwrap()),
+        Some(backend)
+    );
+    run_wait::until(&paths, "live input", || {
+        agent_delegate::control::steer_unavailable(&paths)
+            .unwrap()
+            .is_none()
+    });
+    let outcome = fixture.control(&[
+        "steer",
+        &handle,
+        "--message",
+        "default-correction",
+        "--command-id",
+        "default",
+    ]);
+    assert!(
+        outcome["outcome"] == "accepted" || outcome["outcome"] == "applied",
+        "{outcome}"
+    );
+    run_wait::until(&paths, "exit", || paths.read_exit().unwrap().is_some());
+    assert_eq!(paths.read_exit().unwrap().unwrap().status, 0);
+    let controls: Value =
+        serde_json::from_slice(&fs::read(paths.dir.join("controls.json")).unwrap()).unwrap();
+    assert_eq!(
+        controls["steer"][0]["outcome"],
+        if backend == "pi" {
+            "applied"
+        } else {
+            "accepted"
+        }
+    );
+    let input = fs::read_to_string(fixture.root.join("input.jsonl")).unwrap();
+    let records: Vec<Value> = input
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let brief = if backend == "codex" {
+        records
+            .iter()
+            .find(|record| record["method"] == "turn/start")
+            .unwrap()["params"]["input"][0]["text"]
+            .as_str()
+            .unwrap()
+    } else {
+        records[0]["message"].as_str().unwrap()
+    };
+    assert_eq!(
+        brief,
+        "tapes-parent: claude:30000000-0000-4000-8000-000000000001\ninitial brief"
+    );
+    let status = fixture.control(&["status", &handle]);
+    assert_eq!(status["signals"]["steering"]["enabled"], true);
+    assert_eq!(status["signals"]["steering"]["available"], false);
+}
+
+// Claim: a no-flag Codex run accepts live correction and reaches a terminal turn.
+// Rejects defaulting to exec, which cannot receive the correction.
+#[test]
+fn codex_default_accepts_live_input() {
+    assert_default_backend_steering("codex");
+}
+
+// Claim: default Pi steering confirms a native user turn even at immediate exit.
+// Rejects plain input and a cached startup miss surviving the final drain.
+#[test]
+fn pi_default_confirms_a_late_recording_at_exit() {
+    assert_default_backend_steering("pi");
+}
+
+fn assert_pi_prompt_outcome(accepted: bool, handled: bool, expected_status: i32) {
+    let fixture = Fixture::new("pi");
+    executable::write_executable(
+        &fixture.bin.join("pi"),
+        format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+sys.stdin.readline()
+print(json.dumps({{'type':'response','command':'prompt','success':{},'data':{{'disposition':'{}'}}}}), flush=True)
+sys.stdin.read()
+"#,
+            if accepted { "True" } else { "False" },
+            if handled { "handled" } else { "started" }
+        ),
+    );
+    let handle = fixture.run_with("pi", &[]);
+    let paths = fixture.paths(&handle);
+    let _ = fixture
+        .command()
+        .args(["wait", &handle, "--timeout", "1", "--json"])
+        .output()
+        .unwrap();
+    let exit = paths.read_exit().unwrap();
+    if exit.is_none() {
+        let _ = fixture
+            .command()
+            .args(["cancel", &handle])
+            .output()
+            .unwrap();
+    }
+    assert_eq!(
+        exit.expect("a prompt with no model run must terminate")
+            .status,
+        expected_status
+    );
+}
+
+// Claim: an extension-handled Pi prompt finishes without an agent_settled event.
+// Rejects waiting forever for a model run that the prompt response did not start.
+#[test]
+fn pi_handled_prompt_ends_without_an_agent_run() {
+    assert_pi_prompt_outcome(true, true, 0);
+}
+
+// Claim: a rejected initial Pi prompt is a retained failure even if shutdown is clean.
+// Rejects a protocol refusal being reported as a successful process exit.
+#[test]
+fn pi_rejected_prompt_is_a_failed_terminal_run() {
+    assert_pi_prompt_outcome(false, false, 1);
+}
+
 // Claim: raw-session and stored-handle follow-ups use the ordinary default.
 // Rejects resume or fork silently selecting the plain transport.
 #[test]
@@ -505,20 +651,22 @@ fn claude_default_follow_ups_accept_live_input() {
 // Claim: callers can choose the plain transport and receive an honest refusal.
 // Rejects an opt-out that still delivers input to the backend.
 #[test]
-fn claude_opt_out_rejects_live_input() {
-    let fixture = Fixture::new("claude");
-    let handle = fixture.run_with("claude", &["--no-steerable"]);
-    let status = fixture.control(&["status", &handle]);
-    assert_eq!(status["signals"]["steering"]["enabled"], false);
-    assert_eq!(status["signals"]["steering"]["available"], false);
-    let outcome = fixture.control(&["steer", &handle, "--message", "undeliverable"]);
-    fs::write(&fixture.gate, "ready").unwrap();
-    assert_eq!(outcome["outcome"], "rejected");
-    let paths = fixture.paths(&handle);
-    run_wait::until(&paths, "exit", || paths.read_exit().unwrap().is_some());
-    assert!(!fs::read_to_string(fixture.root.join("input.jsonl"))
-        .unwrap()
-        .contains("undeliverable"));
+fn plain_input_opt_out_rejects_live_input() {
+    for backend in ["claude", "pi"] {
+        let fixture = Fixture::new(backend);
+        let handle = fixture.run_with(backend, &["--no-steerable"]);
+        let status = fixture.control(&["status", &handle]);
+        assert_eq!(status["signals"]["steering"]["enabled"], false);
+        assert_eq!(status["signals"]["steering"]["available"], false);
+        let outcome = fixture.control(&["steer", &handle, "--message", "undeliverable"]);
+        fs::write(&fixture.gate, "ready").unwrap();
+        assert_eq!(outcome["outcome"], "rejected");
+        let paths = fixture.paths(&handle);
+        run_wait::until(&paths, "exit", || paths.read_exit().unwrap().is_some());
+        assert!(!fs::read_to_string(fixture.root.join("input.jsonl"))
+            .unwrap()
+            .contains("undeliverable"));
+    }
 }
 
 // Claim: a stream backend that fails at startup leaves its brief and failure.
@@ -567,9 +715,9 @@ fn terminal_steer_rejects_and_names_resume() {
 }
 
 #[test]
-fn unsupported_backend_rejects_without_delivery() {
+fn codex_opt_out_rejects_without_delivery() {
     let fixture = Fixture::new("codex");
-    let handle = fixture.run_with("codex", &[]);
+    let handle = fixture.run_with("codex", &["--no-steerable"]);
     assert!(fs::read_to_string(fixture.root.join("last-receipt"))
         .unwrap()
         .contains("steering: disabled"));
@@ -1578,7 +1726,12 @@ fn assert_queued_stdin_batch(backend: &str, bytes: usize) {
     let worker = r#"#!/usr/bin/env python3
 import json, os, sys, time
 args = sys.argv[1:]
-text = ''.join(part['text'] for part in json.loads(sys.stdin.readline())['message']['content']) if '--input-format' in args else sys.stdin.read()
+if '--input-format' in args:
+    text = ''.join(part['text'] for part in json.loads(sys.stdin.readline())['message']['content'])
+elif '--mode' in args and args[args.index('--mode') + 1] == 'rpc':
+    text = json.loads(sys.stdin.readline())['message']
+else:
+    text = sys.stdin.read()
 with open(os.environ['FAKE_LAUNCH_LOG'], 'a') as f: f.write(json.dumps({'args': args, 'prompt': text}) + '\n')
 sid = '00000000-0000-4000-8000-000000000001'
 if '--session-id' in args: sid = args[args.index('--session-id') + 1]

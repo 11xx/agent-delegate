@@ -146,7 +146,14 @@ exit 0
     fn directed(&self, model: &str, effort: &str) -> Command {
         let mut command = self.command();
         command
-            .args(["run", "--profile", "implement", "--backend", "codex"])
+            .args([
+                "run",
+                "--no-steerable",
+                "--profile",
+                "implement",
+                "--backend",
+                "codex",
+            ])
             .args(["--sandbox", "read-only"])
             .args(["--model", model, "--effort", effort])
             .args(["--provider", "fixture-provider"])
@@ -170,7 +177,10 @@ exit 0
 
     fn follow(&self, verb: &str, handle: &str) -> Command {
         let mut command = self.command();
-        command.args([verb, handle]).arg("--brief").arg(&self.brief);
+        command
+            .args([verb, handle, "--no-steerable"])
+            .arg("--brief")
+            .arg(&self.brief);
         command
     }
 
@@ -383,18 +393,23 @@ fn a_rerun_of_an_unseated_tier_takes_operator_named() {
     fixture.wait_for_backend(1);
     fs::write(&fixture.policy_change, "unseated\n").unwrap();
 
-    let refused = fixture.command().args(["rerun", &first]).output().unwrap();
+    let refused = fixture
+        .command()
+        .args(["rerun", "--no-steerable", &first])
+        .output()
+        .unwrap();
     assert!(!refused.status.success());
     let message = stderr(&refused);
     assert!(message.contains("(stability)"), "{message}");
     assert!(message.contains("--operator-named"), "{message}");
     assert!(!message.contains("--allow-experimental"), "{message}");
 
-    let rerun = fixture.launch(
-        fixture
-            .command()
-            .args(["rerun", &first, "--operator-named"]),
-    );
+    let rerun = fixture.launch(fixture.command().args([
+        "rerun",
+        "--no-steerable",
+        &first,
+        "--operator-named",
+    ]));
     let route = fixture.route(&rerun);
     assert_eq!(route["operator_named"], true, "{route}");
     assert_eq!(route["canonical_model"], "seated-model-1");
@@ -409,7 +424,14 @@ fn operator_named_requires_a_directed_tuple_and_excludes_the_experimental_opt_in
     let fixture = Fixture::new();
     let resolved = fixture
         .command()
-        .args(["run", "--profile", "implement", "--backend", "codex"])
+        .args([
+            "run",
+            "--no-steerable",
+            "--profile",
+            "implement",
+            "--backend",
+            "codex",
+        ])
         .args(["--sandbox", "read-only", "--operator-named"])
         .arg("--repo")
         .arg(&fixture.task)

@@ -743,9 +743,9 @@ PID. cancel-requested carries command_id, requester and reason. cancelled
 carries command_id and confirmed_by with its exit fields. executor-lost
 carries the recorded supervisor and child identities as evidence.
 steer HANDLE (--message TEXT | --brief FILE) [--command-id ID] [--json]
-delivers to a running run with live input enabled. Ordinary local Claude
-runs enable live input by default; --no-steerable selects plain stdin.
-Codex and Pi require --steerable. OpenCode, hosted and computer-use runs
+delivers to a running run with live input enabled. Ordinary local Codex,
+Claude and Pi runs enable live input by default; --no-steerable selects plain
+input and Codex --attach selects exec. OpenCode, hosted and computer-use runs
 keep their own launch paths without live input. The default applies to run,
 resume, fork, rerun and automatic follow-ups. Explicit --steerable and
 --no-steerable conflict. Dispatch receipts and status report steering
@@ -759,8 +759,8 @@ ends and host cleanup finishes, one resumed child receives all pending briefs,
 each labeled with its command id. The keeper and the resume it launches run
 the accepting agent-delegate's own executable image, so a reinstall still
 delivers and another agent-delegate on PATH never writes the resumed record.
-Claude batches use stream-json input; Pi and OpenCode batches use plain-text
-stdin, all without a prompt argument. On a terminal run it dispatches immediately,
+Claude batches use stream-json input, Pi batches use RPC input and OpenCode
+batches use plain-text stdin, all without a prompt argument. On a terminal run it dispatches immediately,
 including any still-pending briefs. --supersedes replaces only its named queued
 command under that parent; an unknown, dispatched or terminal command is rejected.
 The replacement takes its own submission position in the queue.
@@ -1080,7 +1080,8 @@ codex --codex-daemon
   needs a daemon lead with multi_agent_v2. Live steering is rejected.
 
 codex
-  steer: supported with run --steerable (app-server stdio turn/steer)
+  steer: enabled by default (app-server stdio turn/steer);
+         --no-steerable and --attach select exec
   Steerable runs own a dedicated codex app-server process. The client
   initializes it, starts or resumes the persistent thread with the recorded
   model, effort, cwd and sandbox, then starts the brief. Approval policy is
@@ -1100,9 +1101,9 @@ codex
   position and the confirmed turn's matching native start/end records.
   Inherited history is excluded independently of record timestamps. The process
   stays under the run's memory and cancellation supervision.
-  Runs without --steerable use codex exec.
+  Runs with --no-steerable or --attach use codex exec.
   follow-up: supported (supervised resume after exit)
-  Fresh: codex exec -s <sandbox> -C <repo>
+  Plain: codex exec -s <sandbox> -C <repo>
          [--add-dir <git-common-dir>] -m <model>
          -c model_reasoning_effort="<effort>" [-o <report>] -
   The sandbox defaults to danger-full-access, the unfenced user access every
@@ -1189,13 +1190,18 @@ claude --hosted
   cancellation; --arc refuses.
 
 pi
-  steer: supported with run --steerable (RPC input)
+  steer: enabled by default (RPC input); --no-steerable selects plain stdin
   follow-up: supported (supervised resume after exit)
-  Fresh: pi -p --provider <provider> --model <model> --thinking <effort>
+  Fresh: pi --mode rpc --provider <provider> --model <model> --thinking <effort>
         --session-id <caller-minted-id> [isolation flags]
-        [--append-system-prompt <read-only-instruction>] --
-  Prompts use plain-text stdin with no prompt argument at every size, including
-  ordered follow-up batches and computer-use runtime context. Steerable runs use RPC input.
+        [--append-system-prompt <read-only-instruction>]
+  Prompts use stdin with no prompt argument at every size, including
+  ordered follow-up batches and computer-use runtime context. Ordinary local
+  runs use RPC input; --no-steerable and computer-use rounds use plain stdin.
+  An extension-handled prompt closes input without waiting for agent_settled;
+  a rejected initial prompt records a failed terminal status even when Pi
+  shuts down cleanly. RPC completion waits for agent_settled, not agent_end,
+  so automatic retries and queued work remain supervised.
   Pi has no -C flag, so the child cwd is the repository. --provider is always
   explicit because model names can be ambiguous across providers. Every run
   keeps Pi's default tools and has full user access, because Pi has no OS

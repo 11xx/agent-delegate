@@ -65,7 +65,7 @@ else:
 const FAKE_PI: &str = r##"#!/usr/bin/env python3
 import json, os, re, sys
 root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-brief = re.sub(r"\Atapes-parent: \S+\n", "", sys.stdin.read())
+brief = re.sub(r"\Atapes-parent: \S+\n", "", (json.loads(sys.stdin.readline())['message'] if '--mode' in sys.argv and 'rpc' in sys.argv else sys.stdin.read()))
 output = re.search(r"^- Write only this file: `(.+)`$", brief, re.M).group(1)
 if brief.startswith("# Pickup reconciliation"):
     open(os.path.join(root, "launched"), "a").write("reconcile\n")

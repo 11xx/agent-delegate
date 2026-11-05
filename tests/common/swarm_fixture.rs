@@ -61,7 +61,7 @@ print(json.dumps(v))
             r#"#!/usr/bin/env python3
 import fcntl, json, os, sys, time
 root=os.environ['SWARM_FIXTURE_ROOT']
-brief=sys.stdin.read()
+brief=(json.loads(sys.stdin.readline())['message'] if '--mode' in sys.argv and 'rpc' in sys.argv else sys.stdin.read())
 name=next((line.split(':',1)[1].strip() for line in brief.splitlines() if line.startswith('lane:')), 'unknown')
 mode=next((line.split(':',1)[1].strip() for line in brief.splitlines() if line.startswith('mode:')), 'success')
 args=sys.argv[1:]

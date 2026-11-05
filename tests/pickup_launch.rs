@@ -89,7 +89,7 @@ else:
 const FAKE_PI: &str = r##"#!/usr/bin/env python3
 import hashlib, json, os, re, sys, time
 root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-brief = re.sub(r"\Atapes-parent: \S+\n", "", sys.stdin.read())
+brief = re.sub(r"\Atapes-parent: \S+\n", "", (json.loads(sys.stdin.readline())['message'] if '--mode' in sys.argv and 'rpc' in sys.argv else sys.stdin.read()))
 if brief.startswith("# Pickup reconciliation"):
     open(os.path.join(root, "launched-lanes"), "a").write("reconcile\n")
     verified = re.search(r"^- Read only these two files: `(.+)` and `(.+)`$", brief, re.M).group(1)

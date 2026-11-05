@@ -1224,18 +1224,30 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             let writer_paths = paths.clone();
             let backend = initial_meta.backend.clone();
             let stop = Arc::clone(&stream_stop);
+            let failed = Arc::clone(&protocol_failed);
             thread::spawn(move || {
-                if backend == "pi"
-                    && writer_paths
-                        .read_meta()
-                        .is_ok_and(|meta| meta.mode == crate::RunMode::Fork)
-                {
-                    let _ = stdin
-                        .write_all(b"{\"type\":\"get_state\",\"id\":\"delegate-fork-session\"}\n");
-                }
-                if let Ok(line) = crate::control::stream_prompt(&backend, &prompt) {
-                    if stdin.write_all(line.as_bytes()).is_ok() {
-                        crate::control::serve_steers(writer_paths, backend, stdin, stop);
+                let outcome = (|| -> Result<()> {
+                    if backend == "pi"
+                        && writer_paths
+                            .read_meta()
+                            .is_ok_and(|meta| meta.mode == crate::RunMode::Fork)
+                    {
+                        stdin.write_all(
+                            b"{\"type\":\"get_state\",\"id\":\"delegate-fork-session\"}\n",
+                        )?;
+                    }
+                    let line = crate::control::stream_prompt(&backend, &prompt)?;
+                    stdin.write_all(line.as_bytes())?;
+                    crate::control::serve_steers(writer_paths.clone(), backend.clone(), stdin, stop)
+                })();
+                if let Err(error) = outcome {
+                    failed.store(true, Ordering::Release);
+                    if let Ok(mut log) = OpenOptions::new()
+                        .append(true)
+                        .create(true)
+                        .open(&writer_paths.log)
+                    {
+                        let _ = writeln!(log, "ERROR: {backend} stream: {error:#}");
                     }
                 }
             })
@@ -1293,12 +1305,11 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
         stop.store(true, Ordering::Release);
         let _ = tail_thread.join();
 
-        let status =
-            if codex_app_server && protocol_failed.load(Ordering::Acquire) && status.success() {
-                ExitStatus::from_raw(1 << 8)
-            } else {
-                status
-            };
+        let status = if protocol_failed.load(Ordering::Acquire) && status.success() {
+            ExitStatus::from_raw(1 << 8)
+        } else {
+            status
+        };
         finish_run_observed(paths, status, observed_at)
     }
 }

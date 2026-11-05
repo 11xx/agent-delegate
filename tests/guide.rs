@@ -182,7 +182,7 @@ fn readme_and_guide_agree_on_follow_up_batching_and_explicit_supersession() {
 fn launch_help_and_guide_describe_stdin_prompt_transport() {
     let guide = guide();
     assert!(guide.contains(
-        "Claude batches use stream-json input; Pi and OpenCode batches use plain-text stdin, all without a prompt argument"
+        "Claude batches use stream-json input, Pi batches use RPC input and OpenCode batches use plain-text stdin, all without a prompt argument"
     ));
     let backends = stdout_of(&["backends"]);
     assert!(backends.contains("Prompts use stdin with no prompt argument at every size"));
@@ -192,7 +192,7 @@ fn launch_help_and_guide_describe_stdin_prompt_transport() {
     assert!(!backends.contains("64 KiB (65536 UTF-8 bytes)"));
     for command in ["run", "resume", "fork", "rerun", "follow-up"] {
         let help = stdout_of(&[command, "--help"]);
-        assert!(help.contains("Ordinary local Claude runs use stream-json input by default"));
+        assert!(help.contains("Ordinary local Codex, Claude and Pi runs use live input by default"));
         assert!(
             help.contains("Prompts use stdin with no prompt argument at every size"),
             "{command}: {help}"

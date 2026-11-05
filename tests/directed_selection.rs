@@ -184,6 +184,7 @@ exit 0
         let mut command = self.command();
         command
             .arg("run")
+            .arg("--no-steerable")
             .args([
                 "--profile",
                 profile,
@@ -212,6 +213,7 @@ exit 0
         let mut command = self.command();
         command
             .arg("run")
+            .arg("--no-steerable")
             .args([
                 "--profile",
                 "explore",
@@ -234,6 +236,7 @@ exit 0
         let mut command = self.command();
         command
             .arg("run")
+            .arg("--no-steerable")
             .args([
                 "--profile",
                 "implement",
@@ -449,6 +452,7 @@ fn a_resolved_profile_still_records_a_resolved_selection() {
     let output = fixture
         .command()
         .arg("run")
+        .arg("--no-steerable")
         .args([
             "--profile",
             "implement",
@@ -548,6 +552,7 @@ fn a_partial_selection_refuses_before_any_routing_call() {
     let output = fixture
         .command()
         .arg("run")
+        .arg("--no-steerable")
         .args([
             "--profile",
             "implement",
@@ -584,7 +589,7 @@ fn a_follow_up_keeps_a_directed_tuple_and_revalidates_its_fences() {
 
     let resumed = fixture
         .command()
-        .args(["resume", &handle])
+        .args(["resume", "--no-steerable", &handle])
         .arg("--brief")
         .arg(&fixture.follow_up_brief)
         .output()
@@ -623,7 +628,7 @@ fn a_follow_up_keeps_a_directed_tuple_and_revalidates_its_fences() {
     let calls_before = fixture.backend_calls();
     let refused = fixture
         .command()
-        .args(["fork", &handle])
+        .args(["fork", "--no-steerable", &handle])
         .arg("--brief")
         .arg(&fixture.follow_up_brief)
         .output()
@@ -645,7 +650,7 @@ fn a_stored_handle_can_reselect_a_complete_directed_tuple_and_revalidates_it() {
 
     let resumed = fixture
         .command()
-        .args(["resume", &parent_handle])
+        .args(["resume", "--no-steerable", &parent_handle])
         .args(["--model", "directed-model-1", "--effort", "high"])
         .args(["--provider", "fixture-provider"])
         .args([
@@ -693,7 +698,7 @@ fn a_stored_handle_refuses_a_partial_directed_reselection_before_launch() {
 
     let refused = fixture
         .command()
-        .args(["resume", &parent_handle])
+        .args(["resume", "--no-steerable", &parent_handle])
         .args(["--model", "directed-model-1", "--allow-experimental"])
         .arg("--brief")
         .arg(&fixture.follow_up_brief)
@@ -715,7 +720,7 @@ fn a_stored_handle_refuses_a_variant_mixed_with_directed_reselection() {
 
     let refused = fixture
         .command()
-        .args(["resume", &parent_handle])
+        .args(["resume", "--no-steerable", &parent_handle])
         .args(["--model", "directed-model-1", "--effort", "high"])
         .args(["--provider", "fixture-provider"])
         .args([
@@ -749,7 +754,7 @@ fn a_prohibited_tier_on_a_stored_follow_up_refuses_before_launch() {
 
     let refused = fixture
         .command()
-        .args(["resume", &parent_handle])
+        .args(["resume", "--no-steerable", &parent_handle])
         .args(["--model", "directed-model-1", "--effort", "max"])
         .args(["--provider", "fixture-provider"])
         .args([
@@ -774,7 +779,7 @@ fn a_raw_session_resume_accepts_a_directed_tuple_and_records_its_selection() {
     let fixture = DirectedFixture::new();
     let output = fixture
         .command()
-        .args(["resume", CODEX_SESSION])
+        .args(["resume", "--no-steerable", CODEX_SESSION])
         .args(["--profile", "implement", "--backend", "codex"])
         .args(["--sandbox", "read-only"])
         .args(["--model", "directed-model-1", "--effort", "high"])
@@ -835,7 +840,11 @@ fn a_rerun_of_a_directed_run_keeps_its_tuple_and_revalidates_it() {
     // record so the rerun reads a finished run rather than a live child.
     DirectedFixture::wait_for(&fixture.backend_calls, "-m directed-model-1");
 
-    let rerun = fixture.command().args(["rerun", &handle]).output().unwrap();
+    let rerun = fixture
+        .command()
+        .args(["rerun", "--no-steerable", &handle])
+        .output()
+        .unwrap();
     assert!(
         rerun.status.success(),
         "directed rerun failed: {}",
@@ -914,7 +923,7 @@ fn a_follow_up_revalidates_an_escalation_and_refuses_once_it_is_unseated() {
 
     let resumed = fixture
         .command()
-        .args(["resume", &handle])
+        .args(["resume", "--no-steerable", &handle])
         .arg("--brief")
         .arg(&fixture.follow_up_brief)
         .output()
@@ -946,7 +955,7 @@ fn a_follow_up_revalidates_an_escalation_and_refuses_once_it_is_unseated() {
     let calls_before = fixture.backend_calls();
     let refused = fixture
         .command()
-        .args(["fork", &handle])
+        .args(["fork", "--no-steerable", &handle])
         .arg("--brief")
         .arg(&fixture.follow_up_brief)
         .output()
@@ -975,7 +984,11 @@ fn a_rerun_of_an_escalation_keeps_its_tuple() {
     let handle = fixture.handle(&first);
     DirectedFixture::wait_for(&fixture.backend_calls, "-m escalation-model-1");
 
-    let rerun = fixture.command().args(["rerun", &handle]).output().unwrap();
+    let rerun = fixture
+        .command()
+        .args(["rerun", "--no-steerable", &handle])
+        .output()
+        .unwrap();
     assert!(
         rerun.status.success(),
         "{}",

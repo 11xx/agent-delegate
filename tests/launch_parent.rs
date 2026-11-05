@@ -71,6 +71,7 @@ case " $* " in
     else
       python3 -c 'import json,sys; sys.stdout.write("".join(part["text"] for part in json.loads(sys.stdin.readline())["message"]["content"]))' > "$stem.stdin.tmp"
     fi ;;
+  *" --mode rpc "*) python3 -c 'import json,sys; sys.stdout.write(json.loads(sys.stdin.readline())["message"])' > "$stem.stdin.tmp" ;;
   *) cat > "$stem.stdin.tmp" ;;
 esac
 mv "$stem.argv.tmp" "$stem.argv"
@@ -211,6 +212,9 @@ impl Fixture {
             .arg(&self.task)
             .arg("--brief")
             .arg(&self.brief);
+        if backend == "codex" {
+            command.arg("--no-steerable");
+        }
         command
     }
 
@@ -468,6 +472,7 @@ fn a_forked_turn_names_the_session_that_dispatched_the_fork() {
             .command()
             .args([
                 "fork",
+                "--no-steerable",
                 CODEX_CHILD,
                 "--backend",
                 "codex",

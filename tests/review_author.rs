@@ -1,3 +1,5 @@
+#[path = "common/codex.rs"]
+mod codex_fixture;
 #[path = "common/executable.rs"]
 mod executable;
 #[path = "common/slice_guard.rs"]
@@ -160,13 +162,11 @@ fn cli_records_author_and_status_and_rechecks_follow_up() {
     let resolver = resolver();
     let root = resolver.parent().unwrap();
     fs::write(root.join("brief.md"), "Review the fixture.").unwrap();
-    executable::write_executable(
-        &root.join("codex"),
-        "#!/bin/sh\ncat >/dev/null\necho 'session id: 11111111-2222-4333-8444-555555555555'\n",
-    );
+    executable::write_executable(&root.join("codex"), codex_fixture::COMPLETE);
     let output = command(&resolver)
         .args([
             "run",
+            "--no-steerable",
             "--profile",
             "review",
             "--author",
@@ -296,6 +296,7 @@ while [ ! -f "$root/release" ]; do sleep 0.05; done
     let output = command(&resolver)
         .args([
             "run",
+            "--no-steerable",
             "--profile",
             "review:peer",
             "--author",

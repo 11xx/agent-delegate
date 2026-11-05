@@ -54,7 +54,7 @@ struct Cli {
 
 const MEMORY_HELP: &str = "Memory: each backend runs in the strongest mechanism verified on the host: a user systemd scope, a delegated cgroup subtree, the enclosing cgroup's limit, or only the cooperative ledger. Under systemd or a subtree, the per-run limit defaults to 6G or the slice budget when smaller, with swap disabled. The shared agent-delegate.slice carries MemoryMax (memory_total, default 16 GiB) and MemoryHigh (memory_high, default 90% of the budget), which reclaims before the kernel kills; reclaim throttles, and guarantees neither freedom from OOM kills nor from desktop stalls. Admission charges the pool's working set (memory.current less inactive_file), each live run's hold (min(request, 1 GiB), beyond its own counter where the mechanism has one, whole where it has none, and the full request under the ledger) and the new run's --memory-max against the budget, which is the capacity less memory_reserve and, for an enclosing cgroup, never above its memory.high; it refuses past the budget, while the pool's memory.pressure full avg10 is at or above memory_pressure_full (default 1%), or while host MemAvailable is below memory_host_reserve (default 6 GiB, or 1 GiB for an enclosing cgroup), unless --memory-overcommit is given. Bare status names the mechanism that would bound a launch, the capacity and its source, the working set, the live holds, the pressure and whether a per-run mechanism is available. The scope helper is the supervisor's own executable, so a reinstall or another agent-delegate on PATH never rewrites the run record. Backend processes start with oom_score_adj=1000, so the kernel kills them before that helper, which lowers a positive score it inherits to 0. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a verified per-run mechanism, the run records the mechanism it fell back to, the stronger mechanisms it rejected and its enclosing limit; launch or first collection warns once on stderr, naming that mechanism.";
 
-const PROMPT_HELP: &str = "Prompts use stdin with no prompt argument at every size, including ordered follow-up batches and computer-use runtime context. Ordinary local Claude runs use stream-json input by default; --no-steerable selects plain text. Codex and Pi require --steerable; OpenCode and computer-use rounds keep plain input. A run whose dispatch records a caller hands its backend a prompt whose first line is `tapes-parent: <harness>:<session-id>`, naming that caller, with the brief after it; a run with no caller the marker can name hands over the brief as written.";
+const PROMPT_HELP: &str = "Prompts use stdin with no prompt argument at every size, including ordered follow-up batches and computer-use runtime context. Ordinary local Codex, Claude and Pi runs use live input by default; --no-steerable selects plain input. Codex --attach uses exec; OpenCode and computer-use rounds keep plain input. A run whose dispatch records a caller hands its backend a prompt whose first line is `tapes-parent: <harness>:<session-id>`, naming that caller, with the brief after it; a run with no caller the marker can name hands over the brief as written.";
 
 fn launch_help() -> String {
     format!("{MEMORY_HELP}\n\n{PROMPT_HELP}")
@@ -102,7 +102,7 @@ enum Command {
     Reconcile(ReconcileArgs),
     /// Cancel a delegated run by its retained handle.
     Cancel(CancelArgs),
-    /// Steer a live run that accepts input (Claude defaults to enabled).
+    /// Steer a live run that accepts input (Codex, Claude and Pi default to enabled).
     Steer(SteerArgs),
     /// Resume when a run ends, or resume a terminal run immediately.
     /// The keeper and its resume run this executable's own image. Status and
@@ -453,7 +453,7 @@ struct LaunchOptions {
     #[arg(long)]
     memory_overcommit: bool,
     /// Enable live input: Codex app-server, Claude stream-json, or Pi RPC.
-    /// Ordinary local Claude runs enable it by default.
+    /// Ordinary local Codex, Claude and Pi runs enable it by default.
     #[arg(long, conflicts_with = "no_steerable")]
     steerable: bool,
     /// Disable live input and use the backend's plain prompt transport.
@@ -548,7 +548,7 @@ struct FollowOptions {
     #[arg(long)]
     memory_overcommit: bool,
     /// Enable live input: Codex app-server, Claude stream-json, or Pi RPC.
-    /// Ordinary local Claude runs enable it by default.
+    /// Ordinary local Codex, Claude and Pi runs enable it by default.
     #[arg(long, conflicts_with = "no_steerable")]
     steerable: bool,
     /// Disable live input and use the backend's plain prompt transport.
@@ -797,7 +797,7 @@ enum StallAction {
 #[derive(Debug, Args)]
 #[command(after_help = launch_help())]
 struct RerunArgs {
-    /// Enable live input; ordinary local Claude runs enable it by default.
+    /// Enable live input; ordinary local Codex, Claude and Pi runs enable it by default.
     #[arg(long, conflicts_with = "no_steerable")]
     steerable: bool,
     /// Disable live input and use the backend's plain prompt transport.
@@ -2327,7 +2327,7 @@ fn start_plan(
         bail!("live steering is unsupported for this backend or computer-use round");
     }
     plan.steerable |= !plan.no_steerable
-        && plan.backend == Backend::Claude
+        && matches!(plan.backend, Backend::Claude | Backend::Codex | Backend::Pi)
         && plan.round_timeout_secs.is_none()
         && plan.attachments.is_empty();
     plan.attachments =

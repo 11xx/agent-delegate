@@ -2,6 +2,8 @@
 //! plan mode. Read-only is an instruction the run carries, and a run record
 //! written with either fence still loads and follows up without it.
 
+#[path = "common/codex.rs"]
+mod codex_fixture;
 #[path = "common/executable.rs"]
 mod executable;
 #[path = "common/slice_guard.rs"]
@@ -67,7 +69,11 @@ printf '{"backend":"%s","effort":"low","model":"fixture-model","profile":"%s","p
         for name in ["pi", "codex", "claude"] {
             executable::write_executable(
                 &bin.join(name),
-                "#!/bin/sh\nhead -n 1 > /dev/null\nexit 0\n",
+                if name == "codex" {
+                    codex_fixture::COMPLETE
+                } else {
+                    "#!/bin/sh\nhead -n 1 > /dev/null\nexit 0\n"
+                },
             );
         }
         let brief = root.join("brief.md");
@@ -512,8 +518,8 @@ fn a_reroute_to_codex_inherits_no_fence_from_a_read_only_run() {
         let rerouted = handle(&fixture.succeed(&["rerun", &original, "--backend", "codex"]));
         let argv = argv(&fixture.meta(&rerouted));
         assert!(
-            argv.windows(2)
-                .any(|pair| pair == ["-s", "danger-full-access"]),
+            agent_delegate::codex_sandbox(&argv)
+                == Some(agent_delegate::CodexSandbox::DangerFullAccess),
             "{backend}: {argv:?}"
         );
     }

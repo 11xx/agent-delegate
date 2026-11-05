@@ -857,7 +857,8 @@ pub fn serve_steers(
     backend: String,
     mut stdin: std::process::ChildStdin,
     stop: Arc<AtomicBool>,
-) {
+) -> Result<()> {
+    let mut prompt_rejected = false;
     while !stop.load(Ordering::Acquire) {
         if let Ok(controls) = read_controls(&paths) {
             for command in controls
@@ -917,6 +918,18 @@ pub fn serve_steers(
                     let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
                         return false;
                     };
+                    if backend == "pi"
+                        && record["type"] == "response"
+                        && record["command"] == "prompt"
+                    {
+                        if record["success"] == false {
+                            prompt_rejected = true;
+                            return true;
+                        }
+                        if record["success"] == true && record["data"]["disposition"] == "handled" {
+                            return true;
+                        }
+                    }
                     record.get("type").and_then(|v| v.as_str())
                         == Some(if backend == "pi" {
                             "agent_settled"
@@ -974,7 +987,7 @@ pub fn serve_steers(
         }
         thread::sleep(Duration::from_millis(20));
     }
-    let _ = paths.with_cancel_lock(|| {
+    paths.with_cancel_lock(|| {
         let mut controls = read_controls(&paths)?;
         controls.input_closed = true;
         let mut rejected = Vec::new();
@@ -992,7 +1005,11 @@ pub fn serve_steers(
             event(&paths, "steer", &command);
         }
         Ok(())
-    });
+    })?;
+    if prompt_rejected {
+        bail!("Pi rejected the initial prompt");
+    }
+    Ok(())
 }
 
 pub fn request_follow_up(
