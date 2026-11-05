@@ -151,8 +151,12 @@ for line in sys.stdin:
         elif method == 'thread/start':
             open(rollout, 'w').close()
             canonicalize(rollout, sid)
+        if scenario == 'advertised-path':
+            advertised = os.path.join(os.environ['HOME'], 'advertised-rollout.jsonl')
+            shutil.move(rollout, advertised)
+            rollout = advertised
         tid = 'turn-1' if sid.endswith('002') else 'turn-' + sid[-1]
-        result = {'thread':{'id':sid}}
+        result = {'thread':{'id':sid,'path':rollout}}
     elif method == 'turn/start':
         if scenario == 'idle':
             while not os.path.exists(os.environ['FAKE_GATE']): time.sleep(.02)
@@ -1145,6 +1149,42 @@ fn codex_rejects_without_a_live_turn_and_cancellation_stops_server() {
     assert!(!agent_delegate::is_process_alive(
         paths.read_meta().unwrap().child_pid.unwrap()
     ));
+}
+
+// Claim: the confirmed protocol rollout anchors activity before the first brief.
+// Rejects startup discovery that ignores it and depends on a full history scan.
+#[test]
+fn codex_startup_uses_the_confirmed_rollout_path() {
+    let fixture = Fixture::new("codex");
+    fs::write(fixture.root.join("scenario"), "advertised-path").unwrap();
+    let handle = fixture.run("codex", true);
+    let paths = fixture.paths(&handle);
+    fixture.wait_for(|| {
+        agent_delegate::control::steer_unavailable(&paths)
+            .unwrap()
+            .is_none()
+    });
+    let outcome = fixture.control(&["steer", &handle, "--message", "correct"]);
+    assert_eq!(outcome["outcome"], "accepted");
+    run_wait::until(&paths, "exit", || paths.read_exit().unwrap().is_some());
+    assert_eq!(paths.read_exit().unwrap().unwrap().status, 0);
+    let boundary: Value =
+        serde_json::from_slice(&fs::read(paths.dir.join("codex-activity-boundary.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        boundary["path"],
+        fixture
+            .root
+            .join("advertised-rollout.jsonl")
+            .to_str()
+            .unwrap()
+    );
+    assert!(boundary["offset"].as_u64().unwrap() > 0);
+    assert!(events::read(&paths)
+        .unwrap()
+        .iter()
+        .any(|event| event.kind == "activity" && event.data["type"] == "turn-start"));
+    assert_eq!(fs::read_to_string(paths.report).unwrap(), "steered report");
 }
 
 #[test]

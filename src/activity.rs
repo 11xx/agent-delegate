@@ -9,8 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::status::{
-    locate_session_file, locate_session_file_bounded, locate_session_file_for_drain,
-    SessionFileObservation,
+    locate_session_file_bounded, locate_session_file_for_drain, SessionFileObservation,
 };
 use crate::{extract_codex_session_id, RunPaths};
 
@@ -284,8 +283,27 @@ fn codex_boundary(paths: &RunPaths) -> anyhow::Result<CodexActivityBoundary> {
 }
 
 /// Capture the confirmed thread's rollout position before sending its brief.
-pub(crate) fn prepare_codex_thread(paths: &RunPaths, meta: &crate::RunMeta) -> anyhow::Result<()> {
-    capture_codex_thread(paths, meta, locate_session_file(meta))
+pub(crate) fn prepare_codex_thread(
+    paths: &RunPaths,
+    meta: &crate::RunMeta,
+    rollout: Option<&str>,
+) -> anyhow::Result<()> {
+    let located = match rollout.map(PathBuf::from).filter(|path| path.is_absolute()) {
+        Some(path) => match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => SessionFileObservation::Found {
+                path,
+                age_secs: None,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                SessionFileObservation::Missing { expected: path }
+            }
+            _ => SessionFileObservation::Unavailable {
+                detail: "confirmed rollout is not a readable regular file".into(),
+            },
+        },
+        None => locate_session_file_bounded(meta),
+    };
+    capture_codex_thread(paths, meta, located)
 }
 
 pub(crate) fn capture_codex_thread(
@@ -400,7 +418,11 @@ impl Tailer {
             }) {
                 self.session_id = Some(boundary.thread_id.clone());
                 self.codex_boundary = Some(boundary);
-                self.path = None;
+                self.path = self
+                    .codex_boundary
+                    .as_ref()
+                    .and_then(|boundary| boundary.path.clone())
+                    .filter(|path| path.is_file());
                 self.codex_in_turn = false;
                 self.next_discovery = Instant::now();
             }

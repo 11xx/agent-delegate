@@ -1093,6 +1093,8 @@ codex
   records the matching user item. Replies are correlated with the request ID
   and the turn recorded at send time, including replies after turn completion.
   Shutdown drains replies before rejecting requests without a receipt.
+  The thread response's rollout path anchors activity before the brief without
+  a history scan; a response without that path uses bounded discovery.
   Final agent messages supply the report,
   native activity is bounded by the confirmed thread's pre-brief rollout
   position and the confirmed turn's matching native start/end records.

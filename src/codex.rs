@@ -284,7 +284,11 @@ fn drive(
                             state.thread_id = Some(id.into());
                             let confirmed =
                                 paths.modify_meta(|m| m.session_id = Some(id.into()))?;
-                            crate::activity::prepare_codex_thread(paths, &confirmed)?;
+                            crate::activity::prepare_codex_thread(
+                                paths,
+                                &confirmed,
+                                record["result"]["thread"]["path"].as_str(),
+                            )?;
                             crate::events::append(
                                 paths,
                                 "executor-identified",
