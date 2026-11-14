@@ -985,7 +985,9 @@ follow --json's summary, status (route.abandoned_reroute), a run
 subscription's terminal item (data), exchange (an abandoned-reroute row) and
 the ACP front, which shows the paragraph and ends the turn refusal: the work
 stopped short of what was asked, which end_turn would hide and cancelled
-would blame on the client. A run the reroute signalled that has not ended keeps the
+would blame on the client. The raw streams stay raw: events --follow shows
+the forward-abandoned event and log --follow ends with the run's own log,
+neither with the paragraph or the resume command. A run the reroute signalled that has not ended keeps the
 reservation pending; status shows it (route.reservation with stage
 not-interrupted, interrupting, interrupted or overtaken, and handoff running
 or gone), cancel stops the work, and repeating the reroute with the same

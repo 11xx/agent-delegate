@@ -1411,7 +1411,10 @@ terminal item (in its `data`) carry it; `exchange` adds an
 `abandoned-reroute` row; and the ACP front shows the paragraph and ends the
 turn `refusal`, the stop reason ACP offers for work the agent will not
 carry further as asked, since `end_turn` would report the work done and
-`cancelled` a Stop the client did not send.
+`cancelled` a Stop the client did not send. The raw streams stay raw:
+`events --follow` shows the `forward-abandoned` event, and `log --follow`
+ends with the run's own log, neither with the paragraph or the resume
+command.
 
 | The handoff ended | The reservation concludes |
 | --- | --- |
