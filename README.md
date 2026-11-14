@@ -850,11 +850,16 @@ naming this executable, for T3's settings; it writes nothing:
 ### A front, not a supervisor
 
 Every run the front starts is an ordinary run in the run store, launched by
-this executable's own `run` or `resume` with a [launch receipt](#run), with
-the T3 thread as its consumer of record (`--consumer t3:THREAD`), or the ACP
-session outside T3 (see [`events`](#events)): no harness adapter delivers
-the run's result anywhere else, and the front acknowledges consumer `t3` (or
-`acp`) when it shows the outcome. The run records no caller unless the
+this executable's own `run` or `resume` with a [launch receipt](#run), each
+with the T3 thread as its consumer of record (`--consumer t3:THREAD`), or the
+ACP session outside T3 (see [`events`](#events)): no harness adapter
+delivers the run's result anywhere else. The thread is told when a run ends
+by the turn following it, which acknowledges consumer `t3` (or `acp`) as it
+shows the outcome. A run that ends while no turn follows it, its front gone,
+is told to no one until the conversation is loaded, when `session/load`
+replays it; nothing else delivers it. A continuation started from a
+shell rather than the front has no consumer of record and is delivered to
+that shell's harness. The run records no caller unless the
 first prompt's directive names one with `--caller-harness` and
 `--caller-session`, which pass to `run` as given; the harness session the
 front itself may run inside is never taken for it. A run keeps
