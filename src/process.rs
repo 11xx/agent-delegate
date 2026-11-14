@@ -883,6 +883,35 @@ pub fn run_supervisor(run_dir: &Path) -> Result<()> {
     }
 }
 
+/// Tell the launcher reading the supervisor's stdout `line`. A launcher that
+/// is gone is not the run's concern: the run's record says the same.
+fn announce(line: &str) {
+    let mut stdout = std::io::stdout();
+    let _ = writeln!(stdout, "{line}").and_then(|()| stdout.flush());
+}
+
+/// Hold the supervisor at `step` while the file `AGENT_DELEGATE_SUPERVISOR_HOLD`
+/// names after `STEP:` exists, marking `FILE.reached` on arrival, so tests
+/// can stop a launch at its steps.
+#[cfg(debug_assertions)]
+fn supervisor_hold(step: &str) {
+    let Some(file) = std::env::var("AGENT_DELEGATE_SUPERVISOR_HOLD")
+        .ok()
+        .and_then(|hold| hold.strip_prefix(&format!("{step}:")).map(PathBuf::from))
+    else {
+        return;
+    };
+    let mut reached = file.clone().into_os_string();
+    reached.push(".reached");
+    let _ = fs::write(&reached, b"");
+    while file.exists() {
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn supervisor_hold(_step: &str) {}
+
 fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
     let initial_meta = paths.read_meta()?;
     paths.modify_meta(|meta| {
@@ -983,15 +1012,27 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             }
         })?;
     }
-    if paths.read_exit()?.is_some()
-        || paths
-            .read_meta()?
-            .lifecycle
-            .as_ref()
-            .is_some_and(|lifecycle| lifecycle.termination_reason.is_some())
-    {
+    let ended = || -> Result<bool> {
+        Ok(paths.read_exit()?.is_some()
+            || paths
+                .read_meta()?
+                .lifecycle
+                .as_ref()
+                .is_some_and(|lifecycle| lifecycle.termination_reason.is_some()))
+    };
+    if ended()? {
         return Ok(());
     }
+    supervisor_hold("before-fence");
+    // From this check until the child is recorded, the launch fence keeps a
+    // process concluding an orphaned launch from ending the run unseen: it
+    // either ends the run first, which this check finds, or finds the child
+    // recorded.
+    let fence = paths.launch_fence()?;
+    if ended()? {
+        return Ok(());
+    }
+    supervisor_hold("fenced");
     crate::exchange::prepare_run(paths)?;
     install_new_session(&mut command, computer_use)?;
     let mut child = match command.spawn().with_context(|| {
@@ -1004,10 +1045,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
         Ok(child) => child,
         Err(error) => {
             finish_startup_failure(paths, &error)?;
-            println!("supervisor-error: failed-startup: {error:#}");
-            std::io::stdout()
-                .flush()
-                .context("flush supervisor startup failure")?;
+            announce(&format!("supervisor-error: failed-startup: {error:#}"));
             return Err(error);
         }
     };
@@ -1040,8 +1078,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             if let Ok(detail) = fs::read_to_string(paths.dir.join("scope-error")) {
                 let error = anyhow::anyhow!("spawn backend {}: {detail}", initial_meta.program);
                 finish_startup_failure(paths, &error)?;
-                println!("supervisor-error: failed-startup: {error:#}");
-                std::io::stdout().flush()?;
+                announce(&format!("supervisor-error: failed-startup: {error:#}"));
                 return Err(error);
             }
             if child.try_wait()?.is_some() || Instant::now() >= deadline {
@@ -1113,10 +1150,15 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
         meta.child_pid = Some(child_pid);
         meta.child_start_time_ticks = child_start_time_ticks;
     })?;
-    println!("child-pid:{child_pid}");
-    std::io::stdout()
-        .flush()
-        .context("flush supervisor child-pid announcement")?;
+    drop(fence);
+    // Stopping a child the run no longer wants comes before the
+    // announcement, which fails when the launcher that reads it is gone.
+    if ended()? {
+        let _ = kill_child(child_pid);
+        let _ = child.wait();
+        return Ok(());
+    }
+    announce(&format!("child-pid:{child_pid}"));
     crate::events::emit_best_effort(
         paths,
         "started",
@@ -3029,12 +3071,30 @@ fn recorded_process_gone(pid: Option<u32>, start: Option<u64>) -> bool {
     }
 }
 
-/// End `paths` launch-failed with `reason`: its launcher is gone, and its
-/// supervisor and child were not both recorded, so the launch will never
-/// complete. A supervisor still starting finds the exit and starts nothing,
-/// or stops the child it started; a child recorded after that check is
-/// stopped here.
-pub fn fail_unlaunched(paths: &RunPaths, reason: &str) -> Result<()> {
+/// How a launch whose launcher is gone stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchConclusion {
+    /// Its supervisor and backend child are both recorded.
+    Completed,
+    /// It never recorded a child, and the run is now ended launch-failed, so
+    /// its supervisor, if one is still starting, starts no backend.
+    Failed,
+    /// Its supervisor holds the launch fence, between its last check that the
+    /// run has not ended and recording the child it starts.
+    InProgress,
+}
+
+/// Conclude the launch of `paths`, whose launcher is gone, under its launch
+/// fence: completed when its supervisor and child are recorded, otherwise
+/// ended launch-failed with `reason`.
+pub fn conclude_launch(paths: &RunPaths, reason: &str) -> Result<LaunchConclusion> {
+    let Some(_fence) = paths.try_launch_fence()? else {
+        return Ok(LaunchConclusion::InProgress);
+    };
+    let meta = paths.read_meta()?;
+    if meta.supervisor_pid.is_some() && meta.child_pid.is_some() {
+        return Ok(LaunchConclusion::Completed);
+    }
     paths.write_terminal_once(
         &ExitRecord {
             kind: None,
@@ -3045,15 +3105,7 @@ pub fn fail_unlaunched(paths: &RunPaths, reason: &str) -> Result<()> {
         },
         "launch-failed",
     )?;
-    let meta = paths.read_meta()?;
-    if let (Some(pid), StopAttempt::Terminated) = (meta.child_pid, validate_ordinary_child(&meta)) {
-        // SAFETY: kill(2) on the process group of a child whose recorded
-        // start identity was just validated.
-        unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-        }
-    }
-    Ok(())
+    Ok(LaunchConclusion::Failed)
 }
 
 pub fn reconcile_lost_executor(paths: &RunPaths) -> Result<Option<ExitRecord>> {

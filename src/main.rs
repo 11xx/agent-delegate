@@ -4442,11 +4442,31 @@ fn reroute_handoff(run_dir: &Path, command_id: &str) -> Result<()> {
         // continuation, and one that did not is ended, so nothing waits on
         // it and no second launch starts beside a live one.
         started.or_else(|error| {
-            let candidates =
-                agent_delegate::reroute::labelled_continuations(&paths, &reservation.label)?;
             let reason = format!("the continuation's launch failed: {error:#}");
-            agent_delegate::reroute::settle_launches(&paths, candidates, &reservation, &reason)?
-                .ok_or(error)
+            let deadline = Instant::now() + HANDOFF_SETTLE_WAIT;
+            loop {
+                let candidates =
+                    agent_delegate::reroute::labelled_continuations(&paths, &reservation.label)?;
+                match agent_delegate::reroute::settle_launches(
+                    &paths,
+                    candidates,
+                    &reservation,
+                    &reason,
+                )? {
+                    agent_delegate::reroute::Launches::Continuation(next) => return Ok(*next),
+                    agent_delegate::reroute::Launches::None => return Err(error),
+                    agent_delegate::reroute::Launches::InProgress
+                        if Instant::now() >= deadline =>
+                    {
+                        return Err(error.context(
+                            "a supervisor of the failed launch did not settle; the reservation stands",
+                        ))
+                    }
+                    agent_delegate::reroute::Launches::InProgress => {
+                        thread::sleep(Duration::from_millis(50))
+                    }
+                }
+            }
         })
     };
     let started = launch(&requested).or_else(|error| {

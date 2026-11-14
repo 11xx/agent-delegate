@@ -2023,6 +2023,43 @@ impl RunPaths {
         operation()
     }
 
+    /// Take the run's launch fence, waiting for it. The run's supervisor
+    /// holds it from its last check that the run has not ended until it has
+    /// recorded the backend child it started, and a process deciding whether
+    /// an orphaned launch completed holds it while it decides and, for one
+    /// that did not, ends the run: so a launch either records its child or
+    /// finds the run ended and starts none.
+    pub fn launch_fence(&self) -> Result<File> {
+        self.open_launch_fence(libc::LOCK_EX)?
+            .context("lock the run's launch fence")
+    }
+
+    /// Take the run's launch fence if no one holds it.
+    pub fn try_launch_fence(&self) -> Result<Option<File>> {
+        self.open_launch_fence(libc::LOCK_EX | libc::LOCK_NB)
+    }
+
+    fn open_launch_fence(&self, operation: libc::c_int) -> Result<Option<File>> {
+        use std::os::fd::AsRawFd;
+        let path = self.dir.join(".launch.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("open launch fence {}", path.display()))?;
+        // SAFETY: flock(2) on a descriptor this function owns.
+        if unsafe { libc::flock(file.as_raw_fd(), operation) } == -1 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(None);
+            }
+            return Err(error).context("lock the run's launch fence");
+        }
+        Ok(Some(file))
+    }
+
     fn with_lifecycle_lock<T, F>(&self, operation: F) -> Result<T>
     where
         F: FnOnce() -> Result<T>,

@@ -463,11 +463,12 @@ pub fn conclude(paths: &RunPaths, _lock: &RouteLock, withdraw_in_flight: bool) -
         );
         return Ok(
             match settle_launches(paths, candidates, &reservation, &lost)? {
-                Some(next) => {
+                Launches::InProgress => Forward::Pending,
+                Launches::Continuation(next) => {
                     complete(paths, &next, &reservation)?;
                     Forward::To(next.handle)
                 }
-                None => {
+                Launches::None => {
                     abandon(
                         paths,
                         &reservation.command_id,
@@ -508,32 +509,39 @@ fn resume_hint(paths: &RunPaths) -> String {
     )
 }
 
-/// Whether the launch of `paths` completed: its supervisor and the backend
-/// child it started are both recorded.
-fn launch_completed(paths: &RunPaths) -> bool {
-    paths
-        .read_meta()
-        .is_ok_and(|meta| meta.supervisor_pid.is_some() && meta.child_pid.is_some())
+/// The runs launched under a reservation's label, settled.
+#[derive(Debug, Clone)]
+pub enum Launches {
+    /// The one run whose launch completed, which continues the work.
+    Continuation(Box<RunPaths>),
+    /// None completed; every one that did not is ended launch-failed.
+    None,
+    /// A supervisor is between its last check and recording its child.
+    InProgress,
 }
 
-/// Settle the runs launched under `reservation`'s label, once no launch of
-/// it is in progress: every run whose launch did not complete is ended
-/// launch-failed with `reason`, and of those whose launch completed, the
-/// first started is the continuation and any other is cancelled, so the
-/// work continues in one run at most.
+/// Settle the runs launched under `reservation`'s label, once their launcher
+/// is gone: every run whose launch did not complete is ended launch-failed
+/// with `reason`, and of those whose launch completed, the first started is
+/// the continuation and any other is cancelled, so the work continues in one
+/// run at most. A launch whose supervisor holds its launch fence leaves them
+/// in progress.
 pub fn settle_launches(
     paths: &RunPaths,
     candidates: Vec<RunPaths>,
     reservation: &Reservation,
     reason: &str,
-) -> Result<Option<RunPaths>> {
+) -> Result<Launches> {
+    use crate::process::LaunchConclusion;
     let mut launched = Vec::new();
     for candidate in candidates {
-        if launch_completed(&candidate) {
-            let started = candidate.read_meta()?.start_timestamp;
-            launched.push((started, candidate));
-        } else {
-            crate::process::fail_unlaunched(&candidate, reason)?;
+        match crate::process::conclude_launch(&candidate, reason)? {
+            LaunchConclusion::Completed => {
+                let started = candidate.read_meta()?.start_timestamp;
+                launched.push((started, candidate));
+            }
+            LaunchConclusion::Failed => {}
+            LaunchConclusion::InProgress => return Ok(Launches::InProgress),
         }
     }
     launched.sort_by_key(|(started, _)| *started);
@@ -551,7 +559,10 @@ pub fn settle_launches(
             );
         }
     }
-    Ok(chosen)
+    Ok(match chosen {
+        Some(next) => Launches::Continuation(Box::new(next)),
+        None => Launches::None,
+    })
 }
 
 /// How far the reservation's interruption of the run got.

@@ -1352,10 +1352,20 @@ until the forward is published, and carries the reservation out:
 3. It binds the continuation: the completion watch is handed over, the
    continuation's history is written, and then the old run links to it.
 
-The route lock is also the continuation's launch lock. A launch completes
-when the run's supervisor and backend child are both recorded, and the
-handoff holds the lock until then and beyond, so a process that takes the
-lock knows every launch of the reservation either completed or never will.
+A launch completes when the continuation's supervisor and backend child
+are both recorded. Two locks keep a conclusion from racing one. The route
+lock excludes the handoff: a process that takes it knows the handoff is
+gone. It does not exclude the continuation's supervisor, which starts in
+its own unit and can still be starting when the handoff dies. That is the
+continuation's launch fence (`.launch.lock` in its run directory): the
+supervisor holds it from its last check that the run has not ended until it
+has recorded the backend child it started, and a process concluding the
+reservation decides under it whether the launch completed and, when it did
+not, ends the run `launch-failed` before releasing it. So a supervisor
+either records its child, and the reroute is forwarded to that run, or finds
+the run ended and starts no backend. While a supervisor holds the fence the
+reservation stays pending.
+
 
 The reservation outlives the command that made it. Once its handoff is gone,
 the commands that read a run's forwarding conclude it: `wait`,
@@ -1379,7 +1389,8 @@ never starts a continuation. It ends in one of two states:
 | before it interrupted the run | abandoned; the run keeps its route |
 | after signalling the run, before the run ended | stays pending until the run ends, then as the next row |
 | after the interrupt ended the run, before a launch | abandoned; `resume` continues the session |
-| during a launch, before its supervisor and child were recorded | abandoned; that run ends `launch-failed` |
+| during a launch, before its supervisor took the launch fence | abandoned; that run ends `launch-failed`, and its supervisor starts no backend |
+| while its supervisor held the launch fence | stays pending until the child is recorded, then as the next row |
 | after a launch completed | forwarded to that run |
 
 A reservation stands while the run its reroute signalled has not ended.
@@ -3527,6 +3538,7 @@ route.json             # route changes, forwarding links and a handoff's reserva
 .route.lock            # route-record write lock
 .reroute.lock          # route lock: one route change, follow-up queueing or handoff at a time
 reroute.log            # diagnostics of the process carrying out a handoff
+.launch.lock           # launch fence: supervisor's last exit check to recording its child
 exit                   # written after the child exits
 .arc-bind-claimed      # Arc-enabled runs only, while a bind is in flight or done
 .arc-end-claimed       # Arc-enabled runs only, while an end is in flight or done

@@ -492,7 +492,12 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        for hold in ["block-dispatch", "hold-watch-arm", "hold-handoff"] {
+        for hold in [
+            "block-dispatch",
+            "hold-watch-arm",
+            "hold-handoff",
+            "hold-supervisor",
+        ] {
             let _ = fs::remove_file(self.root.join(hold));
         }
         for gate in ["gate", "gate-resume"] {
@@ -1357,6 +1362,166 @@ fn a_continuation_that_never_finished_launching_is_failed_not_forwarded_to() {
     assert!(record["reservation"].is_null(), "{record}");
     assert_eq!(record["abandoned"][0]["interrupted"], true, "{record}");
     assert_eq!(fixture.lines("launches.jsonl").len(), 1);
+}
+
+/// Claim: a continuation's supervisor that is still starting when its
+/// handoff dies, held after its first check that the run has not ended and
+/// before its launch fence, starts no backend once recovery has abandoned
+/// the reroute, with or without a Stop recorded on the reservation: the
+/// fenced check finds the run ended. Rejects a backend that starts after
+/// the run doing its work was failed and the reroute abandoned.
+#[test]
+fn a_launch_held_before_its_fence_starts_no_backend_once_abandoned() {
+    for stop in [false, true] {
+        let fixture = Fixture::new();
+        let old = fixture.run("codex", &["--no-steerable", "--no-watch"]);
+        let hold = fixture.root.join("hold-supervisor");
+        fs::write(&hold, "").unwrap();
+        let mut reroute = fixture
+            .command()
+            .args(["reroute", &old, "--variant", "high", "--json"])
+            .env(
+                "AGENT_DELEGATE_SUPERVISOR_HOLD",
+                format!("before-fence:{}", hold.display()),
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        fixture.wait_for("the supervisor at its fence", || {
+            fixture.root.join("hold-supervisor.reached").exists()
+        });
+        let new = fixture
+            .runs()
+            .into_iter()
+            .find(|handle| *handle != old)
+            .unwrap();
+        let supervisor = fixture.meta(&new)["supervisor_pid"].as_u64().unwrap();
+        if stop {
+            let mut cancel =
+                fixture.spawn(&["cancel", &old, "--command-id", "operator-stop", "--json"]);
+            fixture.wait_for("the Stop on the reservation", || {
+                fixture.record(&old)["reservation"]["cancel"]["command_id"] == "operator-stop"
+            });
+            cancel.kill().unwrap();
+            cancel.wait().unwrap();
+        }
+        let handoff = fixture.handoff_pid(&old).expect("no handoff process");
+        kill(handoff);
+        reroute.kill().unwrap();
+        reroute.wait().unwrap();
+        fixture.wait_for("the handoff's end", || !is_alive(handoff as u64));
+        finish_all(
+            vec![fixture.spawn_wait(&old)],
+            Duration::from_secs(30),
+            "wait",
+        );
+        assert_eq!(
+            fixture.exit(&new).unwrap()["kind"],
+            "launch-failed",
+            "stop {stop}"
+        );
+        assert!(
+            fixture.record(&old)["abandoned"][0].is_object(),
+            "stop {stop}"
+        );
+        fs::remove_file(&hold).unwrap();
+        fixture.wait_for("the supervisor's end", || !is_alive(supervisor));
+        assert_eq!(fixture.lines("launches.jsonl").len(), 1, "stop {stop}");
+        assert!(fixture.meta(&new)["child_pid"].is_null(), "stop {stop}");
+    }
+}
+
+/// Claim: a continuation's supervisor whose handoff dies while it holds its
+/// launch fence, between its last check and recording its child, keeps
+/// recovery from concluding the reservation until it records the child;
+/// the reroute is then forwarded to the run it started, and a Stop recorded
+/// on the reservation reaches that run. Rejects a recovery that fails the
+/// run and abandons the reroute while its backend is about to start.
+#[test]
+fn a_launch_inside_its_fence_is_waited_for_and_bound() {
+    for stop in [false, true] {
+        let fixture = Fixture::new();
+        let old = fixture.run("codex", &["--no-steerable", "--no-watch"]);
+        let hold = fixture.root.join("hold-supervisor");
+        fs::write(&hold, "").unwrap();
+        let mut reroute = fixture
+            .command()
+            .args(["reroute", &old, "--variant", "high", "--json"])
+            .env(
+                "AGENT_DELEGATE_SUPERVISOR_HOLD",
+                format!("fenced:{}", hold.display()),
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        fixture.wait_for("the supervisor inside its fence", || {
+            fixture.root.join("hold-supervisor.reached").exists()
+        });
+        let new = fixture
+            .runs()
+            .into_iter()
+            .find(|handle| *handle != old)
+            .unwrap();
+        if stop {
+            let mut cancel =
+                fixture.spawn(&["cancel", &old, "--command-id", "operator-stop", "--json"]);
+            fixture.wait_for("the Stop on the reservation", || {
+                fixture.record(&old)["reservation"]["cancel"]["command_id"] == "operator-stop"
+            });
+            cancel.kill().unwrap();
+            cancel.wait().unwrap();
+        }
+        let handoff = fixture.handoff_pid(&old).expect("no handoff process");
+        kill(handoff);
+        reroute.kill().unwrap();
+        reroute.wait().unwrap();
+        fixture.wait_for("the handoff's end", || !is_alive(handoff as u64));
+        let held = fixture.invoke(&[
+            "wait",
+            &old,
+            "--json",
+            "--timeout",
+            "2",
+            "--allow-watched-wait",
+            "--reason",
+            "test",
+        ]);
+        let answer: Value = serde_json::from_slice(&held.stdout).unwrap();
+        assert_eq!(answer["outcome"], "timeout", "stop {stop}: {answer}");
+        assert!(fixture.exit(&new).is_none(), "stop {stop}");
+        assert!(
+            fixture.record(&old)["reservation"].is_object(),
+            "stop {stop}"
+        );
+        fs::remove_file(&hold).unwrap();
+        // A pending-events read concludes the reservation once the fence
+        // is free.
+        fixture.wait_for("the forward", || {
+            fixture.invoke(&[
+                "events",
+                "--run",
+                &old,
+                "--pending",
+                "--consumer",
+                "test",
+                "--json",
+            ]);
+            fixture.record(&old)["forwarded_to"] == new.as_str()
+        });
+        let backend = fixture.lines("launches.jsonl")[1]["pid"].as_u64().unwrap();
+        if stop {
+            fixture.wait_for("the continuation's end", || fixture.exit(&new).is_some());
+            assert_eq!(fixture.exit(&new).unwrap()["kind"], "cancelled");
+            fixture.wait_for("the backend's end", || !is_alive(backend));
+        } else {
+            assert!(
+                is_alive(backend),
+                "the continuation's backend is not running"
+            );
+        }
+    }
 }
 
 /// Claim: a cancel recorded on the reservation while the handoff is binding

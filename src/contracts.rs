@@ -956,11 +956,16 @@ the launch needs. One detached handoff process, inheriting the run's route
 lock and holding it until the forward is published, interrupts the run,
 launches the continuation under that label and binds it; a continuation
 that cannot start under the route asked for resumes the session under the
-run's own route instead, and the answer names the route requested. The
-route lock is the continuation's launch lock: a launch completes when its
-supervisor and backend child are both recorded, and a process that takes the
-lock knows every launch of the reservation completed or never will. The
-reservation outlives the reroute command. Once its handoff is gone, wait,
+run's own route instead, and the answer names the route requested. A
+launch completes when its supervisor and backend child are both recorded.
+The route lock excludes the handoff, not the continuation's supervisor,
+which starts in its own unit; the continuation's launch fence (.launch.lock)
+does: the supervisor holds it from its last check that the run has not
+ended until it records its child, and a process concluding the reservation
+decides under it whether the launch completed and otherwise ends the run
+launch-failed, so the supervisor either records its child or finds the run
+ended and starts no backend, and the reservation stays pending while the
+fence is held. The reservation outlives the reroute command. Once its handoff is gone, wait,
 events --follow, log --follow, follow, events --pending, cancel, reroute,
 follow-up, the completion watch and the ACP front conclude it, never
 starting a continuation: a run under the label whose launch completed is
