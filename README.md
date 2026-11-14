@@ -878,6 +878,15 @@ it is an hour old or when a launch resolves a newer routing version. With no
 cache and no answer from routing within five seconds, a new session fails
 naming the cause.
 
+Changing the selection while the conversation's run is alive changes that
+run's route through [`reroute`](#reroute). The thread says how it was
+applied: the backend took the route on the running session and the run keeps
+its turn, or the turn was interrupted and its session resumed as a new run,
+which the conversation binds and follows from there. A route of another
+backend or profile is refused in the thread, and the selection stays as it
+was. Once the run has ended, the selection is the route the next prompt's
+resume runs under.
+
 ### Prompts
 
 A session's first prompt launches the selected route with the prompt as the
@@ -913,8 +922,9 @@ prompt like a plain one, its `Act as ...` line kept, except that an
 
 A later prompt goes to the conversation's latest run: as live input through
 [`steer`](#steer) while the run is live and accepts it, and as a resume once
-the run has ended, of the same backend session, inheriting its route,
-repository, memory cap and Arc subject. An accepted steer is input the run
+the run has ended, of the same backend session, inheriting its repository,
+memory cap and Arc subject, and its route unless the conversation selected
+another of the run's profile. An accepted steer is input the run
 received, not a sign the backend acted on it. When the live run cannot take
 live input or refuses the steer, the front says so in one message and holds
 the text itself: the turn follows the run to its end, then resumes it with
@@ -1262,6 +1272,104 @@ supersession. Cancelling the parent still delivers queued briefs after exit and
 cleanup. This command-ID queue is distinct from computer-use
 `resume`/`fork --supersedes HANDLE`, which names a queued round's handle.
 
+### `reroute`
+
+Change the route of a live run: its effort, or its model within the run's
+backend and provider.
+
+```sh
+agent-delegate reroute HANDLE --variant high
+agent-delegate reroute HANDLE --model invented-model --effort high \
+  --provider example --reason 'operator asked for more effort' \
+  --message 'Re-check the parser with the new budget' --json
+```
+
+The route is named as `run` names it: `--variant` of the run's own profile, a
+directed tuple (`--model`, `--effort`, `--provider`, `--reason`) with the same
+opt-ins, or neither for the profile's default route. It is resolved or
+validated through agent-routing as a dispatch's is. A prohibited tier, an
+effort the backend cannot run, another backend (`--backend` may name only the
+run's own), another provider and the route the run already has are refused
+before the run is touched.
+
+How the change is applied depends on the backend:
+
+| Run | Applied | How |
+| --- | --- | --- |
+| Claude, stream-json input | `live` | one `apply_flag_settings` control request with the changed `model` and `effortLevel` |
+| Pi, RPC input | `live` | `set_model` when the model changes, `set_thinking_level`, then `get_state`, which must show the route asked for |
+| Codex app-server | `resumed` | `turn/start` takes a model and effort only for the turns after the running one |
+| Codex exec, OpenCode, any `--no-steerable` run | `resumed` | no live input channel |
+
+A live change keeps the run's handle, process and turn, applies from its next
+model request, and counts only once the backend confirms it; a refusal leaves
+the run's route as it was and fails the command with the backend's reason. A
+resumed change interrupts the turn and resumes the same backend session as
+one new run under the new route, inheriting repository, sandbox, memory cap,
+Arc subject, caller, consumer and completion watch. Its brief says the route
+changed and to continue from the state on disk and in the conversation rather
+than start over. `--message` or `--brief` text is added to that brief, or
+steered to a live-switched run. The answer says which way the change was
+applied, the route before and after, and the run doing the work; `--json`
+prints it as one object with `handle`, `command_id`, `applied`, `from`, `to`,
+`run`, and `reason`, `on_behalf_of` and `message` when they apply.
+
+Refusals name what to do instead: an ended run (`resume HANDLE --variant
+VARIANT`), a hosted run, a computer-use round, a shared-daemon Codex turn and
+a run with a queued follow-up.
+
+#### Forwarding
+
+A resumed reroute leaves the old handle valid. `wait`, `wait-any`, `status`,
+`log`, `exchange`, `events`, `follow`, `steer` and `cancel` given it act on
+the run doing the work, through any number of reroutes, and say so once on
+stderr. A `wait` or `follow` already blocked on the old run keeps waiting
+through the interrupt and returns when the work ends, with the
+continuation's outcome; `follow` emits a `forwarded` item, a run subscription
+yields `Item::Forwarded`, and the old run's completion watch yields to the
+continuation's. `events --pending` reports the old run as `forwarded`, with
+`forwarded_to`.
+
+#### The route record
+
+Every route change is recorded in the run's `route.json`
+(`agent-delegate-route-record/1`):
+
+```json
+{"schema": "agent-delegate-route-record/1",
+ "changes": [{"at": "2026-01-01T00:00:00Z", "command_id": "reroute-1",
+              "requester": {"harness": "claude", "session": "SESSION"},
+              "from": {"profile": "implement", "backend": "codex", "provider": "example",
+                       "model": "invented-model", "effort": "low", "selection_kind": "resolved"},
+              "to": {"profile": "implement", "backend": "codex", "provider": "example",
+                     "model": "invented-model", "effort": "high", "selection_kind": "resolved"},
+              "applied": "resumed", "run": "OLD", "continued_by": "NEW",
+              "on_behalf_of": "codex:invented-model#high"}],
+ "forwarded_to": "NEW", "forwarded_from": null, "pending": null}
+```
+
+`requester` is the caller as a dispatch records it. `pending` holds the
+command id and the process of a reroute that is interrupting the run; one
+whose process died is abandoned on the next read. The continuation inherits
+the history, so `status` on either handle shows the route in force and every
+change (`route` in `status --json`: `in_force`, `changes`, `forwarded_from`,
+`forwarded_to`). Events mark each step: `route-changed` on the run the route
+applies to, `forward-pending` while the old run is interrupted, `forwarded`
+(`to`, `command_id`) once the continuation started, and `forward-abandoned`
+(`reason`) when it could not start, leaving the old handle the run's own.
+
+#### Arc
+
+On an Arc-bound run the dispatch in force ends at the change (outcome
+`stopped`) and a dispatch under the new coordinate takes over, bound to the
+same executor session. The `--on-behalf-of` coordinate's `model#effort` is
+rewritten to the new route, or named with `--on-behalf-of` when the subject
+does not carry the route's model and effort, and the brief or steer tells
+the executor the `Implemented-by` coordinate its commits carry from then on.
+Commits on each side of the change then match their own dispatch. Arc keeps
+one coordinate per executor session within a snapshot range, so snapshot at
+the change when one range would hold commits from both sides.
+
 ### `events`
 
 `agent-delegate events --run HANDLE --follow` prints only JSON lines. Select
@@ -1475,7 +1583,8 @@ infers a state from empty output:
 ```
 
 `state` is `pending` (with the `terminal` event), `acknowledged` (with the
-`seq` and `ts` of the consumer's `acknowledged` event), `no-terminal` or
+`seq` and `ts` of the consumer's `acknowledged` event), `forwarded` (with
+`forwarded_to`, the run a reroute continued the work in), `no-terminal` or
 `no-log`. With `--ack` the line reports the state the acknowledgement left.
 An unreadable event log exits 1 rather than reporting a state.
 
@@ -2173,7 +2282,16 @@ a stored-handle follow-up refuses either one without it. `--operator-named`
 also applies to the recorded tuple of a directed handle: the operator named
 it, so its revalidation accepts a tier routing has since unseated, and the new
 run records it as operator-named. A handle whose route was resolved refuses
-`--operator-named` without a reselecting tuple. A raw session ID additionally requires
+`--operator-named` without a reselecting tuple. `--variant`, or `--profile`
+naming the run's own profile, resolves another route of that profile on the
+run's backend, so an ended run can continue under a new effort or model:
+
+```sh
+agent-delegate resume implement-20260828T120000Z-01ab --variant high \
+  --brief ./follow-up.md
+```
+
+A raw session ID additionally requires
 `--backend`, `--profile`, and the repository and isolation options required by
 that backend.
 
@@ -2944,7 +3062,10 @@ Library callers hold `subscription::Subscription` for one `RunPaths` and
 and tool results on Claude, Codex and Pi, with a caller-selected UTF-8 byte cap on each serialized exchange
 row (minimum 1024). `Subscription::open(paths, stores, options, saved_cursor)`
 starts at the beginning or resumes a serde `Cursor`; `next(timeout)` returns an
-`Item::Event`, `Item::Exchange` or `Item::Terminal`. `cursor()` checkpoints the
+`Item::Event`, `Item::Exchange`, `Item::Forwarded { from, to }` or
+`Item::Terminal`. A run a reroute interrupted yields no terminal item: the
+subscription yields `Item::Forwarded` and continues on the run doing the
+work, from its first record, and `handle()` names the run it follows. `cursor()` checkpoints the
 position after the last consumed item, including unread queued rows and pending
 tool calls. The cursor uses `agent-delegate-subscription-cursor/1`; retain it
 privately because it contains source text. Unlimited text and tail bounds use
@@ -3211,7 +3332,9 @@ preserve the child's status. An already terminal run prints only its
 summary after queued automatic follow-up launch attempts finish, acknowledges
 and exits. `--json` emits versioned
 `agent-delegate-follow/1` objects, one per line, with `kind` equal to `header`,
-`lifecycle`, `message`, `exchange-unavailable`, `tools` or `summary`.
+`lifecycle`, `message`, `exchange-unavailable`, `forwarded`, `tools` or
+`summary`. `forwarded` carries `to`, the run a reroute continued the work in,
+which `follow` follows from there to its own summary.
 Message fields are `time` (RFC 3339 or null when unrecorded), `role` and
 sanitized, bounded `text`; the same limits and elision marker apply.
 Lifecycle `timestamp` uses source time when present. First output derived from
@@ -3298,6 +3421,8 @@ follow-up-keepers.json   # automatic follow-up keeper identities by command ID
 control-follow-up-N.md   # retained automatic follow-up brief, when queued
 report                 # optional Codex report
 watch.json             # durable completion notification state, when armed
+route.json             # route changes and forwarding links, once rerouted
+.route.lock            # route-record write lock
 exit                   # written after the child exits
 .arc-bind-claimed      # Arc-enabled runs only, while a bind is in flight or done
 .arc-end-claimed       # Arc-enabled runs only, while an end is in flight or done

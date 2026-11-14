@@ -85,7 +85,13 @@ ACP FRONT (T3 CODE)
   resume once it ended; text a live run cannot take or refuses is held by the
   turn, which follows the run to its end and then resumes it with the text
   unless that end is a cancellation, and is lost if a Stop comes first or the
-  front dies. Every launch, run or resume, is reserved under a label unique
+  front dies. A model selection changed while the session's run is alive
+  reroutes it, saying in the thread whether its backend took the route live or
+  its turn was interrupted and its session resumed as a new run, which the
+  session binds and follows like any run it launched; a route of another
+  backend or profile is refused in the thread and the selection kept. Once
+  the run has ended, the selection is the route the next prompt's resume runs
+  under. Every launch, run or resume, is reserved under a label unique
   to it, and the run or resume command holds the reservation until it exits,
   so after a front dies mid-launch the next prompt on the thread waits, then
   binds the run carrying the label instead of launching another. A turn follows one run to its end as message, thought and
@@ -476,8 +482,9 @@ event log are never pending. events --pending --json --consumer NAME --run HANDL
 [--ack] prints one agent-delegate-pending/1 line per named run: {schema, run,
 consumer, state}, state pending with terminal (the terminal event),
 acknowledged with acknowledged {seq, ts} of the consumer's acknowledgement,
-no-terminal, or no-log. With --ack it reports the state the acknowledgement
-left. An unreadable event log exits 1 with no answer for that run.
+no-terminal, no-log, or forwarded with forwarded_to, the run a reroute
+continued the work in, whose state is the one to read. With --ack it reports
+the state the acknowledgement left. An unreadable event log exits 1 with no answer for that run.
 
 notified {consumer, stage, adapter, caller, detail, at} records one stage of a
 run's result on its way to caller {harness, session}, the session the stage
@@ -560,7 +567,8 @@ admitted prompt opened (turn-correlation-unrecorded), for another harness
 Harness adapters read JSON: status HANDLE --json, wait --json, watch --json,
 list --caller-session SESSION, and list --summary [--consumer NAME] --json for
 running, ready and stalled counts. status --json (agent-delegate-status/5)
-carries retained automatic follow-up outcomes under signals.follow_up, including
+carries route, the route in force with its change history and forwarding
+links, retained automatic follow-up outcomes under signals.follow_up, including
 rejection reasons, and backend_session_file {state, path, age_secs} beside the rendered
 signals; read the session path there, never from signal prose. It also carries
 capacity (the discovered mechanism, its rejected stronger mechanisms, pool,
@@ -754,6 +762,8 @@ original call ids. Snapshots can revise messages and tools; metadata, absence an
 notes describe each observation without ids. Observations emit lifecycle log
 order followed by source-row order, with no shared causal clock. The terminal
 item follows the final source drain and includes retained exit annotations.
+A run a reroute interrupted has no terminal item: the subscription yields
+Forwarded {from, to} and continues on the run doing the work.
 cursor() returns a private serde checkpoint
 including queued rows and pending tools, using the structured surface
 agent-delegate-subscription-cursor/1. Unlimited bounds use absent options and
@@ -809,8 +819,9 @@ collect) and exits using the terminal-kind mapping. An already terminal run
 prints only the summary. --json emits agent-delegate-follow/1 JSON lines; message rows
 carry kind=message, time, role and sanitized bounded text. The time is an
 RFC 3339 timestamp or null when unrecorded. Exchange absence has
-kind=exchange-unavailable with reason and text. Lifecycle timestamp uses source
-time when present; first output derived from a message has seq=null. A per-run,
+kind=exchange-unavailable with reason and text. A rerouted run has
+kind=forwarded with to, the run follow continues on. Lifecycle timestamp uses
+source time when present; first output derived from a message has seq=null. A per-run,
 per-consumer flock is held for the process lifetime; a stale file is not a
 live claim. Each adapter runs follow as its harness's native background task
 or extension task, with one agent-delegate process beneath that task.
@@ -904,6 +915,57 @@ writers that omit the inline identity. Such a batch stays pending while any
 recorded keeper is live. Cancelling the parent ends its run; queued briefs still resume
 after exit and cleanup. This command-id queue is distinct from computer-use
 resume/fork --supersedes, which names a queued round's handle.
+reroute HANDLE [--variant VARIANT | --model M --effort E --provider P --reason TEXT]
+        [--message TEXT | --brief FILE] [--on-behalf-of COORDINATE] [--command-id ID] [--json]
+changes the route of a live run: its effort, and its model within the run's
+backend and provider. The route is named as run names it, a variant of the
+run's own profile or a directed tuple with the same opt-ins, and resolved or
+validated by agent-routing as a dispatch's is. A prohibited tier, an effort
+the backend cannot run, another backend (--backend may only name the run's
+own), another provider and the route the run already has are refused before
+the run is touched. A Claude stream-json run takes the route on its live
+session through one apply_flag_settings control request, and a Pi RPC run
+through set_model, set_thinking_level and a get_state that must show the
+route asked for, since Pi clamps a level the model does not offer; either
+keeps its handle, process and turn, the change applying from its next model
+request, and counts only once the backend confirms it (applied: live). Every
+other run, Codex app-server included, whose turn/start route applies only to
+later turns, has its turn interrupted and its backend session resumed under
+the route as one new run, inheriting repository, sandbox, memory cap, Arc
+subject, caller, consumer and completion watch, with a brief saying the route
+changed and to continue from the state on disk and in the conversation
+(applied: resumed). --message or --brief text is added to that brief, or
+steered to a live-switched run. The answer names applied, the route before
+and after, and the run doing the work. Refused, each naming what to do
+instead: an ended run (resume HANDLE --variant VARIANT), a hosted run, a
+computer-use round, a shared-daemon Codex turn and a run with a queued
+follow-up.
+A resumed reroute's old handle forwards: wait, wait-any, status, log,
+exchange, events, follow, steer and cancel given it act on the run doing the
+work, through any number of reroutes, saying so once on stderr. A wait or
+follow already blocked on the old run keeps waiting through the interrupt and
+returns when the work ends, with the continuation's outcome; follow emits a
+forwarded item, and the old run's completion watch yields to the
+continuation's. events --pending reports the old run as forwarded.
+Every run keeps its route history in route.json,
+agent-delegate-route-record/1: {schema, changes, forwarded_to,
+forwarded_from, pending}, each change {at, command_id, requester (the caller
+as a dispatch records it), from, to, applied (live or resumed), run,
+continued_by, on_behalf_of} with from and to {profile, backend, provider,
+model, effort, selection_kind}. A continuation inherits the history, so
+status on either handle shows the route in force and every change (JSON:
+route {in_force, changes, forwarded_from, forwarded_to}). Events mark it:
+route-changed on the run the route applies to, forward-pending while the old
+run is interrupted, forwarded {to, command_id} once the continuation started
+and forward-abandoned {reason} when it could not start; the old handle then
+stays the run's own.
+On an Arc-bound run the dispatch in force ends at the change (outcome
+stopped) and a dispatch under the new coordinate takes over, bound to the
+same executor session: --on-behalf-of's model#effort is rewritten to the new
+route unless --on-behalf-of names it, and the brief or steer tells the
+executor its Implemented-by coordinate. Commits on each side match their own
+dispatch; Arc keeps one coordinate per executor session within a snapshot
+range, so snapshot at the change when commits fall on both sides of it.
 
 The completion-friendly order is:
 
@@ -1071,7 +1133,8 @@ revalidates that tuple, repeating its recorded opt-in, instead of resolving a
 different model.
 Raw-session follow-ups can name the complete tuple, while stored handles keep
 their recorded selection unless a complete tuple explicitly reselects it and
-passes validation again. A stored handle refuses --allow-experimental and
+passes validation again, or --variant (or --profile naming the run's own
+profile) resolves another route of the run's profile on its backend. A stored handle refuses --allow-experimental and
 --allow-cross-pool without such a tuple, since the recorded route never
 reaches the policy they opt into. resume, fork and rerun of a directed handle
 accept --operator-named for its recorded tuple; a resolved route, or a rerun
@@ -1197,11 +1260,13 @@ codex --codex-daemon
   Completed/failed turns map to 0/1; cancellation or loss maps to 126.
   Terminal event data includes status_source=codex-turn and native_exit_status=null.
   Ordinary Codex runs own their executor processes. Native wait_threads
-  needs a daemon lead with multi_agent_v2. Live steering is rejected.
+  needs a daemon lead with multi_agent_v2. Live steering and reroute are rejected.
 
 codex
   steer: enabled by default (app-server stdio turn/steer);
          --no-steerable and --attach select exec
+  reroute: interrupt and resume; turn/start takes a model and effort only
+           for the turns after the running one, and exec has no live input
   Steerable runs own a dedicated codex app-server process. The client
   initializes it, starts or resumes the persistent thread with the recorded
   model, effort, cwd and sandbox, then starts the brief. Approval policy is
@@ -1266,6 +1331,9 @@ codex
 claude
   steer: enabled by default for ordinary local runs (stream-json input);
          --no-steerable selects plain stdin
+  reroute: live on stream-json input (control_request apply_flag_settings
+           with model and effortLevel, from the turn's next model request);
+           interrupt and resume on plain stdin
   follow-up: supported (supervised resume after exit)
   Fresh: claude -p --model <model> --effort <effort>
          --output-format stream-json --verbose --disable-slash-commands
@@ -1317,6 +1385,9 @@ claude --hosted
 
 pi
   steer: enabled by default (RPC input); --no-steerable selects plain stdin
+  reroute: live on RPC input (set_model, set_thinking_level, then get_state,
+           which must show the route asked for); interrupt and resume on
+           plain stdin
   follow-up: supported (supervised resume after exit)
   Fresh: pi --mode rpc --provider <provider> --model <model> --thinking <effort>
         --session-id <caller-minted-id> [isolation flags]
@@ -1345,6 +1416,7 @@ pi
 
 opencode
   steer: unsupported (no verified live input channel)
+  reroute: interrupt and resume
   follow-up: supported (supervised resume after exit)
   Fresh: opencode2 run -m <provider>/<model> --
   Prompts use plain-text stdin with no message argument at every size, so the
@@ -1364,6 +1436,7 @@ opencode
 
 cross-cutting
   computer-use steer: unsupported (round input is bounded)
+  computer-use reroute: refused while a round is in flight
   computer-use follow-up: supported after round cleanup
   Usage-limit and authentication failures are terminal: relay the error and
   stop without retrying or switching providers or models. Detection requires a

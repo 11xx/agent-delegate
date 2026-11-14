@@ -37,7 +37,15 @@
 //!   `""` until the session selects a route.
 //! - `session/set_config_option`: selects a route for the session, records
 //!   it on the session's record when the session is recorded, and answers
-//!   the full option list.
+//!   the full option list. A selection that changes the route of the
+//!   session's live run reroutes it through the seam
+//!   ([`seam::Runs::reroute`]) before it is recorded, and an agent message
+//!   says whether the backend took the route on the running session or the
+//!   turn was interrupted and its session resumed as a new run, which the
+//!   session then fronts. A route of another backend or profile, or a
+//!   reroute the seam refuses, is refused with an agent message and leaves
+//!   the selection and the run as they were. A selection re-sent unchanged,
+//!   or made after the run ended, changes no run.
 //! - `session/prompt`: reads the prompt ([`prompt`]) and hands its work to
 //!   the [`seam::Runs`] behind the front. The prompt becomes the session's
 //!   running turn as soon as it is read, and a session runs one turn at a
@@ -168,7 +176,12 @@
 //! which drops the text with a message that the run was stopped; the text lives only in that turn, so a
 //! cancel drops it and a front that dies loses it. Input to an ended run
 //! resumes its backend session, under the same consumer of record as a
-//! first launch: a resume inherits none. A resume is reserved like a first launch: while another
+//! first launch: a resume inherits none. The resume runs under the
+//! session's selected route when it differs from the run's, as
+//! `--profile` and `--variant` of the run's own profile.
+//! A followed run that a reroute interrupted forwards: the turn binds the
+//! run that continues its work, says so in the thread and follows that run
+//! to its end, and later input goes to it. A resume is reserved like a first launch: while another
 //! launch on the thread is reserved the prompt waits, and when that launch
 //! moved the conversation to a newer run, the prompt is input to that run.
 //!
