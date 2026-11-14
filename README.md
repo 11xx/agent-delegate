@@ -1375,12 +1375,12 @@ either records its child, and the reroute is forwarded to that run, or finds
 the run ended and starts no backend. While a supervisor holds the fence the
 reservation stays pending.
 
-A backend its supervisor has started but not yet recorded is known only to
-that supervisor, so it does not outlive it. A direct backend starts with a
-parent-death signal and dies with its supervisor. A backend in a memory
-scope is reached through the scope, whose unit and control group the
-supervisor records before starting it; the scope helper, from inside the
-scope and before it starts the backend, records the identity of that
+A direct backend starts with a parent-death signal and dies with its
+supervisor, including before its child pid is recorded. A backend in a
+memory scope may outlive its supervisor and is reached through the scope,
+whose unit and control group the supervisor records before starting it;
+the scope helper, from inside the scope and before it starts the backend,
+records the identity of that
 generation of the scope (its control group directory's device and inode, in
 `scope-identity`). A process concluding such a launch ends the run
 `launch-failed` only on evidence read from the cgroup tree, not from the

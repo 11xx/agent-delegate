@@ -2034,7 +2034,9 @@ impl Drop for Replacement {
 /// Start a reroute of a new run whose continuation's supervisor is killed
 /// after starting its backend and before recording it, with the reroute's
 /// handoff and requester killed too: the old run, the continuation and the
-/// processes the supervisor had started.
+/// processes the supervisor had started. The handoff ends before the
+/// supervisor, so it cannot recover the launch and empty its scope. A scoped
+/// backend stays alive until the test's reader recovers it.
 fn orphan_an_unrecorded_backend(fixture: &Fixture, scoped: bool) -> (String, String, Vec<u32>) {
     let old = fixture.run(
         "codex",
@@ -2071,12 +2073,25 @@ fn orphan_an_unrecorded_backend(fixture: &Fixture, scoped: bool) -> (String, Str
     let supervisor = meta["supervisor_pid"].as_u64().unwrap() as u32;
     let started = descendants(supervisor);
     assert!(!started.is_empty(), "the supervisor started no backend");
-    kill(supervisor as i32);
     let handoff = fixture.handoff_pid(&old).expect("no handoff process");
     kill(handoff);
+    fixture.wait_for("the handoff's end", || !is_alive(handoff as u64));
     reroute.kill().unwrap();
     reroute.wait().unwrap();
-    fixture.wait_for("the handoff's end", || !is_alive(handoff as u64));
+    kill(supervisor as i32);
+    fixture.wait_for("the supervisor's end", || !is_alive(u64::from(supervisor)));
+    assert!(fixture.exit(&new).is_none(), "the launch was already failed");
+    assert!(fixture.record(&old)["reservation"].is_object());
+    if scoped {
+        let backend: Value = serde_json::from_slice(
+            &fs::read(fixture.run_dir(&new).join("scope-child.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            is_alive(backend["pid"].as_u64().unwrap()),
+            "the scoped backend died before recovery"
+        );
+    }
     (old, new, started)
 }
 
