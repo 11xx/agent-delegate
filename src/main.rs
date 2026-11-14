@@ -4637,13 +4637,35 @@ fn command_events(args: EventsArgs) -> Result<Option<i32>> {
         None => matching_event_runs(&store, args.caller_session.as_deref())?,
     };
     let mut terminal_runs = std::collections::BTreeSet::new();
+    let mut subscriptions = BTreeMap::new();
     loop {
         for path in &pending {
-            let _ = agent_delegate::reconcile_lost_executor(path);
-            let events = agent_delegate::events::read(path)?;
-            let terminal = events
-                .iter()
-                .any(|event| agent_delegate::events::is_terminal(&event.kind));
+            if !args.follow || path.read_exit_stored()?.is_none() {
+                let _ = agent_delegate::reconcile_lost_executor(path);
+            }
+            let (events, terminal) = if args.follow {
+                use agent_delegate::subscription::{Options, Subscription};
+                if !subscriptions.contains_key(&path.handle) {
+                    subscriptions.insert(
+                        path.handle.clone(),
+                        Subscription::open(
+                            path.clone(),
+                            agent_delegate::exchange::Stores::from_env(),
+                            Options::event_log(cursor.get(&path.handle).copied().unwrap_or(0)),
+                            None,
+                        )?,
+                    );
+                }
+                let subscription = subscriptions.get_mut(&path.handle).unwrap();
+                let events = subscription.read_events()?;
+                (events, subscription.has_terminal_event())
+            } else {
+                let events = agent_delegate::events::read(path)?;
+                let terminal = events
+                    .iter()
+                    .any(|event| agent_delegate::events::is_terminal(&event.kind));
+                (events, terminal)
+            };
             if terminal {
                 terminal_runs.insert(path.handle.clone());
             }

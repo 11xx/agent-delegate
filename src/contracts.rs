@@ -652,6 +652,33 @@ metadata records message_chars. Larger message bounds preserve the same
 source byte limits, run attribution, and read-only behavior. --message-tail
 keeps the newest message characters with a leading elision marker. earlier
 counts normalized turns before the read window, or is null when unknown.
+Library readers use subscription::Subscription::open(RunPaths, exchange::Stores,
+Options::full(max_row_bytes), saved_cursor), then next(timeout). Items contain
+lifecycle events, exchange rows or one terminal outcome with the run's outcome or
+source failure. File cursors read appended bytes and buffer incomplete records;
+large initial histories stream in bounded batches. OpenCode and record-based
+boundaries use snapshot reads, whose cost grows with the selected session.
+OpenCode's pinned Tapes database reader retains 1000 messages, 4000 characters
+per message/reasoning text and 2000 per tool payload field. The limits live in
+tapes-core/src/backend/opencode.rs: MAX_DB_MESSAGES, MAX_DB_TEXT_CHARS,
+MAX_DB_TOOL_CHARS and database_part_row. Normalized text may be cut without a
+per-row marker; full mode retains what that backend returns.
+Full Claude/Codex/Pi message and tool-result text uses the caller's serialized-row byte
+cap (at least 1024); byte_limit and elided disclose clipping. A record over 4 MiB
+is a stream failure. Persisted-output references retain their recorded previews.
+Known message/tool ids replace prior rows; pending tool results complete their
+original call ids. Snapshots can revise messages and tools; metadata, absence and
+notes describe each observation without ids. Observations emit lifecycle log
+order followed by source-row order, with no shared causal clock. The terminal
+item follows the final source drain. cursor() returns a private serde checkpoint
+including queued rows and pending tools, using the structured surface
+agent-delegate-subscription-cursor/1. Unlimited bounds use absent options and
+null metadata fields, preserving JSON double-number checkpoint roundtrips.
+Resume with the same run, stores and options.
+Options::events(after_sequence) selects events only. Options::event_log also
+repairs state and backfills retained facts; read_events() supports plural log
+viewers that keep reading delivery annotations after a terminal event.
+
 Harness adapters surface runs with native tasks:
   agent-delegate attach --caller-session SESSION --consumer NAME [--follow]
   agent-delegate follow HANDLE [--consumer NAME] [--json]

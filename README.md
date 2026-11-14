@@ -2680,6 +2680,60 @@ on stdin and stdout; `--once` instead prints one plain-text snapshot, one
 line per run as `label handle backend model#effort arc-change elapsed
 activity` with the text labels and no escapes, then exits 0.
 
+### Run subscriptions
+
+Library callers hold `subscription::Subscription` for one `RunPaths` and
+`exchange::Stores`. `Options::full(max_row_bytes)` selects complete message text
+and tool results on Claude, Codex and Pi, with a caller-selected UTF-8 byte cap on each serialized exchange
+row (minimum 1024). `Subscription::open(paths, stores, options, saved_cursor)`
+starts at the beginning or resumes a serde `Cursor`; `next(timeout)` returns an
+`Item::Event`, `Item::Exchange` or `Item::Terminal`. `cursor()` checkpoints the
+position after the last consumed item, including unread queued rows and pending
+tool calls. The cursor uses `agent-delegate-subscription-cursor/1`; retain it
+privately because it contains source text. Unlimited text and tail bounds use
+absent options and null metadata fields, so checkpoints survive JSON consumers
+that represent numbers as doubles. Resume with the same run, stores and
+options. `is_finished()` distinguishes terminal exhaustion from a timeout.
+
+Each observation emits lifecycle records in log order followed by exchange rows
+in reader order. The logs have no shared transaction or total causal order.
+Termination is observed before reading the exchange, and every available source
+batch is drained before one terminal outcome, `Ended { event, data }` or
+`Failed { reason }`. Failures include malformed or unreadable logs and individual
+records over 4 MiB. Empty or pending recordings are normal absence. File
+notifications wake a reader where available; otherwise it polls every 250 ms.
+Subscriptions own their state and can coexist in one process.
+
+Messages and tools retain the exchange CLI's stable opaque ids. A row with a known
+id replaces the earlier row. Claude, Codex and Pi file readers retain pending tool
+calls across batches, so a later result updates its call. Snapshot readers can
+revise messages and tool rows in place. Metadata, absence and notes have no id;
+metadata can change with attribution, availability, source-window counts and
+terminal state. `byte_limit: true` and `elided: true` disclose clipped text; tool
+results carry their own `elided`. Full text means the recorded content: external
+persisted-output references remain references and recorded previews.
+
+File sources advance by complete records, buffering unfinished suffixes and
+streaming large histories in batches rather than discarding their beginning.
+Following a shared legacy session establishes its estimated time window once and
+then advances its file position. Snapshot readers for OpenCode and record-based
+boundaries reread the selected session on each observation; their cost grows with
+that session. OpenCode's pinned Tapes database reader retains at most 1,000
+messages, 4,000 characters per message or reasoning text and 2,000 per tool
+payload field. These limits live in `tapes-core/src/backend/opencode.rs` as
+`MAX_DB_MESSAGES`, `MAX_DB_TEXT_CHARS`, `MAX_DB_TOOL_CHARS` and
+`database_part_row`. Normalized OpenCode text may be cut without a per-row
+marker; full mode retains whatever that reader returns. Snapshots emit only
+new or changed rows. The CLI retains its own
+message, tool-summary and per-batch tail bounds.
+
+`Options::events(after_sequence)` selects lifecycle records only.
+`Options::event_log(after_sequence)` also repairs the retained state and backfills
+metadata and exit facts, as the `events` command does. For a plural event-log
+viewer, `read_events()` reads without waiting and remains usable after termination
+to observe delivery annotations; use it instead of `next()` for that lifetime.
+`has_terminal_event()` reports whether that log has reached termination.
+
 ### `exchange`
 
 Legacy handles resolve an unambiguous session-ID prefix and retain that canonical

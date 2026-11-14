@@ -213,7 +213,7 @@ pub struct RunState {
 }
 
 impl RunState {
-    fn empty(handle: &str) -> Self {
+    pub(crate) fn empty(handle: &str) -> Self {
         Self {
             schema: STATE_SCHEMA.into(),
             handle: handle.into(),
@@ -241,7 +241,7 @@ impl RunState {
         Ok(state)
     }
 
-    fn apply(&mut self, event: &RunEvent) -> Result<()> {
+    pub(crate) fn apply(&mut self, event: &RunEvent) -> Result<()> {
         let state = self;
         if !matches!(
             event.schema.as_str(),
@@ -763,10 +763,10 @@ fn exit_data(paths: &RunPaths, exit: &ExitRecord) -> Value {
 
 /// How a transition folds the log: readers take every event, writers only the
 /// fold.
-#[derive(Clone, Copy)]
 enum Fold {
     Whole,
     Resumed,
+    Following(Box<RecordedCursor>),
 }
 
 fn transition(
@@ -794,6 +794,29 @@ fn transition(
     let mut log = match fold {
         Fold::Whole => Log::whole(paths)?,
         Fold::Resumed => Log::resumed(paths)?,
+        Fold::Following(cursor) => {
+            let mut log = Log {
+                state: cursor
+                    .state
+                    .clone()
+                    .unwrap_or_else(|| RunState::empty(&paths.handle)),
+                complete: cursor.offset - cursor.partial.len() as u64,
+                boundary: cursor.boundary,
+                events: None,
+                saved: None,
+            };
+            let mut file = crate::state_file::open(&paths.events)?;
+            anyhow::ensure!(
+                file.metadata()?.len() >= log.complete,
+                "event log truncated for {}",
+                paths.handle
+            );
+            file.seek(SeekFrom::Start(log.complete))?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            log.extend(paths, &bytes)?;
+            log
+        }
     };
     let state = repair_snapshot(paths, &log.state)?;
     let mut planned: Vec<(String, Value, bool)> = Vec::new();
@@ -1088,6 +1111,114 @@ impl Drop for EventMonitor {
 
 pub fn read(paths: &RunPaths) -> Result<Vec<RunEvent>> {
     read_with_deadline(paths, None)
+}
+
+/// Complete event records and the unfinished suffix of one append-only log.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct RecordedCursor {
+    state: Option<RunState>,
+    offset: u64,
+    partial: Vec<u8>,
+    boundary: Vec<u8>,
+    inode: Option<u64>,
+    synthesized_seq: u64,
+    synthesized_terminal: bool,
+}
+
+impl RecordedCursor {
+    pub(crate) fn terminal(&self) -> bool {
+        self.synthesized_terminal
+            || self
+                .state
+                .as_ref()
+                .is_some_and(|state| state.terminal.is_some())
+    }
+
+    pub(crate) fn read(&mut self, paths: &RunPaths, reconcile: bool) -> Result<Vec<RunEvent>> {
+        let mut rows = self.read_raw(paths)?;
+        if reconcile && paths.events.exists() {
+            let deadline = Some(Instant::now() + LOCK_WAIT);
+            let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), deadline)?;
+            transition(
+                paths,
+                None,
+                false,
+                deadline,
+                Fold::Following(Box::new(self.clone())),
+            )?;
+            // A repair may discard an unfinished record before appending its events.
+            self.offset -= self.partial.len() as u64;
+            self.partial.clear();
+            rows.extend(self.read_raw(paths)?);
+        }
+        Ok(rows)
+    }
+
+    fn read_raw(&mut self, paths: &RunPaths) -> Result<Vec<RunEvent>> {
+        use std::io::BufRead;
+        use std::os::unix::fs::MetadataExt;
+        let mut file = match crate::state_file::open(&paths.events) {
+            Ok(file) => file,
+            Err(error)
+                if !paths.events.exists() && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                let rows = legacy(paths)?;
+                self.synthesized_terminal = rows.iter().any(|row| is_terminal(&row.kind));
+                let next = rows.iter().map(|row| row.seq).max().unwrap_or(0);
+                let rows = rows
+                    .into_iter()
+                    .filter(|row| row.seq > self.synthesized_seq)
+                    .collect();
+                self.synthesized_seq = next;
+                return Ok(rows);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let metadata = file.metadata()?;
+        anyhow::ensure!(
+            self.inode.is_none_or(|inode| inode == metadata.ino()),
+            "event log replaced for {}",
+            paths.handle
+        );
+        anyhow::ensure!(
+            metadata.len() >= self.offset,
+            "event log truncated for {}",
+            paths.handle
+        );
+        self.inode = Some(metadata.ino());
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut reader = std::io::BufReader::new(file.take(metadata.len() - self.offset));
+        let state = self
+            .state
+            .get_or_insert_with(|| RunState::empty(&paths.handle));
+        let mut rows = Vec::new();
+        loop {
+            let before = self.partial.len();
+            let remaining = (4 * 1024 * 1024 + 1usize).saturating_sub(before);
+            let count = reader
+                .by_ref()
+                .take(remaining as u64)
+                .read_until(b'\n', &mut self.partial)?;
+            self.offset += count as u64;
+            anyhow::ensure!(
+                self.partial.len() <= 4 * 1024 * 1024,
+                "event record exceeds its read bound"
+            );
+            if self.partial.last() != Some(&b'\n') {
+                break;
+            }
+            if self.partial.len() > 1 {
+                let row: RunEvent = serde_json::from_slice(&self.partial)
+                    .with_context(|| format!("parse {}", paths.events.display()))?;
+                state.apply(&row)?;
+                if row.seq > self.synthesized_seq {
+                    rows.push(row);
+                }
+            }
+            self.boundary = std::mem::take(&mut self.partial);
+        }
+        Ok(rows)
+    }
 }
 
 /// Observe complete retained events without repairing snapshots or backfilling.

@@ -36,6 +36,7 @@ mod route;
 mod state_file;
 mod status;
 mod store;
+pub mod subscription;
 pub mod swarm;
 mod terminal;
 pub mod usage;

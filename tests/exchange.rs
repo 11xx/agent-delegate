@@ -1304,3 +1304,724 @@ impl RecordingReads {
         counts
     }
 }
+
+#[test]
+#[ignore]
+fn isolated_exchange_header_lookup() {
+    use agent_delegate::exchange::{Limits, Stores};
+    let fixture = Fixture::new("claude");
+    fixture.append(&fixture.message("selected", "assistant", "selected message"));
+    let renamed = fixture.recording.with_file_name("header-identity.jsonl");
+    fs::rename(&fixture.recording, &renamed).unwrap();
+    for index in 2..18 {
+        let id = format!("00000000-0000-4000-8000-{index:012}");
+        let text = (fixture.message("opening", "assistant", "other recording")
+            + &fixture.message("other", "assistant", &"x".repeat(512 * 1024)))
+            .replace(SESSION, &id);
+        fs::write(renamed.with_file_name(format!("other-{index}.jsonl")), text).unwrap();
+    }
+    fixture.add_run("run", 0, None, false);
+    let stores = Stores::rooted("claude", fixture.root.join("claude/projects")).unwrap();
+    let before = bytes_read();
+    let exchange = stores
+        .read_run(&fixture.paths("run"), Limits::default())
+        .unwrap();
+    let read = bytes_read() - before;
+    assert_eq!(exchange.entries.len(), 1);
+    eprintln!("header identity lookup: {read} bytes for one short selected recording and 16 unrelated 512 KiB recordings");
+    assert!(
+        read < 2 * 1024 * 1024,
+        "exchange exceeded the candidate-header read budget: {read} bytes"
+    );
+}
+
+/// A bounded diagnostic of the estimated shared-session snapshot reader.
+#[test]
+#[ignore]
+fn estimated_shared_session_read_cost() {
+    use agent_delegate::exchange::{Limits, Stores};
+    for mib in [2, 12] {
+        let fixture = Fixture::new("codex");
+        let mut body = fixture.header.clone();
+        let filler = "fixture text ".repeat(80);
+        let mut records = 0;
+        while body.len() < mib * 1024 * 1024 {
+            body.push_str(&fixture.message(&format!("row-{records}"), "assistant", &filler));
+            records += 1;
+        }
+        fs::write(&fixture.recording, body).unwrap();
+        fixture.add_run("run", 0, None, false);
+        fixture.add_run("peer", 0, None, false);
+        fixture.end("run");
+        let stores = Stores::rooted("codex", fixture.root.join("codex/sessions")).unwrap();
+        let before = bytes_read();
+        let started = Instant::now();
+        let exchange = stores
+            .read_run(&fixture.paths("run"), Limits::default())
+            .unwrap();
+        eprintln!(
+            "estimated snapshot: {mib} MiB, {records} records, {:?}, {} bytes read, {} entries",
+            started.elapsed(),
+            bytes_read() - before,
+            exchange.entries.len()
+        );
+        assert!(exchange.estimated);
+        assert_eq!(exchange.entries.len(), 200);
+    }
+}
+
+fn subscription(
+    fixture: &Fixture,
+    cursor: Option<agent_delegate::subscription::Cursor>,
+) -> agent_delegate::subscription::Subscription {
+    use agent_delegate::exchange::Stores;
+    use agent_delegate::subscription::{Options, Subscription};
+    let root = fixture.root.join(if fixture.harness == "claude" {
+        "claude/projects"
+    } else if fixture.harness == "codex" {
+        "codex/sessions"
+    } else {
+        "pi/sessions"
+    });
+    Subscription::open(
+        fixture.paths("run"),
+        Stores::rooted(&fixture.harness, root).unwrap(),
+        Options::full(64 * 1024),
+        cursor,
+    )
+    .unwrap()
+}
+
+fn drain(
+    subscription: &mut agent_delegate::subscription::Subscription,
+) -> Vec<agent_delegate::subscription::Item> {
+    let mut items = Vec::new();
+    while let Some(item) = subscription.next(Duration::ZERO) {
+        items.push(item);
+    }
+    items
+}
+
+fn exchange_rows(items: &[agent_delegate::subscription::Item]) -> Vec<&Value> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            agent_delegate::subscription::Item::Exchange(row) => Some(row),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Claim: callers receive complete messages and late tool results under the
+/// original tool id. Rejects preview clipping and unrelated standalone results.
+#[test]
+fn subscription_completes_tools_under_one_id_with_full_text() {
+    for harness in ["claude", "codex", "pi"] {
+        let fixture = Fixture::new(harness);
+        let message = "full message é🐈 ".repeat(600);
+        fixture.append(&fixture.message("message", "assistant", &message));
+        fixture.append(&fixture.tool(false));
+        fixture.add_run("run", fixture.header.len() as u64, None, true);
+        let mut subscription = subscription(&fixture, None);
+        let first = drain(&mut subscription);
+        let first = exchange_rows(&first);
+        assert_eq!(
+            first.iter().find(|row| row["kind"] == "message").unwrap()["text"],
+            message
+        );
+        let call = first.iter().find(|row| row["kind"] == "tool").unwrap();
+        assert!(call["result"].is_null());
+        let output = "complete result é🐈 ".repeat(700);
+        let mut result: Value = serde_json::from_str(&fixture.tool(true)).unwrap();
+        match harness {
+            "claude" => result["message"]["content"][0]["content"] = json!(output),
+            "codex" => result["payload"]["output"] = json!(output),
+            "pi" => result["message"]["content"][0]["text"] = json!(output),
+            _ => unreachable!(),
+        }
+        fixture.append(&line(result));
+        let second = drain(&mut subscription);
+        let tools: Vec<_> = exchange_rows(&second)
+            .into_iter()
+            .filter(|row| row["kind"] == "tool")
+            .collect();
+        assert_eq!(tools.len(), 1, "{harness}: {second:?}");
+        assert_eq!(tools[0]["id"], call["id"], "{harness}");
+        assert_eq!(tools[0]["result"]["text"], output, "{harness}");
+        assert_eq!(tools[0]["result"]["elided"], false);
+    }
+}
+
+/// Claim: the single terminal state follows every pre-exit row. Rejects
+/// stopping on the lifecycle event before draining the last source append.
+#[test]
+fn subscription_drains_final_rows_before_its_single_terminal() {
+    use agent_delegate::subscription::{Item, Outcome};
+    for harness in ["claude", "codex", "pi"] {
+        let fixture = Fixture::new(harness);
+        fixture.append(&fixture.message("initial", "assistant", "initial"));
+        fixture.add_run("run", fixture.header.len() as u64, None, true);
+        let mut subscription = subscription(&fixture, None);
+        drain(&mut subscription);
+        fixture.append(&fixture.message("final", "assistant", "last row before exit"));
+        fixture.end("run");
+        let items = drain(&mut subscription);
+        assert!(
+            exchange_rows(&items)
+                .iter()
+                .any(|row| row["text"] == "last row before exit"),
+            "{harness}: {items:?}"
+        );
+        assert!(
+            matches!(items.last(), Some(Item::Terminal(Outcome::Ended { data, .. })) if data["status"] == 42)
+        );
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(item, Item::Terminal(_)))
+                .count(),
+            1
+        );
+        assert!(subscription.is_finished());
+        assert!(subscription.next(Duration::from_millis(10)).is_none());
+        assert!(subscription.next(Duration::ZERO).is_none());
+    }
+}
+
+/// Claim: an initial source larger than one decode batch is streamed from its
+/// beginning. Rejects silently keeping only the last 4 MiB or 200 turns.
+#[test]
+fn subscription_streams_every_initial_batch() {
+    let fixture = Fixture::new("codex");
+    for index in 0..550 {
+        fixture.append(&fixture.message(
+            &format!("message-{index}"),
+            "assistant",
+            &format!("{index}:{}", "x".repeat(12 * 1024)),
+        ));
+    }
+    fixture.add_run("run", fixture.header.len() as u64, None, true);
+    fixture.end("run");
+    let mut subscription = subscription(&fixture, None);
+    let items = drain(&mut subscription);
+    let messages: Vec<_> = exchange_rows(&items)
+        .into_iter()
+        .filter(|row| row["kind"] == "message")
+        .collect();
+    assert_eq!(messages.len(), 550, "{items:?}");
+    assert!(messages[0]["text"].as_str().unwrap().starts_with("0:"));
+    assert!(messages[549]["text"].as_str().unwrap().starts_with("549:"));
+    assert!(subscription.is_finished());
+}
+
+/// Claim: caller-selected byte caps preserve valid UTF-8, ids and elision
+/// evidence. Rejects unbounded full rows and silent text truncation.
+#[test]
+fn subscription_caps_serialized_rows_and_discloses_clipping() {
+    use agent_delegate::exchange::Stores;
+    use agent_delegate::subscription::{Options, Subscription};
+    let fixture = Fixture::new("claude");
+    fixture.append(&fixture.message("long", "assistant", &"é🐈".repeat(3000)));
+    fixture.add_run("run", 0, None, true);
+    fixture.end("run");
+    let mut subscription = Subscription::open(
+        fixture.paths("run"),
+        Stores::rooted("claude", fixture.root.join("claude/projects")).unwrap(),
+        Options::full(1024),
+        None,
+    )
+    .unwrap();
+    let items = drain(&mut subscription);
+    let rows = exchange_rows(&items);
+    for row in &rows {
+        assert!(serde_json::to_vec(row).unwrap().len() <= 1024);
+    }
+    let message = rows.iter().find(|row| row["kind"] == "message").unwrap();
+    assert_eq!(message["byte_limit"], true);
+    assert_eq!(message["elided"], true);
+    assert!(message["id"].as_str().unwrap().starts_with("source:"));
+}
+
+/// Claim: a source record over 4 MiB produces one terminal failure carrying
+/// its reason. Rejects treating an oversized record as absence or run success.
+#[test]
+fn subscription_reports_oversized_records_once() {
+    use agent_delegate::subscription::{Item, Outcome};
+    let fixture = Fixture::new("claude");
+    fixture.append(&fixture.message("oversized", "assistant", &"x".repeat(4 * 1024 * 1024)));
+    fixture.add_run("run", 0, None, true);
+    fixture.end("run");
+    let mut subscription = subscription(&fixture, None);
+    let items = drain(&mut subscription);
+    assert!(
+        matches!(items.last(), Some(Item::Terminal(Outcome::Failed { reason })) if reason.contains("record exceeds")),
+        "{items:?}"
+    );
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| matches!(item, Item::Terminal(_)))
+            .count(),
+        1
+    );
+    assert!(subscription.next(Duration::ZERO).is_none());
+}
+
+/// Claim: a quiet subscription blocks until a source append or its timeout.
+/// Rejects returning immediately when no item is available.
+#[test]
+fn subscription_waits_for_an_append_and_times_out_when_quiet() {
+    let fixture = Fixture::new("claude");
+    fixture.append(&fixture.message("initial", "assistant", "initial"));
+    fixture.add_run("run", 0, None, true);
+    let mut subscription = subscription(&fixture, None);
+    drain(&mut subscription);
+    let started = Instant::now();
+    assert!(subscription.next(Duration::from_millis(40)).is_none());
+    assert!(started.elapsed() >= Duration::from_millis(35));
+    let path = fixture.recording.clone();
+    let record = fixture.message("later", "assistant", "waking on append");
+    let writer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(record.as_bytes())
+            .unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut found = false;
+    while Instant::now() < deadline {
+        if let Some(agent_delegate::subscription::Item::Exchange(row)) =
+            subscription.next(Duration::from_millis(200))
+        {
+            if row["text"] == "waking on append" {
+                found = true;
+                break;
+            }
+        }
+    }
+    writer.join().unwrap();
+    assert!(found);
+}
+
+/// Claim: event and transcript append reads are independent of consumed history.
+/// Rejects reloading either whole file whenever one new record arrives.
+#[test]
+fn subscription_append_reads_are_bounded_by_new_records() {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "isolated_subscription_append_reads",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    eprintln!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore]
+fn isolated_subscription_append_reads() {
+    use agent_delegate::exchange::Stores;
+    use agent_delegate::subscription::{Item, Options, Subscription};
+    for records in [100, 12000] {
+        let fixture = Fixture::new("claude");
+        fixture.append(&fixture.message("initial", "assistant", "initial message"));
+        fixture.add_run("run", 0, None, true);
+        let paths = fixture.paths("run");
+        for seq in 2..=records {
+            fs::OpenOptions::new().append(true).open(&paths.events).unwrap().write_all(line(json!({
+                "schema":"agent-delegate-run-event/3", "handle":"run", "id":format!("run#{seq}"), "seq":seq,
+                "ts":TIME, "attempt":1, "kind":"activity", "caller":null, "data":{"text":"fixture"}
+            })).as_bytes()).unwrap();
+        }
+        let mut subscription = Subscription::open(
+            paths.clone(),
+            Stores::rooted("claude", fixture.root.join("claude/projects")).unwrap(),
+            Options::full(64 * 1024),
+            None,
+        )
+        .unwrap();
+        drain(&mut subscription);
+        let before = bytes_read();
+        let seq = records + 1;
+        fs::OpenOptions::new().append(true).open(&paths.events).unwrap().write_all(line(json!({
+            "schema":"agent-delegate-run-event/3", "handle":"run", "id":format!("run#{seq}"), "seq":seq,
+            "ts":TIME, "attempt":1, "kind":"activity", "caller":null, "data":{"text":"appended"}
+        })).as_bytes()).unwrap();
+        let next = drain(&mut subscription);
+        let read = bytes_read() - before;
+        assert_eq!(
+            next.iter()
+                .filter(|item| matches!(item, Item::Event(event) if event.seq == seq))
+                .count(),
+            1
+        );
+        eprintln!("{records} event records: append read {read} bytes");
+        assert!(
+            read < 32 * 1024,
+            "event append reread consumed history: {records} records, {read} bytes"
+        );
+    }
+    for harness in ["claude", "codex", "pi"] {
+        for captured in [true, false] {
+            let fixture = Fixture::new(harness);
+            for index in 0..250 {
+                fixture.append(&fixture.message(
+                    &format!("initial-{index}"),
+                    "assistant",
+                    &"x".repeat(12 * 1024),
+                ));
+            }
+            fixture.add_run("run", fixture.header.len() as u64, None, captured);
+            if !captured {
+                fixture.add_run("peer", 0, None, false);
+            }
+            let mut subscription = subscription(&fixture, None);
+            drain(&mut subscription);
+            let before = bytes_read();
+            fixture.append(&fixture.message("appended", "assistant", "new source record"));
+            let next = drain(&mut subscription);
+            let read = bytes_read() - before;
+            assert!(
+                exchange_rows(&next)
+                    .iter()
+                    .any(|row| row["text"] == "new source record"),
+                "{harness}: {next:?}"
+            );
+            eprintln!("{harness} captured={captured}, 3 MiB source: append read {read} bytes");
+            assert!(read < 64 * 1024, "source append reread consumed history: {harness} captured={captured}, {read} bytes");
+        }
+    }
+}
+
+/// Claim: saving after any yielded item survives a process restart with no
+/// duplicate or gap, including queued rows and pending tool calls. Rejects
+/// checkpoints that save only the last source offset or lose pending updates.
+#[test]
+fn subscription_cursor_resumes_exactly_across_process_restart() {
+    for harness in ["claude", "codex", "pi"] {
+        let fixture = Fixture::new(harness);
+        fixture.append(&fixture.message("one", "assistant", "one"));
+        fixture.append(&fixture.tool(false));
+        fixture.append(&fixture.message("two", "assistant", "two"));
+        fixture.add_run("run", fixture.header.len() as u64, None, true);
+        let mut control = subscription(&fixture, None);
+        let mut expected = Vec::new();
+        for _ in 0..3 {
+            expected.push(control.next(Duration::ZERO).unwrap());
+        }
+        restart_child(&fixture, "first", "3");
+        fixture.append(&fixture.message("three", "assistant", "three"));
+        fixture.append(&fixture.tool(true));
+        fixture.end("run");
+        expected.extend(drain(&mut control));
+        restart_child(&fixture, "second", "all");
+        let actual = ["first", "second"]
+            .into_iter()
+            .flat_map(|phase| {
+                fs::read_to_string(fixture.root.join(format!("{phase}.jsonl")))
+                    .unwrap()
+                    .lines()
+                    .map(|line| {
+                        serde_json::from_str::<agent_delegate::subscription::Item>(line).unwrap()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected, "{harness}");
+    }
+}
+
+fn restart_child(fixture: &Fixture, phase: &str, count: &str) {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "subscription_restart_child",
+            "--test-threads=1",
+        ])
+        .env("SUBSCRIPTION_FIXTURE_ROOT", &fixture.root)
+        .env("SUBSCRIPTION_FIXTURE_HARNESS", &fixture.harness)
+        .env("SUBSCRIPTION_FIXTURE_PHASE", phase)
+        .env("SUBSCRIPTION_FIXTURE_COUNT", count)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore]
+fn subscription_restart_child() {
+    use agent_delegate::exchange::Stores;
+    use agent_delegate::subscription::{Cursor, Options, Subscription};
+    let root = PathBuf::from(std::env::var_os("SUBSCRIPTION_FIXTURE_ROOT").unwrap());
+    let harness = std::env::var("SUBSCRIPTION_FIXTURE_HARNESS").unwrap();
+    let phase = std::env::var("SUBSCRIPTION_FIXTURE_PHASE").unwrap();
+    let count = std::env::var("SUBSCRIPTION_FIXTURE_COUNT").unwrap();
+    let checkpoint = root.join("subscription-cursor.json");
+    let cursor: Option<Cursor> = checkpoint
+        .exists()
+        .then(|| serde_json::from_slice(&fs::read(&checkpoint).unwrap()).unwrap());
+    let paths = RunStore::new(root.join("state/agent-delegate"))
+        .paths("run")
+        .unwrap();
+    let stores = Stores::rooted(
+        &harness,
+        root.join(if harness == "claude" {
+            "claude/projects"
+        } else if harness == "codex" {
+            "codex/sessions"
+        } else {
+            "pi/sessions"
+        }),
+    )
+    .unwrap();
+    let mut subscription =
+        Subscription::open(paths, stores, Options::full(64 * 1024), cursor).unwrap();
+    let mut output = fs::File::create(root.join(format!("{phase}.jsonl"))).unwrap();
+    for _ in 0..count.parse::<usize>().unwrap_or(usize::MAX) {
+        match subscription.next(Duration::ZERO) {
+            Some(item) => writeln!(output, "{}", serde_json::to_string(&item).unwrap()).unwrap(),
+            None => break,
+        }
+    }
+    fs::write(
+        checkpoint,
+        serde_json::to_vec(&subscription.cursor()).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Claim: snapshot fallback revises a tool under its original id with full
+/// results. Rejects repeated unchanged rows and reader-preview truncation.
+#[test]
+fn subscription_snapshot_fallback_replaces_tools_with_full_results() {
+    let fixture = Fixture::new("claude");
+    fixture.append(&fixture.tool(false));
+    fixture.add_run("run", 0, None, true);
+    let path = fixture.paths("run").dir.join("exchange-boundary.json");
+    let mut boundary: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    boundary["record_mode"] = json!(true);
+    fs::write(path, boundary.to_string()).unwrap();
+    let mut subscription = subscription(&fixture, None);
+    let initial = drain(&mut subscription);
+    let call = exchange_rows(&initial)
+        .into_iter()
+        .find(|row| row["kind"] == "tool")
+        .unwrap();
+    assert!(call["result"].is_null());
+    let text = "full snapshot output ".repeat(450);
+    let mut result: Value = serde_json::from_str(&fixture.tool(true)).unwrap();
+    result["message"]["content"][0]["content"] = json!(text);
+    fixture.append(&line(result));
+    let updates = drain(&mut subscription);
+    let tools: Vec<_> = exchange_rows(&updates)
+        .into_iter()
+        .filter(|row| row["kind"] == "tool")
+        .collect();
+    assert_eq!(tools.len(), 1, "{updates:?}");
+    assert_eq!(tools[0]["id"], call["id"]);
+    assert_eq!(tools[0]["result"]["text"], text);
+    assert!(drain(&mut subscription).is_empty());
+}
+
+/// Claim: an incomplete native record neither spins nor leaks a partial row,
+/// and a restart preserves its buffered suffix. Rejects advancing past it.
+#[test]
+fn subscription_buffers_partial_records_across_restart() {
+    let fixture = Fixture::new("claude");
+    fixture.append(&fixture.message("initial", "assistant", "initial"));
+    fixture.add_run("run", 0, None, true);
+    let mut reader = subscription(&fixture, None);
+    drain(&mut reader);
+    let record = fixture.message("partial", "assistant", "completed partial record");
+    let split = record.len() / 2;
+    fixture.append(&record[..split]);
+    assert!(reader.next(Duration::from_millis(30)).is_none());
+    let saved = serde_json::to_vec(&reader.cursor()).unwrap();
+    drop(reader);
+    let mut reader = subscription(&fixture, Some(serde_json::from_slice(&saved).unwrap()));
+    fixture.append(&record[split..]);
+    let items = drain(&mut reader);
+    let messages: Vec<_> = exchange_rows(&items)
+        .into_iter()
+        .filter(|row| row["kind"] == "message")
+        .collect();
+    assert_eq!(messages.len(), 1, "{items:?}");
+    assert_eq!(messages[0]["text"], "completed partial record");
+}
+
+fn command_with_binary(command: &Command, binary: &Path) -> Command {
+    let mut result = Command::new(binary);
+    result.args(command.get_args());
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => {
+                result.env(key, value);
+            }
+            None => {
+                result.env_remove(key);
+            }
+        }
+    }
+    result
+}
+
+/// Claim: both follow CLIs retain the base executable's exact stdout, exit
+/// codes, --after and cursor bytes on the exchange fixtures. Rejects any
+/// adapter formatting, identity, ordering or cursor migration difference.
+/// Run with SUBSCRIPTION_BASE_BINARY naming a retained base executable.
+#[test]
+#[ignore]
+fn subscription_follow_cli_bytes_match_base_fixtures() {
+    let base = PathBuf::from(
+        std::env::var_os("SUBSCRIPTION_BASE_BINARY").expect("name the retained base executable"),
+    );
+    let mut cases = 0;
+    for harness in ["claude", "codex", "pi"] {
+        for fallback in [false, true] {
+            let fixture = Fixture::new(harness);
+            fixture.append(&fixture.message(
+                "first",
+                "assistant",
+                "fixture message é\nsecond line",
+            ));
+            fixture.append(&fixture.tool(false));
+            fixture.append(&fixture.tool(true));
+            fixture.add_run("run", fixture.header.len() as u64, None, true);
+            if fallback {
+                let path = fixture.paths("run").dir.join("exchange-boundary.json");
+                let mut boundary: Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                boundary["record_mode"] = json!(true);
+                fs::write(path, boundary.to_string()).unwrap();
+            }
+            fixture.end("run");
+            for args in [
+                vec!["--follow", "--json"],
+                vec!["--follow"],
+                vec![
+                    "--follow",
+                    "--json",
+                    "--message-chars",
+                    "8",
+                    "--message-tail",
+                    "--tail",
+                    "2",
+                ],
+            ] {
+                let mut command = fixture.command("run");
+                command.args(&args);
+                let expected = command_with_binary(&command, &base).output().unwrap();
+                let actual = command.output().unwrap();
+                assert_eq!(actual.status.code(), expected.status.code());
+                assert_eq!(
+                    actual.stdout, expected.stdout,
+                    "{harness} fallback={fallback} {args:?}"
+                );
+                assert_eq!(actual.stderr, expected.stderr);
+                cases += 1;
+            }
+            // Establish the retained log before comparing the read/repair CLI.
+            agent_delegate::events::read(&fixture.paths("run")).unwrap();
+            for after in [false, true] {
+                let mut command = fixture.command_for("events", "--run");
+                command.args(["run", "--follow"]);
+                if after {
+                    command.args(["--after", "run#1"]);
+                }
+                let expected = command_with_binary(&command, &base).output().unwrap();
+                let actual = command.output().unwrap();
+                assert_eq!(actual.status.code(), expected.status.code());
+                assert_eq!(
+                    actual.stdout, expected.stdout,
+                    "events {harness} after={after}"
+                );
+                assert_eq!(actual.stderr, expected.stderr);
+                cases += 1;
+            }
+            let mut cursors = Vec::new();
+            for (name, binary) in [
+                ("base", base.as_path()),
+                ("head", Path::new(env!("CARGO_BIN_EXE_agent-delegate"))),
+            ] {
+                let cursor = fixture.root.join(format!("{name}-events-cursor.json"));
+                let mut command = fixture.command_for("events", "--run");
+                command.args(["run", "--follow", "--cursor"]).arg(&cursor);
+                let first = command_with_binary(&command, binary).output().unwrap();
+                assert!(first.status.success());
+                cursors.push((first.stdout, fs::read(&cursor).unwrap()));
+                let second = command_with_binary(&command, binary).output().unwrap();
+                assert!(second.status.success());
+                assert!(second.stdout.is_empty());
+            }
+            assert_eq!(cursors[0], cursors[1]);
+            cases += 1;
+        }
+    }
+    eprintln!("{cases} fixture cases matched base stdout, stderr, exit status and cursor bytes");
+}
+
+/// Claim: a saved full-mode cursor survives a JSON consumer that represents
+/// numbers as doubles. Rejects serialized usize::MAX unlimited sentinels.
+#[test]
+fn subscription_cursor_survives_json_double_numbers() {
+    fn through_double(value: &mut Value) {
+        match value {
+            Value::Number(number) if number.is_u64() || number.is_i64() => {
+                *value = serde_json::from_str(&format!("{:.0}", number.as_f64().unwrap())).unwrap();
+            }
+            Value::Array(values) => {
+                for value in values {
+                    through_double(value);
+                }
+            }
+            Value::Object(values) => {
+                for value in values.values_mut() {
+                    through_double(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    let fixture = Fixture::new("claude");
+    fixture.append(&fixture.message("message", "assistant", "saved message"));
+    fixture.add_run("run", 0, None, true);
+    fixture.end("run");
+    let mut original = subscription(&fixture, None);
+    original.next(Duration::ZERO).unwrap();
+    let mut saved = serde_json::to_value(original.cursor()).unwrap();
+    through_double(&mut saved);
+    let cursor =
+        serde_json::from_value(saved).expect("cursor must survive double-number JSON roundtrip");
+    let mut resumed = subscription(&fixture, Some(cursor));
+    let expected = drain(&mut original);
+    let actual = drain(&mut resumed);
+    assert_eq!(actual, expected);
+    let metadata = exchange_rows(&actual)
+        .into_iter()
+        .find(|row| row["kind"] == "metadata")
+        .unwrap();
+    assert!(metadata["tail"].is_null());
+    assert!(metadata["message_chars"].is_null());
+}

@@ -41,7 +41,7 @@ impl Default for Limits {
 }
 
 /// Position through complete records in one run's file-backed exchange.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct RunCursor {
     path: Option<PathBuf>,
     offset: u64,
@@ -58,7 +58,13 @@ pub struct RunCursor {
     /// Length and modification time of the recording when it was last read
     /// through. An unchanged recording holds nothing new to decode.
     observed: Option<(u64, std::time::SystemTime)>,
+    #[serde(skip)]
     peers: PeerVerdicts,
+    streaming: bool,
+    more: bool,
+    partial: Vec<u8>,
+    header: Option<Vec<u8>>,
+    pending_tools: HashMap<String, Entry>,
 }
 
 /// Each peer run's answer to whether it shares the cursor's session, keyed by
@@ -68,6 +74,19 @@ pub struct RunCursor {
 type PeerVerdicts = BTreeMap<String, (crate::store::FileStamp, Option<crate::RunMeta>)>;
 
 impl RunCursor {
+    pub(crate) fn streaming() -> Self {
+        Self {
+            streaming: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn source_path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
+    }
+    pub(crate) fn has_more(&self) -> bool {
+        self.more
+    }
     /// Retain a bounded window of normalized turns across file appends.
     /// Tool results can then complete calls from an earlier read.
     pub fn retaining() -> Self {
@@ -81,8 +100,15 @@ impl RunCursor {
 fn from_updates(
     mut transcript: Transcript,
     limits: Limits,
-    cursor: Option<&mut RunCursor>,
-) -> Exchange {
+    mut cursor: Option<&mut RunCursor>,
+    full: bool,
+) -> Result<Exchange> {
+    if let Some(cursor) = cursor.as_deref_mut().filter(|cursor| cursor.streaming) {
+        return Exchange::from_stream(transcript, limits, &mut cursor.pending_tools);
+    }
+    if full {
+        return Exchange::from_stream(transcript, limits, &mut HashMap::new());
+    }
     let mut earlier = None;
     if let Some(cursor) = cursor {
         if let Some(retained) = &mut cursor.retained {
@@ -125,7 +151,7 @@ fn from_updates(
     if let Some(earlier) = earlier {
         exchange.earlier = earlier;
     }
-    exchange
+    Ok(exchange)
 }
 
 /// Whether a peer run shares a session, and what the answer rests on.
@@ -724,14 +750,14 @@ fn declare_origins(
 /// Where a run's session was found: a store of the run's harness group, by
 /// its position there, or a Claude store reached through the run's own
 /// recording when the observer's configured stores do not hold it.
-#[derive(Clone)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 enum Origin {
     Store(usize),
     Claude(PathBuf),
 }
 
 /// A run's session with the store that resolved it.
-#[derive(Clone)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct Located {
     session: agent_tapes_core::model::Session,
     origin: Origin,
@@ -1469,7 +1495,16 @@ impl Stores {
     /// Read the handle's recorded span, or degrade to its exclusive session
     /// or an explicitly estimated time window before applying the tail.
     pub fn read_run(&self, paths: &crate::RunPaths, limits: Limits) -> Result<Exchange> {
-        self.read_run_from(paths, limits, None)
+        self.read_run_from(paths, limits, None, false)
+    }
+
+    pub(crate) fn read_run_text(
+        &self,
+        paths: &crate::RunPaths,
+        limits: Limits,
+        full: bool,
+    ) -> Result<Exchange> {
+        self.read_run_from(paths, limits, None, full)
     }
 
     /// Decode newly completed records, retaining the same attribution as read_run.
@@ -1480,7 +1515,7 @@ impl Stores {
         limits: Limits,
         cursor: &mut RunCursor,
     ) -> Result<Exchange> {
-        self.read_run_from(paths, limits, Some(cursor))
+        self.read_run_from(paths, limits, Some(cursor), false)
     }
 
     fn read_run_from(
@@ -1488,8 +1523,13 @@ impl Stores {
         paths: &crate::RunPaths,
         limits: Limits,
         mut cursor: Option<&mut RunCursor>,
+        full: bool,
     ) -> Result<Exchange> {
         use std::io::{BufRead, Read, Seek, SeekFrom, Write};
+        if let Some(cursor) = cursor.as_deref_mut() {
+            cursor.more = false;
+        }
+        let streaming = cursor.as_ref().is_some_and(|cursor| cursor.streaming);
         if cursor.as_ref().is_some_and(|cursor| cursor.complete) {
             return Err(NoExchangeRecorded.into());
         }
@@ -1509,7 +1549,7 @@ impl Stores {
             Err(error) if error.downcast_ref::<ExecutorMismatch>().is_some() => return Err(error),
             _ => {
                 let Some(cursor) = cursor.as_deref_mut() else {
-                    return self.read_legacy_run(paths, &meta, limits);
+                    return self.read_legacy_run(paths, &meta, limits, full);
                 };
                 let path = if cursor.legacy_estimated.is_some() {
                     cursor.path.clone().ok_or(NoExchangeRecorded)?
@@ -1530,6 +1570,18 @@ impl Stores {
                     cursor.requested = Some((meta.backend.clone(), id.to_owned()));
                     path
                 };
+                if cursor.legacy_estimated.is_none() && cursor.streaming {
+                    let located = cursor.located.as_ref().ok_or(NoExchangeRecorded)?;
+                    let scan =
+                        self.session_peers(paths, &meta, located, Some(&mut cursor.peers))?;
+                    cursor.legacy_estimated = Some(!scan.runs.is_empty() || scan.unknown.is_some());
+                    cursor.legacy_start = crate::events::read_recorded(paths)
+                        .ok()
+                        .and_then(|rows| rows.into_iter().find(|row| row.kind == "dispatched"))
+                        .map(|row| row.ts)
+                        .or(Some(meta.start_timestamp));
+                    cursor.path = Some(path.clone());
+                }
                 if cursor.legacy_estimated.is_none() {
                     // Capture the complete endpoint before decoding so concurrent
                     // appends are read on the next update rather than skipped.
@@ -1544,17 +1596,15 @@ impl Stores {
                         .map_or(0, |last| {
                             length.saturating_sub(tail.len() as u64) + last as u64 + 1
                         });
-                    let mut estimated = false;
                     let located = cursor.located.clone();
                     let exchange = self.read_legacy_run_from(
                         paths,
                         &meta,
                         limits,
-                        Some(&mut estimated),
                         located.as_ref(),
                         Some(cursor),
+                        full,
                     );
-                    cursor.legacy_estimated = Some(estimated);
                     cursor.legacy_start = crate::events::read_recorded(paths)
                         .ok()
                         .and_then(|events| {
@@ -1610,7 +1660,7 @@ impl Stores {
             if cursor.is_some() {
                 return Err(IncrementalUnsupported.into());
             }
-            return self.read_record_span(paths, &meta, backend, &located, &boundary, limits);
+            return self.read_record_span(paths, &meta, &located, &boundary, limits, full);
         }
         let path = PathBuf::from(
             session
@@ -1699,10 +1749,22 @@ impl Stores {
             boundary.turn_id.is_none() || cursor.as_ref().is_some_and(|cursor| cursor.in_turn);
         let mut found_turn = in_turn || cursor.as_ref().is_some_and(|cursor| cursor.found_turn);
         let mut complete = false;
-        input.seek(SeekFrom::Start(start))?;
-        let mut reader = std::io::BufReader::new(input.take(end - start));
+        let prefix = cursor
+            .as_deref_mut()
+            .filter(|cursor| cursor.streaming)
+            .map_or_else(Vec::new, |cursor| std::mem::take(&mut cursor.partial));
+        anyhow::ensure!(
+            start + prefix.len() as u64 <= end,
+            "run recording was truncated while a record was incomplete"
+        );
+        input.seek(SeekFrom::Start(start + prefix.len() as u64))?;
+        let remaining = end - start - prefix.len() as u64;
+        let mut reader =
+            std::io::BufReader::new(std::io::Cursor::new(prefix).chain(input.take(remaining)));
         let mut position = start;
         let mut line = Vec::new();
+        let mut batch = Vec::new();
+        let mut more = false;
         loop {
             line.clear();
             let size = reader
@@ -1716,12 +1778,27 @@ impl Stores {
                 size as u64 <= RECORD_BYTES,
                 "exchange record exceeds its read bound"
             );
+            if streaming && position > start && position - start + size as u64 > RECORDING_BYTES {
+                more = true;
+                if let Some(cursor) = cursor.as_deref_mut() {
+                    cursor.partial = line.clone();
+                }
+                break;
+            }
             let line_start = position;
             if line.last() != Some(&b'\n') {
+                if streaming {
+                    if let Some(cursor) = cursor.as_deref_mut() {
+                        cursor.partial = line.clone();
+                    }
+                }
                 break;
             }
             position += size as u64;
             let Ok(value) = serde_json::from_slice::<Value>(&line) else {
+                if streaming && found_inherited && in_turn {
+                    batch.extend_from_slice(&line);
+                }
                 continue;
             };
             if !found_inherited {
@@ -1764,6 +1841,9 @@ impl Stores {
                 {
                     end = position;
                     complete = true;
+                    if streaming {
+                        batch.extend_from_slice(&line);
+                    }
                     break;
                 }
             }
@@ -1777,6 +1857,9 @@ impl Stores {
                 complete = true;
                 break;
             }
+            if streaming {
+                batch.extend_from_slice(&line);
+            }
         }
         end = end.min(position);
         if let Some(cursor) = cursor.as_deref_mut() {
@@ -1786,7 +1869,8 @@ impl Stores {
             cursor.found_turn = found_turn;
             cursor.inherited_found = found_inherited;
             cursor.complete = complete || captured_end.is_some_and(|captured| end >= captured);
-            cursor.observed = observed.filter(|_| found_inherited && found_turn);
+            cursor.more = more && !cursor.complete;
+            cursor.observed = observed.filter(|_| found_inherited && found_turn && !cursor.more);
         }
         anyhow::ensure!(
             found_inherited,
@@ -1798,14 +1882,28 @@ impl Stores {
         // Materialize only bounded source bytes for the native tapes decoder.
         // Header records carry format metadata; message history is excluded.
         let mut input = std::fs::File::open(&path)?;
-        let mut header = Vec::new();
-        std::io::BufReader::new((&mut input).take(64 * 1024)).read_until(b'\n', &mut header)?;
-        if !serde_json::from_slice::<Value>(&header)
-            .is_ok_and(|value| matches!(value["type"].as_str(), Some("session_meta" | "session")))
-        {
-            header.clear();
+        let mut header = cursor
+            .as_ref()
+            .and_then(|cursor| cursor.header.clone())
+            .unwrap_or_default();
+        if !streaming || cursor.as_ref().is_none_or(|cursor| cursor.header.is_none()) {
+            std::io::BufReader::new((&mut input).take(64 * 1024)).read_until(b'\n', &mut header)?;
+            if !serde_json::from_slice::<Value>(&header).is_ok_and(|value| {
+                matches!(value["type"].as_str(), Some("session_meta" | "session"))
+            }) {
+                header.clear();
+            }
+            if streaming {
+                if let Some(cursor) = cursor.as_deref_mut() {
+                    cursor.header = Some(header.clone());
+                }
+            }
         }
-        let budget = RECORDING_BYTES.saturating_sub(header.len() as u64);
+        let budget = if streaming {
+            RECORDING_BYTES
+        } else {
+            RECORDING_BYTES.saturating_sub(header.len() as u64)
+        };
         let clipped = end.saturating_sub(start) > budget;
         let mut copied_start = start.max(end.saturating_sub(budget));
         input.seek(SeekFrom::Start(copied_start))?;
@@ -1831,16 +1929,41 @@ impl Stores {
             .open(&snapshot_path)?;
         let snapshot = Snapshot(snapshot_path);
         output.write_all(&header)?;
-        input.seek(SeekFrom::Start(copied_start))?;
-        std::io::copy(
-            &mut input.take(end.saturating_sub(copied_start)),
-            &mut output,
-        )?;
+        if streaming {
+            output.write_all(&batch)?;
+        } else {
+            input.seek(SeekFrom::Start(copied_start))?;
+            std::io::copy(
+                &mut input.take(end.saturating_sub(copied_start)),
+                &mut output,
+            )?;
+        }
         drop(output);
         session.source.location = Some(serde_json::from_value(
             serde_json::json!({"locator":snapshot.0,"member":null,"container":null}),
         )?);
-        let mut transcript = backend.transcript(&session, limits.tail)?;
+        let full_backend: Box<dyn Backend>;
+        let decoder = if streaming {
+            full_backend = match meta.backend.as_str() {
+                "claude" => Box::new(
+                    backend::claude::ClaudeBackend::new(store.root())
+                        .with_read_bytes(RECORDING_BYTES + 64 * 1024),
+                ),
+                "codex" => Box::new(
+                    backend::codex::CodexBackend::new(store.root())
+                        .with_read_bytes(RECORDING_BYTES + 64 * 1024),
+                ),
+                "pi" => Box::new(
+                    backend::pi::PiBackend::new(store.root())
+                        .with_read_bytes(RECORDING_BYTES + 64 * 1024),
+                ),
+                _ => return Err(IncrementalUnsupported.into()),
+            };
+            full_backend.as_ref()
+        } else {
+            backend
+        };
+        let mut transcript = decoder.transcript(&session, limits.tail)?;
         for turn in &mut transcript.turns {
             if let Some(record) = &mut turn.record_ref {
                 record.domain = format!("file:{}", path.display());
@@ -1850,7 +1973,20 @@ impl Stores {
                 }
             }
         }
-        let mut exchange = from_updates(transcript, limits, cursor.as_deref_mut());
+        if streaming
+            && cursor
+                .as_ref()
+                .is_some_and(|cursor| cursor.legacy_estimated == Some(true))
+        {
+            let from = cursor
+                .as_ref()
+                .and_then(|cursor| cursor.legacy_start)
+                .unwrap_or(meta.start_timestamp);
+            transcript
+                .turns
+                .retain(|turn| turn.ts.is_some_and(|ts| ts >= from));
+        }
+        let mut exchange = from_updates(transcript, limits, cursor.as_deref_mut(), full)?;
         exchange.model = None;
         if cursor
             .as_ref()
@@ -1882,8 +2018,9 @@ impl Stores {
         paths: &crate::RunPaths,
         meta: &crate::RunMeta,
         limits: Limits,
+        full: bool,
     ) -> Result<Exchange> {
-        self.read_legacy_run_from(paths, meta, limits, None, None, None)
+        self.read_legacy_run_from(paths, meta, limits, None, None, full)
     }
 
     fn read_legacy_run_from(
@@ -1891,9 +2028,9 @@ impl Stores {
         paths: &crate::RunPaths,
         meta: &crate::RunMeta,
         limits: Limits,
-        estimated: Option<&mut bool>,
         cached: Option<&Located>,
         mut cursor: Option<&mut RunCursor>,
+        full: bool,
     ) -> Result<Exchange> {
         meta.session_id.as_deref().ok_or(NoExchangeRecorded)?;
         let located = match cached {
@@ -1908,12 +2045,12 @@ impl Stores {
         let known = cursor.as_deref_mut().map(|cursor| &mut cursor.peers);
         let scan = self.session_peers(paths, meta, &located, known)?;
         let shared = !scan.runs.is_empty() || scan.unknown.is_some();
-        if let Some(estimated) = estimated {
-            *estimated = shared;
+        if let Some(cursor) = cursor.as_deref_mut() {
+            cursor.legacy_estimated = Some(shared);
         }
         if !shared {
             let transcript = backend.transcript(&session, limits.tail)?;
-            let exchange = from_updates(transcript, limits, cursor);
+            let exchange = from_updates(transcript, limits, cursor, full)?;
             if exchange.entries.is_empty() {
                 return Err(NoExchangeRecorded.into());
             }
@@ -1966,7 +2103,7 @@ impl Stores {
         {
             cursor.earlier += earlier;
         }
-        let mut exchange = from_updates(transcript, limits, cursor);
+        let mut exchange = from_updates(transcript, limits, cursor, full)?;
         exchange.earlier = earlier;
         exchange.model = None;
         exchange.estimated = true;
@@ -1980,11 +2117,13 @@ impl Stores {
         &self,
         paths: &crate::RunPaths,
         meta: &crate::RunMeta,
-        backend: &dyn Backend,
         located: &Located,
         boundary: &RunBoundary,
         limits: Limits,
+        full: bool,
     ) -> Result<Exchange> {
+        let backend = self.origin_backend(&meta.backend, &located.origin);
+        let backend = backend.get();
         let session = &located.session;
         let mut ends: BTreeSet<String> = boundary.end_record.iter().cloned().collect();
         for (candidate, other) in self.session_peers(paths, meta, located, None)?.complete()? {
@@ -2047,6 +2186,19 @@ impl Stores {
                 }
             }
             anyhow::ensure!(found, "run's native record boundary is absent");
+        }
+        if full {
+            let earlier = total.saturating_sub(turns.len());
+            let transcript = Transcript::new(
+                session.clone(),
+                turns.into_iter().collect(),
+                agent_tapes_core::model::Truncation::default(),
+                None,
+                Vec::new(),
+            );
+            let mut exchange = from_updates(transcript, limits, None, true)?;
+            exchange.earlier = earlier;
+            return Ok(exchange);
         }
         let mut exchange = Exchange {
             estimated: false,
@@ -2119,7 +2271,7 @@ pub struct Exchange {
     pub notes: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
     /// Stable source record and normalized part, independent of the tail window.
     pub id: String,
@@ -2127,13 +2279,13 @@ pub struct Entry {
     pub body: Body,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Body {
     Message(Message),
     Tool(ToolAction),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Message {
     pub speaker: Speaker,
     pub text: String,
@@ -2141,7 +2293,7 @@ pub struct Message {
     pub omitted_chars: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Speaker {
     Operator,
     Assistant,
@@ -2156,7 +2308,7 @@ impl Speaker {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ToolAction {
     pub name: String,
     /// The call's arguments reduced to one line.
@@ -2165,13 +2317,104 @@ pub struct ToolAction {
     pub result: Option<ToolResult>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ToolResult {
     pub text: String,
     pub error: bool,
 }
 
 impl Exchange {
+    fn from_stream(
+        mut transcript: Transcript,
+        limits: Limits,
+        pending: &mut HashMap<String, Entry>,
+    ) -> Result<Self> {
+        let turns = std::mem::take(&mut transcript.turns);
+        let mut exchange = Self::from_transcript(
+            Transcript {
+                turns: Vec::new(),
+                ..transcript
+            },
+            limits,
+        );
+        for turn in turns {
+            anyhow::ensure!(
+                turn.text.len() <= RECORD_BYTES as usize,
+                "exchange record exceeds its read bound"
+            );
+            if !matches!(turn.role, Role::Tool) && turn.kind != TurnKind::Tool {
+                let before = exchange.entries.len();
+                exchange.admit(&turn, limits, &mut HashMap::new());
+                if exchange.entries.len() > before {
+                    if let Body::Message(message) = &mut exchange.entries.last_mut().unwrap().body {
+                        message.text = turn.text;
+                        message.omitted_chars = 0;
+                    }
+                }
+                continue;
+            }
+            let record = match &turn.tool {
+                Some(event) => tool_from_event(event),
+                None => tool_from_text(&turn.text),
+            };
+            match record {
+                ToolRecord::Call { id, name, input } => {
+                    let mut entry = Entry {
+                        id: entry_id(&turn),
+                        ts: turn.ts,
+                        body: Body::Tool(ToolAction {
+                            name,
+                            input,
+                            result: inline_result_full(&turn),
+                        }),
+                    };
+                    if let Some(id) = id {
+                        if let Some(previous) = pending.remove(&id) {
+                            entry.id = previous.id;
+                            entry.ts = previous.ts;
+                        }
+                        if matches!(&entry.body, Body::Tool(tool) if tool.result.is_none()) {
+                            pending.insert(id, entry.clone());
+                        }
+                    }
+                    exchange.entries.push(entry);
+                }
+                ToolRecord::Result { id, mut result } => {
+                    if let Some(text) = full_output(&turn.text) {
+                        result.text = text;
+                    }
+                    let mut entry =
+                        id.and_then(|id| pending.remove(&id))
+                            .unwrap_or_else(|| Entry {
+                                id: entry_id(&turn),
+                                ts: turn.ts,
+                                body: Body::Tool(ToolAction {
+                                    name: "result".into(),
+                                    input: String::new(),
+                                    result: None,
+                                }),
+                            });
+                    if let Body::Tool(tool) = &mut entry.body {
+                        tool.result = Some(result);
+                    }
+                    exchange.entries.push(entry);
+                }
+            }
+        }
+        let mut positions = HashMap::new();
+        let mut entries = Vec::new();
+        for entry in exchange.entries {
+            if let Some(index) = positions.get(&entry.id).copied() {
+                entries[index] = entry;
+            } else {
+                positions.insert(entry.id.clone(), entries.len());
+                entries.push(entry);
+            }
+        }
+        exchange.entries = entries;
+        Ok(exchange)
+    }
+
     fn from_transcript(transcript: Transcript, limits: Limits) -> Self {
         let Transcript {
             session,
@@ -2294,6 +2537,50 @@ impl Exchange {
             Body::Tool(action) => fit(&tool_line(action), width),
         })
     }
+}
+
+fn full_output(text: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let value = value
+        .get("state")
+        .filter(|state| state.is_object())
+        .unwrap_or(&value);
+    let keys = if value["status"] == "error" {
+        [
+            "error",
+            "output",
+            "content",
+            "result",
+            "aggregated_output",
+            "aggregatedOutput",
+        ]
+    } else {
+        [
+            "content",
+            "output",
+            "result",
+            "aggregated_output",
+            "aggregatedOutput",
+            "error",
+        ]
+    };
+    keys.into_iter()
+        .find_map(|key| value.get(key).filter(|value| !value.is_null()))
+        .map(|value| {
+            plain_output(
+                &value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned),
+            )
+        })
+}
+
+fn inline_result_full(turn: &Turn) -> Option<ToolResult> {
+    let mut result = inline_result(turn)?;
+    if let Some(text) = full_output(&turn.text) {
+        result.text = text;
+    }
+    Some(result)
 }
 
 fn inline_result(turn: &Turn) -> Option<ToolResult> {
