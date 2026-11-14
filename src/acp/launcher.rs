@@ -55,6 +55,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::catalog::RouteId;
+use super::projection::Projector;
 use super::seam::{dispatch_consumer, Rerouted, Reservation, Runs, Spacing, Turn, Updates, Work};
 use super::store::{SessionRecord, SessionStore};
 use super::subprocess::{self, Finished, Stopped};
@@ -112,6 +113,8 @@ struct Position {
     /// Whether an assistant message of the run was sent.
     #[serde(default)]
     answered: bool,
+    #[serde(default)]
+    final_message: Option<String>,
 }
 
 /// What a turn already sent for one row.
@@ -517,11 +520,18 @@ impl Launcher {
         let mut paths = self.runs().paths(handle)?;
         let mut follower = Follower::open(&paths, position, false)?;
         let mut saved = Instant::now();
+        let mut projector = Projector::new(&self.root, session);
+        if let Err(error) = self.show_thread(session, &paths) {
+            turn.update(Update::AgentMessage(subprocess::redact(&format!(
+                "The T3 view could not be recorded: {error:#}. The run continues."
+            ))));
+        }
         loop {
             if turn.is_cancelled() {
                 follower.save(&sessions, &session.session);
                 return Ok(StopReason::Cancelled);
             }
+            projector.run(&paths, turn);
             let handle = paths.handle.clone();
             match follower.subscription.next(FOLLOW_POLL) {
                 Some(Item::Forwarded { from, to }) => {
@@ -553,6 +563,14 @@ impl Launcher {
                     follower.save(&sessions, &session.session);
                     for text in ending(&paths, &outcome, follower.rows.answered) {
                         turn.update(Update::AgentMessage(text));
+                    }
+                    if let Some(message) = follower
+                        .rows
+                        .final_message
+                        .clone()
+                        .or_else(|| retained_report(&paths))
+                    {
+                        turn.retain_final_message(message);
                     }
                     deliver(session, &paths);
                     return Ok(stop_reason(&outcome));
@@ -628,7 +646,9 @@ impl Launcher {
             Options::events(0),
             None,
         )?;
+        let mut projector = Projector::new(&self.root, session);
         loop {
+            projector.run(&paths, turn);
             if turn.is_cancelled() {
                 return Ok(StopReason::Cancelled);
             }
@@ -653,6 +673,9 @@ impl Launcher {
                     for text in ending(&paths, &outcome, false) {
                         turn.update(Update::AgentMessage(text));
                     }
+                    if let Some(message) = retained_report(&paths) {
+                        turn.retain_final_message(message);
+                    }
                     deliver(session, &paths);
                     return Ok(stop_reason(&outcome));
                 }
@@ -663,9 +686,98 @@ impl Launcher {
     }
 }
 
+impl Launcher {
+    fn show_thread(&self, session: &SessionRecord, paths: &RunPaths) -> Result<()> {
+        if let Some(thread) = &session.t3_thread {
+            if paths.read_meta()?.t3_thread.is_none() {
+                paths.modify_meta(|meta| {
+                    if meta.t3_thread.is_none() {
+                        meta.t3_thread = Some(thread.clone());
+                    }
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn swarm(&self, session: &SessionRecord, id: &str, turn: &Turn) -> Result<StopReason> {
+        let dir = crate::swarm::front_directory(&self.root, id)?;
+        let monitor =
+            crate::events::EventMonitor::new(dir.parent().context("swarm has no parent")?)?;
+        monitor.watch(&dir)?;
+        let mut projector = Projector::new(&self.root, session);
+        let mut after = 0;
+        loop {
+            if turn.is_cancelled() {
+                return Ok(StopReason::Cancelled);
+            }
+            let state = crate::swarm::front_state(&dir)?;
+            projector.lanes(
+                state
+                    .lanes
+                    .values()
+                    .flat_map(|lane| lane.handles.iter().cloned()),
+                turn,
+            );
+            for event in crate::swarm::front_events(&dir, after)? {
+                after = event.sequence;
+                turn.update(Update::AgentMessage(swarm_progress(&event)));
+            }
+            if state.terminal() {
+                turn.update(Update::AgentMessage(swarm_report(&dir)?));
+                return Ok(StopReason::EndTurn);
+            }
+            loop {
+                if turn.is_cancelled() {
+                    return Ok(StopReason::Cancelled);
+                }
+                projector.lanes(std::iter::empty(), turn);
+                if monitor
+                    .wait_until(Some(Instant::now() + FOLLOW_POLL))?
+                    .is_some()
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn swarm_progress(event: &crate::swarm::SwarmEvent) -> String {
+    let lane = event
+        .lane
+        .as_ref()
+        .map(|lane| format!(" lane {lane}"))
+        .unwrap_or_default();
+    format!(
+        "Swarm #{}{lane}: {} {}",
+        event.sequence, event.kind, event.data
+    )
+}
+
+fn swarm_report(dir: &Path) -> Result<String> {
+    Ok(format!(
+        "{}\n",
+        serde_json::to_string_pretty(&crate::swarm::report(dir)?)?
+    ))
+}
+
 impl Runs for Launcher {
+    fn cancel_swarm(&self, id: &str, _attempt: &str) -> Result<()> {
+        let finished = self.command(
+            &["swarm".into(), "cancel".into(), id.into()],
+            None,
+            CONTROL_DEADLINE,
+        )?;
+        if !finished.status.success() {
+            bail!("swarm cancel failed: {}", stderr_tail(&finished.stderr));
+        }
+        Ok(())
+    }
+
     fn turn(&self, session: &SessionRecord, work: Work, turn: &Turn) -> Result<StopReason> {
         match work {
+            Work::Swarm { id } => self.swarm(session, &id, turn),
             Work::Launch(plan) => self.turn_launch(session, *plan, turn),
             Work::Attach { handle } => {
                 turn.bind(&handle)?;
@@ -695,6 +807,16 @@ impl Runs for Launcher {
     }
 
     fn replay(&self, session: &SessionRecord, updates: &Updates) -> Result<()> {
+        if let Some(id) = &session.swarm {
+            let dir = crate::swarm::front_directory(&self.root, id)?;
+            for event in crate::swarm::front_events(&dir, 0)? {
+                updates.send(&Update::AgentMessage(swarm_progress(&event)));
+            }
+            if crate::swarm::front_state(&dir)?.terminal() {
+                updates.send(&Update::AgentMessage(swarm_report(&dir)?));
+            }
+            return Ok(());
+        }
         let sessions = self.sessions();
         let mut spacing = Spacing::default();
         let mut send = |piece: Piece| {
@@ -713,6 +835,9 @@ impl Runs for Launcher {
         };
         for handle in &session.handles {
             let paths = self.runs().paths(handle)?;
+            if let Err(error) = self.show_thread(session, &paths) {
+                subprocess::diagnostic(&format!("record the T3 view of {handle}: {error:#}"));
+            }
             let mut follower = Follower::open(&paths, None, true)?;
             let mut unreadable = false;
             while let Some(item) = follower.subscription.next(Duration::ZERO) {
@@ -809,9 +934,14 @@ struct Follower {
 
 impl Follower {
     fn open(paths: &RunPaths, position: Option<Position>, operator: bool) -> Result<Self> {
-        let (cursor, shown, answered) = match position {
-            Some(position) => (Some(position.cursor), position.shown, position.answered),
-            None => (None, BTreeMap::new(), false),
+        let (cursor, shown, answered, final_message) = match position {
+            Some(position) => (
+                Some(position.cursor),
+                position.shown,
+                position.answered,
+                position.final_message,
+            ),
+            None => (None, BTreeMap::new(), false, None),
         };
         let subscription = Subscription::open(
             paths.clone(),
@@ -826,6 +956,7 @@ impl Follower {
                 shown,
                 operator,
                 answered,
+                final_message,
             },
         })
     }
@@ -840,6 +971,7 @@ impl Follower {
             cursor: self.subscription.cursor(),
             shown: self.rows.shown.clone(),
             answered: self.rows.answered,
+            final_message: self.rows.final_message.clone(),
         };
         if let Err(error) = sessions.set_position(session, &position) {
             subprocess::diagnostic(&format!(
@@ -858,6 +990,7 @@ struct Rows {
     operator: bool,
     /// Whether an assistant message was sent.
     answered: bool,
+    final_message: Option<String>,
 }
 
 impl Rows {
@@ -916,6 +1049,7 @@ impl Rows {
                     ("thought", _) => Update::AgentThought(added),
                     (_, false) => {
                         self.answered = true;
+                        self.final_message = Some(text.to_owned());
                         Update::AgentMessage(added)
                     }
                     (_, true) if self.operator => Update::UserMessage(added),
@@ -1182,11 +1316,16 @@ fn outcome_message(handle: &str, outcome: &Outcome) -> Option<String> {
 /// consumer named by its kind acknowledges it, and the stage says the
 /// result was placed in the thread or session.
 fn deliver(session: &SessionRecord, paths: &RunPaths) {
-    let consumer = paths
+    let consumer = dispatch_consumer(session.t3_thread.as_deref(), &session.session);
+    if paths
         .read_meta()
         .ok()
         .and_then(|meta| meta.consumer)
-        .unwrap_or_else(|| dispatch_consumer(session.t3_thread.as_deref(), &session.session));
+        .as_ref()
+        != Some(&consumer)
+    {
+        return;
+    }
     match crate::events::acknowledge(paths, &consumer.kind) {
         Ok(Some(_)) => {
             let stage = StageRecord::new(
@@ -1295,6 +1434,7 @@ mod tests {
             shown: BTreeMap::new(),
             operator,
             answered: false,
+            final_message: None,
         };
         rows.iter()
             .flat_map(|row| state.show(row))

@@ -226,6 +226,7 @@ enum Settled {
 
 /// A first prompt's work, ready to be reserved.
 enum Prepared {
+    Swarm(String),
     Launch {
         route: String,
         plan: Box<LaunchPlan>,
@@ -531,6 +532,9 @@ impl Front {
             };
             let handle = match Self::target(&store, &record)? {
                 None => return Ok(()),
+                Some(CancelTarget::Swarm(id)) => {
+                    return self.config.runs.cancel_swarm(&id, &attempt)
+                }
                 Some(CancelTarget::Run(handle)) => handle,
                 Some(CancelTarget::Launch(label)) => {
                     store.find_labelled_run(&label)?.ok_or_else(|| {
@@ -623,6 +627,9 @@ impl Front {
         record: &SessionRecord,
     ) -> anyhow::Result<Option<CancelTarget>> {
         let chain = Self::chain(store, record)?;
+        if let Some(id) = chain.iter().rev().find_map(|member| member.swarm.as_ref()) {
+            return Ok(Some(CancelTarget::Swarm(id.clone())));
+        }
         if let Some(intent) = chain.iter().rev().find_map(|member| member.launch.as_ref()) {
             return Ok(Some(CancelTarget::Launch(intent.label.clone())));
         }
@@ -732,7 +739,7 @@ impl Front {
             .map_err(|error| anyhow::anyhow!(error.message))?;
         let thread = Self::record_scope(&store, id)?;
         let scope = Scope::of(thread.as_deref(), id);
-        let (handle, attempt, claim) = {
+        let (target, attempt, claim) = {
             let lock = store.lock(scope)?;
             let Some(mut record) = store.read(id)? else {
                 return Ok(Fire::Settled);
@@ -750,10 +757,11 @@ impl Front {
             if !force && Utc::now() < current.until {
                 return Ok(Fire::NotDue(current.until));
             }
-            let handle = match &current.target {
-                CancelTarget::Run(handle) => handle.clone(),
+            let target = match &current.target {
+                CancelTarget::Swarm(id) => CancelTarget::Swarm(id.clone()),
+                CancelTarget::Run(handle) => CancelTarget::Run(handle.clone()),
                 CancelTarget::Launch(label) => match store.find_labelled_run(label)? {
-                    Some(handle) => handle,
+                    Some(handle) => CancelTarget::Run(handle),
                     None if Self::launch_is_live(&store, &record, label)? => {
                         return Ok(Fire::Deferred)
                     }
@@ -770,15 +778,19 @@ impl Front {
             };
             let attempt = format!("{}-{}", current.id, current.attempts + 1);
             record.pending_cancel = Some(PendingCancel {
-                target: CancelTarget::Run(handle.clone()),
+                target: target.clone(),
                 held: Some(Hold::Carry),
                 ..current
             });
             record.updated_at = Utc::now();
             store.write(&lock, &record)?;
-            (handle, attempt, claim)
+            (target, attempt, claim)
         };
-        let cancelled = self.config.runs.cancel(&handle, &attempt);
+        let cancelled = match target {
+            CancelTarget::Swarm(id) => self.config.runs.cancel_swarm(&id, &attempt),
+            CancelTarget::Run(handle) => self.config.runs.cancel(&handle, &attempt),
+            CancelTarget::Launch(_) => unreachable!("launch target was settled"),
+        };
         let lock = store.lock(scope)?;
         if let Some(mut record) = store.read(id)? {
             if let Some(current) = record
@@ -1398,6 +1410,24 @@ impl Front {
             let mut decision = self
                 .decide(&store, &lock, id, cwd, thread.as_deref())
                 .map_err(fault)?;
+            if let Decision::Run(record) = &decision {
+                let root = self
+                    .config
+                    .state_root
+                    .as_ref()
+                    .map_err(|error| fault(anyhow::anyhow!(error.clone())))?;
+                if super::projection::owns_notice(root, thread.as_deref(), &task.text) {
+                    if let Some(message) = Self::chain(&store, record)
+                        .map_err(fault)?
+                        .iter()
+                        .rev()
+                        .find_map(|member| member.final_message.clone())
+                    {
+                        Updates::new(self.output.clone(), id).send(&Update::AgentMessage(message));
+                    }
+                    return Ok(StopReason::EndTurn);
+                }
+            }
             let mut steer = None;
             let mut later = None;
             if let Decision::Run(record) = &decision {
@@ -1465,6 +1495,31 @@ impl Front {
                             task,
                             cancel,
                         )?);
+                    }
+                    Some(Prepared::Swarm(swarm)) => {
+                        if Self::generation_of(&store, id).map_err(fault)? != generation {
+                            return Err(Ended::Refused(STOPPED.to_owned()));
+                        }
+                        store.write_task(id, &task.text).map_err(fault)?;
+                        let mut record = store.read(id).map_err(fault)?.unwrap_or_else(|| {
+                            SessionRecord::new(id, cwd, self.selection(id), thread.clone())
+                        });
+                        record.swarm = Some(swarm.clone());
+                        record.title = Some(format!("swarm {swarm}"));
+                        store.write(&lock, &record).map_err(fault)?;
+                        if let Some(thread) = &thread {
+                            store.set_index(&lock, thread, id).map_err(fault)?;
+                        }
+                        drop(lock);
+                        return self.enter(
+                            scope,
+                            record,
+                            Work::Swarm { id: swarm },
+                            None,
+                            None,
+                            cancel,
+                            generation,
+                        );
                     }
                     Some(Prepared::Attach(handle)) => {
                         store.write_task(id, &task.text).map_err(fault)?;
@@ -1574,6 +1629,8 @@ impl Front {
         record.route = prior.route.clone().or(record.route);
         record.t3_thread = Some(thread.to_owned());
         record.handles = prior.handles.clone();
+        record.swarm = prior.swarm.clone();
+        record.final_message = prior.final_message.clone();
         record.adopted_from = Some(prior.session.clone());
         record.title = prior.title.clone();
         record.updated_at = Utc::now();
@@ -1813,6 +1870,28 @@ impl Front {
             },
         );
         let stop = self.config.runs.turn(&record, work, &turn);
+        if let Some(message) = turn.final_message() {
+            let saved = (|| -> anyhow::Result<()> {
+                let store = self
+                    .store()
+                    .map_err(|error| anyhow::anyhow!(error.message))?;
+                let lock = store.lock(scope)?;
+                if let Some(current) = store.read(&session)? {
+                    for mut member in Self::chain(&store, &current)? {
+                        if member.handles.last() == current.handles.last()
+                            && member.swarm == current.swarm
+                        {
+                            member.final_message = Some(message.clone());
+                            store.write(&lock, &member)?;
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = saved {
+                subprocess::diagnostic(&format!("retain the run's final message: {error:#}"));
+            }
+        }
         if let Some(held) = take_steer() {
             if let Err(error) = self.end_steer(scope, held, false) {
                 subprocess::diagnostic(&format!(
@@ -1841,13 +1920,17 @@ impl Front {
     /// directive line included and nothing stripped, equals the first task
     /// recorded on the chain; otherwise it is input too, its preamble kept,
     /// unless it carries a directive: `handle` fronts that run, and `run` or
-    /// `swarm` is refused.
+    /// `swarm` is refused on a run conversation. A swarm conversation
+    /// reattaches to its retained feed.
     fn later_work(
         &self,
         store: &SessionStore,
         record: &SessionRecord,
         task: &Task,
     ) -> Result<Work, Ended> {
+        if let Some(id) = &record.swarm {
+            return Ok(Work::Swarm { id: id.clone() });
+        }
         if !task.framed {
             return Ok(Work::Input {
                 text: task.text.clone(),
@@ -1871,9 +1954,9 @@ impl Front {
                 "agent-delegate: run starts a run only in a conversation's first prompt, and this conversation already has one; start a new thread to start another run."
                     .to_owned(),
             )),
-            Some(Directive::Swarm(swarm)) => Err(Ended::Refused(format!(
-                "agent-delegate: swarm {swarm}: fronting a swarm is not available in this build"
-            ))),
+            Some(Directive::Swarm(_)) => Err(Ended::Refused(
+                "Start a new thread to front a swarm.".into()
+            )),
         }
     }
 
@@ -1893,9 +1976,16 @@ impl Front {
         let parsed = prompt::parse_task(task).map_err(Ended::Refused)?;
         let flags = match parsed.directive {
             Some(Directive::Swarm(swarm)) => {
-                return Err(Ended::Refused(format!(
-                    "agent-delegate: swarm {swarm}: fronting a swarm is not available in this build"
-                )))
+                let root = self
+                    .config
+                    .state_root
+                    .as_ref()
+                    .map_err(|error| fault(anyhow::anyhow!(error.clone())))?;
+                let dir = crate::swarm::front_directory(root, &swarm)
+                    .map_err(|error| Ended::Refused(format!("{error:#}")))?;
+                crate::swarm::front_state(&dir)
+                    .map_err(|error| Ended::Refused(format!("{error:#}")))?;
+                return Ok(Prepared::Swarm(swarm));
             }
             Some(Directive::Handle(handle)) => {
                 self.known_run(&handle)?;

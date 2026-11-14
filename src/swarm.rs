@@ -141,20 +141,7 @@ pub fn command_with_output(args: SwarmArgs, output: &mut impl Write) -> Result<(
         }
         SwarmCommand::Report { id } => {
             let dir = store::directory(&run_store, &id)?;
-            let state = store::read_state(&dir)?;
-            let manifest = store::read_manifest(&dir)?;
-            let lanes:Vec<_>=manifest.lanes.iter().map(|lane| {
-                let retained=&state.lanes[&lane.id];
-                serde_json::json!({"id":lane.id,"repo":lane.repo,"brief":retained.replacement_brief.as_ref().unwrap_or(&lane.brief),
-                    "subject":lane.subject,"phase":retained.phase,"handles":retained.handles,
-                    "attempts":retained.attempt,"reason":retained.reason,"finished_at":retained.finished_at,
-                    "handoff_required":retained.phase!=LanePhase::Succeeded})
-            }).collect();
-            output.json(
-                &serde_json::json!({"schema":"agent-delegate-swarm-report/1","id":state.id,
-                "terminal":state.terminal(),"all_runs_exited_zero":state.lanes.values().all(|lane|lane.phase==LanePhase::Succeeded),
-                "paused":state.paused,"quota_stop":state.quota_stop,"lanes":lanes}),
-            )?;
+            output.json(&report(&dir)?)?;
         }
         SwarmCommand::Events {
             id,
@@ -241,6 +228,33 @@ pub fn command_with_output(args: SwarmArgs, output: &mut impl Write) -> Result<(
         }
     }
     Ok(())
+}
+
+/// The retained central feed and state, shared by the CLI and ACP front.
+pub(crate) fn front_directory(root: &Path, id: &str) -> Result<PathBuf> {
+    store::directory(&crate::RunStore::new(root), id)
+}
+pub(crate) fn front_state(dir: &Path) -> Result<SwarmState> {
+    store::read_state(dir)
+}
+pub(crate) fn front_events(dir: &Path, after: u64) -> Result<Vec<SwarmEvent>> {
+    store::read_events_after(dir, after)
+}
+pub(crate) fn report(dir: &Path) -> Result<serde_json::Value> {
+    let state = store::read_state(dir)?;
+    let manifest = store::read_manifest(dir)?;
+    let lanes: Vec<_> = manifest.lanes.iter().map(|lane| {
+        let retained = &state.lanes[&lane.id];
+        serde_json::json!({"id":lane.id,"repo":lane.repo,"brief":retained.replacement_brief.as_ref().unwrap_or(&lane.brief),
+            "subject":lane.subject,"phase":retained.phase,"handles":retained.handles,
+            "attempts":retained.attempt,"reason":retained.reason,"finished_at":retained.finished_at,
+            "handoff_required":retained.phase!=LanePhase::Succeeded})
+    }).collect();
+    Ok(
+        serde_json::json!({"schema":"agent-delegate-swarm-report/1","id":state.id,
+        "terminal":state.terminal(),"all_runs_exited_zero":state.lanes.values().all(|lane|lane.phase==LanePhase::Succeeded),
+        "paused":state.paused,"quota_stop":state.quota_stop,"lanes":lanes}),
+    )
 }
 
 struct SwarmOutput<'a, W: Write>(&'a mut W);

@@ -9,6 +9,8 @@
 
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/acp_lineage.rs"]
+mod lineage;
 #[path = "common/slice_guard.rs"]
 mod slice_guard;
 
@@ -224,11 +226,12 @@ sys.exit(3 if 'scenario: fail' in text else 0)
 "#;
 
 /// Variables a test host may carry that would change what the front sees.
-const HOST_VARIABLES: [&str; 9] = [
+const HOST_VARIABLES: [&str; 10] = [
     "T3CODE_THREAD_ID",
     "T3_ACP_MCP_AUTHORIZATION",
     "T3_ACP_MCP_ENDPOINT",
     "T3_ACP_MCP_NODE",
+    "T3_ACP_MCP_ENTRYPOINT",
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_CODE_MESSAGING_SOCKET",
     "CODEX_THREAD_ID",
@@ -297,6 +300,7 @@ impl Fixture {
             .arg("acp")
             .env("PATH", path)
             .env("HOME", &self.root)
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_STATE_HOME", &self.state)
             .env("XDG_CACHE_HOME", &self.cache)
             .env("ROUTES_FILE", self.root.join("routes.json"))
@@ -413,6 +417,7 @@ impl Fixture {
         command
             .env("PATH", path)
             .env("HOME", &self.root)
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_STATE_HOME", &self.state)
             .env("XDG_CACHE_HOME", &self.cache)
             .env("XDG_DATA_HOME", self.root.join("data"))
@@ -1112,7 +1117,7 @@ fn the_run_directive_yields_arguments_run_accepts() {
 }
 
 /// Claim: refusals the user can correct (no route selected, a route routing
-/// refuses, an unknown handle, a swarm) are agent messages ending the turn
+/// refuses, an unknown handle or swarm) are agent messages ending the turn
 /// with `end_turn`, and a known handle is fronted. Rejects refusals answered
 /// as JSON-RPC errors or handed to the seam.
 #[test]
@@ -1137,7 +1142,7 @@ fn refusals_are_agent_messages_that_end_the_turn() {
         (
             None,
             "agent-delegate: swarm s1",
-            "not available in this build",
+            "not a retained swarm directory",
         ),
     ];
     for (route, task, expected) in cases {

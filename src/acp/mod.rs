@@ -129,7 +129,9 @@
 //!   client. One naming `--consumer` or `--receipt` is refused as well: the
 //!   front sets them.
 //! - `agent-delegate: handle <HANDLE>`: fronts the existing run `HANDLE`.
-//! - `agent-delegate: swarm <ID>`: refused; this build fronts no swarms.
+//! - `agent-delegate: swarm <ID>`: fronts the retained swarm's central feed,
+//!   projects its lane runs, ends with `swarm report` once terminal, and
+//!   maps Stop to `swarm cancel`. Further messages reattach to the swarm.
 //!
 //! Several processes can serve one client thread at once, and T3 starts a
 //! new one per message. Under the thread's update lock ([`store`]) a first
@@ -217,11 +219,38 @@
 //! such as an unknown session, malformed parameters, an unwritable session
 //! store or a turn that panicked, is a JSON-RPC error.
 //!
+//! # Nested threads
+//!
+//! A live run's descendants are runs whose recorded caller equals its
+//! executor's harness and session. [`projection`] creates one T3 thread per
+//! descendant using `delegate_task` in wait mode on the inherited provider
+//! instance, with `agent-delegate: handle HANDLE`. A child follows its own
+//! descendants identically. Per-run durable reservations prevent duplication
+//! across concurrent fronts, load, replay and restart; an unanswered
+//! reservation is retained because its remote task may exist. A known
+//! failure retries on a later turn and says once why descendants are not
+//! shown, without failing the run. An existing `t3_thread` is not projected.
+//!
+//! Views change neither caller nor completion consumer and acknowledge no
+//! other consumer's completion. The parent turn ends with its run while
+//! bridge wait calls remain in the front. T3 keeps that front open and holds
+//! the parent task's completion until projected children end: a delegated
+//! run's completion reaches the lead when the run and every run it started
+//! through agent-delegate have ended. A late terminal notice for a task the
+//! front projected repeats the parent's final assistant message verbatim,
+//! without starting, resuming or steering work. Other notices are input.
+//!
+//! T3 Stop cascades through the visible thread tree, child first: each
+//! front cancels its own run and interrupted threads remain visible. Direct
+//! `cancel HANDLE` selects one run and its reroute continuation, leaving
+//! independently supervised descendants running.
+//!
 //! # Credentials
 //!
 //! T3 gives the process its MCP credential and thread in the environment.
 //! The front moves them from its environment into its own memory before it
-//! serves, and starts every subprocess without them
+//! serves, and starts subprocesses without them except its own T3 bridge
+//! calls, which receive only the access those calls require
 //! ([`subprocess::child_command`]); it never reads the
 //! `mcpServers` of `session/new` and `session/load`. Every line the front
 //! writes, and every error built from a subprocess's output, passes
@@ -230,6 +259,7 @@
 pub mod catalog;
 pub mod double;
 pub mod launcher;
+pub mod projection;
 pub mod prompt;
 pub mod seam;
 mod server;

@@ -174,6 +174,10 @@ impl Runs for Double {
                            "recorded": recorded(&session.session)}),
         )?;
         match work {
+            Work::Swarm { id } => {
+                turn.update(Update::AgentMessage(format!("swarm {id}")));
+                Ok(StopReason::EndTurn)
+            }
             Work::Launch(plan) => {
                 assert!(!plan.brief.contains(PANIC_MARKER), "the double panics");
                 let handle = format!("double-{}", session.session);

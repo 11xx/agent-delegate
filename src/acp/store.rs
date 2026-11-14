@@ -99,6 +99,12 @@ pub struct SessionRecord {
     /// The runs this session has fronted, oldest first.
     #[serde(default)]
     pub handles: Vec<String>,
+    /// The swarm this session fronts, instead of a single run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<String>,
+    /// The run's last assistant message, repeated for projected-task notices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_message: Option<String>,
     /// A launch reserved and not yet bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<LaunchIntent>,
@@ -151,6 +157,7 @@ pub struct PendingCancel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CancelTarget {
+    Swarm(String),
     /// The run with this handle.
     Run(String),
     /// The run the launch reserved under this label produces, once it
@@ -184,6 +191,8 @@ impl SessionRecord {
             route,
             t3_thread,
             handles: Vec::new(),
+            swarm: None,
+            final_message: None,
             launch: None,
             adopted_from: None,
             adopted_by: None,
@@ -197,7 +206,7 @@ impl SessionRecord {
 
     /// Whether the session has a run behind it.
     pub fn has_run(&self) -> bool {
-        !self.handles.is_empty()
+        !self.handles.is_empty() || self.swarm.is_some()
     }
 
     /// Add `handle` unless it is already listed; answer whether it was added.

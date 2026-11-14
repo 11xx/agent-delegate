@@ -66,6 +66,32 @@ MANAGED SWARMS
   agent-delegate-swarm-report/1.
 
 ACP FRONT (T3 CODE)
+  agent-delegate: swarm ID fronts the retained swarm's central event feed,
+  nests its lane runs, ends with swarm report ID when the swarm is terminal,
+  and maps Stop to swarm cancel ID. Messages reattach to the same swarm.
+  A live run's descendants are runs whose recorded caller matches its
+  executor's harness and session. Their existing handles are projected once
+  as nested T3 threads, recursively, without changing their caller or
+  completion consumer and without acknowledging their caller's completion.
+  A run with t3_thread is already shown and is not projected again.
+  The bridge inherits this front's provider instance, calls delegate_task
+  in wait mode, and alone receives T3's MCP credential. Its calls outlive
+  the parent's turn, which ends with its run. T3 holds back the parent task's
+  completion: a delegated run's completion reaches the lead when the run and
+  every run it started through agent-delegate have ended. A late notice for
+  a projected task repeats the parent's own final message verbatim, with no
+  start, resume or steer. Unowned task notices are ordinary messages.
+  T3 Stop cancels projected threads child first; their fronts cancel their
+  runs, and interrupted threads stay visible. cancel HANDLE acts on one run
+  and its reroute continuation, leaving independent descendants running.
+  acp/projections/HANDLE.json is agent-delegate-acp-projection/1: handle,
+  parent_thread, request_id, state (pending, created, failed), task_id and
+  child_thread. A per-run lock and durable pending reservation prevent
+  duplicate projection across fronts, load, replay and restart. An
+  unanswered reservation is retained since the task may exist remotely.
+  Known failures retry on a later turn and explain the missing view once
+  per turn without failing or cancelling the run. The session record also
+  retains its optional swarm id and final_message for late notices.
   agent-delegate acp serves ACP v1 as newline-delimited JSON-RPC on stdin and
   stdout; agent-delegate acp t3-provider prints the T3 Code provider-instance
   entry that starts it ({driver: acpRegistry, config: {source: local,
@@ -125,7 +151,7 @@ ACP FRONT (T3 CODE)
   store's acp/ directory; session/list adds unfronted runs in the cwd as
   run.HANDLE, and session/load replays a session's runs. Structured surfaces
   are agent-delegate-acp-session/1, agent-delegate-acp-routes/1 (the route
-  cache) and agent-delegate-launch-receipt/1.
+  cache), agent-delegate-acp-projection/1 and agent-delegate-launch-receipt/1.
 
 Default runs use unfenced access: Claude runs use bypassPermissions, Pi runs
 keep their default tools and Codex runs default to danger-full-access.
@@ -442,7 +468,9 @@ and rerun take --consumer too; a continuation without it, and a queued
 follow-up's resume, has no consumer of record. A run without one is
 delivered by its caller's adapters. t3_thread is the T3 Code
 thread the run is shown in: a t3 consumer's id, else T3CODE_THREAD_ID; it is
-recorded beside the caller and never in the launch-parent marker. Lifecycle kinds are dispatched, started,
+recorded beside the caller and never in the launch-parent marker. An ACP
+view of an existing run may fill t3_thread without changing its caller,
+consumer or dispatched event. Lifecycle kinds are dispatched, started,
 executor-identified, first-output, stalled, cancel-requested, exited,
 cancelled, launch-failed and executor-lost. Exactly one terminal kind (exited,
 cancelled, launch-failed or executor-lost) may occur; only non-lifecycle kinds

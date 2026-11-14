@@ -67,6 +67,8 @@ pub fn dispatch_consumer(thread: Option<&str>, session: &str) -> Consumer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "work", rename_all = "snake_case")]
 pub enum Work {
+    /// Follow a retained swarm's central feed and lane runs.
+    Swarm { id: String },
     /// A first prompt's launch.
     Launch(Box<LaunchPlan>),
     /// A prompt whose `handle` directive fronts the existing run `handle`.
@@ -84,6 +86,10 @@ pub enum Work {
 
 /// The runs behind the front's sessions.
 pub trait Runs: Send + Sync {
+    /// Cancel every lane as `swarm cancel` does.
+    fn cancel_swarm(&self, id: &str, _attempt: &str) -> Result<()> {
+        anyhow::bail!("cannot cancel swarm {id}")
+    }
     /// Carry out `work` for `session`, streaming through `turn`, and answer
     /// why the turn ended. An error ends the turn with its text shown to the
     /// user.
@@ -263,6 +269,7 @@ pub struct Turn<'a> {
     cancel: &'a Cancel,
     hooks: Hooks<'a>,
     spacing: Mutex<Spacing>,
+    final_message: Mutex<Option<String>>,
 }
 
 impl<'a> Turn<'a> {
@@ -272,6 +279,7 @@ impl<'a> Turn<'a> {
             cancel,
             hooks,
             spacing: Mutex::new(Spacing::default()),
+            final_message: Mutex::new(None),
         }
     }
 
@@ -312,6 +320,12 @@ impl<'a> Turn<'a> {
     fn send(&self, update: Update, continues: bool) {
         let update = match update {
             Update::AgentMessage(text) => {
+                let mut last = self.final_message.lock().unwrap_or_else(|p| p.into_inner());
+                if continues {
+                    last.get_or_insert_with(String::new).push_str(&text);
+                } else {
+                    *last = Some(text.clone());
+                }
                 let mut spacing = self.spacing.lock().unwrap_or_else(|p| p.into_inner());
                 Update::AgentMessage(if continues {
                     spacing.extend(text)
@@ -322,6 +336,20 @@ impl<'a> Turn<'a> {
             other => other,
         };
         self.updates.send(&update);
+    }
+
+    /// The last assistant message, with streamed additions joined verbatim.
+    pub fn final_message(&self) -> Option<String> {
+        self.final_message
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Retain the backend's final message independently of frontend outcome
+    /// annotations, so a projected-child notice repeats only the run's reply.
+    pub fn retain_final_message(&self, text: String) {
+        *self.final_message.lock().unwrap_or_else(|p| p.into_inner()) = Some(text);
     }
 
     pub fn updates(&self) -> &Updates {

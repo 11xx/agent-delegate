@@ -937,7 +937,7 @@ pub struct RunMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumer: Option<crate::events::Consumer>,
     /// The T3 Code thread the run is shown in: its T3 consumer of record, or
-    /// the thread its dispatching process ran in.
+    /// the thread its dispatching process ran in or its first ACP view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t3_thread: Option<String>,
     #[serde(default)]

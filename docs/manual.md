@@ -865,7 +865,50 @@ first prompt's directive names one with `--caller-harness` and
 front itself may run inside is never taken for it. A run keeps
 going when the front exits; closing the front stops no run except through
 the cancel window below. No T3 variable reaches a run's backend, and T3's
-MCP credential reaches no process the front starts.
+MCP credential reaches only its T3 bridge calls; run launchers, backends and other subprocesses receive none.
+
+### Descendants and swarms
+
+While a run is fronted in T3, agent-delegate runs whose recorded caller
+matches that run's executor harness and session appear as nested child
+threads. Each child fronts its existing handle and follows its own descendants
+in the same way. A run already shown in T3 is not projected again. Native
+backend subagents remain tool rows in their backend's conversation.
+
+A projection is a view: it keeps the run's caller and completion consumer.
+The caller's completion adapters still deliver a projected run that has no
+other consumer of record. Viewing it neither acknowledges that completion
+nor transfers it to T3. The bridge inherits the front's own provider instance
+and uses `delegate_task` in wait mode. The front's turn ends when its run
+ends, even with children still running, and those children keep running.
+T3 holds back the parent task's completion while a projected child is live:
+a delegated run's completion reaches the lead when the run and every run it
+started through agent-delegate have ended. A late projected-child notice
+repeats the parent's own final message verbatim so the lead receives that
+run's result. A notice about another task is ordinary input.
+
+Stop on a child thread cancels that run. Stop on a parent thread makes T3
+stop its projected thread tree, deepest children first; each child's front
+cancels its run. Interrupted child threads stay in the tree. This is wider
+than `agent-delegate cancel HANDLE`, which cancels one run and follows its
+reroute continuation, leaving independently supervised descendants running.
+T3 Stop acts on the thread tree the operator sees.
+
+`agent-delegate: swarm ID` fronts a retained swarm without selecting a route.
+The thread shows readable rows from `swarm events`, projects every lane's
+retained runs through the same per-run mechanism, and ends when all lanes
+are terminal. Its final message is exactly `swarm report ID`. Further
+messages reattach to that swarm; Stop invokes `swarm cancel ID`.
+
+Reservations under `acp/projections/<handle>.json` make projection once per
+run across concurrent fronts, load, context replay and process restarts.
+They retain `agent-delegate-acp-projection/1`: the run handle, parent thread,
+stable request id, state (`pending`, `created` or `failed`), task id and child
+thread when returned. A pending reservation survives a front dying during
+its call: the remote task may already exist. A known failed call is retried
+on a later turn; failures leave the run and its turn intact and are explained
+once per turn. No detached projection helper is needed: T3 keeps the parent
+front open while nested children run.
 
 ### Models
 
@@ -1024,6 +1067,7 @@ root:
 
 ```text
 acp/sessions/<id>/session.json   agent-delegate-acp-session/1: cwd, selected route,
+                                 optional swarm and final assistant message,
                                  T3 thread, the runs it fronted, title, an
                                  unbound launch reservation, a pending cancel,
                                  the stop generation
