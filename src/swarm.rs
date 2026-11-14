@@ -215,6 +215,7 @@ pub fn command_with_output(args: SwarmArgs, output: &mut impl Write) -> Result<(
                 file.parent().context("caps file has no directory")?,
             )?;
             limits.validate()?;
+            crate::admission::validate_swarm(&limits)?;
             store::update(&dir, |state, events| {
                 state.guards = limits;
                 events.push(store::event(

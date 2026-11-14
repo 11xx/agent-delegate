@@ -1867,6 +1867,7 @@ impl RunPaths {
     }
 
     pub fn read_exit(&self) -> Result<Option<ExitRecord>> {
+        crate::admission::reconcile_run(self)?;
         let exit = self.read_exit_unchecked()?;
         if exit.is_some() && self.events.exists() {
             crate::events::backfill_best_effort(self);

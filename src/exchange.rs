@@ -1546,6 +1546,10 @@ impl Stores {
         if cursor.as_ref().is_some_and(|cursor| cursor.complete) {
             return Err(NoExchangeRecorded.into());
         }
+        crate::admission::reconcile_run(paths)?;
+        if crate::admission::queued(paths) {
+            return Err(PendingTurn("queued for admission").into());
+        }
         let meta = paths.read_meta()?;
         let id = meta.session_id.as_deref().ok_or(NoExchangeRecorded)?;
         anyhow::ensure!(

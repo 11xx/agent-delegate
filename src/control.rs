@@ -635,6 +635,8 @@ pub fn steer_unavailable(paths: &RunPaths) -> Result<Option<String>> {
 fn steer_reason(paths: &RunPaths, meta: &RunMeta, controls: &Controls) -> Result<Option<String>> {
     Ok(if paths.read_exit_stored()?.is_some() {
         Some("run is terminal; use resume".to_owned())
+    } else if crate::admission::queued(paths) {
+        Some("run is queued for admission; use follow-up to queue a brief after this run".into())
     } else if controls.input_closed {
         Some("backend input closed; use resume".to_owned())
     } else if !meta.supervisor_pid.is_some_and(crate::is_process_alive) {

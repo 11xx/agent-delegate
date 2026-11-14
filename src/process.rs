@@ -59,6 +59,7 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
     use std::os::unix::process::CommandExt;
     lower_inherited_oom_score();
     let paths = paths_for_directory(run_dir)?;
+    let _admission = crate::admission::scope_owner(&paths)?;
     let meta = paths.read_meta()?;
     let cgroup = fs::read_to_string("/proc/self/cgroup")?
         .lines()
@@ -404,6 +405,7 @@ pub fn own_image() -> PathBuf {
 /// transient user unit, `agent-delegate-supervisor-<handle>.scope`, so it and
 /// the backend it starts outlive the caller and any unit the caller runs in.
 pub fn spawn_detached_with_supervisor(supervisor_program: &Path, paths: &RunPaths) -> Result<u32> {
+    crate::admission::enroll(paths)?;
     let (mut supervisor, placement) = crate::user_unit::spawn(
         &format!("agent-delegate-supervisor-{}", paths.handle),
         supervisor_program,
@@ -455,6 +457,10 @@ pub fn spawn_detached_with_supervisor(supervisor_program: &Path, paths: &RunPath
     let line = line.trim();
     if let Some(error) = line.strip_prefix("supervisor-error:") {
         bail!("supervisor refused run: {}", error.trim());
+    }
+    if line.starts_with("queued:") {
+        drop(supervisor);
+        return Ok(0);
     }
     let Some(pid) = line.strip_prefix("child-pid:") else {
         bail!("supervisor exited without announcing a child pid")
@@ -804,13 +810,17 @@ pub fn run_supervisor(run_dir: &Path) -> Result<()> {
             .get_or_insert_with(Default::default)
             .cgroup = cgroup;
     })?;
+    let mut permit = crate::admission::acquire(&paths, announce)?;
+    if paths.read_exit()?.is_some() {
+        return Ok(());
+    }
     let initial_meta = paths.read_meta()?;
     if initial_meta.codex_daemon.is_some() {
         return crate::daemon::supervise(&paths);
     }
     let computer_use = initial_meta.lifecycle.is_some();
     if !computer_use {
-        return run_supervisor_round(&paths);
+        return run_supervisor_round(&paths, &mut permit.reservation);
     }
     if paths.read_exit()?.is_some() {
         return Ok(());
@@ -856,7 +866,7 @@ pub fn run_supervisor(run_dir: &Path) -> Result<()> {
     let round_result = match bind_reservation(&paths, &reservation) {
         Ok(()) => match prepare_playground(&paths) {
             Ok(()) => match bind_playground_runtime(&paths) {
-                Ok(()) => run_supervisor_round(&paths),
+                Ok(()) => run_supervisor_round(&paths, &mut permit.reservation),
                 Err(error) => {
                     let failure = PlaygroundFailure::startup(format!(
                         "bind playground runtime context: {error:#}"
@@ -935,7 +945,10 @@ fn supervisor_hold(step: &str) {
 #[cfg(not(debug_assertions))]
 fn supervisor_hold(_step: &str) {}
 
-fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
+fn run_supervisor_round(
+    paths: &RunPaths,
+    reservation: &mut Option<memory::Reservation>,
+) -> Result<()> {
     let initial_meta = paths.read_meta()?;
     paths.modify_meta(|meta| {
         meta.supervisor_pid = Some(std::process::id());
@@ -1187,6 +1200,18 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
         meta.child_start_time_ticks = child_start_time_ticks;
     })?;
     drop(fence);
+    if let Some(reservation) = reservation.take() {
+        let store = RunStore::new(
+            paths
+                .dir
+                .parent()
+                .and_then(Path::parent)
+                .context("run has no store")?,
+        );
+        if let Err(error) = reservation.publish(&store, paths) {
+            let _ = fs::write(paths.dir.join("admission-warning"), format!("pool-run-unregistered: {error:#}; the pool keeps charging it through its reservation"));
+        }
+    }
     // Stopping a child the run no longer wants comes before the
     // announcement, which fails when the launcher that reads it is gone.
     if ended()? {
@@ -3132,6 +3157,22 @@ pub enum LaunchConclusion {
 /// ended launch-failed with `reason` once the memory scope a backend may
 /// have started in is shown empty, and held while it is not.
 pub fn conclude_launch(paths: &RunPaths, reason: &str) -> Result<LaunchConclusion> {
+    crate::admission::reconcile_run(paths)?;
+    if let Some(entry) = crate::admission::local(paths)? {
+        if matches!(
+            entry.phase,
+            crate::admission::Phase::Queued | crate::admission::Phase::Admitted
+        ) && recorded_process_alive(entry.waiter_pid, entry.waiter_start_time_ticks)
+            && paths.read_exit_unchecked()?.is_none()
+        {
+            if entry.phase == crate::admission::Phase::Queued {
+                return Ok(LaunchConclusion::Completed);
+            }
+            if paths.read_meta()?.child_pid.is_none() {
+                return Ok(LaunchConclusion::InProgress);
+            }
+        }
+    }
     let Some(_fence) = paths.try_launch_fence()? else {
         return Ok(LaunchConclusion::InProgress);
     };
@@ -3247,6 +3288,17 @@ pub fn cancel_run(
     reason: Option<&str>,
 ) -> Result<CancelOutcome> {
     crate::hosted::refuse_unwatched(paths, "cancel")?;
+    if command_id.trim().is_empty() {
+        bail!("command id must not be empty");
+    }
+    if crate::admission::cancel(paths, reason.unwrap_or("queued launch cancelled"))? {
+        return Ok(CancelOutcome {
+            handle: paths.handle.clone(),
+            command_id: command_id.into(),
+            outcome: "accepted".into(),
+            reason: reason.map(str::to_owned),
+        });
+    }
     if paths.read_meta()?.codex_daemon.is_some() {
         return crate::daemon::cancel(paths, command_id, reason);
     }
@@ -4099,7 +4151,7 @@ fn read_log(path: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&output).into_owned())
 }
 
-fn paths_for_directory(run_dir: &Path) -> Result<RunPaths> {
+pub(crate) fn paths_for_directory(run_dir: &Path) -> Result<RunPaths> {
     let handle = run_dir
         .file_name()
         .and_then(|name| name.to_str())

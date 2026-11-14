@@ -104,6 +104,8 @@ impl FirstArtifactObservation {
 /// for progress, and an unregistered harness session cannot stand in for death.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct StatusSignals {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission: Option<crate::admission::Entry>,
     pub steering: crate::control::SteeringStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<crate::memory::MemoryObservation>,
@@ -144,10 +146,11 @@ pub struct StatusSignals {
 }
 
 /// Inspect one run using live process, harness, and backend-session probes.
-/// It writes nothing: session and first-artifact evidence found here is
-/// reported from a local copy of the record, not persisted.
+/// Admission waiters are reconciled. Session and first-artifact evidence is
+/// reported from a local copy of the record, without persisting those probes.
 pub fn inspect_status(store: &RunStore, handle: &str) -> Result<StatusSignals> {
     let paths = store.paths(handle)?;
+    crate::admission::reconcile_run(&paths)?;
     let mut meta = paths.read_meta()?;
     if meta.session_id.is_none()
         && !crate::codex::is_app_server(&meta)
@@ -230,6 +233,15 @@ pub fn render_status(signals: &StatusSignals) -> String {
         signals.backend_session_file,
         signals.exit,
     );
+    if let Some(entry) = &signals.admission {
+        if entry.phase == crate::admission::Phase::Queued {
+            report.push_str(&format!(
+                "queued: {} (position {})\n",
+                entry.reason,
+                entry.position.unwrap_or(0)
+            ));
+        }
+    }
     if let Some(consumer) = &signals.consumer {
         report.push_str(&format!("consumer: {consumer}\n"));
     }
@@ -326,23 +338,27 @@ fn build_status_signals(
     }
     };
     let log = format!("{log_size} bytes; last write age {log_age}");
-    let first_output = match &meta.first_artifact {
-        Some(artifact) => format!(
-            "{} appeared at {}",
-            artifact.kind,
-            artifact.appeared_at.to_rfc3339()
-        ),
-        None => {
-            let silent_for = age_since(meta.start_timestamp, now);
-            let deadline_state = if now >= meta.first_output_deadline {
-                "deadline passed"
-            } else {
-                "deadline not reached"
-            };
-            format!(
+    let first_output = if crate::admission::queued(paths) {
+        "pending admission; first-artifact deadline begins at admission".to_owned()
+    } else {
+        match &meta.first_artifact {
+            Some(artifact) => format!(
+                "{} appeared at {}",
+                artifact.kind,
+                artifact.appeared_at.to_rfc3339()
+            ),
+            None => {
+                let silent_for = age_since(meta.start_timestamp, now);
+                let deadline_state = if now >= meta.first_output_deadline {
+                    "deadline passed"
+                } else {
+                    "deadline not reached"
+                };
+                format!(
                 "none; silent for {silent_for} against first-artifact deadline {} ({deadline_state})",
                 meta.first_output_deadline.to_rfc3339()
             )
+            }
         }
     };
 
@@ -375,6 +391,7 @@ fn build_status_signals(
         .map(crate::watch::render_completion_watch);
 
     Ok(StatusSignals {
+        admission: crate::admission::local(paths)?,
         steering: crate::control::steering_status(paths, meta),
         memory,
         claude_bash_timeouts: meta.claude_bash_timeouts,
@@ -654,6 +671,11 @@ fn detect_first_artifact_since(
 /// `Undetermined`; only a run every probe has answered for is `Absent`.
 pub fn observe_first_artifact(store: &RunStore, handle: &str) -> Result<FirstArtifactObservation> {
     let paths = store.paths(handle)?;
+    if crate::admission::queued(&paths) {
+        return Ok(FirstArtifactObservation::Undetermined {
+            reason: "queued for admission; first artifact deadline begins at admission".into(),
+        });
+    }
     let mut meta = paths.read_meta()?;
     if let Some(artifact) = meta.first_artifact.clone() {
         return Ok(FirstArtifactObservation::Found(artifact));

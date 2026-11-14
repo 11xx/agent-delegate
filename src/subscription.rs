@@ -357,6 +357,7 @@ impl Subscription {
     }
 
     fn observe(&mut self) -> Result<()> {
+        crate::admission::reconcile_run(&self.paths)?;
         let options = &self.cursor.options;
         let exit = self.paths.read_exit_unchecked()?;
         let records = if options.exit_authoritative && exit.is_some() {

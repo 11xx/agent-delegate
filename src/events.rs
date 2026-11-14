@@ -313,6 +313,8 @@ pub struct RunState {
     pub terminal: Option<String>,
     pub caller: Option<Caller>,
     pub dispatch: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<Value>,
     pub child_pid: Option<u32>,
     pub process_group: Option<i32>,
     pub supervisor_pid: Option<u32>,
@@ -333,6 +335,7 @@ impl RunState {
             terminal: None,
             caller: None,
             dispatch: None,
+            admission: None,
             child_pid: None,
             process_group: None,
             supervisor_pid: None,
@@ -374,6 +377,9 @@ impl RunState {
                     .get("rerouted_from")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+            }
+            "admission-queued" | "admission-admitted" | "admission-cancelled" => {
+                state.admission = Some(event.data.clone());
             }
             "started" => {
                 state.child_pid = event

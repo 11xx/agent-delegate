@@ -645,6 +645,8 @@ pub fn launch_worker(dir: &Path, lane_id: &str, attempt: u32) -> Result<()> {
             "--no-watch",
             "--arc",
         ])
+        .arg("--priority")
+        .arg(lane.priority.to_string())
         .current_dir(&lane.repo)
         .env("CARGO_BUILD_JOBS", state.guards.build_jobs.to_string())
         .env(

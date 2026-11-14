@@ -1,5 +1,6 @@
 pub mod acp;
 pub mod activity;
+pub mod admission;
 mod arc;
 mod background;
 #[cfg(test)]

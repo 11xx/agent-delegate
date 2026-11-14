@@ -425,7 +425,15 @@ impl Fixture {
     fn launch(&self, mode: &str, args: &[&str]) -> std::process::Output {
         let mut command = self.command(mode);
         command
-            .args(["run", "--profile", "extract", "--backend", "pi", "--repo"])
+            .args([
+                "run",
+                "--no-wait",
+                "--profile",
+                "extract",
+                "--backend",
+                "pi",
+                "--repo",
+            ])
             .arg(&self.repo)
             .arg("--brief")
             .arg(&self.brief)
@@ -964,14 +972,14 @@ fn capacity_is_clamped_to_a_tighter_ancestor() {
     );
 }
 
-/// Claim: per-run text and JSON status are read-only: every file in the run
-/// store and the cgroup tree keeps its bytes, including a completed run whose
+/// Claim: per-run text and JSON status leave memory accounting and executor
+/// evidence untouched; host admission may reconcile its own retained entries, including a completed run whose
 /// warning marker and retained first artifact were removed and a run whose
 /// supervisor disappeared. Rejects status that creates the warning marker,
 /// reconciles a lost executor into an exit record, or repairs state.json and
 /// .events-fold.json.
 #[test]
-fn per_run_status_is_read_only() {
+fn per_run_status_keeps_memory_evidence_read_only() {
     let fixture = Fixture::new(true);
     fixture.cgroup_file("/", "memory.max", &format!("{}\n", 15 * GIB));
     fixture.cgroup_file("/", "memory.current", "0\n");
@@ -993,7 +1001,15 @@ fn per_run_status_is_read_only() {
     let fold = paths.dir.join(".events-fold.json");
     fs::remove_file(&fold).unwrap();
 
-    let tree = || (fixture_tree(&fixture.cgroups), fixture_tree(&fixture.state));
+    let tree = || {
+        let mut state = fixture_tree(&fixture.state);
+        state.retain(|file, _| {
+            !file
+                .file_name()
+                .is_some_and(|name| name == "admission.json" || name == "host-admission.json")
+        });
+        (fixture_tree(&fixture.cgroups), state)
+    };
     let before = tree();
     let text = fixture
         .command("fast")
@@ -1293,7 +1309,15 @@ fn hold_launch_in_spawn(fixture: &Fixture) -> (PathBuf, PathBuf) {
 fn spawn_launch(fixture: &Fixture, cap: &str) -> std::process::Child {
     let mut command = fixture.command("fast");
     command
-        .args(["run", "--profile", "extract", "--backend", "pi", "--repo"])
+        .args([
+            "run",
+            "--no-wait",
+            "--profile",
+            "extract",
+            "--backend",
+            "pi",
+            "--repo",
+        ])
         .arg(&fixture.repo)
         .arg("--brief")
         .arg(&fixture.brief)
@@ -1721,7 +1745,15 @@ fn two_stores_racing_for_the_last_room_admit_one_launch() {
         command
             .env("XDG_STATE_HOME", state)
             .env("AGENT_DELEGATE_ADMISSION_DIR", &pool)
-            .args(["run", "--profile", "extract", "--backend", "pi", "--repo"])
+            .args([
+                "run",
+                "--no-wait",
+                "--profile",
+                "extract",
+                "--backend",
+                "pi",
+                "--repo",
+            ])
             .arg(&fixture.repo)
             .arg("--brief")
             .arg(&fixture.brief)
@@ -2050,7 +2082,15 @@ fn spawn_in(
     command
         .env("XDG_STATE_HOME", state)
         .env("AGENT_DELEGATE_ADMISSION_DIR", pool)
-        .args(["run", "--profile", "extract", "--backend", "pi", "--repo"])
+        .args([
+            "run",
+            "--no-wait",
+            "--profile",
+            "extract",
+            "--backend",
+            "pi",
+            "--repo",
+        ])
         .arg(&fixture.repo)
         .arg("--brief")
         .arg(&fixture.brief)
@@ -2128,7 +2168,15 @@ fn launch_in(
         .env("XDG_STATE_HOME", state)
         .env("AGENT_DELEGATE_ADMISSION_DIR", pool);
     command
-        .args(["run", "--profile", "extract", "--backend", "pi", "--repo"])
+        .args([
+            "run",
+            "--no-wait",
+            "--profile",
+            "extract",
+            "--backend",
+            "pi",
+            "--repo",
+        ])
         .arg(&fixture.repo)
         .arg("--brief")
         .arg(&fixture.brief)
@@ -2161,7 +2209,15 @@ fn launch_in_raw(
         .env("XDG_STATE_HOME", state)
         .env("AGENT_DELEGATE_ADMISSION_DIR", pool);
     command
-        .args(["run", "--profile", "extract", "--backend", "pi", "--repo"])
+        .args([
+            "run",
+            "--no-wait",
+            "--profile",
+            "extract",
+            "--backend",
+            "pi",
+            "--repo",
+        ])
         .arg(&fixture.repo)
         .arg("--brief")
         .arg(&fixture.brief)
@@ -2774,7 +2830,15 @@ fn under_test_the_operators_slice_is_refused() {
         let mut command = fixture.command("fast");
         command
             .env("AGENT_DELEGATE_TESTING", "1")
-            .args(["run", "--profile", "extract", "--backend", "pi", "--repo"])
+            .args([
+                "run",
+                "--no-wait",
+                "--profile",
+                "extract",
+                "--backend",
+                "pi",
+                "--repo",
+            ])
             .arg(&fixture.repo)
             .arg("--brief")
             .arg(&fixture.brief)

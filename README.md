@@ -17,7 +17,10 @@ instead and a prohibited model tier is refused before anything starts.
 A run is plain files in a state directory. Under a systemd user manager each
 run has its own scope and memory limit, so closing the terminal or the
 harness that started it does not stop it, and a run is checked against a
-memory budget before it starts.
+memory budget before it starts. A launch that does not fit returns a handle
+and waits in the host admission queue; `--no-wait` requests an immediate refusal.
+`agent-delegate admission` shows the queue and host caps;
+`agent-delegate admission caps backend pi 2` retunes a cap without restarting runs.
 
 ## Install
 

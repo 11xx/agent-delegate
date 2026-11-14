@@ -9,7 +9,8 @@
 //!  "route":{...},"arc_dispatch_event":"EVENT-ID","warnings":[]}
 //! ```
 //!
-//! once the run is live, before the command prints its dispatch lines.
+//! once the supervisor owns the run, including a retained admission waiter,
+//! before the command prints its dispatch lines.
 //! `route` is the run's recorded route, `arc_dispatch_event` the Arc
 //! dispatch event's id, or `null` without one, and `warnings` what failed
 //! after the backend started, which leaves the run live and the receipt

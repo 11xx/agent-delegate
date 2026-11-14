@@ -202,6 +202,63 @@ least the maximum Bash timeout, including for follow-ups.
 run, resume, fork and rerun accept --memory-max SIZE (bytes, K, M or G);
 without it, resume and fork, and so a queued follow-up, keep the parent's
 requested limit.
+
+HOST ADMISSION
+  admission                            host ledger as agent-delegate-admission/1 JSON
+  admission caps backend pi 2         limit admitted turns for one backend
+  admission caps repository /path/to/repository 1
+  admission caps backend pi unlimited remove a cap; zero pauses admissions
+
+Every local launch, including resumes, forks, reruns, automatic follow-ups,
+reroute continuations, computer-use rounds, shared-daemon turns, swarm lanes
+and ACP launches, enters the host ledger before its backend starts. Hosted
+provider sessions have no local backend. --no-wait opts into immediate refusal;
+--priority N puts larger priorities first, then ledger enqueue sequence breaks
+ties. Only the first queued entry may enter, so its blocked resource can delay
+unrelated routes. There is no preemption or caller sharing. Backend and
+repository caps count admitted turns across stores sharing the ledger;
+--memory-overcommit bypasses only memory guards. A swarm may tighten host
+backend/repository caps; validation refuses an explicit loosening. Frozen
+lanes retain host seats and memory/build leases. Host pool/model caps and
+freeze lease re-acquisition are not controls of this queue.
+
+The host ledger is pools/host-admission.json beneath the state store, or under
+AGENT_DELEGATE_ADMISSION_DIR. Its host-admission.lock serializes enqueue,
+admission, reaping and live retunes. Separate stores name the same directory.
+The record has schema (agent-delegate-admission/1), caps (backend and repository
+maps from canonical key to seat count; missing is unlimited, zero pauses),
+next_sequence (monotonically increasing), and entries. Each entry has dir
+(absolute run directory), handle, backend, repository (canonical path), priority
+(signed integer), sequence, enqueued_at (UTC), phase (queued, admitted,
+cancelled, waiter-lost, finished), reason, position (one-based among queued
+entries, null otherwise), waiter_pid and waiter_start_time_ticks. A run's
+admission.json projects its entry; admission-request.json records priority,
+no_wait, memory_overcommit and budget (the selected memory Budget). A plain
+admission-warning file retains a memory-registration warning for the launcher. The host
+ledger owns decisions; clients use the verb to retune, never edit its files.
+
+Queued supervisors hold no resource lease. A dead waiter is concluded
+launch-failed by the next queue reader, without restarting its backend; its
+place is removed. One owner lock per run prevents duplicate supervision and
+the backend launch fence protects startup. A scope helper verifies its live
+admitted supervisor and holds .scope-owner.lock through execution. Waiters wake on retained filesystem
+events and recheck memory counters and process death within a second. Read
+commands can reconcile and write terminal records for dead waiters.
+
+status HANDLE --json carries queue, and signals.admission carries that entry;
+list --json carries admission and a queued state. Text status and launch output
+say queued with reason and position. The event kinds admission-queued,
+admission-admitted and admission-cancelled carry an entry; run-state/3's
+optional admission field folds the latest such event. Event positions describe
+that event's decision; current positions come from admission/status/list.
+Subscriptions keep following queued handles and ACP says queued: <reason>
+without ending the turn. exchange reports queued runs as pending, never as
+an earlier resume's recording. wait's overall timeout includes admission;
+its first-artifact deadline begins at admission. cancel concludes a queued
+handle as cancelled. steer rejects live input before admission; follow-up
+queues its brief for a resume after this run ends, entering admission itself.
+Queued runs cannot be rerouted; cancel and dispatch the desired route.
+
 Under the systemd mechanism, each backend runs in a user scope with MemoryMax
 (default 6G, or the pool's budget when that is smaller), MemorySwapMax=0 and
 OOMPolicy=continue. agent-delegate.slice bounds all runs in it together, and
@@ -233,7 +290,7 @@ unreadable scope charges the whole hold, and a pool whose use cannot be read
 refuses the run, naming the failure, unless --memory-overcommit is given. A
 slice no scope has created yet counts as empty. A hold allows for runs that
 have not grown yet; it does not reserve memory against later simultaneous
-growth. A refused run records nothing and the refusal names the figures: pass
+growth. With --no-wait, a preflight refusal records no run and names the figures: pass
 a smaller --memory-max, wait for a run to finish, or pass --memory-overcommit
 to start it with a warning, still under the limits the kernel enforces on the
 pool. A run is also refused while the pool's own memory.pressure full avg10 is
@@ -246,7 +303,8 @@ outside it: pressure outside the pool, from the desktop, browsers and lead
 harnesses, is what pool accounting cannot see. That refusal names MemAvailable
 and the reserve; free memory, wait for a run, lower the reserve or pass
 --memory-overcommit, which overrides the budget, the headroom and the brake.
-An unreadable MemAvailable refuses nothing. Nothing queues. Admission is
+An unreadable MemAvailable refuses nothing. Runs wait with a retained handle
+unless --no-wait requests refusal. Memory accounting is
 serialized per pool rather than per store: a launch holds the pool's lock
 while it reads what admission charges and writes a reservation, which charges
 the run's hold from admission until the run is registered, and a launch that

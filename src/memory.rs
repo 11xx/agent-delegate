@@ -313,7 +313,7 @@ pub fn parse_size(value: &str) -> Result<u64> {
 }
 
 /// The slice's budget and throttle, and where they came from.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct Budget {
     pub slice: String,
     pub total_bytes: u64,
@@ -957,7 +957,11 @@ fn usage_in(store: &crate::RunStore, pool: &Pool, root: &Path, reap: bool) -> Re
         let Some(memory) = meta.memory.as_ref() else {
             continue;
         };
-        if meta.codex_daemon.is_some() || meta.hosted.is_some() || !pool.counts_run(memory) {
+        if crate::admission::queued(&paths)
+            || meta.codex_daemon.is_some()
+            || meta.hosted.is_some()
+            || !pool.counts_run(memory)
+        {
             continue;
         }
         let survivors = Survivors {
@@ -1959,6 +1963,18 @@ fn signal_listed(pid: i32, listed: impl Fn() -> std::io::Result<Vec<i32>>) -> st
         }
     }
     Ok(())
+}
+
+/// Whether a supervisor, backend group or populated scope retains a launch.
+pub(crate) fn launch_survives(meta: &crate::RunMeta, exited: bool) -> bool {
+    Processes::new(&cgroup_root()).survive(
+        &Survivors {
+            supervisor: meta.supervisor_pid.zip(meta.supervisor_start_time_ticks),
+            child: meta.child_pid.zip(meta.child_start_time_ticks),
+            scope: meta.memory.as_ref().and_then(|m| m.cgroup.as_deref()),
+        },
+        exited,
+    )
 }
 
 #[cfg(test)]

@@ -62,7 +62,7 @@ struct Cli {
     command: Option<Command>,
 }
 
-const MEMORY_HELP: &str = "Memory: each backend runs in the strongest mechanism verified on the host: a user systemd scope, a delegated cgroup subtree, the enclosing cgroup's limit, or only the cooperative ledger. Under systemd or a subtree, the per-run limit defaults to 6G or the slice budget when smaller, with swap disabled. The shared agent-delegate.slice carries MemoryMax (memory_total, default 16 GiB) and MemoryHigh (memory_high, default 90% of the budget), which reclaims before the kernel kills; reclaim throttles, and guarantees neither freedom from OOM kills nor from desktop stalls. Admission charges the pool's working set (memory.current less inactive_file), each live run's hold (min(request, 1 GiB), beyond its own counter where the mechanism has one, whole where it has none, and the full request under the ledger) and the new run's --memory-max against the budget, which is the capacity less memory_reserve and, for an enclosing cgroup, never above its memory.high; it refuses past the budget, while the pool's memory.pressure full avg10 is at or above memory_pressure_full (default 1%), or while host MemAvailable is below memory_host_reserve (default 6 GiB, or 1 GiB for an enclosing cgroup), unless --memory-overcommit is given. Bare status names the mechanism that would bound a launch, the capacity and its source, the working set, the live holds, the pressure and whether a per-run mechanism is available. The scope helper is the supervisor's own executable, so a reinstall or another agent-delegate on PATH never rewrites the run record. Backend processes start with oom_score_adj=1000, so the kernel kills them before that helper, which lowers a positive score it inherits to 0. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a verified per-run mechanism, the run records the mechanism it fell back to, the stronger mechanisms it rejected and its enclosing limit; launch or first collection warns once on stderr, naming that mechanism.";
+const MEMORY_HELP: &str = "Admission: a launch that does not fit returns a retained queued handle; --no-wait requests immediate refusal. --priority N orders higher values first, then enqueue age; the first queued launch holds precedence. `admission` prints the host queue and caps as JSON; `admission caps backend pi 2` and `admission caps repository /path/to/repository 1` retune caps live. Caps do not choose routes, and --memory-overcommit overrides only memory guards. Memory: each backend runs in the strongest mechanism verified on the host: a user systemd scope, a delegated cgroup subtree, the enclosing cgroup's limit, or only the cooperative ledger. Under systemd or a subtree, the per-run limit defaults to 6G or the slice budget when smaller, with swap disabled. The shared agent-delegate.slice carries MemoryMax (memory_total, default 16 GiB) and MemoryHigh (memory_high, default 90% of the budget), which reclaims before the kernel kills; reclaim throttles, and guarantees neither freedom from OOM kills nor from desktop stalls. Admission charges the pool's working set (memory.current less inactive_file), each live run's hold (min(request, 1 GiB), beyond its own counter where the mechanism has one, whole where it has none, and the full request under the ledger) and the new run's --memory-max against the budget, which is the capacity less memory_reserve and, for an enclosing cgroup, never above its memory.high; it refuses past the budget, while the pool's memory.pressure full avg10 is at or above memory_pressure_full (default 1%), or while host MemAvailable is below memory_host_reserve (default 6 GiB, or 1 GiB for an enclosing cgroup), unless --memory-overcommit is given. Bare status names the mechanism that would bound a launch, the capacity and its source, the working set, the live holds, the pressure and whether a per-run mechanism is available. The scope helper is the supervisor's own executable, so a reinstall or another agent-delegate on PATH never rewrites the run record. Backend processes start with oom_score_adj=1000, so the kernel kills them before that helper, which lowers a positive score it inherits to 0. Configure XDG_CONFIG_HOME/agent-delegate/config.json. Without a verified per-run mechanism, the run records the mechanism it fell back to, the stronger mechanisms it rejected and its enclosing limit; launch or first collection warns once on stderr, naming that mechanism.";
 
 const PROMPT_HELP: &str = "Prompts use stdin with no prompt argument at every size, including ordered follow-up batches and computer-use runtime context. Ordinary local Codex, Claude and Pi runs use live input by default; --no-steerable selects plain input. Codex --attach uses exec; OpenCode and computer-use rounds keep plain input. A run whose dispatch records a caller hands its backend a prompt whose first line is `tapes-parent: <harness>:<session-id>`, naming that caller, with the brief after it; a run with no caller the marker can name hands over the brief as written.";
 
@@ -103,6 +103,8 @@ enum Command {
     },
     /// Start a bounded task.
     Run(RunArgs),
+    /// Inspect or retune host-wide admission caps.
+    Admission(AdmissionArgs),
     /// Continue a retained task.
     /// A queued computer-use round is supervised by this executable's own image.
     Resume(FollowArgs),
@@ -496,6 +498,12 @@ struct LaunchOptions {
     /// headroom, would refuse it; the slice's MemoryMax still binds.
     #[arg(long)]
     memory_overcommit: bool,
+    /// Refuse immediately when admission has no room.
+    #[arg(long)]
+    no_wait: bool,
+    /// Higher priorities enter before lower priorities; equal priorities use enqueue order.
+    #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+    priority: i32,
     /// Enable live input: Codex app-server, Claude stream-json, or Pi RPC.
     /// Ordinary local Codex, Claude and Pi runs enable it by default.
     #[arg(long, conflicts_with = "no_steerable")]
@@ -600,6 +608,12 @@ struct FollowOptions {
     /// headroom, would refuse it; the slice's MemoryMax still binds.
     #[arg(long)]
     memory_overcommit: bool,
+    /// Refuse immediately when admission has no room.
+    #[arg(long)]
+    no_wait: bool,
+    /// Higher priorities enter before lower priorities; equal priorities use enqueue order.
+    #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+    priority: i32,
     /// Enable live input: Codex app-server, Claude stream-json, or Pi RPC.
     /// Ordinary local Codex, Claude and Pi runs enable it by default.
     #[arg(long, conflicts_with = "no_steerable")]
@@ -871,6 +885,12 @@ struct RerunArgs {
     /// headroom, would refuse it; the slice's MemoryMax still binds.
     #[arg(long)]
     memory_overcommit: bool,
+    /// Refuse immediately when admission has no room.
+    #[arg(long)]
+    no_wait: bool,
+    /// Higher priorities enter before lower priorities; equal priorities use enqueue order.
+    #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+    priority: i32,
     /// Harness of the session dispatching this run, overriding the harness
     /// session variables.
     #[arg(long, requires = "caller_session")]
@@ -1409,6 +1429,21 @@ struct WaitGuardianArgs {
     run_dir: PathBuf,
 }
 
+#[derive(Debug, Args)]
+struct AdmissionArgs {
+    #[command(subcommand)]
+    command: Option<AdmissionCommand>,
+}
+#[derive(Debug, Subcommand)]
+enum AdmissionCommand {
+    /// Set a cap; zero pauses this key, and unlimited removes its cap.
+    Caps {
+        kind: String,
+        key: String,
+        limit: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 struct LaunchPlan {
     attachments: Vec<PathBuf>,
@@ -1419,6 +1454,8 @@ struct LaunchPlan {
     budget: memory::Budget,
     /// Start even when memory admission would refuse the run.
     memory_overcommit: bool,
+    no_wait: bool,
+    priority: i32,
     caller: Option<agent_delegate::events::Caller>,
     caller_candidates: Vec<agent_delegate::events::Caller>,
     consumer: Option<agent_delegate::events::Consumer>,
@@ -1562,6 +1599,12 @@ fn parse_cli() -> Cli {
 
 fn run_cli() -> Result<Option<i32>> {
     let cli = parse_cli();
+    if agent_delegate::admission::directory()?
+        .join("host-admission.json")
+        .exists()
+    {
+        agent_delegate::admission::view()?;
+    }
     if let Some(setting) = cli.routing {
         // The variable carries the setting to every agent-delegate process
         // this one starts; no other thread runs yet.
@@ -1615,6 +1658,28 @@ fn run_cli() -> Result<Option<i32>> {
         }
         Command::SwarmController { swarm_dir } => {
             agent_delegate::swarm::run_controller(&swarm_dir).map(|_| None)
+        }
+        Command::Admission(args) => {
+            let ledger = match args.command {
+                None => agent_delegate::admission::view()?,
+                Some(AdmissionCommand::Caps { kind, key, limit }) => {
+                    agent_delegate::admission::retune(
+                        &kind,
+                        &key,
+                        if limit == "unlimited" {
+                            None
+                        } else {
+                            Some(
+                                limit
+                                    .parse()
+                                    .context("cap must be an integer or unlimited")?,
+                            )
+                        },
+                    )?
+                }
+            };
+            outln!("{}", serde_json::to_string(&ledger)?);
+            Ok(None)
         }
         Command::Run(args) => with_receipt(args.options.receipt.clone(), || command_run(args)),
         Command::Resume(args) => {
@@ -1769,7 +1834,12 @@ fn run_cli() -> Result<Option<i32>> {
         Command::Supervise(args) => match run_supervisor(&args.run_dir) {
             Ok(()) => Ok(None),
             Err(error) => {
-                let _ = record_supervisor_failure(&args.run_dir, &error);
+                if error
+                    .downcast_ref::<agent_delegate::admission::OwnershipConflict>()
+                    .is_none()
+                {
+                    let _ = record_supervisor_failure(&args.run_dir, &error);
+                }
                 Err(error)
             }
         },
@@ -1947,6 +2017,8 @@ fn command_run(args: RunArgs) -> Result<Option<i32>> {
         memory,
         budget,
         memory_overcommit: args.options.memory_overcommit,
+        no_wait: args.options.no_wait,
+        priority: args.options.priority,
         caller,
         caller_candidates,
         consumer: args.options.consumer.clone(),
@@ -2000,6 +2072,8 @@ fn refuse_local_options(options: &LaunchOptions) -> Result<()> {
         ("--codex-daemon", options.codex_daemon),
         ("--memory-max", options.memory_max.is_some()),
         ("--memory-overcommit", options.memory_overcommit),
+        ("--no-wait", options.no_wait),
+        ("--priority", options.priority != 0),
         ("--steerable", options.steerable),
         ("--no-steerable", options.no_steerable),
         ("--sandbox", options.sandbox.is_some()),
@@ -2254,6 +2328,8 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
         memory,
         budget,
         memory_overcommit: args.memory_overcommit,
+        no_wait: args.no_wait,
+        priority: args.priority,
         caller,
         caller_candidates,
         consumer: args.consumer.clone(),
@@ -2495,6 +2571,8 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         memory,
         budget,
         memory_overcommit: args.options.memory_overcommit,
+        no_wait: args.options.no_wait,
+        priority: args.options.priority,
         caller,
         caller_candidates,
         consumer: args.options.consumer.clone(),
@@ -2603,6 +2681,8 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         memory,
         budget,
         memory_overcommit: args.options.memory_overcommit,
+        no_wait: args.options.no_wait,
+        priority: args.options.priority,
         caller,
         caller_candidates,
         consumer: args.options.consumer.clone(),
@@ -2658,35 +2738,23 @@ fn start_plan(
         && plan.attachments.is_empty();
     plan.attachments =
         agent_delegate::resolve_codex_images(plan.backend, plan.steerable, &plan.attachments)?;
-    let admission = if !plan.codex_daemon && plan.queue_parent.is_none() {
-        let capacity = agent_delegate::capacity::discover(plan.memory.slice());
-        let pool = memory::pool(&capacity, &plan.budget)?;
-        let lock = memory::lock_admission(&pool)?;
-        let usage = memory::usage(store, &pool)?;
-        let host = memory::host(
-            plan.memory
-                .host_reserve_bytes
-                .unwrap_or_else(|| pool.default_host_reserve_bytes()),
-        );
-        if let Some(warning) = memory::admit(
-            &pool,
-            &usage,
-            &host,
-            plan.memory.requested_bytes,
-            plan.memory_overcommit,
+    if plan.no_wait || plan.memory_overcommit {
+        if let Some(warning) = agent_delegate::admission::preflight(
+            store,
+            plan.backend.as_str(),
+            &plan.repo,
+            (!plan.codex_daemon).then_some(&plan.memory),
+            &agent_delegate::admission::Request {
+                priority: plan.priority,
+                no_wait: plan.no_wait,
+                memory_overcommit: plan.memory_overcommit,
+                budget: plan.budget.clone(),
+            },
         )? {
             eprintln!("agent-delegate: {warning}");
         }
-        Some(lock)
-    } else {
-        None
-    };
+    }
     let paths = store.create_run(Some(&plan.label), plan.backend.as_str())?;
-    // Held from admission until the run is registered, when the pool charges
-    // the run itself; a launch that fails before its run starts releases it.
-    let reservation = admission
-        .map(|lock| lock.reserve(store, &paths.handle, plan.memory.requested_bytes))
-        .transpose()?;
     let brief = match plan.context.as_ref() {
         Some(context) => with_computer_use_context(&brief, context)?,
         None => brief,
@@ -2836,6 +2904,15 @@ fn start_plan(
         }
     }
     paths.write_meta(&meta)?;
+    agent_delegate::admission::prepare(
+        &paths,
+        &agent_delegate::admission::Request {
+            priority: plan.priority,
+            no_wait: plan.no_wait,
+            memory_overcommit: plan.memory_overcommit,
+            budget: plan.budget.clone(),
+        },
+    )?;
     if let Some(caller) = &meta.caller {
         if let Err(error) = store.index_caller_run(&caller.session, &paths.handle) {
             eprintln!(
@@ -2898,25 +2975,17 @@ fn start_plan(
         };
         RUN_STARTED.store(true, AtomicOrdering::SeqCst);
         if let Err(error) = paths.modify_meta(|meta| {
-            if meta.codex_daemon.is_none() && meta.child_pid.is_none() {
+            if child_pid != 0 && meta.codex_daemon.is_none() && meta.child_pid.is_none() {
                 meta.child_pid = Some(child_pid);
             }
         }) {
             warnings.push(format!("child-pid-unrecorded: {error:#}"));
         }
-        Some(child_pid)
+        (child_pid != 0).then_some(child_pid)
     };
     RUN_STARTED.store(true, AtomicOrdering::SeqCst);
-    if let Some(reservation) = reservation {
-        // The run is live, so the pool keeps what it holds for every store's
-        // launches. The registration takes that charge over from the
-        // reservation; one that cannot be written leaves the reservation
-        // charging the run.
-        if let Err(error) = reservation.publish(store, &paths) {
-            warnings.push(format!(
-                "pool-run-unregistered: {error:#}; the pool keeps charging it through its reservation"
-            ));
-        }
+    if let Ok(warning) = fs::read_to_string(paths.dir.join("admission-warning")) {
+        warnings.push(warning);
     }
     let mut recorded_meta = match paths.read_meta() {
         Ok(recorded) => recorded,
@@ -3183,6 +3252,15 @@ fn print_started(
         return Ok(());
     }
     outln!("handle: {}", one_line(&paths.handle));
+    if let Some(entry) = agent_delegate::admission::local(paths)?
+        .filter(|e| e.phase == agent_delegate::admission::Phase::Queued)
+    {
+        outln!(
+            "queued: {} (position {})",
+            one_line(&entry.reason),
+            entry.position.unwrap_or(0)
+        );
+    }
     match meta.route.describe_unrouted() {
         Some(unrouted) => outln!("route: {}", one_line(&unrouted)),
         None => outln!(
@@ -3355,6 +3433,7 @@ fn warn_unverified_memory_once(paths: &RunPaths) {
 }
 
 fn command_status(args: StatusArgs) -> Result<()> {
+    let _queue = agent_delegate::admission::view()?;
     agent_delegate::usage::load_prices(args.prices.as_deref())?;
     let store = RunStore::from_env()?;
     if args.json {
@@ -3395,6 +3474,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
             "schema": "agent-delegate-status/5",
             "capacity": capacity,
             "admission": admission,
+            "queue": agent_delegate::admission::local(&paths)?,
             "enforcement": enforcement,
             "signals": signals,
             "backend_session_file": signals.backend_session,
@@ -3409,6 +3489,10 @@ fn command_status(args: StatusArgs) -> Result<()> {
         vec![forwarded_paths(&store, &handle, "status")?]
     } else {
         outln!("{}", render_memory_budget(&store));
+        outln!(
+            "admission: {}",
+            serde_json::to_string(&agent_delegate::admission::view()?)?
+        );
         store
             .list_paths()?
             .into_iter()
@@ -4149,6 +4233,11 @@ fn reroute_route(
     if meta.codex_daemon.is_some() {
         bail!("refused: run {handle} is a shared-daemon Codex turn, which cannot be resumed and whose interrupt can leave tools running; cancel it and start a new run under the new route");
     }
+    if agent_delegate::admission::queued(paths) {
+        bail!(
+            "refused: run {handle} is queued for admission; cancel it and launch the desired route"
+        );
+    }
     if let Some(command) = agent_delegate::control::queued_follow_up(paths)? {
         bail!("refused: run {handle} has a follow-up queued ({command}) that resumes its session when it ends; let the follow-up run, then reroute the run it starts, or cancel the run and resume it under the new route");
     }
@@ -4417,6 +4506,8 @@ fn continuation_plan(
         // Admission was checked before the run was interrupted; the
         // continuation takes over what the run it replaces held.
         memory_overcommit: true,
+        no_wait: false,
+        priority: 0,
         caller: meta.caller.clone(),
         caller_candidates: meta.caller_candidates.clone(),
         consumer: meta.consumer.clone(),
@@ -5062,7 +5153,16 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
             collect_wait_result(&paths, &exit, args.follow, args.json)?;
             return Ok(Some(exit.caller_status()));
         }
-        let observation = if computer_use {
+        let admission_queued = agent_delegate::admission::queued(&paths);
+        if !admission_queued {
+            if let Ok(current) = paths.read_meta() {
+                first_output_deadline = args
+                    .first_output_timeout
+                    .map(|seconds| deadline_from(current.start_timestamp, seconds))
+                    .unwrap_or(current.first_output_deadline);
+            }
+        }
+        let observation = if computer_use || admission_queued {
             None
         } else {
             Some(observe_first_artifact(&store, &paths.handle)?)
@@ -6732,6 +6832,9 @@ fn list_line(run: &ListedRun) -> String {
 }
 
 fn list_state(run: &ListedRun, meta: &RunMeta) -> String {
+    if run.exit.is_none() && agent_delegate::admission::queued(&run.paths) {
+        return "queued".into();
+    }
     if let Some(hosted) = &meta.hosted {
         return format!("hosted:{}", hosted.effective().state.as_str());
     }
@@ -6766,6 +6869,11 @@ fn list_state(run: &ListedRun, meta: &RunMeta) -> String {
 fn list_json(run: &ListedRun) -> serde_json::Value {
     let mut object = serde_json::Map::new();
     object.insert("handle".to_owned(), run.paths.handle.clone().into());
+    object.insert(
+        "admission".into(),
+        serde_json::to_value(agent_delegate::admission::local(&run.paths).ok().flatten())
+            .unwrap_or_default(),
+    );
     if let Some(meta) = &run.meta {
         object.insert("backend".to_owned(), meta.backend.clone().into());
         if let Some(model) = meta.route.named_model() {
@@ -6796,6 +6904,7 @@ fn list_json(run: &ListedRun) -> serde_json::Value {
         .and_then(|meta| meta.hosted.as_ref())
         .map(|hosted| format!("hosted:{}", hosted.effective().state.as_str()));
     let state = match (&run.exit, &run.meta) {
+        (None, _) if agent_delegate::admission::queued(&run.paths) => "queued",
         _ if hosted_state.is_some() => hosted_state.as_deref().unwrap_or_default(),
         (Some(_), Some(meta)) if meta.lifecycle.is_some() => meta
             .lifecycle

@@ -1,0 +1,501 @@
+//! Caller-visible admission claims exercised with retained runs and fake backends.
+#[path = "common/swarm_fixture.rs"]
+mod fixture;
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
+use fixture::Fixture;
+use serde_json::{json, Value};
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+struct Queue(Fixture, Option<std::path::PathBuf>);
+impl Queue {
+    fn new() -> Self {
+        let f = Fixture::new();
+        fs::create_dir_all(f.root.join("config/agent-delegate")).unwrap();
+        fs::create_dir_all(f.root.join("cgroup")).unwrap();
+        fs::write(f.root.join("cgroup/memory.max"), "max").unwrap();
+        fs::write(f.root.join("self-cgroup"), "0::/\n").unwrap();
+        fs::write(f.root.join("meminfo"), "MemAvailable: 33554432 kB\n").unwrap();
+        let q = Self(f, None);
+        q.budget("1G");
+        q
+    }
+    fn budget(&self, total: &str) {
+        fs::write(
+            self.0.root.join("config/agent-delegate/config.json"),
+            json!({"memory_total":total,"memory_host_reserve":"1M"}).to_string(),
+        )
+        .unwrap();
+    }
+    fn command(&self) -> Command {
+        let mut command = self.0.command();
+        if let Some(dir) = &self.1 {
+            command.env("AGENT_DELEGATE_ADMISSION_DIR", dir);
+        }
+        command
+            .env("AGENT_DELEGATE_CGROUP_ROOT", self.0.root.join("cgroup"))
+            .env(
+                "AGENT_DELEGATE_PROC_SELF_CGROUP",
+                self.0.root.join("self-cgroup"),
+            )
+            .env("AGENT_DELEGATE_MEMINFO", self.0.root.join("meminfo"));
+        command
+    }
+    fn invoke(&self, args: &[&str]) -> Output {
+        self.command().args(args).output().unwrap()
+    }
+    fn good(&self, args: &[&str]) -> Value {
+        let out = self.invoke(args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+    fn cap(&self, kind: &str, key: &str, limit: &str) {
+        self.good(&["admission", "caps", kind, key, limit]);
+    }
+    fn launch(&self, name: &str, mode: &str, repo: &Path, extra: &[&str]) -> Output {
+        let brief = self.0.root.join(format!("{name}.md"));
+        fs::write(&brief, format!("lane: {name}\nmode: {mode}\n")).unwrap();
+        let mut command = self.command();
+        command.arg("run");
+        if !extra.contains(&"--memory-max") {
+            command.args(["--memory-max", "64M"]);
+        }
+        command
+            .args([
+                "--profile",
+                "execute",
+                "--backend",
+                "pi",
+                "--no-steerable",
+                "--no-watch",
+                "--label",
+                name,
+                "--repo",
+            ])
+            .arg(repo)
+            .arg("--brief")
+            .arg(brief)
+            .arg("--receipt")
+            .arg(self.0.root.join(format!("{name}.receipt")))
+            .args(extra)
+            .output()
+            .unwrap()
+    }
+    fn run(&self, name: &str, mode: &str, extra: &[&str]) -> String {
+        self.run_in(name, mode, &self.0.repo, extra)
+    }
+    fn run_in(&self, name: &str, mode: &str, repo: &Path, extra: &[&str]) -> String {
+        let output = self.launch(name, mode, repo, extra);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let receipt: Value =
+            serde_json::from_slice(&fs::read(self.0.root.join(format!("{name}.receipt"))).unwrap())
+                .unwrap();
+        assert_eq!(receipt["outcome"], "launched");
+        receipt["handle"].as_str().unwrap().into()
+    }
+    fn dir(&self, handle: &str) -> std::path::PathBuf {
+        self.0.root.join("state/agent-delegate/runs").join(handle)
+    }
+    fn queued(&self, handle: &str) -> Value {
+        let status = self.good(&["status", handle, "--json"]);
+        assert_eq!(status["queue"]["phase"], "queued", "{status}");
+        status["queue"].clone()
+    }
+    fn finish(&self, handle: &str) {
+        let out = self.invoke(&["wait", handle, "--timeout", "20", "--json"]);
+        assert!(
+            out.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    fn release(&self) {
+        fs::write(self.0.root.join("release"), "").unwrap();
+    }
+    fn started(&self) -> Vec<String> {
+        fs::read_to_string(self.0.root.join("activity.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|v| v["kind"] == "started")
+            .map(|v| v["lane"].as_str().unwrap().into())
+            .collect()
+    }
+}
+
+/// A memory-blocked launch returns a usable handle and waits through collection;
+/// refusing it, charging its waiting supervisor, or timing it out as stalled is wrong.
+#[test]
+fn memory_queue_returns_handle_reason_position_and_starts_after_release() {
+    let q = Queue::new();
+    q.budget("128M");
+    let a = q.run("blocker", "hold", &["--memory-max", "96M"]);
+    let b = q.run(
+        "waiting",
+        "success",
+        &["--memory-max", "64M", "--first-output-timeout", "1"],
+    );
+    let entry = q.queued(&b);
+    assert!(entry["reason"]
+        .as_str()
+        .unwrap()
+        .contains("memory admission refused"));
+    assert_eq!(entry["position"], 1);
+    let wait = q.invoke(&["wait", &b, "--timeout", "1"]);
+    assert_eq!(
+        wait.status.code(),
+        Some(124),
+        "{}",
+        String::from_utf8_lossy(&wait.stderr)
+    );
+    assert!(!q.0.root.join("waiting.started").exists());
+    let status = q.good(&["status", &b, "--json"]);
+    assert_eq!(
+        status["admission"]["runs"], 1,
+        "queued waiter was charged: {status}"
+    );
+    let list = q.good(&["list", "--all", "--json"]);
+    assert!(list.to_string().contains("queued"));
+    let steer = q.good(&[
+        "steer",
+        &b,
+        "--command-id",
+        "queued-steer",
+        "--message",
+        "hello",
+        "--json",
+    ]);
+    assert_eq!(steer["outcome"], "rejected", "{steer}");
+    q.release();
+    q.finish(&a);
+    q.finish(&b);
+    assert_eq!(q.started(), ["blocker", "waiting"]);
+}
+
+/// Opting out of waiting preserves refusal before creating a run record.
+#[test]
+fn no_wait_refuses_without_a_handle() {
+    let q = Queue::new();
+    q.budget("128M");
+    let a = q.run("blocker", "hold", &["--memory-max", "96M"]);
+    let count = fs::read_dir(q.0.root.join("state/agent-delegate/runs"))
+        .unwrap()
+        .count();
+    let out = q.launch("refused", "success", &q.0.repo, &["--no-wait"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("memory admission refused"));
+    assert_eq!(
+        fs::read_dir(q.0.root.join("state/agent-delegate/runs"))
+            .unwrap()
+            .count(),
+        count
+    );
+    q.release();
+    q.finish(&a);
+}
+
+/// Higher priority wins, and equal priorities use enqueue age rather than waiter races.
+#[test]
+fn priority_then_fifo_orders_waiters() {
+    let q = Queue::new();
+    q.cap("backend", "pi", "1");
+    let block = q.run("blocker", "hold", &[]);
+    let a = q.run("first", "success", &[]);
+    let b = q.run("second", "success", &[]);
+    let high = q.run("urgent", "success", &["--priority", "10"]);
+    q.good(&["admission"]);
+    assert_eq!(q.queued(&high)["position"], 1);
+    assert_eq!(q.queued(&a)["position"], 2);
+    assert_eq!(q.queued(&b)["position"], 3);
+    q.release();
+    for h in [&block, &a, &b, &high] {
+        q.finish(h);
+    }
+    assert_eq!(q.started(), ["blocker", "urgent", "first", "second"]);
+}
+
+/// Backend seats span repositories; live retuning wakes the existing supervisor.
+#[test]
+fn backend_cap_and_live_retune_share_one_authority() {
+    let q = Queue::new();
+    q.cap("backend", "pi", "1");
+    let other = q.0.root.join("other");
+    fs::create_dir_all(&other).unwrap();
+    let a = q.run("blocker", "hold", &[]);
+    let b = q.run_in("other", "success", &other, &[]);
+    assert!(q.queued(&b)["reason"]
+        .as_str()
+        .unwrap()
+        .contains("backend cap"));
+    q.cap("backend", "pi", "2");
+    q.finish(&b);
+    assert!(!q.dir(&a).join("exit").exists());
+    q.release();
+    q.finish(&a);
+    assert_eq!(q.started(), ["blocker", "other"]);
+}
+
+/// Repository seats block memory-admissible work and reject loosening manifests.
+#[test]
+fn repository_cap_holds_and_manifest_cannot_loosen_it() {
+    let q = Queue::new();
+    let repo = q.0.repo.to_str().unwrap();
+    q.cap("repository", repo, "1");
+    let a = q.run("blocker", "hold", &[]);
+    let b = q.run("waiting", "success", &[]);
+    assert!(q.queued(&b)["reason"]
+        .as_str()
+        .unwrap()
+        .contains("repository cap"));
+    let lane = q.0.lane("lane", "success");
+    let mut manifest = q.0.write(vec![lane]);
+    manifest["guards"]["per_repository"] = json!({repo:2});
+    q.0.write_value(&manifest);
+    let out = q
+        .command()
+        .args(["swarm", "validate"])
+        .arg(&q.0.manifest)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("loosen"));
+    q.release();
+    q.finish(&a);
+    q.finish(&b);
+}
+
+/// Cancellation concludes the handle and removes its place before any backend starts.
+#[test]
+fn cancellation_releases_a_queued_place() {
+    let q = Queue::new();
+    q.cap("backend", "pi", "0");
+    let a = q.run("cancelled", "success", &[]);
+    let b = q.run("next", "success", &[]);
+    let out = q.invoke(&["cancel", &a]);
+    assert!(out.status.success());
+    let exit: Value = serde_json::from_slice(&fs::read(q.dir(&a).join("exit")).unwrap()).unwrap();
+    assert_eq!(exit["kind"], "cancelled");
+    assert_eq!(q.queued(&b)["position"], 1);
+    q.cap("backend", "pi", "1");
+    q.finish(&b);
+    assert_eq!(q.started(), ["next"]);
+}
+
+/// A killed waiter is concluded by a reader and cannot launch again or retain a seat.
+#[test]
+fn dead_waiter_is_reaped_without_double_launch() {
+    let q = Queue::new();
+    q.cap("backend", "pi", "0");
+    let a = q.run("dead", "success", &[]);
+    let b = q.run("next", "success", &[]);
+    let entry = q.queued(&a);
+    let pid = entry["waiter_pid"].as_u64().unwrap() as i32;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    q.0.wait("waiter process exits", || {
+        !agent_delegate::is_process_alive(pid as u32)
+    });
+    q.good(&["admission"]);
+    assert!(
+        q.dir(&a).join("exit").exists(),
+        "queue reader must conclude the dead waiter"
+    );
+    let exit: Value = serde_json::from_slice(&fs::read(q.dir(&a).join("exit")).unwrap()).unwrap();
+    assert_eq!(exit["kind"], "launch-failed");
+    assert_eq!(q.queued(&b)["position"], 1);
+    q.cap("backend", "pi", "1");
+    q.finish(&b);
+    let duplicate = q
+        .command()
+        .arg("__supervise")
+        .arg("--run-dir")
+        .arg(q.dir(&b))
+        .output()
+        .unwrap();
+    assert!(!duplicate.status.success());
+    assert_eq!(q.started(), ["next"]);
+}
+
+/// A managed lane and a single run contend for the same backend seat.
+#[test]
+fn swarm_and_single_run_compete_under_one_cap() {
+    let q = Queue::new();
+    q.cap("backend", "pi", "1");
+    let a = q.run("single", "hold", &[]);
+    q.0.write(vec![q.0.lane("swarm", "success")]);
+    let mut controller = q
+        .command()
+        .args(["swarm", "start"])
+        .arg(&q.0.manifest)
+        .arg("--foreground")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    q.0.wait("swarm retained queued handle", || {
+        q.0.root.join("swarm.started").exists()
+            || q.good(&["admission"])["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| {
+                    e["phase"] == "queued"
+                        && e["reason"]
+                            .as_str()
+                            .is_some_and(|r| r.contains("backend cap"))
+                })
+    });
+    assert!(!q.0.root.join("swarm.started").exists());
+    q.release();
+    q.finish(&a);
+    assert!(controller.wait().unwrap().success());
+    assert_eq!(q.started(), ["single", "swarm"]);
+}
+
+/// A live supervisor cannot be replaced by a second hidden invocation.
+/// Rejects a duplicate that starts a second backend or concludes the valid run.
+#[test]
+fn retained_queue_dispatch_and_duplicate_supervision_keep_one_owner() {
+    let q = Queue::new();
+    q.cap("backend", "pi", "0");
+    let handle = q.run("owned", "hold", &[]);
+    let duplicate = q
+        .command()
+        .arg("__supervise")
+        .arg("--run-dir")
+        .arg(q.dir(&handle))
+        .output()
+        .unwrap();
+    assert!(!duplicate.status.success());
+    assert!(!q.dir(&handle).join("exit").exists());
+    q.cap("backend", "pi", "1");
+    q.0.wait("one backend started", || {
+        q.0.root.join("owned.started").exists()
+    });
+    let duplicate = q
+        .command()
+        .arg("__supervise")
+        .arg("--run-dir")
+        .arg(q.dir(&handle))
+        .output()
+        .unwrap();
+    assert!(!duplicate.status.success());
+    assert!(!q.dir(&handle).join("exit").exists());
+    q.release();
+    q.finish(&handle);
+    assert_eq!(q.started(), ["owned"]);
+}
+
+/// Explicitly shared admission state binds independent run stores, and a
+/// memory override cannot purchase another backend seat.
+#[test]
+fn independent_stores_share_caps_even_with_memory_overcommit() {
+    let mut a = Queue::new();
+    let mut b = Queue::new();
+    let shared = a.0.root.join("shared-admission");
+    a.1 = Some(shared.clone());
+    b.1 = Some(shared);
+    a.cap("backend", "pi", "1");
+    let first = a.run("first-store", "hold", &[]);
+    let second = b.run("second-store", "success", &["--memory-overcommit"]);
+    assert!(b.queued(&second)["reason"]
+        .as_str()
+        .unwrap()
+        .contains("backend cap"));
+    assert!(!b.0.root.join("second-store.started").exists());
+    a.release();
+    a.finish(&first);
+    b.finish(&second);
+    assert_eq!(b.started(), ["second-store"]);
+}
+
+/// A follow-up submitted before admission is accepted for a later resume;
+/// both the original run and that resume retain their own admission entry.
+#[test]
+fn follow_up_to_a_queued_run_enters_the_same_authority() {
+    let q = Queue::new();
+    q.cap("backend", "pi", "0");
+    let first = q.run("parent", "hold", &[]);
+    let brief = q.0.root.join("later.md");
+    fs::write(&brief, "lane: later\nmode: success\n").unwrap();
+    let out = q
+        .command()
+        .args([
+            "follow-up",
+            &first,
+            "--command-id",
+            "later",
+            "--json",
+            "--brief",
+        ])
+        .arg(brief)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let accepted: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(accepted["outcome"], "accepted", "{accepted}");
+    q.cap("backend", "pi", "1");
+    q.0.wait("parent starts", || q.0.root.join("parent.started").exists());
+    q.cap("backend", "pi", "0");
+    q.release();
+    q.finish(&first);
+    let ledger = q.good(&["admission"]);
+    let entries = ledger["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{ledger}");
+    let second = entries.iter().find(|e| e["handle"] != first).unwrap()["handle"]
+        .as_str()
+        .unwrap();
+    assert!(q.queued(second)["reason"]
+        .as_str()
+        .unwrap()
+        .contains("backend cap"));
+    q.cap("backend", "pi", "1");
+    q.finish(second);
+    assert_eq!(q.started(), ["parent", "later"]);
+}
+
+/// Rerouting may dispatch a retained continuation into the host queue. Its
+/// reservation forwards once instead of concluding the queued launch as failed.
+#[test]
+fn reroute_forwards_to_a_queued_continuation_once() {
+    let q = Queue::new();
+    q.cap("backend", "pi", "1");
+    let first = q.run("original", "hold", &[]);
+    q.cap("backend", "pi", "0");
+    let result = q.good(&[
+        "reroute",
+        &first,
+        "--model",
+        "invented-next",
+        "--effort",
+        "low",
+        "--provider",
+        "fixture",
+        "--reason",
+        "test continuation admission",
+        "--json",
+    ]);
+    assert_eq!(result["applied"], "resumed", "{result}");
+    let status = q.good(&["status", &first, "--json"]);
+    assert_eq!(status["queue"]["phase"], "queued", "{status}");
+    let next = status["signals"]["handle"].as_str().unwrap();
+    assert_ne!(next, first);
+    q.cap("backend", "pi", "1");
+    q.finish(next);
+    let ledger = q.good(&["admission"]);
+    assert_eq!(ledger["entries"].as_array().unwrap().len(), 2);
+}

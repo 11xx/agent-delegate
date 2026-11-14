@@ -184,6 +184,73 @@ started it prints `agent-delegate: <helper> shares the caller's cgroup instead
 of <unit>: <reason>` on stderr, and the run record keeps the latest such
 helper of each kind under `shared_helpers`, which `status` reports.
 
+## Host admission queue
+
+Every local run enters one host ledger before its supervisor starts a backend.
+Fresh launches, resumes, forks, reruns, automatic follow-ups, reroute
+continuations, computer-use rounds, shared-daemon turns, managed swarm lanes
+and ACP launches use this boundary. Hosted provider sessions do not launch a
+local backend and use their provider's lifecycle.
+
+A launch that cannot fit returns its retained handle immediately. `status`
+shows `queued: <reason>` and a one-based position; `status HANDLE --json`
+includes `queue`, and `list --json` includes each run's `admission` entry.
+`agent-delegate admission` always prints the host ledger as JSON, including
+caps and queue entries. `events` and subscriptions include `admission-queued`,
+`admission-admitted` and `admission-cancelled` lifecycle events. `exchange`
+treats a queued run as pending, including a resume whose native session already
+exists. The ACP thread says `queued: <reason>` and keeps its turn open.
+
+Higher `--priority N` values enter first; equal priorities enter by their
+ledger-assigned enqueue sequence. The first waiting launch holds precedence
+until it fits or leaves, so a blocked launch can hold up unrelated routes;
+there is no preemption or caller sharing.
+
+`--no-wait` requests immediate refusal, with a preflight before a handle is
+allocated. `--memory-overcommit` overrides only the memory guards and keeps
+the kernel's limits; it does not override caps or queue order. Queued waiters
+hold no memory reservation. Memory reservation charges end when the backend's
+run is registered. `wait` keeps waiting through admission, applying its overall
+timeout while the first-artifact deadline begins at admission. `cancel`
+concludes a queued handle as cancelled and removes its place. `steer` rejects
+live input before admission and directs the caller to `follow-up`, which holds
+its brief for a resume after this run ends; that resume enters admission too.
+A queued run cannot be rerouted: cancel it and launch the desired route.
+
+Backend and repository caps count admitted local launches across stores sharing
+the ledger. A shared-daemon turn consumes one host seat, while its daemon's
+physical memory remains outside per-run memory accounting. Caps are absent
+unless explicitly set; zero pauses a key. Retuning is serialized with admission
+and takes effect on its next decision without restarting any process:
+
+```sh
+agent-delegate admission caps backend pi 2
+agent-delegate admission caps repository /path/to/repository 1
+agent-delegate admission caps backend pi unlimited
+```
+
+Repository keys are canonical absolute paths. A cap reduced below current use
+lets existing runs finish and holds later admissions. A swarm's explicit
+backend and repository caps must be at most the host caps when its manifest
+or live caps document is validated; omitted keys inherit the host ceiling.
+Swarm running limits, model limits, build slots, CPU quotas, disk floors,
+dependencies and holds remain additional constraints on its own lanes.
+Frozen lanes retain host seats, memory and build leases. Host model and quota
+pool caps, caller shares, and releasing idle leases on freeze are outside this
+queue's controls.
+
+The ledger is `host-admission.json` under
+`${XDG_STATE_HOME:-$HOME/.local/state}/agent-delegate/pools`, or the directory
+named by `AGENT_DELEGATE_ADMISSION_DIR`. Separate state stores on the host must
+name that same admission directory to share caps and memory accounting.
+Each waiting supervisor owns a ticket identified by PID and process start
+time. A reader of the queue concludes a dead waiter as `launch-failed`, removes
+its place and starts no replacement. A per-run owner lock prevents duplicate
+supervisors, and the backend's launch fence protects startup and reroute
+reconciliation. Exit, enqueue and retune events wake waiters; memory counters
+and process death are rechecked within a second. Queue readers reconcile stale
+tickets and can write the ledger and terminal run records.
+
 ## Memory limits
 
 Status reports effective memory enforcement under the optional
@@ -280,19 +347,19 @@ that registration only once no process of the run remains.
 
 A counter nobody can read is never nothing. A scope cgroup that is unrecorded
 or cannot be read is charged the run's whole hold. A pool whose use cannot be
-read refuses the run, naming the failure, unless `--memory-overcommit` is
-given. A run that does not fit refuses with the pool's use, the holds, the
-request and the budget, and the remedies: a smaller `--memory-max`, waiting
+read holds the run, naming the failure, unless `--memory-overcommit` is
+given. With `--no-wait`, a run that does not fit refuses with the pool's use,
+the holds, the request and the budget, and the remedies: a smaller `--memory-max`, waiting
 for a run to finish, or `--memory-overcommit`, which starts the run with a
 warning since the limits the kernel enforces on the pool still bind it.
 
-A run is refused while the pool's own `memory.pressure` reads `full avg10` at
+A run waits while the pool's own `memory.pressure` reads `full avg10` at
 or above `memory_pressure_full`, by default 1%. A pool that is already
 stalling gains nothing from another run, and the brake holds new runs rather
 than killing any. Host-wide pressure is reported as host-wide and never
 brakes.
 
-A run is refused while the host's `MemAvailable`, from `/proc/meminfo`, is
+A run waits while the host's `MemAvailable`, from `/proc/meminfo`, is
 below `memory_host_reserve`. Pool accounting cannot see pressure outside the
 pool, from the desktop, browsers and lead harnesses, and that pressure is what
 stalls the desktop. The reserve defaults to 6 GiB where the pool is not itself
@@ -303,7 +370,7 @@ lower `memory_host_reserve`, or pass `--memory-overcommit`, which overrides
 the budget, the headroom and the brake. An unreadable `MemAvailable` refuses
 nothing.
 
-Admission never queues, and it is serialized per pool: a launch holds the
+Memory accounting is serialized per pool: a launch holds the
 pool's admission lock while it reads what admission charges and writes a
 pending reservation, so two dispatches at the same moment see each other
 whatever store they come from. The lock and the reservations live in
@@ -966,7 +1033,8 @@ brief. Its first line may be a directive instead:
   it from its first row until it ends, or replays it when it has ended.
 
 A refusal, such as no selected route, a refused flag, an unknown handle, a
-flag `run` rejects, or routing or memory admission refusing the launch, is
+flag `run` rejects, routing refusing the launch, or `--no-wait` admission
+refusing it, is
 the turn's agent message in its own words, and the turn ends normally.
 
 `--repo` defaults to the session's working directory. T3's diff view
@@ -1204,6 +1272,9 @@ start fresh. The caller makes those decisions from evidence; this tool reports
 the resulting facts.
 
 ## Run-liveness contract
+
+Queued runs have no backend progress to measure. Their first-artifact deadline
+begins at admission, and overall collection timeouts still include queue time.
 
 Claude, Codex, and Pi report non-interactive runs to `agent-status`; other
 backends are unknown, so registry absence is evidence only for reporting

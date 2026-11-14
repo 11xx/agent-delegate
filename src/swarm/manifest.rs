@@ -207,6 +207,7 @@ pub fn validate_structure(manifest: &Manifest) -> Result<()> {
         );
     }
     manifest.guards.validate()?;
+    crate::admission::validate_swarm(&manifest.guards)?;
     component(&manifest.id)?;
     if manifest.lanes.is_empty() {
         bail!("a swarm needs at least one lane");
