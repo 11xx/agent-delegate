@@ -195,21 +195,17 @@ fn run(paths: &RunPaths, connection: &mut Connection) -> Result<String> {
             }
         }
     }
-    connection.send(
-        json!(2),
-        "thread/start",
-        {
-            let mut params = json!({
-                "cwd":meta.repo,"sandbox":sandbox.as_str(),
-                "approvalPolicy":"never","config":config,
-                "ephemeral":false,"threadSource":"agent-delegate"
-            });
-            if let Some(model) = crate::route::named(&meta.route.model) {
-                params["model"] = json!(model);
-            }
-            params
-        },
-    )?;
+    connection.send(json!(2), "thread/start", {
+        let mut params = json!({
+            "cwd":meta.repo,"sandbox":sandbox.as_str(),
+            "approvalPolicy":"never","config":config,
+            "ephemeral":false,"threadSource":"agent-delegate"
+        });
+        if let Some(model) = crate::route::named(&meta.route.model) {
+            params["model"] = json!(model);
+        }
+        params
+    })?;
     let response = connection.reply(2)?;
     let thread_id = response["thread"]["id"]
         .as_str()
@@ -228,20 +224,16 @@ fn run(paths: &RunPaths, connection: &mut Connection) -> Result<String> {
         "executor-identified",
         json!({"session_id":thread_id}),
     )?;
-    connection.send(
-        json!(3),
-        "turn/start",
-        {
-            let mut params = json!({
-                "threadId":thread_id,"turnTrigger":"delegation",
-                "input":[{"type":"text","text":paths.read_brief()?,"text_elements":[]}]
-            });
-            if let Some(effort) = crate::route::named(&meta.route.effort) {
-                params["effort"] = json!(effort);
-            }
-            params
-        },
-    )?;
+    connection.send(json!(3), "turn/start", {
+        let mut params = json!({
+            "threadId":thread_id,"turnTrigger":"delegation",
+            "input":[{"type":"text","text":paths.read_brief()?,"text_elements":[]}]
+        });
+        if let Some(effort) = crate::route::named(&meta.route.effort) {
+            params["effort"] = json!(effort);
+        }
+        params
+    })?;
     let mut turn_id: Option<String> = None;
     let mut first_output = false;
     let mut report = String::new();

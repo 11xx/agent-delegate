@@ -469,7 +469,10 @@ mod tests {
     fn an_unrouted_directive_names_a_model_but_not_a_variant() {
         let flags = |text: &str| -> Vec<String> { text.split(' ').map(str::to_owned).collect() };
         assert_eq!(
-            refused_flag(&flags("--model fixture-model --effort high --provider p --reason r"), true),
+            refused_flag(
+                &flags("--model fixture-model --effort high --provider p --reason r"),
+                true
+            ),
             None
         );
         for flag in ["--variant", "--backend", "--profile", "--brief"] {

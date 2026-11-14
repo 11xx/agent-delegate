@@ -73,9 +73,8 @@ pub use process::{
 };
 pub use route::{
     program_present, resolve_route, resolve_route_from, route_command_args, routing, routing_for,
-    routing_setting,
-    unrouted_route, validate_command_args, validate_selection, DirectedRequest, OptIn, Route,
-    RouteRequest, Routing, RoutingSetting, SelectionKind, Unrouted, UnroutedCause,
+    routing_setting, unrouted_route, validate_command_args, validate_selection, DirectedRequest,
+    OptIn, Route, RouteRequest, Routing, RoutingSetting, SelectionKind, Unrouted, UnroutedCause,
     UnroutedRequest, ROUTING_VARIABLE,
 };
 pub use status::{

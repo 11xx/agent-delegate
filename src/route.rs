@@ -78,17 +78,26 @@ pub fn routing_setting() -> Result<(RoutingSetting, String)> {
     if let Some(value) = std::env::var_os(ROUTING_VARIABLE).filter(|value| !value.is_empty()) {
         let text = value.to_string_lossy();
         let setting = RoutingSetting::parse(&text).with_context(|| {
-            format!("{ROUTING_VARIABLE}={text:?} is not a routing setting: use auto, required or off")
+            format!(
+                "{ROUTING_VARIABLE}={text:?} is not a routing setting: use auto, required or off"
+            )
         })?;
         return Ok((setting, format!("--routing {}", setting.as_str())));
     }
     if let Some(setting) = crate::config::load()?.routing {
         return Ok((
             setting,
-            format!("routing = {} in {}", setting.as_str(), crate::config::path()?.display()),
+            format!(
+                "routing = {} in {}",
+                setting.as_str(),
+                crate::config::path()?.display()
+            ),
         ));
     }
-    Ok((RoutingSetting::Auto, "the default routing = auto".to_owned()))
+    Ok((
+        RoutingSetting::Auto,
+        "the default routing = auto".to_owned(),
+    ))
 }
 
 /// Whether this command's routes come from agent-routing, from the setting
@@ -107,9 +116,9 @@ pub fn routing_for(program: &OsStr) -> Result<Routing> {
         RoutingSetting::Off => Ok(Routing::Unrouted(UnroutedCause::Off)),
         _ if program_present(program) => Ok(Routing::Routed),
         RoutingSetting::Auto => Ok(Routing::Unrouted(UnroutedCause::Absent)),
-        RoutingSetting::Required => bail!(
-            "refused: routing is required ({source}) and {ROUTING_PROGRAM} is not on PATH"
-        ),
+        RoutingSetting::Required => {
+            bail!("refused: routing is required ({source}) and {ROUTING_PROGRAM} is not on PATH")
+        }
     }
 }
 
@@ -552,11 +561,15 @@ pub fn unrouted_route(request: UnroutedRequest, cause: UnroutedCause) -> Result<
         named(request.effort),
         named(request.provider),
     );
-    let backend_default = [("model", &model), ("effort", &effort), ("provider", &provider)]
-        .into_iter()
-        .filter(|(_, value)| value.is_none())
-        .map(|(name, _)| name.to_owned())
-        .collect();
+    let backend_default = [
+        ("model", &model),
+        ("effort", &effort),
+        ("provider", &provider),
+    ]
+    .into_iter()
+    .filter(|(_, value)| value.is_none())
+    .map(|(name, _)| name.to_owned())
+    .collect();
     let review = (request.profile == "review").then(|| {
         serde_json::json!({
             "author": request.author,
@@ -1511,7 +1524,11 @@ mod tests {
         let stored: Route = serde_json::from_value::<RouteJson>(json.clone())
             .unwrap()
             .into();
-        assert_eq!(serde_json::to_value(stored).unwrap(), json, "a run record round-trips it");
+        assert_eq!(
+            serde_json::to_value(stored).unwrap(),
+            json,
+            "a run record round-trips it"
+        );
     }
 
     #[test]
@@ -1526,7 +1543,10 @@ mod tests {
         )
         .unwrap_err();
         let text = format!("{error:#}");
-        assert!(text.contains("variant") && text.contains("routing is off"), "{text}");
+        assert!(
+            text.contains("variant") && text.contains("routing is off"),
+            "{text}"
+        );
     }
 
     /// An unrouted review says nothing assessed its independence, so no
@@ -1546,7 +1566,10 @@ mod tests {
         let review = route.review.as_ref().unwrap();
         assert_eq!(review["independence"], "unassessed");
         assert_eq!(review["author"], "fixture-author#high");
-        assert!(review["reason"].as_str().unwrap().contains("agent-routing is not on PATH"));
+        assert!(review["reason"]
+            .as_str()
+            .unwrap()
+            .contains("agent-routing is not on PATH"));
     }
 
     /// A routing answer that leaves out part of the route is data that does
@@ -1561,6 +1584,9 @@ mod tests {
         let unrouted_claim = parse_route(
             r#"{"backend":"codex","profile":"extract","selection_kind":"unrouted","unrouted":{"cause":"off"}}"#,
         );
-        assert!(unrouted_claim.is_err(), "a resolver cannot answer an unrouted route");
+        assert!(
+            unrouted_claim.is_err(),
+            "a resolver cannot answer an unrouted route"
+        );
     }
 }

@@ -920,16 +920,35 @@ mod tests {
     fn an_unrouted_invocation_passes_only_the_named_values() {
         let repo = Path::new("/tmp");
         let named = unrouted("claude", Some("fixture-model"), Some("high"));
-        let claude =
-            build_claude_invocation(&named, repo, CodexSandbox::WorkspaceWrite, ClaudeMode::Fresh, "x")
-                .unwrap();
-        assert!(claude.args.windows(2).any(|pair| pair == ["--model", "fixture-model"]));
-        assert!(claude.args.windows(2).any(|pair| pair == ["--effort", "high"]));
+        let claude = build_claude_invocation(
+            &named,
+            repo,
+            CodexSandbox::WorkspaceWrite,
+            ClaudeMode::Fresh,
+            "x",
+        )
+        .unwrap();
+        assert!(claude
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--model", "fixture-model"]));
+        assert!(claude
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--effort", "high"]));
         let bare = unrouted("claude", None, None);
-        let claude =
-            build_claude_invocation(&bare, repo, CodexSandbox::WorkspaceWrite, ClaudeMode::Fresh, "x")
-                .unwrap();
-        assert!(!claude.args.iter().any(|arg| arg == "--model" || arg == "--effort" || arg.is_empty()));
+        let claude = build_claude_invocation(
+            &bare,
+            repo,
+            CodexSandbox::WorkspaceWrite,
+            ClaudeMode::Fresh,
+            "x",
+        )
+        .unwrap();
+        assert!(!claude
+            .args
+            .iter()
+            .any(|arg| arg == "--model" || arg == "--effort" || arg.is_empty()));
 
         let codex = build_codex_invocation(
             &unrouted("codex", None, Some("low")),
@@ -941,18 +960,28 @@ mod tests {
         )
         .unwrap();
         assert!(!codex.args.contains(&"-m".to_owned()), "{:?}", codex.args);
-        assert!(codex.args.contains(&"model_reasoning_effort=\"low\"".to_owned()));
+        assert!(codex
+            .args
+            .contains(&"model_reasoning_effort=\"low\"".to_owned()));
 
         let pi = build_pi_invocation(
             &unrouted("pi", Some("fixture-model"), None),
             repo,
             PiOperationOptions::read_only(),
-            PiOperation::Fresh { session_id: "fixture-session".into() },
+            PiOperation::Fresh {
+                session_id: "fixture-session".into(),
+            },
             "x",
         )
         .unwrap();
-        assert!(pi.args.windows(2).any(|pair| pair == ["--model", "fixture-model"]));
-        assert!(pi.args.windows(2).any(|pair| pair == ["--provider", "fixture-provider"]));
+        assert!(pi
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--model", "fixture-model"]));
+        assert!(pi
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--provider", "fixture-provider"]));
         assert!(!pi.args.contains(&"--thinking".to_owned()), "{:?}", pi.args);
 
         let opencode = build_opencode_invocation(
@@ -962,7 +991,11 @@ mod tests {
             "x",
         )
         .unwrap();
-        assert!(!opencode.args.contains(&"-m".to_owned()), "{:?}", opencode.args);
+        assert!(
+            !opencode.args.contains(&"-m".to_owned()),
+            "{:?}",
+            opencode.args
+        );
     }
 
     fn assert_prompt(invocation: &Invocation, prompt: &str) {
