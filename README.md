@@ -926,8 +926,9 @@ Each turn follows one run to its end. Assistant text, thoughts, tool calls
 with their input, and their results arrive as ACP updates; a tool call's
 title is its shell command's first line, its file tool's verb and path, or
 else the tool's name; the brief and
-steers are not echoed. A message whose recorded text grows sends only what
-was added; one whose text is replaced by text that does not extend what was
+steers are not echoed. Each assistant message, and each message of the
+front's own, is a paragraph of its own, after a blank line. A message whose
+recorded text grows sends only what was added, continuing its paragraph; one whose text is replaced by text that does not extend what was
 sent is sent again whole, after a line saying the earlier text was revised.
 A run that exits 0 ends with its final message; any other end adds one
 message naming the outcome, the exit status or reason, and the handle. A run

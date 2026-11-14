@@ -25,8 +25,10 @@
 //! A `tool_call`'s title is what the call does: a shell command's first
 //! line, a file tool's verb and path, otherwise the tool's name.
 //!
-//! A message row replaced under its id with text that extends what was sent
-//! sends only the addition; replaced with any other text, it is sent whole
+//! Each message row, and each message of the front's own, starts a paragraph:
+//! it follows a blank line when other agent text came before it in the turn
+//! or replay. A message row replaced under its id with text that extends
+//! what was sent sends only the addition, which continues its paragraph; replaced with any other text, it is sent whole
 //! after a [`REVISED`] line. Rows are read capped at [`ROW_BYTES`]; text the
 //! cap shortened ends with a line giving the bytes omitted and where the whole
 //! text is, and a call whose arguments were clipped says so. The turn ends
@@ -52,7 +54,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::seam::{dispatch_consumer, Reservation, Runs, Turn, Updates, Work};
+use super::seam::{dispatch_consumer, Reservation, Runs, Spacing, Turn, Updates, Work};
 use super::store::{SessionRecord, SessionStore};
 use super::subprocess::{self, Finished, Stopped};
 use super::wire::{StopReason, ToolStatus, Update};
@@ -111,6 +113,22 @@ enum Shown {
     Tool {
         done: bool,
     },
+}
+
+/// One update a row adds, and whether it continues the message the row sent
+/// before rather than starting a new one.
+struct Piece {
+    update: Update,
+    continues: bool,
+}
+
+impl Piece {
+    fn new(update: Update) -> Self {
+        Self {
+            update,
+            continues: false,
+        }
+    }
 }
 
 /// How a launch subprocess ended.
@@ -478,8 +496,12 @@ impl Launcher {
             }
             match follower.subscription.next(FOLLOW_POLL) {
                 Some(Item::Exchange(row)) => {
-                    for update in follower.show(&row) {
-                        turn.update(update);
+                    for piece in follower.show(&row) {
+                        if piece.continues {
+                            turn.extend(piece.update);
+                        } else {
+                            turn.update(piece.update);
+                        }
                     }
                 }
                 Some(Item::Event(_)) => {}
@@ -606,6 +628,21 @@ impl Runs for Launcher {
 
     fn replay(&self, session: &SessionRecord, updates: &Updates) -> Result<()> {
         let sessions = self.sessions();
+        let mut spacing = Spacing::default();
+        let mut send = |piece: Piece| {
+            let update = match piece.update {
+                Update::AgentMessage(text) if piece.continues => {
+                    Update::AgentMessage(spacing.extend(text))
+                }
+                Update::AgentMessage(text) => Update::AgentMessage(spacing.paragraph(text)),
+                user @ Update::UserMessage(_) => {
+                    spacing.reset();
+                    user
+                }
+                other => other,
+            };
+            updates.send(&update);
+        };
         for handle in &session.handles {
             let paths = self.runs().paths(handle)?;
             let mut follower = Follower::open(&paths, None, true)?;
@@ -613,20 +650,20 @@ impl Runs for Launcher {
             while let Some(item) = follower.subscription.next(Duration::ZERO) {
                 match item {
                     Item::Exchange(row) => {
-                        for update in follower.show(&row) {
-                            updates.send(&update);
+                        for piece in follower.show(&row) {
+                            send(piece);
                         }
                     }
                     Item::Event(_) => {}
                     Item::Terminal(failed @ Outcome::Failed { .. }) => {
                         unreadable = true;
                         if let Some(text) = outcome_message(handle, &failed) {
-                            updates.send(&Update::AgentMessage(subprocess::redact(&text)));
+                            send(Piece::new(Update::AgentMessage(subprocess::redact(&text))));
                         }
                     }
                     Item::Terminal(outcome) => {
                         for text in ending(&paths, &outcome, follower.rows.answered) {
-                            updates.send(&Update::AgentMessage(text));
+                            send(Piece::new(Update::AgentMessage(text)));
                         }
                     }
                 }
@@ -677,7 +714,7 @@ impl Follower {
         })
     }
 
-    fn show(&mut self, row: &Value) -> Vec<Update> {
+    fn show(&mut self, row: &Value) -> Vec<Piece> {
         self.rows.show(row)
     }
 
@@ -709,7 +746,7 @@ struct Rows {
 
 impl Rows {
     /// The updates `row` adds to what was already sent.
-    fn show(&mut self, row: &Value) -> Vec<Update> {
+    fn show(&mut self, row: &Value) -> Vec<Piece> {
         let Some(id) = row["id"].as_str() else {
             return Vec::new();
         };
@@ -733,16 +770,16 @@ impl Rows {
                     }) => Some((*bytes, digest.as_str(), *noted)),
                     _ => None,
                 };
-                let mut added = match sent {
-                    None => text.to_owned(),
-                    Some((_, digest, _)) if *digest == text_digest(text) => String::new(),
+                let (mut added, continues) = match sent {
+                    None => (text.to_owned(), false),
+                    Some((_, digest, _)) if *digest == text_digest(text) => (String::new(), true),
                     Some((bytes, digest, false))
                         if text.is_char_boundary(bytes)
                             && *digest == text_digest(&text[..bytes]) =>
                     {
-                        text[bytes..].to_owned()
+                        (text[bytes..].to_owned(), true)
                     }
-                    Some(_) => format!("{REVISED}\n{text}"),
+                    Some(_) => (format!("{REVISED}\n{text}"), false),
                 };
                 let noted = sent.is_some_and(|(_, _, noted)| noted);
                 if let (Some(note), false) = (&omitted, noted) {
@@ -759,15 +796,16 @@ impl Rows {
                         noted: noted || omitted.is_some(),
                     },
                 );
-                match (kind, operator) {
-                    ("thought", _) => vec![Update::AgentThought(added)],
+                let update = match (kind, operator) {
+                    ("thought", _) => Update::AgentThought(added),
                     (_, false) => {
                         self.answered = true;
-                        vec![Update::AgentMessage(added)]
+                        Update::AgentMessage(added)
                     }
-                    (_, true) if self.operator => vec![Update::UserMessage(added)],
-                    (_, true) => Vec::new(),
-                }
+                    (_, true) if self.operator => Update::UserMessage(added),
+                    (_, true) => return Vec::new(),
+                };
+                vec![Piece { update, continues }]
             }
             "tool" => {
                 let call = format!("{}/{id}", self.handle);
@@ -781,7 +819,7 @@ impl Rows {
                             Value::Null => row.get("input").filter(|input| !input.is_null()),
                             arguments => Some(arguments),
                         };
-                        updates.push(Update::ToolCall {
+                        updates.push(Piece::new(Update::ToolCall {
                             id: call.clone(),
                             title: tool_title(name, input),
                             kind: tool_kind(name).to_owned(),
@@ -796,13 +834,13 @@ impl Rows {
                                     self.handle
                                 )
                             }),
-                        });
+                        }));
                         false
                     }
                 };
                 if let (false, Some(result)) = (done, result) {
                     let failed = result.get("error").and_then(Value::as_bool) == Some(true);
-                    updates.push(Update::ToolCallUpdate {
+                    updates.push(Piece::new(Update::ToolCallUpdate {
                         id: call,
                         status: if failed {
                             ToolStatus::Failed
@@ -819,7 +857,7 @@ impl Rows {
                                 None => text.to_owned(),
                             },
                         ),
-                    });
+                    }));
                 }
                 self.shown.insert(
                     key,
@@ -1098,7 +1136,7 @@ mod tests {
         };
         rows.iter()
             .flat_map(|row| state.show(row))
-            .map(|update| update.to_json())
+            .map(|piece| piece.update.to_json())
             .collect()
     }
 

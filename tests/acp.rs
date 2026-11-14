@@ -2021,9 +2021,10 @@ fn a_cancel_with_no_prompt_cancels_the_run_after_the_window() {
 
 /// Claim: a prompt inside the cancel window steers the run: the run gets
 /// the text as live input, is not cancelled, and the second turn continues
-/// from where the cancelled one stopped and ends with the run. Rejects a
-/// steer followed by a cancel, a turn that shows the run's earlier rows
-/// again, and a steer delivered as a new run.
+/// from where the cancelled one stopped and ends with the run, each of its
+/// message rows a paragraph of its own. Rejects a steer followed by a
+/// cancel, a turn that shows the run's earlier rows again, a steer
+/// delivered as a new run, and message rows run together.
 #[test]
 fn a_prompt_inside_the_window_steers_and_does_not_cancel() {
     let fixture = Fixture::new();
@@ -2037,7 +2038,7 @@ fn a_prompt_inside_the_window_steers_and_does_not_cancel() {
     assert_eq!(answer["stopReason"], "end_turn");
     let later: Vec<Value> = front.updates(&session)[shown..].to_vec();
     let text: String = later.iter().filter_map(agent_chunk).collect();
-    assert_eq!(text, "steered: go onfinal: wait here", "{later:#?}");
+    assert_eq!(text, "steered: go on\n\nfinal: wait here", "{later:#?}");
     let exit = fixture.wait_exit(&handle);
     assert_eq!(exit["status"], 0, "{exit}");
     assert!(exit["kind"].is_null() || exit["kind"] == "exited", "{exit}");
@@ -2420,7 +2421,7 @@ fn a_prompt_on_a_run_without_live_input_is_held_and_resumed_when_it_ends() {
     let text = front.agent_text(&session);
     assert_eq!(text.matches("cannot take live input").count(), 1, "{text}");
     assert!(
-        text.ends_with("final: plain holdfinal: next brief"),
+        text.ends_with("final: plain hold\n\nfinal: next brief"),
         "{text}"
     );
     let handles = fixture.handles(&session);

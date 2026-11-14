@@ -117,6 +117,60 @@ impl Updates {
     }
 }
 
+/// Where the agent text sent so far ends, so each new message starts a
+/// paragraph of its own: a message that begins a new row, or any message
+/// of the front's own, is preceded by a blank line unless the text before
+/// it already ends with one; text extending the row before it is not.
+#[derive(Debug, Default)]
+pub struct Spacing {
+    /// Whether any agent text was sent.
+    sent: bool,
+    /// The newlines the text sent so far ends with.
+    trailing: usize,
+}
+
+impl Spacing {
+    /// `text` as a new message: after a blank line when text came before.
+    pub fn paragraph(&mut self, text: String) -> String {
+        let leading = text
+            .chars()
+            .take_while(|character| *character == '\n')
+            .count();
+        let text = if self.sent && !text.is_empty() {
+            let missing = 2usize.saturating_sub(self.trailing + leading);
+            format!("{}{text}", "\n".repeat(missing))
+        } else {
+            text
+        };
+        self.extend(text)
+    }
+
+    /// `text` continuing the message before it.
+    pub fn extend(&mut self, text: String) -> String {
+        if text.is_empty() {
+            return text;
+        }
+        let trailing = text
+            .chars()
+            .rev()
+            .take_while(|character| *character == '\n')
+            .count();
+        self.trailing = if trailing == text.chars().count() {
+            self.trailing + trailing
+        } else {
+            trailing
+        };
+        self.sent = true;
+        text
+    }
+
+    /// Forget what was sent, as when another speaker's message comes
+    /// between.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// A cancellation flag a waiter can block on.
 #[derive(Debug, Default)]
 pub struct Cancel {
@@ -190,6 +244,7 @@ pub struct Turn<'a> {
     updates: Updates,
     cancel: &'a Cancel,
     hooks: Hooks<'a>,
+    spacing: Mutex<Spacing>,
 }
 
 impl<'a> Turn<'a> {
@@ -198,6 +253,7 @@ impl<'a> Turn<'a> {
             updates,
             cancel,
             hooks,
+            spacing: Mutex::new(Spacing::default()),
         }
     }
 
@@ -225,7 +281,28 @@ impl<'a> Turn<'a> {
         (self.hooks.delivered)()
     }
 
+    /// Send `update`; an agent message starts a paragraph of its own.
     pub fn update(&self, update: Update) {
+        self.send(update, false);
+    }
+
+    /// Send `update`; an agent message continues the one before it.
+    pub fn extend(&self, update: Update) {
+        self.send(update, true);
+    }
+
+    fn send(&self, update: Update, continues: bool) {
+        let update = match update {
+            Update::AgentMessage(text) => {
+                let mut spacing = self.spacing.lock().unwrap_or_else(|p| p.into_inner());
+                Update::AgentMessage(if continues {
+                    spacing.extend(text)
+                } else {
+                    spacing.paragraph(text)
+                })
+            }
+            other => other,
+        };
         self.updates.send(&update);
     }
 
@@ -248,5 +325,34 @@ impl<'a> Turn<'a> {
     /// Wait up to `timeout` for `session/cancel`; answer whether it came.
     pub fn wait_cancelled(&self, timeout: Duration) -> bool {
         self.cancel.wait(timeout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Spacing;
+
+    /// Claim: distinct messages are separated by a blank line, text that
+    /// extends a message is not, and text already ending or starting with
+    /// newlines gets only what it lacks. Rejects messages run together, as
+    /// "No response requested.resumed after stop".
+    #[test]
+    fn distinct_messages_are_paragraphs_and_extensions_are_not() {
+        let mut spacing = Spacing::default();
+        let sent: Vec<String> = [
+            spacing.paragraph("No response requested.".into()),
+            spacing.paragraph("resumed".into()),
+            spacing.extend(" after stop".into()),
+            spacing.paragraph("held.\n\n".into()),
+            spacing.paragraph("final".into()),
+            spacing.paragraph("\nnext".into()),
+        ]
+        .into();
+        assert_eq!(
+            sent.concat(),
+            "No response requested.\n\nresumed after stop\n\nheld.\n\nfinal\n\nnext"
+        );
+        spacing.reset();
+        assert_eq!(spacing.paragraph("fresh".into()), "fresh");
     }
 }
