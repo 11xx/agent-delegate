@@ -2,21 +2,22 @@
 
 Hand a bounded task to another coding agent, keep the run, and read what it did.
 
-An agent that hands work to another model needs more than a subprocess. The
-work should outlive the session that started it, stay inside a memory limit,
-answer for itself while it runs, and leave a record of which model did what.
+A task handed from one coding agent to another usually lives and dies with
+the session that started it, and nobody else can tell whether it is still
+running or what it found. `agent-delegate` launches a coding-agent CLI
+(Claude Code, Codex, Pi or OpenCode) as a detached run and prints a handle.
+Another session on the same machine can use that handle to wait for the run,
+read its conversation, resume it or cancel it, and to steer it while it runs
+on Claude Code, Codex or Pi.
 
-`agent-delegate` launches a coding-agent CLI (Claude Code, Codex, Pi or
-OpenCode) as a detached run and prints a handle. Any session can then wait on
-that handle, read the run's conversation, steer it, resume it or cancel it.
 The model and effort come from a routing profile the caller names, resolved
 by `agent-routing`, so a prohibited model tier is refused before anything
 starts.
 
-A run is plain files in a state directory, supervised outside the caller's
-process: closing the terminal or the harness that started it does not stop
-it. Each run is admitted against a memory budget and, where the host offers
-one, bounded by a cgroup limit.
+A run is plain files in a state directory. Under a systemd user manager each
+run has its own scope and memory limit, so closing the terminal or the
+harness that started it does not stop it, and a run is checked against a
+memory budget before it starts.
 
 ## Install
 
@@ -24,27 +25,34 @@ one, bounded by a cgroup limit.
 cargo install --git https://github.com/11xx/agent-delegate --locked
 ```
 
-Linux only: supervision and memory limits rest on systemd user scopes and
-cgroups. From a checkout, run `cargo install --path . --locked`; the pinned
-toolchain is Rust 1.97. At run time it needs `agent-routing` on `PATH` and
-the CLI of each backend it is asked to use, already signed in.
+Linux only. A systemd user manager gives each run its own scope and memory
+limit. Without one, what bounds a run depends on the host, down to a limit
+that is only checked at launch, and a run can end with the control group of
+the process that started it. From a checkout, run
+`cargo install --path . --locked`; the pinned toolchain is Rust 1.97.
+
+At run time it needs `agent-routing` on `PATH` and the CLI of each backend
+it is asked to use, already signed in.
 
 ## Hand off a task
+
+Write the task to `brief.md`. `run` prints the handle the other commands
+take.
 
 ```sh
 agent-delegate run --profile implement --backend codex \
   --repo . --brief brief.md            # starts the run, prints its handle, returns
 
-agent-delegate wait HANDLE             # block until it ends; exits with its status
 agent-delegate exchange HANDLE         # the conversation so far
 agent-delegate steer HANDLE --message "Cover the empty input too."
+agent-delegate wait HANDLE             # block until it ends
 agent-delegate resume --brief next.md HANDLE   # continue the same backend session
-agent-delegate cancel HANDLE
 ```
 
 `--profile` names the shape of the work and `--backend` the CLI that does it;
-routing picks the model. `--memory-max 8G` sets the run's limit, and
-`--arc --change ID` records the dispatch in [arc](https://github.com/11xx/arc).
+routing picks the model. `--memory-max 8G` asks for that limit,
+`--arc --change ID` records the dispatch in [arc](https://github.com/11xx/arc),
+and `cancel HANDLE` stops a run.
 
 ## See runs as threads in T3 Code
 
@@ -55,8 +63,8 @@ agent-delegate acp t3-provider         # prints a provider entry for T3 Code's s
 With that entry in place T3 Code lists the routes as models. A task
 delegated to the provider starts a run and appears as a child thread: live
 output, a Stop that cancels the run, and later messages that steer or resume
-it. The first line of the task can carry `run`'s own flags, such as
-`agent-delegate: run --repo PATH --memory-max 8G`.
+it. The [manual](docs/manual.md#acp-front) covers what a task can say about
+its checkout, memory limit and arc change.
 
 ## Where the rest is
 
