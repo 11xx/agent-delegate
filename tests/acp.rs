@@ -2915,7 +2915,7 @@ fn a_stop_during_a_reserved_resume_cancels_the_run_it_starts() {
         .into_iter()
         .find(|call| call["call"] == "reserved")
         .unwrap();
-    assert_eq!(tried["outcome"], "cancelled", "{tried}");
+    assert_eq!(tried["outcome"], "stopped", "{tried}");
     front.close();
 }
 
@@ -3112,4 +3112,43 @@ fn a_steer_withdraws_only_the_cancel_it_claimed() {
     assert!(!pending.is_null(), "the steer erased the newer Stop");
     assert_ne!(pending["id"], claimed, "{pending}");
     second.kill();
+}
+
+/// Claim: a Stop belongs to the conversation, not to the front that took
+/// it. When front B holds text for a run that takes no live input and a
+/// Stop in front A cancels that run, B drops the text, starts nothing and
+/// says in the thread that the conversation was stopped. Rejects a held
+/// turn that checks only its own cancellation and resumes the run after
+/// another front's Stop.
+#[test]
+fn a_stop_in_another_front_drops_the_text_this_front_holds() {
+    let fixture = Fixture::new();
+    let thread = ("T3CODE_THREAD_ID", "thread:fixture-stop-elsewhere");
+    let gate = fixture.root.join("gate");
+    let gate_text = gate.display().to_string();
+    let backend_gate = ("BACKEND_GATE", gate_text.as_str());
+    let mut first = fixture.start_launching(&[thread, backend_gate]);
+    let session = launching_session(&mut first, &fixture);
+    let (id, run) = holding(
+        &mut first,
+        &fixture,
+        &session,
+        "agent-delegate: run --no-steerable\n\nscenario: hold\nplain hold",
+    );
+    let mut second = fixture.start_launching(&[thread, backend_gate]);
+    let other = launching_session(&mut second, &fixture);
+    let held = second.start_prompt(&other, "next brief");
+    second.until(&other, "held", says("cannot take live input"));
+    first.cancel(&session);
+    assert_eq!(first.answer(id)["result"]["stopReason"], "cancelled");
+    let answer = second.answer(held);
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert!(was_cancelled(&fixture, &run));
+    let text = second.agent_text(&other);
+    assert!(text.contains("conversation was stopped"), "{text}");
+    assert!(!text.contains("final: next brief"), "{text}");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(fixture.runs(), [run]);
+    first.close();
+    second.close();
 }

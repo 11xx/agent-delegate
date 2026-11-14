@@ -179,9 +179,9 @@ pub enum Reservation {
     /// The session's latest run is no longer the one the launch continues:
     /// it is this one.
     Moved(String),
-    /// The turn was cancelled before the launch could be reserved; nothing
-    /// is launched.
-    Cancelled,
+    /// The conversation was stopped, by any front, since the turn started;
+    /// nothing is launched and the turn's text is dropped.
+    Stopped,
 }
 
 /// One prompt turn, as the seam sees it.
@@ -203,7 +203,8 @@ impl<'a> Turn<'a> {
     /// Reserve a launch under `label` that continues the run `parent`, as a
     /// first prompt's launch is reserved before the turn starts: a front
     /// that sees the reservation waits for it to settle, and settles it by
-    /// the label when its launch has ended unbound.
+    /// the label when its launch has ended unbound. Nothing is reserved once
+    /// any front has stopped the conversation since the turn started.
     pub fn reserve(&self, label: &str, parent: &str) -> Result<Reservation> {
         (self.hooks.reserve)(label, parent)
     }

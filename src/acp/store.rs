@@ -40,6 +40,12 @@
 //! `adopted_by`; a reservation anywhere on the chain holds back every launch
 //! and adoption on it until it is settled.
 //!
+//! Every Stop recorded or carried out advances the record's stop generation
+//! (`stops`). A turn that may launch or resume remembers the conversation's
+//! generation when it starts, and its reservation, made under the update
+//! lock, starts nothing when the generation has moved since: a Stop taken
+//! by any front reaches text another front holds.
+//!
 //! A cancel the client asked for is a [`PendingCancel`] on the record of the
 //! session that received it, until a front carries it out or withdraws it.
 //! It names the conversation's current launch: the run a reserved, unbound
@@ -109,6 +115,11 @@ pub struct SessionRecord {
     /// withdrawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_cancel: Option<PendingCancel>,
+    /// The stop generation: advanced, under the update lock, by every Stop
+    /// recorded on this session and every one carried out. A conversation's
+    /// generation is the sum over its adoption chain.
+    #[serde(default)]
+    pub stops: u64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -178,6 +189,7 @@ impl SessionRecord {
             adopted_by: None,
             title: None,
             pending_cancel: None,
+            stops: 0,
             created_at: now,
             updated_at: now,
         }

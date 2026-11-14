@@ -54,10 +54,13 @@
 //!   cannot be recorded is carried out directly before the answer, or
 //!   reported in the thread when that fails. A cancel reaches a turn at
 //!   every stage: while its route resolves, which is abandoned, while it
-//!   waits for another process's launch, and in the seam. A turn checks for
-//!   it under the update lock a cancel is recorded under, before it reserves
-//!   a launch, so a launch is either not started or named by the cancel; a
-//!   launch already started is bound before the turn stops. Under the
+//!   waits for another process's launch, and in the seam. Every Stop
+//!   recorded or carried out advances the conversation's stop generation
+//!   under the update lock, and a turn reserves a launch or resume, under
+//!   that lock, only while the generation is the one it started under, so a
+//!   launch is either not started or named by the cancel, whichever front
+//!   took the Stop; a turn holding text drops it and says the conversation
+//!   was stopped. A launch already started is bound before the turn stops. Under the
 //!   thread's update lock, a prompt read inside the window,
 //!   by this process or another on the thread, holds the cancel while it is
 //!   delivered and withdraws it once the run takes it as live input, as text

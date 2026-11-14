@@ -954,7 +954,11 @@ prompt. The front stops the turn, records the cancel on the session as
 pending, and only then answers the prompt `cancelled`. The pending cancel
 names the conversation's current launch: while a launch or resume is
 reserved and not yet bound, the run that launch produces; otherwise the
-latest run. A launch the turn had not yet reserved is not started. The
+latest run. A Stop belongs to the conversation, whichever front took it:
+every Stop recorded or carried out advances the session's stop generation,
+and a turn that started before it, in any front, starts no launch or resume
+afterwards. A turn holding text drops it and says in the thread that the
+conversation was stopped. The
 window ends 1.5 seconds, or `AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS`
 milliseconds, after the cancel. A prompt read inside the window, by this
 front or by another serving the same thread, is a steer: once the run takes
@@ -993,7 +997,8 @@ root:
 ```text
 acp/sessions/<id>/session.json   agent-delegate-acp-session/1: cwd, selected route,
                                  T3 thread, the runs it fronted, title, an
-                                 unbound launch reservation, a pending cancel
+                                 unbound launch reservation, a pending cancel,
+                                 the stop generation
 acp/sessions/<id>/brief.md       the first launch's brief
 acp/sessions/<id>/input/         later prompts given to runs, and each launch's
                                  receipt and output

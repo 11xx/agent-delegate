@@ -124,7 +124,7 @@ impl Double {
             Reservation::Held => "held",
             Reservation::Busy => "busy",
             Reservation::Moved(_) => "moved",
-            Reservation::Cancelled => "cancelled",
+            Reservation::Stopped => "stopped",
         };
         if after_cancel {
             self.append(json!({"call": "reserved", "outcome": outcome}))?;

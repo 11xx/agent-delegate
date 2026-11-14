@@ -51,6 +51,9 @@ pub const CANCEL_WINDOW_VARIABLE: &str = "AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS";
 /// The refusal of a prompt that waited a whole [`LAUNCH_WAIT`] for another
 /// process's launch, steer or cancel on its conversation.
 pub const BUSY: &str = "Another agent-delegate process is still starting, steering or stopping this conversation's run; send the message again shortly.";
+/// What a turn says when the conversation was stopped, by any front, after
+/// it started and before it could launch or resume.
+pub const STOPPED: &str = "This conversation was stopped after this message was sent, so the message was not given to the run and nothing was started.";
 /// The prefix of a listed session that names a run no session fronts.
 pub const RUN_SESSION_PREFIX: &str = "run.";
 /// The first wait before a failed cancel is retried; each failure doubles it.
@@ -585,10 +588,13 @@ impl Front {
         let mut record = store
             .read(id)?
             .ok_or_else(|| anyhow::anyhow!("session {id} has no record"))?;
+        let now = Utc::now();
+        record.stops += 1;
+        record.updated_at = now;
         let Some(target) = Self::target(&store, &record)? else {
+            store.write(&lock, &record)?;
             return Ok(None);
         };
-        let now = Utc::now();
         let pending = PendingCancel {
             id: format!("acp-cancel-{id}-{}", unique_suffix()),
             target,
@@ -622,6 +628,24 @@ impl Front {
             .rev()
             .find_map(|member| member.handles.last().cloned())
             .map(CancelTarget::Run))
+    }
+
+    /// The stop generation of `record`'s conversation: the sum of its
+    /// adoption chain's.
+    fn generation(store: &SessionStore, record: &SessionRecord) -> anyhow::Result<u64> {
+        Ok(Self::chain(store, record)?
+            .iter()
+            .map(|member| member.stops)
+            .sum())
+    }
+
+    /// The stop generation of session `id`'s conversation, zero before it
+    /// is recorded.
+    fn generation_of(store: &SessionStore, id: &str) -> anyhow::Result<u64> {
+        match store.read(id)? {
+            Some(record) => Self::generation(store, &record),
+            None => Ok(0),
+        }
     }
 
     /// Whether a launch reserved on `record`'s chain under `label` is still
@@ -760,7 +784,10 @@ impl Front {
                 .filter(|current| current.id == pending)
             {
                 match &cancelled {
-                    Ok(()) => record.pending_cancel = None,
+                    Ok(()) => {
+                        record.pending_cancel = None;
+                        record.stops += 1;
+                    }
                     Err(error) => {
                         current.attempts += 1;
                         current.last_error = Some(subprocess::redact(&format!("{error:#}")));
@@ -1227,6 +1254,7 @@ impl Front {
         let wait_until = Instant::now() + LAUNCH_WAIT;
         let mut prepared: Option<Prepared> = None;
         let mut tried = HashSet::new();
+        let mut generation = 0;
         loop {
             let lock = store.lock(scope).map_err(fault)?;
             // Checked under the lock a cancel is recorded under, so a cancel
@@ -1275,11 +1303,12 @@ impl Front {
             }
             match decision {
                 Decision::Run(record) => {
+                    let generation = Self::generation(&store, &record).map_err(fault)?;
                     drop(lock);
                     let work = later.ok_or_else(|| {
                         Ended::Fault(RpcError::internal("a run's prompt has no work"))
                     })?;
-                    return self.enter(scope, *record, work, None, steer, cancel);
+                    return self.enter(scope, *record, work, None, steer, cancel, generation);
                 }
                 Decision::Wait => {
                     drop(lock);
@@ -1292,6 +1321,7 @@ impl Front {
                 }
                 Decision::Free => match prepared.take() {
                     None => {
+                        generation = Self::generation_of(&store, id).map_err(fault)?;
                         drop(lock);
                         prepared = Some(self.prepare(
                             &store,
@@ -1304,9 +1334,11 @@ impl Front {
                         )?);
                     }
                     Some(Prepared::Attach { handle, brief }) => {
+                        let stops = store.read(id).map_err(fault)?.map_or(0, |own| own.stops);
                         store.write_brief(id, &brief).map_err(fault)?;
                         let mut record =
                             SessionRecord::new(id, cwd, selection.clone(), thread.clone());
+                        record.stops = stops;
                         record.add_handle(&handle);
                         record.title = Some(format!("run {handle}"));
                         store.write(&lock, &record).map_err(fault)?;
@@ -1321,9 +1353,13 @@ impl Front {
                             None,
                             None,
                             cancel,
+                            generation,
                         );
                     }
                     Some(Prepared::Launch { route, plan, title }) => {
+                        if Self::generation_of(&store, id).map_err(fault)? != generation {
+                            return Err(Ended::Refused(STOPPED.to_owned()));
+                        }
                         let Some(claim) = store.claim_launch(id).map_err(fault)? else {
                             drop(lock);
                             prepared = Some(Prepared::Launch { route, plan, title });
@@ -1332,8 +1368,10 @@ impl Front {
                             }
                             continue;
                         };
+                        let stops = store.read(id).map_err(fault)?.map_or(0, |own| own.stops);
                         store.write_brief(id, &plan.brief).map_err(fault)?;
                         let mut record = SessionRecord::new(id, cwd, Some(route), thread.clone());
+                        record.stops = stops;
                         record.launch = Some(LaunchIntent {
                             label: plan.label.clone(),
                             reserved_at: Utc::now(),
@@ -1351,6 +1389,7 @@ impl Front {
                             Some(claim),
                             None,
                             cancel,
+                            generation,
                         );
                     }
                 },
@@ -1484,8 +1523,10 @@ impl Front {
     }
 
     /// Reserve, for session `id`, a launch under `label` continuing its run
-    /// `parent`: busy while a reservation on its chain is live, moved when
-    /// the chain's latest run is no longer `parent`.
+    /// `parent`: stopped when the conversation's stop generation is no
+    /// longer `generation`, the one its turn started under; busy while a
+    /// reservation on its chain is live; moved when the chain's latest run is
+    /// no longer `parent`.
     #[allow(clippy::too_many_arguments)]
     fn reserve(
         &self,
@@ -1494,7 +1535,7 @@ impl Front {
         label: &str,
         parent: &str,
         claim: &Mutex<Option<LaunchLock>>,
-        cancel: &Cancel,
+        generation: u64,
     ) -> anyhow::Result<Reservation> {
         claim
             .lock()
@@ -1504,12 +1545,12 @@ impl Front {
             .store()
             .map_err(|error| anyhow::anyhow!(error.message))?;
         let lock = store.lock(scope)?;
-        if cancel.is_cancelled() {
-            return Ok(Reservation::Cancelled);
-        }
         let record = store
             .read(id)?
             .ok_or_else(|| anyhow::anyhow!("session {id} has no record"))?;
+        if Self::generation(&store, &record)? != generation {
+            return Ok(Reservation::Stopped);
+        }
         if Self::settle_chain(&store, &lock, &record)? {
             return Ok(Reservation::Busy);
         }
@@ -1591,6 +1632,10 @@ impl Front {
         Ok(())
     }
 
+    /// Hand `work` to the seam. `generation` is the conversation's stop
+    /// generation when the turn started; a reservation the turn makes
+    /// starts nothing once a Stop has moved it.
+    #[allow(clippy::too_many_arguments)]
     fn enter(
         &self,
         scope: Scope,
@@ -1599,6 +1644,7 @@ impl Front {
         claim: Option<LaunchLock>,
         steer: Option<SteerClaim>,
         cancel: &Cancel,
+        generation: u64,
     ) -> Result<StopReason, Ended> {
         let claim = Mutex::new(claim);
         let steer = Mutex::new(steer);
@@ -1615,7 +1661,7 @@ impl Front {
             Hooks {
                 bind: Box::new(|handle| self.bind(&session, scope, handle, &claim)),
                 reserve: Box::new(|label, parent| {
-                    self.reserve(&session, scope, label, parent, &claim, cancel)
+                    self.reserve(&session, scope, label, parent, &claim, generation)
                 }),
                 launch_lock: Box::new(|| {
                     claim
