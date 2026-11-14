@@ -930,22 +930,27 @@ the record, and is built on the route the one before it confirmed.
 A Claude stream-json run is asked to switch on its live session with one
 apply_flag_settings control request, then get_settings; a Pi RPC run with
 set_model when the model changes, set_thinking_level and get_state, each
-sent once the one before it is answered. The change is applied live only
-when the state read back is the whole route asked for; the run keeps its
-handle, process and turn, and the route applies from its next model request
-(applied: live). A switch the backend refuses, does not answer, or answers
-with another route in force (Claude may step a model down and still
-acknowledge; Pi clamps a level the model does not offer) is recorded as no
-change, and the reroute falls back to interrupting the run.
+sent once the one before it is answered; a refused request is followed by
+the read-back alone. The change is applied live only when the state read
+back is the whole route asked for; the run keeps its handle, process and
+turn, and the route applies from its next model request (applied: live). A
+switch the backend refuses, does not answer, or answers with another route
+in force (Claude may step a model down and still acknowledge; Pi clamps a
+level the model does not offer) is not applied, and the reroute falls back
+to interrupting the run; a read-back naming another route than the run
+records is recorded as the route in force (applied: partial, with the route
+requested and the reason). Everything the fallback needs, the session, the
+sandbox, the backend's effort and the memory pool's admission, which the
+continuation takes over, is established before the first command that can
+change the backend, and a reroute missing one is refused with the run and
+its backend untouched.
 Every other run, Codex app-server included, whose turn/start route applies
 only to later turns, is interrupted and its backend session resumed under the
 whole route as one new run, inheriting repository, sandbox, memory cap, Arc
 subject, caller, consumer and the exact completion watch target, with a brief
 saying the route changed and to continue from the state on disk and in the
-conversation (applied: resumed, with the reason it was not live). Before the
-interrupt the reroute checks the session, the sandbox, the backend's effort
-and the memory pool's admission, which the continuation takes over, then
-reserves the handoff on the run: route.json's reservation names the command,
+conversation (applied: resumed, with the reason it was not live). The
+reroute reserves the handoff on the run: route.json's reservation names the command,
 the continuation's label, the interrupt's command id and everything the
 launch needs. A detached handoff process, inheriting the run's route lock,
 interrupts the run, launches the continuation under that label and binds it;
@@ -977,7 +982,7 @@ same session. events --pending reports the old run as forwarded.
 Every run keeps its route history in route.json,
 agent-delegate-route-record/1: {schema, changes, forwarded_to,
 forwarded_from, reservation}, each change {at, command_id, requester (the
-caller as a dispatch records it), from, to, applied (live or resumed), run,
+caller as a dispatch records it), from, to, applied (live, resumed or partial), run,
 continued_by, on_behalf_of, reason, requested} with from, to and requested
 {profile, backend, provider, model, effort, selection_kind}. A continuation's
 history is written before the old run links to it, so status on either

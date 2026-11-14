@@ -1307,10 +1307,19 @@ change is applied depends on the backend:
 A live change keeps the run's handle, process and turn and applies from its
 next model request. It counts only when the state the backend reads back is
 the whole route asked for: Claude may step a model down and still acknowledge
-the change, and Pi clamps a thinking level the model does not offer. A switch
-the backend refuses, does not answer, or answers with another route in force
-is recorded as no change, and the reroute falls back to interrupting the run,
-saying why in `reason`.
+the change, and Pi clamps a thinking level the model does not offer. A
+request the backend refuses is followed by the read-back alone. A switch the
+backend refuses, does not answer, or answers with another route in force is
+not applied, and the reroute falls back to interrupting the run, saying why
+in `reason`. When the state read back is a route other than the one the run
+records, the run records it as the route in force, with a `partial` change
+naming the route asked for and why it was not applied.
+
+Everything that fallback needs is established before the first command that
+can change the backend: the backend session, the sandbox, an effort the
+backend cannot run, and the memory pool's admission, which the continuation
+takes over from the run it replaces. A reroute missing any of them is
+refused with the run and its backend untouched.
 
 A resumed change interrupts the turn and resumes the same backend session as
 one new run under the whole requested route, inheriting repository, sandbox,
@@ -1330,11 +1339,7 @@ rerouted, or that forwards, naming the run to queue it on.
 
 #### The handoff
 
-Before it interrupts anything, a resumed change checks what the continuation
-needs: the backend session, the sandbox, an effort the backend cannot run,
-and the memory pool's admission, which the continuation takes over from the
-run it replaces. It then reserves the handoff in the run's `route.json` and
-starts a detached `__reroute` process that inherits the route lock and
+A resumed change reserves the handoff in the run's `route.json` and starts a detached `__reroute` process that inherits the route lock and
 carries it out:
 
 1. It interrupts the run with its own cancel command id, and counts the run's
@@ -1393,8 +1398,12 @@ Every route change is recorded in the run's `route.json`
  "forwarded_to": "NEW"}
 ```
 
-`requester` is the caller as a dispatch records it; `requested` appears when
-the continuation runs another route than the one asked for. While a handoff
+`requester` is the caller as a dispatch records it. `applied` is `live`,
+`resumed`, or `partial` for a live switch the backend did not take whose
+read-back named another route than the run recorded: `to` is then that
+route, now in force, and `requested` the route asked for. On a resumed
+change, `requested` appears when the continuation runs another route than
+the one asked for. While a handoff
 is under way the record holds `reservation`: `command_id`, `since`, `label`,
 `interrupt` (the interrupt's cancel command id), the requested `route`,
 `requester`, `reason`, `on_behalf_of`, `trailer`, `message`, `attempts`, and

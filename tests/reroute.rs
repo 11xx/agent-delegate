@@ -640,8 +640,10 @@ fn a_live_change_the_backend_refuses_is_resumed_under_the_route() {
 
 /// Claim: a live change the backend acknowledges but answers with another
 /// model in force, as Claude does when it steps a model down, is not
-/// reported live; the run is resumed under the requested model instead.
-/// Rejects reporting and recording a route that is not running.
+/// reported live; the run records the route the backend reported, as a
+/// `partial` change, and is resumed under the requested model. Rejects
+/// reporting a route that is not running as applied, and a record that
+/// names a route the backend no longer runs.
 #[test]
 fn a_substituted_model_is_resumed_not_reported_live() {
     let fixture = Fixture::new();
@@ -655,7 +657,16 @@ fn a_substituted_model_is_resumed_not_reported_live() {
             .is_some_and(|reason| reason.contains("invented-lesser")),
         "{answer}"
     );
-    assert_eq!(fixture.meta(&old)["route"]["model"], "invented-model");
+    assert_eq!(fixture.meta(&old)["route"]["model"], "invented-lesser");
+    let record = fixture.record(&old);
+    let changes = record["changes"].as_array().unwrap();
+    assert_eq!(changes[0]["applied"], "partial", "{record}");
+    assert_eq!(changes[0]["to"]["model"], "invented-lesser", "{record}");
+    assert_eq!(
+        changes[0]["requested"]["model"], "invented-model-b",
+        "{record}"
+    );
+    assert_eq!(changes[1]["applied"], "resumed", "{record}");
     let launch = &fixture.lines("launches.jsonl")[1];
     assert!(
         launch["argv"]
@@ -1206,6 +1217,77 @@ fn a_handoff_ended_at_any_step_is_recovered() {
         assert_eq!(fixture.runs().len(), 2, "{step}");
         assert_eq!(fixture.lines("launches.jsonl").len(), 2, "{step}");
     }
+}
+
+/// Claim: everything an interrupt-and-resume fallback needs is established
+/// before the first live command, so a reroute whose continuation would not
+/// be admitted is refused with the backend untouched, even where the live
+/// switch would have stepped the model down. Rejects a partial live switch
+/// left behind a refusal, with the run recording a route it does not run.
+#[test]
+fn a_reroute_whose_fallback_would_not_be_admitted_changes_nothing() {
+    let fixture = Fixture::new();
+    let old = fixture.run("claude", &["--no-watch"]);
+    fixture.open("step-down");
+    let meminfo = fixture.root.join("low-meminfo");
+    fs::write(&meminfo, "MemAvailable: 1 kB\n").unwrap();
+    let output = fixture
+        .command()
+        .args(["reroute", &old, "--variant", "other-model", "--json"])
+        .env("AGENT_DELEGATE_MEMINFO", &meminfo)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{}", text(&output.stdout));
+    assert!(
+        text(&output.stderr).contains("would not be admitted"),
+        "{}",
+        text(&output.stderr)
+    );
+    let state = fixture.json("claude-state.json");
+    assert_eq!(
+        (&state["model"], &state["effort"]),
+        (&"invented-model".into(), &"low".into())
+    );
+    assert!(!fixture
+        .lines("input.jsonl")
+        .iter()
+        .any(|input| input["type"] == "control_request"));
+    assert_eq!(fixture.meta(&old)["route"]["model"], "invented-model");
+    assert!(fixture.record(&old).is_null());
+}
+
+/// Claim: when a live switch changed the backend and the reroute then does
+/// not complete, the run records the route the backend runs, with the
+/// reason. Rejects a run whose record names the route it had before a
+/// substitution it is running.
+#[test]
+fn a_partial_switch_left_by_an_abandoned_reroute_is_recorded() {
+    let fixture = Fixture::new();
+    let old = fixture.run("claude", &["--no-watch"]);
+    fixture.open("step-down");
+    let output = fixture
+        .command()
+        .args(["reroute", &old, "--variant", "other-model", "--json"])
+        .env("AGENT_DELEGATE_REROUTE_FAULT", "reserved")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{}", text(&output.stdout));
+    assert!(fixture.exit(&old).is_none());
+    let running = fixture.json("claude-state.json");
+    let recorded = fixture.meta(&old)["route"].clone();
+    assert_eq!(
+        (&recorded["model"], &recorded["effort"]),
+        (&running["model"], &running["effort"]),
+        "recorded {recorded} while the backend runs {running}"
+    );
+    let record = fixture.record(&old);
+    assert_eq!(record["changes"][0]["applied"], "partial", "{record}");
+    assert!(
+        record["changes"][0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("invented-lesser")),
+        "{record}"
+    );
 }
 
 /// Claim: the continuation is watched for exactly the session the old run

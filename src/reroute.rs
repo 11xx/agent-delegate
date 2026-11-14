@@ -51,6 +51,11 @@ pub enum Applied {
     /// The run's turn was interrupted and its backend session resumed under
     /// the route as another run, which the handle forwards to.
     Resumed,
+    /// The backend's live session did not take the route asked for, and
+    /// reported running another than the run recorded: `to` is the route it
+    /// reported, which the run records as in force. The change itself was
+    /// not applied.
+    Partial,
 }
 
 impl Applied {
@@ -58,6 +63,7 @@ impl Applied {
         match self {
             Self::Live => "live",
             Self::Resumed => "resumed",
+            Self::Partial => "partial",
         }
     }
 }

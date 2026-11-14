@@ -1288,7 +1288,7 @@ struct SteerArgs {
     json: bool,
 }
 
-const REROUTE_HELP: &str = "The route is named as run names it: --variant of the run's profile, a directed tuple (--model, --effort, --provider, --reason), or neither for the profile's default route. It is resolved or validated through agent-routing as a dispatch's is, and a prohibited tier, an effort the backend cannot run, another backend or another provider is refused with the run untouched. Route changes of one run happen one at a time. A Claude stream-json or Pi RPC run is asked to switch on its live session and keeps its process and handle when the state it reads back is the whole route asked for (applied: live). Any other run, and one whose switch is refused or not confirmed, has its turn interrupted and its backend session resumed under the route as a new run, inheriting repository, memory cap, sandbox, Arc subject, caller, consumer and completion watch, with a brief saying to continue (applied: resumed, with the reason); the handle forwards to that run. The handoff is reserved on the run first and carried out by a detached process, so it completes, or is recovered by the next reader of the run, if this command ends; repeating it with the same --command-id carries it out or answers what it did. A cancel of the run during a reroute cancels the work. --message or --brief is delivered with the change. An ended run is refused: resume it with a route. So are hosted runs, computer-use rounds, runs with a queued follow-up and shared-daemon Codex turns.";
+const REROUTE_HELP: &str = "The route is named as run names it: --variant of the run's profile, a directed tuple (--model, --effort, --provider, --reason), or neither for the profile's default route. It is resolved or validated through agent-routing as a dispatch's is, and a prohibited tier, an effort the backend cannot run, another backend or another provider is refused with the run untouched. Route changes of one run happen one at a time. A Claude stream-json or Pi RPC run is asked to switch on its live session and keeps its process and handle when the state it reads back is the whole route asked for (applied: live). Any other run, and one whose switch is refused or not confirmed, has its turn interrupted and its backend session resumed under the route as a new run, inheriting repository, memory cap, sandbox, Arc subject, caller, consumer and completion watch, with a brief saying to continue (applied: resumed, with the reason); the handle forwards to that run. Everything that fallback needs, the session, sandbox, effort and memory admission, is checked before the first live command, and a reroute missing one is refused with the run untouched. The handoff is reserved on the run first and carried out by a detached process, so it completes, or is recovered by the next reader of the run, if this command ends; repeating it with the same --command-id carries it out or answers what it did. A cancel of the run during a reroute cancels the work. --message or --brief is delivered with the change. An ended run is refused: resume it with a route. So are hosted runs, computer-use rounds, runs with a queued follow-up and shared-daemon Codex turns.";
 
 #[derive(Debug, Args)]
 struct RerouteArgs {
@@ -3775,7 +3775,10 @@ fn recorded_reroute(
         .changes
         .iter()
         .rev()
-        .find(|change| change.command_id == command_id)
+        .find(|change| {
+            change.command_id == command_id
+                && change.applied != agent_delegate::reroute::Applied::Partial
+        })
         .map(|change| RerouteAnswer::of(change, &resolved.paths.handle)))
 }
 
@@ -3828,15 +3831,39 @@ fn reroute_once(
             .filter(|old| *old != new)
             .map(|old| (old.to_owned(), new.clone()))
     });
-    let reason = match agent_delegate::control::live_reroute_unavailable(paths)? {
+    let mut reservation = agent_delegate::reroute::Reservation {
+        command_id: command_id.to_owned(),
+        since: Utc::now(),
+        label: agent_delegate::reroute::continuation_label(&meta.label, &paths.handle, command_id),
+        interrupt: format!("{command_id}-interrupt"),
+        route: serde_json::to_value(&route)?,
+        requester: requester.clone(),
+        reason: String::new(),
+        on_behalf_of: coordinate.clone(),
+        trailer: trailer.clone(),
+        message: message.clone(),
+        attempts: 0,
+        cancel: None,
+    };
+    // Everything an interrupt-and-resume continuation needs is established
+    // before the first command that can change the backend, so a live
+    // switch the backend does not take always has it to fall back on: its
+    // session, its sandbox, an effort or model the backend cannot run, and
+    // the memory pool's admission, which the continuation takes over from
+    // the run it replaces.
+    let session_id = continuation_session(paths, &meta)?;
+    let (plan, brief) = continuation_plan(paths, &meta, &reservation, &route, &session_id)?;
+    build_invocation(&plan, None, &brief, None)?;
+    check_continuation_admission(store, &plan)?;
+    reservation.reason = match agent_delegate::control::live_reroute_unavailable(paths)? {
         None => match reroute_live(
             paths,
             &meta,
             &route,
             command_id,
-            requester.clone(),
-            coordinate.clone(),
-            trailer.clone(),
+            requester,
+            coordinate,
+            trailer,
             message.as_deref(),
         )? {
             Ok(answer) => return Ok(answer),
@@ -3844,29 +3871,6 @@ fn reroute_once(
         },
         Some(reason) => reason,
     };
-    let meta = paths.read_meta()?;
-    let reservation = agent_delegate::reroute::Reservation {
-        command_id: command_id.to_owned(),
-        since: Utc::now(),
-        label: agent_delegate::reroute::continuation_label(&meta.label, &paths.handle, command_id),
-        interrupt: format!("{command_id}-interrupt"),
-        route: serde_json::to_value(&route)?,
-        requester,
-        reason,
-        on_behalf_of: coordinate,
-        trailer,
-        message,
-        attempts: 0,
-        cancel: None,
-    };
-    // Everything the continuation needs is checked before the turn is
-    // interrupted: its session, its sandbox, an effort or model the backend
-    // cannot run, and the memory pool's admission, which the continuation
-    // takes over from the run it replaces.
-    let session_id = continuation_session(paths, &meta)?;
-    let (plan, brief) = continuation_plan(paths, &meta, &reservation, &route, &session_id)?;
-    build_invocation(&plan, None, &brief, None)?;
-    check_continuation_admission(store, &plan)?;
     agent_delegate::reroute::reserve(paths, reservation)?;
     hand_off(store, paths, command_id, lock)
 }
@@ -4257,7 +4261,9 @@ fn check_continuation_admission(store: &RunStore, plan: &LaunchPlan) -> Result<(
     );
     memory::admit(&pool, &usage, &host, 0, false)
         .map(|_| ())
-        .context("refused: the continuation would not be admitted, so the run was not interrupted")
+        .context(
+        "refused: a continuation of the run would not be admitted, so its route was not changed",
+    )
 }
 
 /// Exit at `step` on a reservation's first attempt when the build asks for

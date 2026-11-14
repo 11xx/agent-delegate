@@ -157,6 +157,10 @@ struct LiveReroute {
     /// How many of `requests` were written.
     #[serde(default)]
     written: usize,
+    /// The backend's refusal of a request before the last, after which only
+    /// the state is read back, to learn the route the refusal left in force.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused: Option<String>,
     /// `in-flight` until its first request is written, `sent` until the
     /// backend's state is read back, then `applied` when that state is the
     /// whole route asked for, `rejected` when a request was refused or the
@@ -1167,7 +1171,9 @@ pub struct LiveRerouteOutcome {
 /// once every earlier change has settled, and is `applied` only when the
 /// state the backend reads back is the whole of `route`; the supervisor then
 /// records it on the run before this returns: the route in force, the change
-/// in the route record and a `route-changed` event. A change the backend
+/// in the route record and a `route-changed` event. A change not applied
+/// whose read-back names another route than the run records leaves that
+/// route recorded as in force, as a `partial` change. A change the backend
 /// does not answer in time is settled `unconfirmed`. Repeating a command id
 /// answers its recorded outcome. The caller serializes route changes of one
 /// run ([`crate::reroute::RouteLock`]).
@@ -1227,6 +1233,7 @@ pub fn request_live_reroute(
             on_behalf_of,
             requests: live_requests(backend, command_id, &meta.route, route)?,
             written: 0,
+            refused: None,
             outcome: "in-flight".into(),
             detail: None,
             sent_at: None,
@@ -1261,6 +1268,7 @@ pub fn request_live_reroute(
                 "unconfirmed",
                 Some("the run's supervisor did not carry the route change to the backend".into()),
                 None,
+                None,
             )?;
             continue;
         }
@@ -1268,13 +1276,25 @@ pub fn request_live_reroute(
     }
 }
 
-/// Settle a live route change command, recording an applied one on the run.
+/// The route a backend reported running after a live route change: its
+/// provider when the backend names it, model and effort.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InForce {
+    provider: Option<String>,
+    model: String,
+    effort: String,
+}
+
+/// Settle a live route change command, recording an applied one on the run,
+/// and, for one not applied, the route `in_force` the backend reported when
+/// it differs from the route the run records.
 fn settle_reroute(
     paths: &RunPaths,
     command_id: &str,
     outcome: &str,
     detail: Option<String>,
     sent_at: Option<chrono::DateTime<chrono::Utc>>,
+    in_force: Option<InForce>,
 ) -> Result<()> {
     paths.with_cancel_lock(|| {
         let mut controls = read_controls(paths)?;
@@ -1317,9 +1337,53 @@ fn settle_reroute(
                     requested: None,
                 },
             )?;
+        } else if let Some(in_force) = in_force {
+            record_route_in_force(paths, &settled, &in_force)?;
         }
         write_controls(paths, &controls)
     })
+}
+
+/// Record on the run the route `in_force` a backend reported after it did
+/// not take `change`, when that is not the route the run records: the route
+/// in force, and a `partial` change saying why.
+fn record_route_in_force(paths: &RunPaths, change: &LiveReroute, in_force: &InForce) -> Result<()> {
+    let before = paths.read_meta()?.route;
+    let recorded = serde_json::to_value(&before)?;
+    let provider = in_force.provider.as_deref().unwrap_or(&before.provider);
+    if model_names(&recorded).contains(&in_force.model.as_str())
+        && in_force.effort == before.effort
+        && provider == before.provider
+    {
+        return Ok(());
+    }
+    let mut running = before.clone();
+    running.model = in_force.model.clone();
+    running.effort = in_force.effort.clone();
+    running.provider = provider.to_owned();
+    running.backend_model = None;
+    running.canonical_model = None;
+    paths.modify_meta(|meta| meta.route = running.clone())?;
+    let requested: crate::Route =
+        serde_json::from_value::<crate::route::RouteJson>(change.route.clone())
+            .context("read the route change's route")?
+            .into();
+    crate::reroute::record_live_change(
+        paths,
+        &crate::reroute::RouteChange {
+            at: chrono::Utc::now(),
+            command_id: change.command_id.clone(),
+            requester: change.requester.clone(),
+            from: (&before).into(),
+            to: (&running).into(),
+            applied: crate::reroute::Applied::Partial,
+            run: paths.handle.clone(),
+            continued_by: None,
+            on_behalf_of: None,
+            reason: change.detail.clone(),
+            requested: Some((&requested).into()),
+        },
+    )
 }
 
 /// The answer to request `id` in the backend's output, if it arrived:
@@ -1386,15 +1450,47 @@ fn serve_reroutes(paths: &RunPaths, backend: &str, stdin: &mut impl Write, contr
             None => break,
         }
     }
-    if let Some((_, Err(detail))) = answers.iter().find(|(_, answer)| answer.is_err()) {
-        let _ = settle_reroute(
-            paths,
-            &command.command_id,
-            "rejected",
-            Some(format!("the backend refused the route change: {detail}")),
-            None,
-        );
-        return;
+    let read_back = command.requests.last().map(|request| request.id.as_str());
+    if let Some((id, Err(detail))) = answers.iter().find(|(_, answer)| answer.is_err()) {
+        if Some(*id) == read_back {
+            let unread = format!("it did not report the route in force ({detail})");
+            let detail = match &command.refused {
+                Some(refused) => {
+                    format!("the backend refused the route change: {refused}; {unread}")
+                }
+                None => format!("the backend took the route change, but {unread}"),
+            };
+            let _ = settle_reroute(
+                paths,
+                &command.command_id,
+                "rejected",
+                Some(detail),
+                None,
+                None,
+            );
+            return;
+        }
+        if command.refused.is_none() {
+            // A refusal may leave part of the change in force: skip to the
+            // read-back, so the route left in force is known.
+            let detail = detail.clone();
+            let _ = paths.with_cancel_lock(|| {
+                let mut controls = read_controls(paths)?;
+                if let Some(entry) = controls
+                    .reroute
+                    .iter_mut()
+                    .find(|entry| entry.command_id == command.command_id)
+                {
+                    let last = entry.requests.len().saturating_sub(1);
+                    if entry.written <= last {
+                        entry.requests.drain(entry.written..last);
+                    }
+                    entry.refused = Some(detail.clone());
+                }
+                write_controls(paths, &controls)
+            });
+            return;
+        }
     }
     if answers.len() < command.written {
         if command.sent_at.is_some_and(|sent| {
@@ -1408,6 +1504,7 @@ fn serve_reroutes(paths: &RunPaths, backend: &str, stdin: &mut impl Write, contr
                     "the backend did not answer the route change; the route in force is unknown"
                         .into(),
                 ),
+                None,
                 None,
             );
         }
@@ -1438,18 +1535,67 @@ fn serve_reroutes(paths: &RunPaths, backend: &str, stdin: &mut impl Write, contr
                 "rejected",
                 Some(format!("backend input failed: {error}")),
                 None,
+                None,
             ),
         };
         return;
     }
-    let (outcome, detail) = match route_mismatch(backend, &command.route, &answers) {
-        Some(detail) => ("rejected", detail),
-        None => (
+    let in_force = reported_route(backend, &answers);
+    let (outcome, detail) = match (
+        &command.refused,
+        route_mismatch(backend, &command.route, &answers),
+    ) {
+        (Some(refused), _) => (
+            "rejected",
+            format!("the backend refused the route change: {refused}"),
+        ),
+        (None, Some(detail)) => ("rejected", detail),
+        (None, None) => (
             "applied",
             "the backend reported the whole route in force".to_owned(),
         ),
     };
-    let _ = settle_reroute(paths, &command.command_id, outcome, Some(detail), None);
+    let _ = settle_reroute(
+        paths,
+        &command.command_id,
+        outcome,
+        Some(detail),
+        None,
+        in_force,
+    );
+}
+
+/// The route the backend reported in force in the last of `answers`, the
+/// state read back after a route change.
+fn reported_route(
+    backend: &str,
+    answers: &[(&str, std::result::Result<serde_json::Value, String>)],
+) -> Option<InForce> {
+    let state = answers
+        .last()
+        .and_then(|(_, answer)| answer.as_ref().ok())?;
+    let text = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    match backend {
+        "claude" => {
+            let applied = &state["response"]["applied"];
+            Some(InForce {
+                provider: None,
+                model: text(&applied["model"])?,
+                effort: text(&applied["effort"])?,
+            })
+        }
+        "pi" => Some(InForce {
+            provider: text(&state["model"]["provider"]),
+            model: text(&state["model"]["id"])?,
+            effort: text(&state["thinkingLevel"])?,
+        }),
+        _ => None,
+    }
 }
 
 /// The names a route's model may be reported under.
@@ -1519,6 +1665,7 @@ fn close_reroutes(paths: &RunPaths) {
             &command.command_id,
             "rejected",
             Some("backend input closed before the route change was confirmed".into()),
+            None,
             None,
         );
     }
