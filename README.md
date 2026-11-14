@@ -1286,8 +1286,11 @@ every completion adapter (the Codex watch and hook, `attach`, `events` and
 the consumer's skips the run, whoever its caller is, and a dispatch arms no
 completion watch for it, so an id shared by two namespaces reaches one
 party. An adapter selecting by `--caller-session` names its harness with
-`--caller-harness`; without it, the harness each run recorded for its caller
-stands in. A run without one
+`--caller-harness`; without it, the adapter's harness is the one its own
+environment names, detected as a dispatch detects its caller (from
+`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `PI_SESSION_ID` or
+`OPENCODE_SESSION`), and an environment naming none or several selects no
+run with a consumer of record. A run without one
 is delivered by its caller's adapters. A consumer of record belongs to the
 launch that names it: a `resume`, `fork` or `rerun` without `--consumer`,
 and the resume a queued `follow-up` starts, have none, so a continuation

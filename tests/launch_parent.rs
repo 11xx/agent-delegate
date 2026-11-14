@@ -699,7 +699,12 @@ fn a_consumer_of_record_matches_its_kind_as_well_as_its_id() {
             "--json",
         ],
     ] {
-        let output = fixture.command().args(&selection).output().unwrap();
+        let output = fixture
+            .command()
+            .args(&selection)
+            .env("CODEX_THREAD_ID", CODEX_CALLER)
+            .output()
+            .unwrap();
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(!stdout.contains(&collided), "{selection:?}: {stdout}");
@@ -725,6 +730,80 @@ fn a_consumer_of_record_matches_its_kind_as_well_as_its_id() {
     assert!(!stdout.contains(&delivered), "a Claude adapter: {stdout}");
     fixture.wait(&collided);
     fixture.wait(&delivered);
+}
+
+/// Claim: an adapter that does not name its harness matches a consumer of
+/// record by the harness of its own process, detected from its environment
+/// as caller capture detects it. With caller and consumer `codex:S`,
+/// `attach` and `events` selecting by S select the run only from a Codex
+/// environment: not from a Claude or Pi session with the same id, nor from
+/// an environment naming no harness or two. A run without a consumer of
+/// record is selected as before. Rejects using the run's own recorded
+/// harness in place of the adapter's.
+#[test]
+fn an_adapter_without_its_harness_matches_by_its_own_environment() {
+    let fixture = Fixture::new();
+    let own = format!("codex:{CODEX_CALLER}");
+    let caller = [
+        "--caller-harness",
+        "codex",
+        "--caller-session",
+        CODEX_CALLER,
+    ];
+    let consumed =
+        fixture.launch(
+            fixture
+                .run("claude")
+                .args(caller)
+                .args(["--consumer", &own, "--no-watch"]),
+        );
+    let plain = fixture.launch(fixture.run("claude").args(caller).arg("--no-watch"));
+    let selected = |environment: &[(&str, &str)], selection: &[&str]| -> String {
+        let output = fixture
+            .command()
+            .args(selection)
+            .envs(environment.iter().copied())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let attach = [
+        "attach",
+        "--caller-session",
+        CODEX_CALLER,
+        "--consumer",
+        "native-tasks",
+    ];
+    let events = ["events", "--caller-session", CODEX_CALLER];
+    for (environment, expected) in [
+        (vec![("CODEX_THREAD_ID", CODEX_CALLER)], true),
+        (vec![("CLAUDE_CODE_SESSION_ID", CODEX_CALLER)], false),
+        (vec![("PI_SESSION_ID", CODEX_CALLER)], false),
+        (vec![], false),
+        (
+            vec![
+                ("CODEX_THREAD_ID", CODEX_CALLER),
+                ("CLAUDE_CODE_SESSION_ID", CODEX_CALLER),
+            ],
+            false,
+        ),
+    ] {
+        for selection in [&attach[..], &events[..]] {
+            let stdout = selected(&environment, selection);
+            assert_eq!(
+                stdout.contains(&consumed),
+                expected,
+                "{environment:?} {selection:?}: {stdout}"
+            );
+            assert!(
+                stdout.contains(&plain),
+                "{environment:?} {selection:?}: {stdout}"
+            );
+        }
+    }
+    fixture.wait(&consumed);
+    fixture.wait(&plain);
 }
 
 /// Claim: a resume's prompt opens with the marker naming the session that

@@ -425,8 +425,9 @@ by status and the dispatch event as {kind, id}, matched by kind and id both:
 every completion adapter (Codex watch and hook, attach, events and ack by
 --caller-session) whose harness and session are not the consumer's skips such
 a run, and no dispatch watch is armed for it. attach, events and ack take
---caller-harness for the adapter's harness, else each run's recorded caller
-harness stands in. resume, fork
+--caller-harness for the adapter's harness, else the harness the invoking
+process's environment names, as caller capture detects it; naming none or
+several selects no run with a consumer of record. resume, fork
 and rerun take --consumer too; a continuation without it, and a queued
 follow-up's resume, has no consumer of record. A run without one is
 delivered by its caller's adapters. t3_thread is the T3 Code

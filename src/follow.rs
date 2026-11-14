@@ -713,7 +713,7 @@ fn hosted_summary(
 /// Discover live runs and pending terminal results since the first attach,
 /// of the runs the caller `session` dispatched: of its `harness` when named,
 /// and with a consumer of record only when that consumer is the session in
-/// `harness`, or, unnamed, in the harness the run recorded for its caller.
+/// `harness`, or, unnamed, in the harness this process's environment names.
 pub fn attach(
     store: &RunStore,
     harness: Option<&str>,
@@ -764,9 +764,9 @@ pub fn attach(
             let selected = event.caller.as_ref().is_some_and(|caller| {
                 caller.session == session
                     && harness.is_none_or(|harness| caller.harness == harness)
-                    && events::delivers_to(
+                    && events::delivers_as(
                         events::consumer_in(&event.data).as_ref(),
-                        harness.unwrap_or(&caller.harness),
+                        harness.or(events::invoking_harness()),
                         session,
                     )
             });

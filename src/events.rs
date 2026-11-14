@@ -178,6 +178,26 @@ pub fn capture_caller(
     }
 }
 
+/// The harness of this process, detected from its environment as
+/// [`capture_caller`] detects a caller: none when the environment names no
+/// harness session or more than one.
+pub fn invoking_harness() -> Option<&'static str> {
+    static HARNESS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HARNESS
+        .get_or_init(|| capture_caller(None, None).0.map(|caller| caller.harness))
+        .as_deref()
+}
+
+/// Whether an adapter of harness `kind`, or of no known harness, serving
+/// `session` may deliver a run whose consumer of record is `consumer`: one
+/// of no known harness delivers only runs without a consumer of record.
+pub fn delivers_as(consumer: Option<&Consumer>, kind: Option<&str>, session: &str) -> bool {
+    match kind {
+        Some(kind) => delivers_to(consumer, kind, session),
+        None => consumer.is_none(),
+    }
+}
+
 /// The variable T3 Code sets, in every agent process it starts, to the T3
 /// thread that process serves.
 pub const T3_THREAD_VARIABLE: &str = "T3CODE_THREAD_ID";

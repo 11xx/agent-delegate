@@ -1036,7 +1036,9 @@ struct AttachArgs {
     caller_session: String,
     /// The harness of the caller session: only runs it dispatched are
     /// discovered, and a consumer of record must be this harness's session.
-    /// Without it, the harness each run recorded for its caller is used.
+    /// Without it, the harness this process's environment names is used for
+    /// the consumer, and a run with a consumer of record is skipped when the
+    /// environment names none or several.
     #[arg(long, value_name = "HARNESS")]
     caller_harness: Option<String>,
     /// Native task consumer whose live follower claims suppress rows.
@@ -5058,14 +5060,15 @@ impl<'a> CallerSelector<'a> {
 
     /// Whether `meta`'s run was dispatched by this session and may be
     /// delivered to it: its consumer of record, if any, is this session in
-    /// the adapter's harness, or, with none named, the caller's harness.
+    /// the adapter's harness, named or else detected from this process's
+    /// environment. With neither, a run with a consumer is not selected.
     fn selects(&self, meta: &RunMeta) -> bool {
         meta.caller.as_ref().is_some_and(|caller| {
             caller.session == self.session
                 && self.harness.is_none_or(|harness| caller.harness == harness)
-                && agent_delegate::events::delivers_to(
+                && agent_delegate::events::delivers_as(
                     meta.consumer.as_ref(),
-                    self.harness.unwrap_or(&caller.harness),
+                    self.harness.or(agent_delegate::events::invoking_harness()),
                     self.session,
                 )
         })
