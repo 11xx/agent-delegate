@@ -6,7 +6,8 @@
 //! [`t3_variable`]), so no process anything in the front starts, a library's
 //! included, inherits them. Every subprocess the front starts itself, the
 //! launcher of runs included, is built by [`child_command`], which removes
-//! them as well, with the variables naming a harness session the front runs
+//! them as well. Only a T3 bridge call restores its endpoint and authorization.
+//! The helper also removes the variables naming a harness session the front runs
 //! inside ([`HARNESS_SESSION_VARIABLES`]). Text that leaves the front, on stdout or stderr, passes
 //! [`redact`], which replaces the credential's value wherever a subprocess
 //! or anything else put it.
@@ -169,26 +170,29 @@ pub fn run(
     deadline: Duration,
     cancel: Option<&Cancel>,
 ) -> Result<Finished, Stopped> {
-    let started = Instant::now();
-    let until = started + deadline;
     let mut command = child_command(program);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
+    command.args(args);
+    run_command(command, deadline, cancel)
+}
+
+/// Run a prepared command with bounded output and lifetime. Only the T3
+/// bridge restores the withheld MCP access on a child command.
+pub(super) fn run_command(
+    mut command: Command,
+    deadline: Duration,
+    cancel: Option<&Cancel>,
+) -> Result<Finished, Stopped> {
+    let until = Instant::now() + deadline;
     let mut child = command
-        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
-        .map_err(|error| {
-            Stopped::Failed(anyhow::Error::new(error).context(format!(
-                "run {} {}",
-                Path::new(program).display(),
-                args.join(" ")
-            )))
-        })?;
+        .map_err(|error| Stopped::Failed(anyhow::Error::new(error).context("start subprocess")))?;
     let (sender, received) = mpsc::channel();
     for (index, stream) in [
         child
