@@ -692,36 +692,44 @@ pub fn resolve_route(request: &RouteRequest) -> Result<Route> {
 /// caller; `program` only says which process to ask, so a caller that must
 /// not depend on the process-wide `PATH` can name the resolver directly.
 pub fn resolve_route_from(program: impl AsRef<OsStr>, request: &RouteRequest) -> Result<Route> {
-    if request.author.is_some() && request.profile != "review" {
-        bail!("refused: --author requires --profile review (or a review variant)");
-    }
+    check_resolution_request(request)?;
     let output = Command::new(program)
         .args(route_command_args(request))
         .stdin(Stdio::null())
         .output()
         .context("run agent-routing route resolver")?;
+    interpret_resolution(request, output.status, &output.stdout, &output.stderr)
+}
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+/// Refuse a request no resolver is asked about.
+pub(crate) fn check_resolution_request(request: &RouteRequest) -> Result<()> {
+    if request.author.is_some() && request.profile != "review" {
+        bail!("refused: --author requires --profile review (or a review variant)");
+    }
+    Ok(())
+}
+
+/// The route a resolver process answered for `request`, or its refusal, from
+/// the process's exit status and output.
+pub(crate) fn interpret_resolution(
+    request: &RouteRequest,
+    status: std::process::ExitStatus,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<Route> {
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(stderr);
         if let Some(refusal) = parse_refusal(&stderr) {
             bail!("{}", describe_refusal(&refusal));
         }
         let detail = stderr.trim();
         if detail.is_empty() {
-            bail!(
-                "agent-routing route resolution failed with {}",
-                output.status
-            );
+            bail!("agent-routing route resolution failed with {status}");
         }
-        bail!(
-            "agent-routing route resolution failed with {}: {detail}",
-            output.status
-        );
+        bail!("agent-routing route resolution failed with {status}: {detail}");
     }
-
-    let stdout =
-        String::from_utf8(output.stdout).context("agent-routing returned non-UTF-8 JSON")?;
-    let mut route = parse_route(&stdout)?;
+    let stdout = std::str::from_utf8(stdout).context("agent-routing returned non-UTF-8 JSON")?;
+    let mut route = parse_route(stdout)?;
     route.author = request.author.clone();
     Ok(route)
 }

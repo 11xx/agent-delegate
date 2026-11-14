@@ -365,7 +365,9 @@ fn is_lifecycle(kind: &str) -> bool {
     )
 }
 
-fn lock(path: &Path, deadline: Option<Instant>) -> Result<File> {
+/// Take an exclusive `flock` on `path`, creating it, waiting until `deadline`
+/// when one is given and indefinitely otherwise.
+pub(crate) fn lock(path: &Path, deadline: Option<Instant>) -> Result<File> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
