@@ -4,6 +4,30 @@ pub fn cli_guide() -> &'static str {
 Use this tool for bounded backend dispatches. The caller chooses the profile,
 backend and follow-up shape; the retained handle is the authority for one run.
 
+ROUTING
+  With agent-routing on PATH a profile resolves the model, a named
+  --model/--effort/--provider/--reason tuple is validated, and prohibited
+  tiers and the pool guard refuse. Without it a run is unrouted: --model,
+  --effort and --provider, any of them, go to the backend as given, each
+  one left out is the backend's own default, --profile still sets the
+  sandbox and lifecycle, and a variant is refused. Follow-ups, rerun,
+  reroute and swarm lanes follow the same rule, keeping a run's own values
+  unless new ones are named; a follow-up of an unrouted run is refused once
+  routing is on PATH unless it names a route. The routing setting is
+  --routing auto|required|off, then AGENT_DELEGATE_ROUTING, then "routing"
+  in config.json, then auto: auto routes when agent-routing is on PATH,
+  required refuses without it, naming the setting, off never runs it. The
+  flag reaches every agent-delegate process the command starts and no
+  backend. Only absence switches: an agent-routing on PATH that fails, does
+  not answer in time or answers what does not parse refuses. An unrouted
+  run's route records selection_kind unrouted, unrouted {cause: absent|off,
+  backend_default: [...]} and only the values named, with no route_version
+  or stability; the launch line, status, list, the receipt, the dispatched
+  event and the Arc dispatch (unrouted <model>#<effort> via <backend>,
+  backend-default for a value left out) say unrouted. An unrouted review
+  records review.independence unassessed with its reason, and no
+  independence claim.
+
 OPTIONAL CHAT ON STEROIDS WORKERS
   agent-delegate cos health
   agent-delegate cos delegate --request-file job.json
@@ -101,11 +125,14 @@ ACP FRONT (T3 CODE)
   session (acp:SESSION) as consumer of record and no caller unless a
   directive names one, and closing the front stops none of them
   except through a pending cancel. The model selector lists the launchable
-  routes of agent-routing routes --json, cached and refreshed hourly. A first
+  routes of agent-routing routes --json, cached and refreshed hourly; unrouted,
+  it lists each installed backend as BACKEND/implement running its default,
+  reads and writes no route cache and never runs agent-routing. A first
   prompt launches the selected route with the text as brief, --repo
   defaulting to the session's cwd (T3's diff view follows the thread's
   workspace, not --repo); a first line `agent-delegate: run <flags>` adds
-  run's flags, refusing route and brief flags, and `agent-delegate: handle
+  run's flags, refusing route and brief flags (unrouted, --model, --effort,
+  --provider and --reason are taken as given), and `agent-delegate: handle
   HANDLE` fronts an existing run. Refusals are agent messages. Later prompts
   go to the latest run: a steer while it is live and accepts it, a queued
   resume once it ended; text a live run cannot take or refuses is held by the
@@ -949,7 +976,8 @@ reroute HANDLE [--variant VARIANT | --model M --effort E --provider P --reason T
 changes the route of a live run: its effort, and its model within the run's
 backend and provider. The route is named as run names it, a variant of the
 run's own profile or a directed tuple with the same opt-ins, and resolved or
-validated by agent-routing as a dispatch's is. A prohibited tier, an effort
+validated by agent-routing as a dispatch's is; unrouted, a named model or
+effort replaces the run's own as given and a variant is refused. A prohibited tier, an effort
 the backend cannot run, another backend (--backend may only name the run's
 own), another provider and the route the run already has are refused before
 the run is touched. Route changes of one run happen one at a time: each holds
@@ -1234,7 +1262,8 @@ pending command. Omitting --author retains the recorded review result.
 --author cannot accompany a directed tuple. --reason belongs to the complete
 --model/--effort/--provider/--reason tuple, not to resolved review dispatch.
 
-agent-delegate owns dispatch mechanics; agent-routing owns route policy. The
+agent-delegate owns dispatch mechanics; agent-routing, when installed, owns
+route policy (see ROUTING in the guide for an unrouted run). The
 caller picks the profile, and the resolver names the model, unless the caller
 names one directly. Directed mode keeps --profile and --backend as the
 execution shape and adds --model, --effort, --provider and a --reason
@@ -1351,8 +1380,8 @@ have unknown reporting.
 
 pub fn backend_contracts() -> &'static str {
     r#"agent-delegate owns backend invocation mechanics only. The caller selects a
-task profile and whether to start, resume, or fork; agent-routing owns route
-policy, agent-status owns registry observations, and tapes owns transcript
+task profile and whether to start, resume, or fork; agent-routing, when
+installed, owns route policy, agent-status owns registry observations, and tapes owns transcript
 recovery.
 
 cos (optional; separate from run --backend)

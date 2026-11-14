@@ -25,6 +25,11 @@
 //! list lacks is looked up in routing's list first, within the same bound,
 //! and is refused only when routing does not list it either, naming the
 //! `route_version` the list came from.
+//!
+//! A front that is not routed, because its routing setting is `off` or, under
+//! `auto`, no routing program is there, offers each backend whose program is
+//! on `PATH` as `<backend>/implement`, running the backend's own default. It
+//! reads and writes no cache and never runs the routing program.
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};

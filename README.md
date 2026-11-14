@@ -10,9 +10,9 @@ Another session on the same machine can use that handle to wait for the run,
 read its conversation, resume it or cancel it, change its model or effort
 while it works, and steer it while it runs on Claude Code, Codex or Pi.
 
-The model and effort come from a routing profile the caller names, resolved
-by `agent-routing`, so a prohibited model tier is refused before anything
-starts.
+The caller names the model and effort, or leaves them to the backend's
+default. With `agent-routing` on `PATH`, a routing profile picks them
+instead and a prohibited model tier is refused before anything starts.
 
 A run is plain files in a state directory. Under a systemd user manager each
 run has its own scope and memory limit, so closing the terminal or the
@@ -31,8 +31,8 @@ that is only checked at launch, and a run can end with the control group of
 the process that started it. From a checkout, run
 `cargo install --path . --locked`; the pinned toolchain is Rust 1.97.
 
-At run time it needs `agent-routing` on `PATH` and the CLI of each backend
-it is asked to use, already signed in.
+At run time it needs the CLI of each backend it is asked to use, already
+signed in.
 
 ## Hand off a task
 
@@ -50,8 +50,12 @@ agent-delegate wait HANDLE             # block until it ends
 agent-delegate resume --brief next.md HANDLE   # continue the same backend session
 ```
 
-`--profile` names the shape of the work and `--backend` the CLI that does it;
-routing picks the model. `--memory-max 8G` asks for that limit,
+`--profile` names the shape of the work, its sandbox and lifecycle, and
+`--backend` the CLI that does it. Without agent-routing, `--model` and
+`--effort` go to the backend as given and the backend's default runs when
+they are left out; with it, the profile resolves the model, a named one is
+validated, and `--variant` picks another route of the profile
+([Routing](docs/manual.md#routing)). `--memory-max 8G` asks for that limit,
 `--arc --change ID` records the dispatch in [arc](https://github.com/11xx/arc),
 and `cancel HANDLE` stops a run.
 
@@ -61,7 +65,8 @@ and `cancel HANDLE` stops a run.
 agent-delegate acp t3-provider         # prints a provider entry for T3 Code's settings
 ```
 
-With that entry in place T3 Code lists the routes as models. A task
+With that entry in place T3 Code lists the routes as models, or, without
+agent-routing, each installed backend. A task
 delegated to the provider starts a run and appears as a child thread: live
 output, a Stop that cancels the run, later messages that steer or resume
 it, and a model change on the thread that reroutes the run. The [manual](docs/manual.md#acp-front) covers what a task can say about

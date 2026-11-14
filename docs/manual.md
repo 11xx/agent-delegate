@@ -912,7 +912,8 @@ front open while nested children run.
 
 ### Models
 
-The client's model selector lists the launchable routes that
+Routed (see [Routing](#routing)), the client's model selector lists the
+launchable routes that
 `agent-routing routes --json` reports, as `<backend>/<profile>` or
 `<backend>/<profile>:<variant>`, without prohibited tiers. The list is
 cached in `${XDG_CACHE_HOME:-~/.cache}/agent-delegate/acp/routes.json` with
@@ -929,6 +930,14 @@ loaded session records, that the cached list lacks is looked up in
 routing's list first, within the same bound, and is refused only when
 routing does not list it either; the refusal names the route and the
 `route_version` the list came from.
+
+Unrouted, the selector lists each backend whose program is on `PATH` as
+`<backend>/implement`, named `<backend> — backend default (implement)`: the
+backend's own default model under the `implement` profile's sandbox and
+lifecycle. Such a front reads and writes no route cache and never runs
+`agent-routing`, so a list a routed front cached is not offered, and a
+selection it does not list is refused naming that the list is the installed
+backends.
 
 Changing the selection while the conversation's run is alive changes that
 run's route through [`reroute`](#reroute). The thread says how it was
@@ -948,8 +957,11 @@ brief. Its first line may be a directive instead:
   `--label`, `--repo`, `--arc --change ID` or `--memory-max`. A flag that
   chooses the route or the brief (`--profile`, `--backend`, `--variant`,
   `--model`, `--effort`, `--provider`, `--reason`, `--operator-named`,
-  `--brief`) is refused: the route is chosen in the client. So are
-  `--consumer` and `--receipt`, which the front sets itself.
+  `--brief`) is refused: the route is chosen in the client. Unrouted,
+  `--model`, `--effort`, `--provider` and `--reason` are taken and go to the
+  backend as given, so `agent-delegate: run --model MODEL --effort high`
+  names the model the selected backend runs. `--consumer` and `--receipt`
+  are refused too, since the front sets them itself.
 - `agent-delegate: handle <HANDLE>` fronts an existing run: the turn follows
   it from its first row until it ends, or replays it when it has ended.
 
@@ -1094,13 +1106,85 @@ and tool updates. `session/list` shows the sessions for a working
 directory, then each retained run there that no session fronts, as
 `run.<HANDLE>`; loading that id records a session fronting the run.
 
+## Routing
+
+`agent-delegate` asks `agent-routing` for a run's model when it is installed,
+and runs what it was asked for when it is not. The `routing` setting decides
+which:
+
+- `auto`, the default: routed when an `agent-routing` is on `PATH`, unrouted
+  when none is.
+- `required`: routed. A command that selects a route refuses when
+  `agent-routing` is not on `PATH`, naming the setting and where it was set.
+- `off`: `agent-routing` is never run, and every run is unrouted.
+
+The setting is taken from `--routing auto|required|off` on the command, then
+the `AGENT_DELEGATE_ROUTING` environment variable, then `"routing"` in
+`${XDG_CONFIG_HOME:-~/.config}/agent-delegate/config.json`, then `auto`. The
+flag sets the variable, so every `agent-delegate` process the command starts
+(a supervisor, a queued follow-up, a swarm controller, a front's launches)
+uses it too. A backend's environment never carries the variable: an executor
+that delegates again uses its own setting. A process reads `config.json`
+once, so a running front keeps the setting it started with.
+
+Only the absence of `agent-routing` makes a run unrouted. Any entry of that
+name on `PATH` counts as installed, one that cannot run or a dangling link
+included, and routing that refuses, exits non-zero, does not answer in time
+or answers something that does not parse refuses the launch.
+
+Routed, a profile resolves to a route, a named model is validated, and
+prohibited tiers and the pool guard refuse, as [`run`](#run) describes.
+
+Unrouted:
+
+- `--model`, `--effort` and `--provider`, any of them, go to the backend as
+  given, and each one left out is the backend's own default: its flag is not
+  passed. `--reason` is recorded with them. `--profile` still selects the
+  sandbox and lifecycle. `--variant`, and a variant-qualified `--profile`,
+  name a route only routing resolves and are refused.
+  `--allow-experimental`, `--operator-named` and `--allow-cross-pool` have
+  no policy to opt into and change nothing.
+- `resume`, `fork`, `follow-up`, `rerun` and `reroute` keep the run's own
+  model, effort and provider, and take any of them named again; a variant is
+  refused. A `rerun` on another backend keeps none of them, since they name
+  nothing that backend runs.
+- A run launched unrouted is refused a follow-up once `agent-routing` is on
+  `PATH`, because its values were never validated; `--profile`, `--variant`
+  or a directed tuple names a route routing then resolves or validates.
+- A swarm lane runs its `directed` values as given and refuses a `variant`.
+
+An unrouted run's route records `"selection_kind": "unrouted"`, an
+`unrouted` object naming why (`cause`: `absent` or `off`) and which values
+the backend's default supplies (`backend_default`), and only the model,
+effort and provider the caller named. It has no `route_version` or
+`stability`, which only routing gives. A bare unrouted run on Claude records:
+
+```json
+{"backend":"claude","profile":"implement","selection_kind":"unrouted","unrouted":{"cause":"absent","backend_default":["model","effort","provider"]}}
+```
+
+The launch record, the launch receipt, the `dispatched` event,
+`status --json` (`route.in_force`) and `meta.json` carry that route.
+`status` prints `route: unrouted (agent-routing is not on PATH): model=...
+effort=... provider=... backend=...; nothing validated it`, naming
+`backend default` for each value left out. `list` shows the model as
+`unrouted:<model>` or `unrouted:backend-default`, and `list --json` leaves
+`model` out and adds `unrouted`. The Arc dispatch's route is
+`unrouted <model>#<effort> via <backend>`, with `backend-default` for each
+value left out.
+
+An unrouted review makes no independence claim. Its route's `review` is
+`{"author": ..., "independence": "unassessed", "reason": ...}`, the reason
+saying that no routing assessed the review's independence or the reviewer's
+eligibility, and `status` shows `independence=unassessed`.
+
 ## Boundaries
 
 The sibling tools have separate authorities because each answers a different
 question:
 
-- `agent-routing` decides which model, effort, provider, and backend a task
-  profile uses.
+- `agent-routing`, when installed, decides which model, effort, provider,
+  and backend a task profile uses ([Routing](#routing)).
 - `agent-status` answers whether a native harness session is registered and
   what state that authority reports.
 - `tapes` retrieves retained session transcripts and the usage they record.
@@ -2398,7 +2482,8 @@ locators. Failure categories include `arc-command-unavailable`,
 Terminal notes retain fixed outcome reasons or the numeric exit status.
 
 For independent review, pass `--author '<model>#<effort>'` to `run` with
-`--profile review` or a review variant. The resolver checks family exclusion
+`--profile review` or a review variant. Unrouted, the author is recorded and
+no independence is assessed ([Routing](#routing)). The resolver checks family exclusion
 and the reviewer tier against that author and refuses before launch when
 independence cannot be established. Without `--author`, review dispatch still
 works and records `review.independence: "unverified"`.
@@ -2420,8 +2505,9 @@ belongs to a complete directed tuple; it does not establish review independence.
 
 A caller that already knows which model to use names it instead of resolving
 one. `--profile` and `--backend` still supply the execution shape, permissions
-and lifecycle, while `--model`, `--effort`, `--provider` and `--reason` are
-added together as one all-or-none group:
+and lifecycle. Routed, `--model`, `--effort`, `--provider` and `--reason` are
+added together as one all-or-none group; unrouted, any of them go to the
+backend as given ([Routing](#routing)):
 
 ```sh
 agent-delegate run --profile implement --backend codex \
