@@ -3118,7 +3118,7 @@ fn a_steer_withdraws_only_the_cancel_it_claimed() {
 /// Claim: a Stop belongs to the conversation, not to the front that took
 /// it. When front B holds text for a run that takes no live input and a
 /// Stop in front A cancels that run, B drops the text, starts nothing and
-/// says in the thread that the conversation was stopped. Rejects a held
+/// says in the thread that it was stopped. Rejects a held
 /// turn that checks only its own cancellation and resumes the run after
 /// another front's Stop.
 #[test]
@@ -3146,7 +3146,7 @@ fn a_stop_in_another_front_drops_the_text_this_front_holds() {
     assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
     assert!(was_cancelled(&fixture, &run));
     let text = second.agent_text(&other);
-    assert!(text.contains("conversation was stopped"), "{text}");
+    assert!(text.contains("was stopped"), "{text}");
     assert!(!text.contains("final: next brief"), "{text}");
     thread::sleep(Duration::from_millis(500));
     assert_eq!(fixture.runs(), [run]);
@@ -3210,4 +3210,53 @@ fn a_resend_repeats_the_first_directive_as_well_as_its_task() {
     );
     assert_eq!(fixture.turns().last().unwrap()["work"]["work"], "adopt");
     front.close();
+}
+
+/// Claim: held text is given to its run only when the run ended on its own.
+/// When front A cannot record its Stop and cancels the run directly, front
+/// B, holding text for that run, drops the text, starts nothing and says
+/// the run was stopped, and the direct cancel advances the stop generation
+/// of every session of the conversation it can write. Rejects a held turn
+/// guarded only by the recorded stop generation, which the unrecorded Stop
+/// never advanced, so B resumed the cancelled run with its text.
+#[test]
+fn held_text_is_dropped_when_an_unrecorded_stop_cancels_its_run() {
+    let fixture = Fixture::new();
+    let thread = ("T3CODE_THREAD_ID", "thread:fixture-unrecorded-stop");
+    let gate = fixture.root.join("gate");
+    let gate_text = gate.display().to_string();
+    let backend_gate = ("BACKEND_GATE", gate_text.as_str());
+    let mut first = fixture.start_launching(&[thread, backend_gate]);
+    let session = launching_session(&mut first, &fixture);
+    let (id, run) = holding(
+        &mut first,
+        &fixture,
+        &session,
+        "agent-delegate: run --no-steerable\n\nscenario: hold\nplain hold",
+    );
+    let mut second = fixture.start_launching(&[thread, backend_gate]);
+    let other = launching_session(&mut second, &fixture);
+    let held = second.start_prompt(&other, "next brief");
+    second.until(&other, "held", says("cannot take live input"));
+    let dir = fixture.session_dir(&session);
+    set_mode(&dir, 0o500);
+    first.cancel(&session);
+    let answer = first.answer(id);
+    set_mode(&dir, 0o700);
+    assert_eq!(answer["result"]["stopReason"], "cancelled");
+    let advanced = &fixture.session_record(&other).unwrap()["stops"];
+    assert_eq!(advanced, 1, "the direct cancel left the generation");
+    let answer = second.answer(held);
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert!(was_cancelled(&fixture, &run));
+    let text = second.agent_text(&other);
+    assert!(
+        text.contains(&format!("The run {run} was stopped")),
+        "{text}"
+    );
+    assert!(!text.contains("final: next brief"), "{text}");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(fixture.runs(), [run]);
+    first.close();
+    second.close();
 }

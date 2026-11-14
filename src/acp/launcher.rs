@@ -443,7 +443,9 @@ impl Launcher {
 
     /// Hold `text` for a live run that cannot take it: say so, follow the
     /// run to its end, then resume its session with `text`, all in this
-    /// turn. A cancelled turn drops the text; it is kept nowhere else.
+    /// turn. The text is given only to a run that ended on its own: a turn
+    /// cancelled, or a run whose end is a cancellation, whoever asked for
+    /// it, drops the text, which is kept nowhere else.
     fn hold(
         &self,
         session: &SessionRecord,
@@ -461,14 +463,23 @@ impl Launcher {
         if stop == StopReason::Cancelled {
             return Ok(stop);
         }
-        if paths.read_exit()?.is_none() {
-            turn.update(Update::AgentMessage(format!(
-                "The run {} could not be followed to its end, so the held message was not given to it; send it again once the run has ended.",
-                paths.handle
-            )));
-            return Ok(StopReason::EndTurn);
+        match paths.read_exit()? {
+            None => {
+                turn.update(Update::AgentMessage(format!(
+                    "The run {} could not be followed to its end, so the held message was not given to it; send it again once the run has ended.",
+                    paths.handle
+                )));
+                Ok(StopReason::EndTurn)
+            }
+            Some(exit) if exit.kind.as_deref() == Some("cancelled") => {
+                turn.update(Update::AgentMessage(format!(
+                    "The run {} was stopped, so the held message was not given to it and nothing was started.",
+                    paths.handle
+                )));
+                Ok(StopReason::EndTurn)
+            }
+            Some(_) => self.resume(session, paths, text, turn),
         }
-        self.resume(session, paths, text, turn)
     }
 
     /// Follow `handle` until it ends or the turn is cancelled: from the

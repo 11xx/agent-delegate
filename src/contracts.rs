@@ -83,8 +83,9 @@ ACP FRONT (T3 CODE)
   HANDLE` fronts an existing run. Refusals are agent messages. Later prompts
   go to the latest run: a steer while it is live and accepts it, a queued
   resume once it ended; text a live run cannot take or refuses is held by the
-  turn, which follows the run to its end and then resumes it with the text,
-  and is lost if a Stop comes first or the front dies. Every launch, run or resume, is reserved under a label unique
+  turn, which follows the run to its end and then resumes it with the text
+  unless that end is a cancellation, and is lost if a Stop comes first or the
+  front dies. Every launch, run or resume, is reserved under a label unique
   to it, and the run or resume command holds the reservation until it exits,
   so after a front dies mid-launch the next prompt on the thread waits, then
   binds the run carrying the label instead of launching another. A turn follows one run to its end as message, thought and

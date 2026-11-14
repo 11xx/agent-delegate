@@ -918,7 +918,10 @@ repository, memory cap and Arc subject. An accepted steer is input the run
 received, not a sign the backend acted on it. When the live run cannot take
 live input or refuses the steer, the front says so in one message and holds
 the text itself: the turn follows the run to its end, then resumes it with
-the text and follows the resume. Held text exists only in that turn. A Stop
+the text and follows the resume, provided the run ended on its own: when the
+run's end is a cancellation, whoever asked for it, the text is dropped,
+nothing starts, and the thread says the run was stopped. Held text exists
+only in that turn. A Stop
 drops it with the cancel, and if the front dies first the text is lost and
 the thread shows the prompt unanswered; nothing is queued for the run.
 
@@ -981,7 +984,9 @@ in the conversation carries it out before it is taken. A prompt read after
 the window ended waits for the cancel, then resumes the cancelled run.
 
 A cancel the front cannot record, such as on an unwritable session store,
-is carried out at once instead, and the prompt is answered after it; when
+is carried out at once instead, and the prompt is answered after it; once it
+succeeds, the stop generation of every session in the conversation whose
+record can be written is advanced; when
 that fails too the thread says so, and nothing records the Stop. A front
 that dies between reading a cancel and answering it leaves the prompt
 unanswered and the cancel possibly unrecorded.

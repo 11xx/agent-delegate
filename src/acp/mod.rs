@@ -51,8 +51,9 @@
 //!   `AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS`, later. Only then is the prompt
 //!   answered `stopReason: "cancelled"`; the cancel claims the answer before
 //!   it stops the turn, so the turn never answers it first. A cancel that
-//!   cannot be recorded is carried out directly before the answer, or
-//!   reported in the thread when that fails. A cancel reaches a turn at
+//!   cannot be recorded is carried out directly before the answer, then
+//!   advances the stop generation of each session on the chain whose record
+//!   can be written, or is reported in the thread when it fails. A cancel reaches a turn at
 //!   every stage: while its route resolves, which is abandoned, while it
 //!   waits for another process's launch, and in the seam. Every Stop
 //!   recorded or carried out advances the conversation's stop generation
@@ -158,7 +159,8 @@
 //! receipt is settled by its label before the launch is called failed.
 //! Input to a live run is a steer. When the run cannot take live input or
 //! refuses the steer, the turn holds the text, follows the run to its end and
-//! then resumes it with the text; the text lives only in that turn, so a
+//! then resumes it with the text, unless the run's end is a cancellation,
+//! which drops the text with a message that the run was stopped; the text lives only in that turn, so a
 //! cancel drops it and a front that dies loses it. Input to an ended run
 //! resumes its backend session, under the same consumer of record as a
 //! first launch: a resume inherits none. A resume is reserved like a first launch: while another

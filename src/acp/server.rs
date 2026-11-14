@@ -534,7 +534,9 @@ impl Front {
             self.config
                 .runs
                 .cancel(&handle, &attempt)
-                .map_err(|error| error.context(format!("cancel {handle}")))
+                .map_err(|error| error.context(format!("cancel {handle}")))?;
+            Self::advance_writable(&store, &record, self.thread_of(&store, id)?.as_deref());
+            Ok(())
         })();
         if let Err(error) = cancelled {
             Updates::new(self.output.clone(), id).send(&Update::AgentMessage(subprocess::redact(
@@ -624,6 +626,23 @@ impl Front {
             .rev()
             .find_map(|member| member.handles.last().cloned())
             .map(CancelTarget::Run))
+    }
+
+    /// Advance the stop generation of every session on `record`'s adoption
+    /// chain whose record can be written, ignoring the ones that cannot: the
+    /// trace a Stop carried out without a record of its own leaves.
+    fn advance_writable(store: &SessionStore, record: &SessionRecord, thread: Option<&str>) {
+        let Ok(lock) = store.lock(Scope::of(thread, &record.session)) else {
+            return;
+        };
+        let Ok(chain) = Self::chain(store, record) else {
+            return;
+        };
+        for mut member in chain {
+            member.stops += 1;
+            member.updated_at = Utc::now();
+            let _ = store.write(&lock, &member);
+        }
     }
 
     /// The stop generation of `record`'s conversation: the sum of its
