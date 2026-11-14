@@ -377,6 +377,10 @@ pub struct Tailer {
     finishing: bool,
     /// Whether a Claude run's session is recorded.
     claude_identified: bool,
+    /// How far an unidentified Claude run's log has been read for its
+    /// `init` line, and the line read so far without its end.
+    claude_scanned: u64,
+    claude_partial: Vec<u8>,
 }
 
 impl Tailer {
@@ -399,6 +403,8 @@ impl Tailer {
             codex_in_turn: false,
             finishing: false,
             claude_identified: false,
+            claude_scanned: 0,
+            claude_partial: Vec::new(),
         }
     }
 
@@ -685,7 +691,7 @@ impl Tailer {
             self.claude_identified = true;
             return;
         }
-        let Some(id) = header_session_id(paths, crate::extract_claude_session_id) else {
+        let Some(id) = self.scan_claude_log(paths) else {
             return;
         };
         let recorded = paths.modify_meta(|meta| {
@@ -694,6 +700,27 @@ impl Tailer {
             }
         });
         self.claude_identified = recorded.is_ok();
+    }
+}
+
+impl Tailer {
+    /// The session an unidentified Claude run's `init` line names, reading
+    /// its log forward from where the last call stopped, one whole line at
+    /// a time.
+    fn scan_claude_log(&mut self, paths: &RunPaths) -> Option<String> {
+        let mut file = File::open(&paths.log).ok()?;
+        file.seek(SeekFrom::Start(self.claude_scanned)).ok()?;
+        let mut fresh = Vec::new();
+        file.read_to_end(&mut fresh).ok()?;
+        self.claude_scanned += fresh.len() as u64;
+        self.claude_partial.extend_from_slice(&fresh);
+        let complete = self
+            .claude_partial
+            .iter()
+            .rposition(|byte| *byte == b'\n')?
+            + 1;
+        let lines: Vec<u8> = self.claude_partial.drain(..complete).collect();
+        crate::extract_claude_session_id(&String::from_utf8_lossy(&lines))
     }
 }
 

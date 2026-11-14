@@ -62,6 +62,10 @@ with open(os.environ['FAKE_LAUNCH_LOG'], 'a') as f: f.write(json.dumps(args) + '
 if '--input-format' in args:
     first = json.loads(sys.stdin.readline())
     with open(os.environ['FAKE_INPUT_LOG'], 'a') as f: f.write(json.dumps(first) + '\n')
+    if os.path.exists(os.environ['FAKE_SCENARIO']) and open(os.environ['FAKE_SCENARIO']).read() == 'long-preamble':
+        for _ in range(50):
+            print(json.dumps({'type':'system','subtype':'hook_response','output':'x' * 4096}), flush=True)
+            time.sleep(.01)
     print(json.dumps({'type':'system','subtype':'init','session_id':'00000000-0000-4000-8000-000000000001'}), flush=True)
     if '--resume' not in args or os.environ.get('FAKE_STEER_FOLLOW') == '1':
         second = json.loads(sys.stdin.readline())
@@ -496,6 +500,32 @@ fn a_claude_run_is_identified_while_it_runs() {
         .unwrap()
         .iter()
         .any(|event| event.kind == "executor-identified"));
+    fixture.control(&[
+        "steer",
+        &handle,
+        "--message",
+        "finish",
+        "--command-id",
+        "end",
+    ]);
+    run_wait::until(&paths, "exit", || paths.read_exit().unwrap().is_some());
+}
+
+/// Claim: a Claude run is identified while it runs however far into its
+/// stream the `init` line comes. Rejects identification that only looks at
+/// a fixed prefix of the stream.
+#[test]
+fn a_claude_run_with_a_long_preamble_is_identified_while_it_runs() {
+    let fixture = Fixture::new("claude");
+    fs::write(fixture.root.join("scenario"), "long-preamble").unwrap();
+    let handle = fixture.run_with("claude", &[]);
+    let paths = fixture.paths(&handle);
+    fixture.wait_for(|| paths.read_meta().unwrap().session_id.is_some());
+    assert!(
+        paths.read_exit().unwrap().is_none(),
+        "identified only at exit"
+    );
+    assert!(fs::metadata(&paths.log).unwrap().len() > 128 * 1024);
     fixture.control(&[
         "steer",
         &handle,
