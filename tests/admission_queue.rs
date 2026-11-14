@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-struct Queue(Fixture, Option<std::path::PathBuf>);
+struct Queue(Fixture, Option<std::path::PathBuf>, Option<String>);
 impl Queue {
     fn new() -> Self {
         let f = Fixture::new();
@@ -18,7 +18,7 @@ impl Queue {
         fs::write(f.root.join("cgroup/memory.max"), "max").unwrap();
         fs::write(f.root.join("self-cgroup"), "0::/\n").unwrap();
         fs::write(f.root.join("meminfo"), "MemAvailable: 33554432 kB\n").unwrap();
-        let q = Self(f, None);
+        let q = Self(f, None, None);
         q.budget("1G");
         q
     }
@@ -31,6 +31,9 @@ impl Queue {
     }
     fn command(&self) -> Command {
         let mut command = self.0.command();
+        if let Some(hold) = &self.2 {
+            command.env("AGENT_DELEGATE_SUPERVISOR_HOLD", hold);
+        }
         if let Some(dir) = &self.1 {
             command.env("AGENT_DELEGATE_ADMISSION_DIR", dir);
         }
@@ -165,6 +168,13 @@ fn memory_queue_returns_handle_reason_position_and_starts_after_release() {
         status["admission"]["runs"], 1,
         "queued waiter was charged: {status}"
     );
+    let exchange = q.invoke(&["exchange", &b, "--json"]);
+    assert!(
+        exchange.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exchange.stderr)
+    );
+    assert!(String::from_utf8_lossy(&exchange.stdout).contains("\"phase\":\"queued\""));
     let list = q.good(&["list", "--all", "--json"]);
     assert!(list.to_string().contains("queued"));
     let steer = q.good(&[
@@ -469,26 +479,38 @@ fn follow_up_to_a_queued_run_enters_the_same_authority() {
 }
 
 /// Rerouting may dispatch a retained continuation into the host queue. Its
-/// reservation forwards once instead of concluding the queued launch as failed.
+/// handoff dies after dispatch; recovery forwards once instead of concluding
+/// the queued launch as failed.
 #[test]
 fn reroute_forwards_to_a_queued_continuation_once() {
     let q = Queue::new();
     q.cap("backend", "pi", "1");
     let first = q.run("original", "hold", &[]);
     q.cap("backend", "pi", "0");
-    let result = q.good(&[
-        "reroute",
-        &first,
-        "--model",
-        "invented-next",
-        "--effort",
-        "low",
-        "--provider",
-        "fixture",
-        "--reason",
-        "test continuation admission",
-        "--json",
-    ]);
+    let output = q
+        .command()
+        .env("AGENT_DELEGATE_REROUTE_FAULT", "launched")
+        .args([
+            "reroute",
+            &first,
+            "--model",
+            "invented-next",
+            "--effort",
+            "low",
+            "--provider",
+            "fixture",
+            "--reason",
+            "test continuation admission",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["applied"], "resumed", "{result}");
     let status = q.good(&["status", &first, "--json"]);
     assert_eq!(status["queue"]["phase"], "queued", "{status}");
@@ -498,4 +520,42 @@ fn reroute_forwards_to_a_queued_continuation_once() {
     q.finish(next);
     let ledger = q.good(&["admission"]);
     assert_eq!(ledger["entries"].as_array().unwrap().len(), 2);
+}
+
+/// Cancellation wins before the backend launch fence even when a queued
+/// handle has just been admitted. Rejects the starting window in which a
+/// cancel is refused because the child PID does not exist yet.
+#[test]
+fn cancel_after_admission_before_backend_start_concludes_the_handle() {
+    let mut q = Queue::new();
+    let hold = q.0.root.join("before-fence");
+    fs::write(&hold, "hold").unwrap();
+    q.2 = Some(format!("before-fence:{}", hold.display()));
+    q.cap("backend", "pi", "0");
+    let handle = q.run("never-start", "success", &[]);
+    q.cap("backend", "pi", "1");
+    q.0.wait("admitted supervisor before launch fence", || {
+        hold.with_extension("reached").exists()
+    });
+    let cancel = q.good(&[
+        "cancel",
+        &handle,
+        "--command-id",
+        "before-backend",
+        "--json",
+    ]);
+    fs::remove_file(hold).unwrap();
+    assert_eq!(cancel["outcome"], "accepted", "{cancel}");
+    let repeated = q.good(&[
+        "cancel",
+        &handle,
+        "--command-id",
+        "before-backend",
+        "--json",
+    ]);
+    assert_eq!(repeated["outcome"], "accepted", "{repeated}");
+    let exit: Value =
+        serde_json::from_slice(&fs::read(q.dir(&handle).join("exit")).unwrap()).unwrap();
+    assert_eq!(exit["kind"], "cancelled");
+    assert!(!q.0.root.join("never-start.started").exists());
 }

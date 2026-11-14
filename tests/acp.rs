@@ -2143,7 +2143,7 @@ fn launch_refusals_are_agent_messages() {
     let session = launching_session(&mut front, &fixture);
     let answer = front.prompt(
         &session,
-        text_prompt("agent-delegate: run --memory-max 64M\n\nDo the large thing."),
+        text_prompt("agent-delegate: run --no-wait --memory-max 64M\n\nDo the large thing."),
     );
     assert_eq!(answer["stopReason"], "end_turn");
     let text = front.agent_text(&session);

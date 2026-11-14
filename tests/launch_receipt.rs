@@ -259,7 +259,7 @@ fn refusals_name_their_kind_and_routing_keeps_its_payload() {
     .unwrap();
     let path = fixture.receipt_path("memory");
     let output = fixture
-        .run(&path, &["--memory-max", "64M"])
+        .run(&path, &["--no-wait", "--memory-max", "64M"])
         .env("AGENT_DELEGATE_MEMINFO", &meminfo)
         .output()
         .unwrap();

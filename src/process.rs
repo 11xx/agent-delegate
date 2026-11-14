@@ -3159,18 +3159,11 @@ pub enum LaunchConclusion {
 pub fn conclude_launch(paths: &RunPaths, reason: &str) -> Result<LaunchConclusion> {
     crate::admission::reconcile_run(paths)?;
     if let Some(entry) = crate::admission::local(paths)? {
-        if matches!(
-            entry.phase,
-            crate::admission::Phase::Queued | crate::admission::Phase::Admitted
-        ) && recorded_process_alive(entry.waiter_pid, entry.waiter_start_time_ticks)
+        if entry.phase == crate::admission::Phase::Queued
+            && recorded_process_alive(entry.waiter_pid, entry.waiter_start_time_ticks)
             && paths.read_exit_unchecked()?.is_none()
         {
-            if entry.phase == crate::admission::Phase::Queued {
-                return Ok(LaunchConclusion::Completed);
-            }
-            if paths.read_meta()?.child_pid.is_none() {
-                return Ok(LaunchConclusion::InProgress);
-            }
+            return Ok(LaunchConclusion::Completed);
         }
     }
     let Some(_fence) = paths.try_launch_fence()? else {
@@ -3291,7 +3284,11 @@ pub fn cancel_run(
     if command_id.trim().is_empty() {
         bail!("command id must not be empty");
     }
-    if crate::admission::cancel(paths, reason.unwrap_or("queued launch cancelled"))? {
+    if crate::admission::cancel(
+        paths,
+        command_id,
+        reason.unwrap_or("queued launch cancelled"),
+    )? {
         return Ok(CancelOutcome {
             handle: paths.handle.clone(),
             command_id: command_id.into(),

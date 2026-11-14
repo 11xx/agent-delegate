@@ -538,20 +538,41 @@ pub fn acquire(paths: &RunPaths, mut announce: impl FnMut(&str)) -> Result<Permi
     }
 }
 
-pub fn cancel(paths: &RunPaths, reason: &str) -> Result<bool> {
+pub fn cancel(paths: &RunPaths, command_id: &str, reason: &str) -> Result<bool> {
     let dir = fs::canonicalize(&paths.dir)?;
-    if !queued(paths) {
+    if !local(paths)?.is_some_and(|e| matches!(e.phase, Phase::Queued | Phase::Admitted)) {
         return Ok(false);
     }
     transaction(|ledger| {
         let Some(entry) = ledger
             .entries
             .iter_mut()
-            .find(|e| e.dir == dir && e.phase == Phase::Queued)
+            .find(|e| e.dir == dir && matches!(e.phase, Phase::Queued | Phase::Admitted))
         else {
             return Ok(false);
         };
+        let _fence = paths.launch_fence()?;
+        let meta = paths.read_meta()?;
+        if paths.read_exit_unchecked()?.is_some()
+            || (entry.phase == Phase::Admitted
+                && (meta.child_pid.is_some() || meta.codex_daemon.is_some()))
+        {
+            return Ok(false);
+        }
         terminal(paths, "cancelled", reason)?;
+        paths.modify_meta(|meta| {
+            if !meta
+                .cancel_commands
+                .iter()
+                .any(|c| c.command_id == command_id)
+            {
+                meta.cancel_commands.push(crate::store::CancelCommand {
+                    command_id: command_id.into(),
+                    outcome: "accepted".into(),
+                    reason: Some(reason.into()),
+                });
+            }
+        })?;
         entry.phase = Phase::Cancelled;
         entry.reason = reason.into();
         entry.position = None;

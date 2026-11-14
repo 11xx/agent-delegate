@@ -291,6 +291,7 @@ impl Subscription {
             self.cursor.options.timeline.is_none(),
             "read_events requires event-only options"
         );
+        crate::admission::reconcile_run(&self.paths)?;
         let records = self
             .cursor
             .events

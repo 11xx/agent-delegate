@@ -199,7 +199,8 @@ includes `queue`, and `list --json` includes each run's `admission` entry.
 caps and queue entries. `events` and subscriptions include `admission-queued`,
 `admission-admitted` and `admission-cancelled` lifecycle events. `exchange`
 treats a queued run as pending, including a resume whose native session already
-exists. The ACP thread says `queued: <reason>` and keeps its turn open.
+exists; its metadata includes `admission` and renders the queue reason.
+The ACP thread says `queued: <reason>` and keeps its turn open.
 
 Higher `--priority N` values enter first; equal priorities enter by their
 ledger-assigned enqueue sequence. The first waiting launch holds precedence
@@ -212,7 +213,9 @@ the kernel's limits; it does not override caps or queue order. Queued waiters
 hold no memory reservation. Memory reservation charges end when the backend's
 run is registered. `wait` keeps waiting through admission, applying its overall
 timeout while the first-artifact deadline begins at admission. `cancel`
-concludes a queued handle as cancelled and removes its place. `steer` rejects
+concludes a queued handle as cancelled and removes its place. A cancel that
+meets admission before backend registration also fences startup and concludes
+the handle; repeated command IDs retain their accepted outcome. `steer` rejects
 live input before admission and directs the caller to `follow-up`, which holds
 its brief for a resume after this run ends; that resume enters admission too.
 A queued run cannot be rerouted: cancel it and launch the desired route.

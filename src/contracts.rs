@@ -253,9 +253,11 @@ optional admission field folds the latest such event. Event positions describe
 that event's decision; current positions come from admission/status/list.
 Subscriptions keep following queued handles and ACP says queued: <reason>
 without ending the turn. exchange reports queued runs as pending, never as
-an earlier resume's recording. wait's overall timeout includes admission;
+an earlier resume's recording. Queued exchange metadata includes admission
+(the queue entry), and its rendered line includes the queue reason. wait's overall timeout includes admission;
 its first-artifact deadline begins at admission. cancel concludes a queued
-handle as cancelled. steer rejects live input before admission; follow-up
+handle as cancelled, fences an admitted launch before backend registration,
+and retains the accepted cancel command ID. steer rejects live input before admission; follow-up
 queues its brief for a resume after this run ends, entering admission itself.
 Queued runs cannot be rerouted; cancel and dispatch the desired route.
 
