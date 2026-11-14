@@ -17,12 +17,18 @@
 //! 4,000 characters per message/reasoning text and 2,000 per tool payload field
 //! (`tapes-core/src/backend/opencode.rs`: MAX_DB_MESSAGES, MAX_DB_TEXT_CHARS,
 //! MAX_DB_TOOL_CHARS and database_part_row). Its normalized text may be cut
-//! without a per-row marker. Full mode retains what that backend returns.
+//! without a per-row marker. Full mode retains what that backend returns and
+//! marks elision where normalized source evidence remains. It emits reasoning
+//! as thought rows and recorded structured tool input as `arguments`; argument
+//! clipping preserves valid JSON and sets `arguments_elided`.
 //!
 //! Save `cursor()` after consuming an item. Its versioned serde representation
 //! includes unread items, source positions and pending calls, so a fresh process
 //! can resume without a duplicate or a gap. Keep the cursor private: it contains
-//! retained message and tool text. Resume against the same stores and options.
+//! retained message and tool text. The wire payload is an opaque JSON string;
+//! forwarding it unchanged preserves numeric positions and argument values
+//! through JSON consumers that represent numbers as doubles. Resume against
+//! the same stores and options.
 
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -110,7 +116,7 @@ pub enum Outcome {
 }
 
 /// Opaque, versioned serde checkpoint returned after the last consumed item.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Cursor {
     schema: String,
     handle: String,
@@ -121,6 +127,72 @@ pub struct Cursor {
     pending: VecDeque<Item>,
     outcome: Option<Outcome>,
     finished: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Cursor")]
+struct CursorState {
+    schema: String,
+    handle: String,
+    run_dir: std::path::PathBuf,
+    options: Options,
+    events: RecordedCursor,
+    exchange: ExchangeState,
+    pending: VecDeque<Item>,
+    outcome: Option<Outcome>,
+    finished: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CursorWire {
+    schema: String,
+    payload: String,
+}
+
+struct CursorPayload<'a>(&'a Cursor);
+impl Serialize for CursorPayload<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        CursorState::serialize(self.0, serializer)
+    }
+}
+
+#[derive(Deserialize)]
+struct DecodedCursor(#[serde(with = "CursorState")] Cursor);
+
+impl Serialize for Cursor {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        CursorWire {
+            schema: self.schema.clone(),
+            payload: serde_json::to_string(&CursorPayload(self))
+                .map_err(serde::ser::Error::custom)?,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Cursor {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let wire = CursorWire::deserialize(deserializer)?;
+        if wire.schema != CURSOR_SCHEMA {
+            return Err(serde::de::Error::custom("unsupported subscription cursor"));
+        }
+        let DecodedCursor(cursor) =
+            serde_json::from_str(&wire.payload).map_err(serde::de::Error::custom)?;
+        if cursor.schema != wire.schema {
+            return Err(serde::de::Error::custom(
+                "subscription cursor schema mismatch",
+            ));
+        }
+        Ok(cursor)
+    }
 }
 
 /// A reader held for one run; it neither claims nor acknowledges the run.
@@ -491,6 +563,18 @@ fn cap_row(row: &mut Value, cap: usize) -> Result<()> {
             })
             .max_by_key(|(_, size)| *size)
             .filter(|(_, size)| *size > 0);
+        let argument_size = row
+            .get("arguments")
+            .filter(|value| !value.is_null())
+            .map(serde_json::to_vec)
+            .transpose()?
+            .map_or(0, |bytes| bytes.len());
+        if argument_size > field.map_or(0, |(_, size)| size) && shrink_json(&mut row["arguments"]) {
+            row["arguments_elided"] = json!(true);
+            row["byte_limit"] = json!(true);
+            row["elided"] = json!(true);
+            continue;
+        }
         let Some((key, size)) = field else {
             anyhow::bail!("exchange row metadata exceeds caller byte cap");
         };
@@ -502,7 +586,7 @@ fn cap_row(row: &mut Value, cap: usize) -> Result<()> {
         }
         *text = json!(&source[..end]);
         row["byte_limit"] = json!(true);
-        if row["kind"] == "message" {
+        if row["kind"] == "message" || row["kind"] == "thought" {
             row["elided"] = json!(true);
         }
         if row["result"].is_object() {
@@ -510,6 +594,44 @@ fn cap_row(row: &mut Value, cap: usize) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn shrink_json(value: &mut Value) -> bool {
+    match value {
+        Value::String(text) if !text.is_empty() => {
+            let mut end = text.len() / 2;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        Value::Array(values) if !values.is_empty() => {
+            if values.len() > 1 {
+                values.truncate(values.len().div_ceil(2));
+            } else if !shrink_json(&mut values[0]) {
+                values.clear();
+            }
+        }
+        Value::Object(values) if !values.is_empty() => {
+            if values.len() > 1 {
+                let removed: Vec<_> = values
+                    .keys()
+                    .skip(values.len().div_ceil(2))
+                    .cloned()
+                    .collect();
+                for key in removed {
+                    values.remove(&key);
+                }
+            } else if !shrink_json(values.values_mut().next().unwrap()) {
+                values.clear();
+            }
+        }
+        Value::Bool(_) | Value::Number(_) => {
+            *value = Value::Null;
+        }
+        _ => return false,
+    }
+    true
 }
 
 pub(crate) fn snapshot(
@@ -533,7 +655,7 @@ mod tests {
     use std::fs;
 
     // OpenCode normalizes a mutable tool part into one call carrying its state.
-    struct MutableParts(backend::claude::ClaudeBackend);
+    struct MutableParts(backend::claude::ClaudeBackend, bool);
     impl Backend for MutableParts {
         fn harness(&self) -> &'static str {
             "opencode"
@@ -576,7 +698,13 @@ mod tests {
                     if let Some(event) = turn.tool.as_mut() {
                         event.output = result.tool.as_ref().unwrap().output.clone();
                         event.status = Some("completed".into());
-                        turn.text = json!({"type":"tool", "state":{"status":"completed","output":text["content"]}}).to_string();
+                        let output = text["content"].as_str().unwrap();
+                        let output: String = output
+                            .chars()
+                            .take(if self.1 { 2000 } else { usize::MAX })
+                            .collect();
+                        turn.text = json!({"type":"tool", "truncated":self.1,
+                            "state":{"status":"completed","input":{"command":"fixture"},"output":output}}).to_string();
                     }
                 }
             }
@@ -621,8 +749,10 @@ mod tests {
         }).to_string()).unwrap();
         let stores = Stores::with_backend(Box::new(MutableParts(
             backend::claude::ClaudeBackend::new(root.join("recordings")),
+            false,
         )));
-        let mut reader = Subscription::open(paths, stores, Options::full(64 * 1024), None).unwrap();
+        let mut reader =
+            Subscription::open(paths.clone(), stores, Options::full(64 * 1024), None).unwrap();
         let collect = |reader: &mut Subscription| {
             let mut rows = Vec::new();
             while let Some(item) = reader.next(Duration::ZERO) {
@@ -656,6 +786,24 @@ mod tests {
         assert_eq!(result["result"]["text"], output);
         assert!(collect(&mut reader).is_empty());
         drop(reader);
+        let stores = Stores::with_backend(Box::new(MutableParts(
+            backend::claude::ClaudeBackend::new(root.join("recordings")),
+            true,
+        )));
+        let mut clipped =
+            Subscription::open(paths, stores, Options::full(64 * 1024), None).unwrap();
+        let rows = collect(&mut clipped);
+        let tool = rows.iter().find(|row| row["kind"] == "tool").unwrap();
+        assert_eq!(
+            tool["result"]["text"],
+            output.chars().take(2000).collect::<String>()
+        );
+        assert_eq!(
+            tool["result"]["elided"], true,
+            "reader-cut tool result needs elision evidence"
+        );
+        assert_eq!(tool["elided"], true);
+        drop(clipped);
         fs::remove_dir_all(root).unwrap();
     }
 }

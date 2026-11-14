@@ -2006,6 +2006,10 @@ fn subscription_cursor_survives_json_double_numbers() {
     }
     let fixture = Fixture::new("claude");
     fixture.append(&fixture.message("message", "assistant", "saved message"));
+    fixture.append(&tool_arguments(
+        &fixture,
+        json!({"sequence":9007199254740993u64,"command":"fixture"}),
+    ));
     fixture.add_run("run", 0, None, true);
     fixture.end("run");
     let mut original = subscription(&fixture, None);
@@ -2024,4 +2028,107 @@ fn subscription_cursor_survives_json_double_numbers() {
         .unwrap();
     assert!(metadata["tail"].is_null());
     assert!(metadata["message_chars"].is_null());
+}
+
+fn thought_record(fixture: &Fixture, text: &str) -> String {
+    let parent = fixture.parent.replace(Some("thought".into()));
+    line(match fixture.harness.as_str() {
+        "claude" => {
+            json!({"type":"assistant","sessionId":SESSION,"uuid":"thought","timestamp":TIME,"cwd":"/fixtures/project",
+            "message":{"role":"assistant","content":[{"type":"thinking","thinking":text}]}})
+        }
+        "codex" => {
+            json!({"type":"response_item","timestamp":TIME,"payload":{"type":"reasoning","id":"thought","summary":[{"type":"summary_text","text":text}]}})
+        }
+        "pi" => json!({"type":"message","id":"thought","parentId":parent,"timestamp":TIME,
+            "message":{"role":"assistant","content":[{"type":"thinking","thinking":text}],"stopReason":"stop"}}),
+        _ => unreachable!(),
+    })
+}
+
+fn tool_arguments(fixture: &Fixture, arguments: Value) -> String {
+    let mut record: Value = serde_json::from_str(&fixture.tool(false)).unwrap();
+    match fixture.harness.as_str() {
+        "claude" => record["message"]["content"][0]["input"] = arguments,
+        "codex" => record["payload"]["arguments"] = json!(arguments.to_string()),
+        "pi" => record["message"]["content"][0]["arguments"] = arguments,
+        _ => unreachable!(),
+    }
+    line(record)
+}
+
+/// Claim: full mode exposes the existing readers' reasoning and structured
+/// arguments without expanding CLI output. Rejects folded thoughts, argument
+/// previews and JSON strings in place of their recorded structured value.
+#[test]
+fn subscription_exposes_thoughts_and_structured_tool_arguments() {
+    for harness in ["claude", "codex", "pi"] {
+        let fixture = Fixture::new(harness);
+        let thought = "thinking about fixture é🐈 ".repeat(240);
+        let arguments = json!({"command":"printf fixture", "nested":{"items":[1,2,3],"flag":true},"body":"x".repeat(6000)});
+        fixture.append(&thought_record(&fixture, &thought));
+        fixture.append(&tool_arguments(&fixture, arguments.clone()));
+        fixture.add_run("run", fixture.header.len() as u64, None, true);
+        fixture.end("run");
+        let mut reader = subscription(&fixture, None);
+        let items = drain(&mut reader);
+        let rows = exchange_rows(&items);
+        let reasoning = rows
+            .iter()
+            .find(|row| row["kind"] == "thought")
+            .expect("reader reasoning must be a thought row");
+        assert_eq!(reasoning["text"], thought, "{harness}");
+        assert!(reasoning["id"].as_str().unwrap().starts_with("source:"));
+        let tool = rows.iter().find(|row| row["kind"] == "tool").unwrap();
+        assert_eq!(
+            tool["arguments"], arguments,
+            "{harness}: raw arguments must retain JSON structure"
+        );
+        let cli = output_rows(&fixture.output("run", &["--follow", "--json"]));
+        assert!(!cli.iter().any(|row| row["kind"] == "thought"));
+        assert!(
+            !String::from_utf8(fixture.output("run", &["--follow"]).stdout)
+                .unwrap()
+                .contains("thinking about fixture")
+        );
+        assert!(cli
+            .iter()
+            .filter(|row| row["kind"] == "tool")
+            .all(|row| row.get("arguments").is_none()));
+    }
+}
+
+/// Claim: thoughts and structured argument values obey the caller's row-byte
+/// cap with explicit elision and valid JSON. Rejects uncapped argument trees.
+#[test]
+fn subscription_caps_thought_and_argument_rows() {
+    use agent_delegate::exchange::Stores;
+    use agent_delegate::subscription::{Options, Subscription};
+    let fixture = Fixture::new("claude");
+    fixture.append(&thought_record(&fixture, &"thinking é🐈 ".repeat(700)));
+    fixture.append(&tool_arguments(&fixture, json!({"command":"fixture", "nested":{"body":"é🐈".repeat(3000)}, "numbers":(0..1000).collect::<Vec<_>>()})));
+    fixture.add_run("run", 0, None, true);
+    fixture.end("run");
+    let mut reader = Subscription::open(
+        fixture.paths("run"),
+        Stores::rooted("claude", fixture.root.join("claude/projects")).unwrap(),
+        Options::full(1024),
+        None,
+    )
+    .unwrap();
+    let items = drain(&mut reader);
+    let rows = exchange_rows(&items);
+    for row in &rows {
+        assert!(
+            serde_json::to_vec(row).unwrap().len() <= 1024,
+            "oversized row: {row}"
+        );
+    }
+    let thought = rows.iter().find(|row| row["kind"] == "thought").unwrap();
+    assert_eq!(thought["byte_limit"], true);
+    assert_eq!(thought["elided"], true);
+    let tool = rows.iter().find(|row| row["kind"] == "tool").unwrap();
+    assert_eq!(tool["arguments_elided"], true);
+    assert_eq!(tool["byte_limit"], true);
+    assert!(tool["arguments"].is_object());
 }

@@ -662,10 +662,15 @@ OpenCode's pinned Tapes database reader retains 1000 messages, 4000 characters
 per message/reasoning text and 2000 per tool payload field. The limits live in
 tapes-core/src/backend/opencode.rs: MAX_DB_MESSAGES, MAX_DB_TEXT_CHARS,
 MAX_DB_TOOL_CHARS and database_part_row. Normalized text may be cut without a
-per-row marker; full mode retains what that backend returns.
+per-row marker; full mode retains what that backend returns. Recorded source
+truncation evidence sets elided and, for tool results, result.elided.
 Full Claude/Codex/Pi message and tool-result text uses the caller's serialized-row byte
 cap (at least 1024); byte_limit and elided disclose clipping. A record over 4 MiB
 is a stream failure. Persisted-output references retain their recorded previews.
+Full mode emits thought rows for normalized reasoning and tool arguments as a
+JSON value alongside the compact input summary. Both obey the row-byte cap;
+arguments_elided discloses clipping while the argument value stays valid JSON.
+CLI output folds reasoning and keeps compact tools.
 Known message/tool ids replace prior rows; pending tool results complete their
 original call ids. Snapshots can revise messages and tools; metadata, absence and
 notes describe each observation without ids. Observations emit lifecycle log
@@ -673,7 +678,8 @@ order followed by source-row order, with no shared causal clock. The terminal
 item follows the final source drain. cursor() returns a private serde checkpoint
 including queued rows and pending tools, using the structured surface
 agent-delegate-subscription-cursor/1. Unlimited bounds use absent options and
-null metadata fields, preserving JSON double-number checkpoint roundtrips.
+null metadata fields. Its opaque JSON payload string preserves positions and
+argument numbers through double-number JSON consumers; forward it unchanged.
 Resume with the same run, stores and options.
 Options::events(after_sequence) selects events only. Options::event_log also
 repairs state and backfills retained facts; read_events() supports plural log

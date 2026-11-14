@@ -2277,6 +2277,17 @@ pub struct Entry {
     pub id: String,
     pub ts: Option<DateTime<Utc>>,
     pub body: Body,
+    /// Additional recorded content retained by full-mode readers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Details>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Details {
+    pub thought: bool,
+    pub arguments: Option<Value>,
+    /// The normalized row carries evidence of source-side text clipping.
+    pub elided: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2342,14 +2353,33 @@ impl Exchange {
                 turn.text.len() <= RECORD_BYTES as usize,
                 "exchange record exceeds its read bound"
             );
+            let details = recorded_details(&turn);
+            if details.thought {
+                if !turn.text.is_empty() {
+                    exchange.entries.push(Entry {
+                        id: entry_id(&turn),
+                        ts: turn.ts,
+                        details: Some(details),
+                        body: Body::Message(Message {
+                            speaker: Speaker::Assistant,
+                            text: turn.text,
+                            omitted_chars: 0,
+                        }),
+                    });
+                }
+                continue;
+            }
             if !matches!(turn.role, Role::Tool) && turn.kind != TurnKind::Tool {
                 let before = exchange.entries.len();
                 exchange.admit(&turn, limits, &mut HashMap::new());
                 if exchange.entries.len() > before {
                     if let Body::Message(message) = &mut exchange.entries.last_mut().unwrap().body {
                         message.text = turn.text;
-                        message.omitted_chars = 0;
+                        message.omitted_chars = turn.text_chars.map_or(0, |total| {
+                            total.saturating_sub(message.text.chars().count())
+                        });
                     }
+                    exchange.entries.last_mut().unwrap().details = Some(details);
                 }
                 continue;
             }
@@ -2362,6 +2392,7 @@ impl Exchange {
                     let mut entry = Entry {
                         id: entry_id(&turn),
                         ts: turn.ts,
+                        details: Some(details),
                         body: Body::Tool(ToolAction {
                             name,
                             input,
@@ -2372,6 +2403,14 @@ impl Exchange {
                         if let Some(previous) = pending.remove(&id) {
                             entry.id = previous.id;
                             entry.ts = previous.ts;
+                            if let (Some(current), Some(previous)) =
+                                (&mut entry.details, previous.details)
+                            {
+                                if current.arguments.is_none() {
+                                    current.arguments = previous.arguments;
+                                }
+                                current.elided |= previous.elided;
+                            }
                         }
                         if matches!(&entry.body, Body::Tool(tool) if tool.result.is_none()) {
                             pending.insert(id, entry.clone());
@@ -2388,6 +2427,7 @@ impl Exchange {
                             .unwrap_or_else(|| Entry {
                                 id: entry_id(&turn),
                                 ts: turn.ts,
+                                details: Some(details.clone()),
                                 body: Body::Tool(ToolAction {
                                     name: "result".into(),
                                     input: String::new(),
@@ -2397,6 +2437,7 @@ impl Exchange {
                     if let Body::Tool(tool) = &mut entry.body {
                         tool.result = Some(result);
                     }
+                    entry.details.get_or_insert_with(Details::default).elided |= details.elided;
                     exchange.entries.push(entry);
                 }
             }
@@ -2477,6 +2518,7 @@ impl Exchange {
         self.entries.push(Entry {
             id: entry_id(turn),
             ts: turn.ts,
+            details: None,
             body: Body::Message(Message {
                 speaker,
                 text: kept,
@@ -2498,6 +2540,7 @@ impl Exchange {
                 self.entries.push(Entry {
                     id: entry_id(turn),
                     ts: turn.ts,
+                    details: None,
                     body: Body::Tool(ToolAction {
                         name,
                         input,
@@ -2515,6 +2558,7 @@ impl Exchange {
                     _ => self.entries.push(Entry {
                         id: entry_id(turn),
                         ts: turn.ts,
+                        details: None,
                         body: Body::Tool(ToolAction {
                             name: "result".into(),
                             input: String::new(),
@@ -2536,6 +2580,36 @@ impl Exchange {
             ),
             Body::Tool(action) => fit(&tool_line(action), width),
         })
+    }
+}
+
+fn recorded_details(turn: &Turn) -> Details {
+    let raw = (turn.role == Role::Tool || turn.kind == TurnKind::Tool)
+        .then(|| serde_json::from_str::<Value>(&turn.text).ok())
+        .flatten();
+    let arguments = raw
+        .as_ref()
+        .and_then(|raw| {
+            let source = raw
+                .get("state")
+                .filter(|state| state.is_object())
+                .unwrap_or(raw);
+            ["input", "arguments", "args", "command"]
+                .into_iter()
+                .find_map(|key| source.get(key).filter(|value| !value.is_null()))
+                .cloned()
+        })
+        .map(|value| match value {
+            Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
+            value => value,
+        });
+    Details {
+        thought: turn.role == Role::Reasoning || turn.kind == TurnKind::Reasoning,
+        arguments,
+        elided: turn.text_truncated == Some(true)
+            || raw
+                .as_ref()
+                .is_some_and(|raw| raw["truncated"] == true || raw["truncated"] == 1),
     }
 }
 

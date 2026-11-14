@@ -2691,8 +2691,10 @@ starts at the beginning or resumes a serde `Cursor`; `next(timeout)` returns an
 position after the last consumed item, including unread queued rows and pending
 tool calls. The cursor uses `agent-delegate-subscription-cursor/1`; retain it
 privately because it contains source text. Unlimited text and tail bounds use
-absent options and null metadata fields, so checkpoints survive JSON consumers
-that represent numbers as doubles. Resume with the same run, stores and
+absent options and null metadata fields. The checkpoint's versioned wire object
+carries an opaque JSON `payload` string; forward it unchanged to preserve numeric
+positions and argument values through JSON consumers that represent numbers as
+doubles. Resume with the same run, stores and
 options. `is_finished()` distinguishes terminal exhaustion from a timeout.
 
 Each observation emits lifecycle records in log order followed by exchange rows
@@ -2707,7 +2709,11 @@ Subscriptions own their state and can coexist in one process.
 Messages and tools retain the exchange CLI's stable opaque ids. A row with a known
 id replaces the earlier row. Claude, Codex and Pi file readers retain pending tool
 calls across batches, so a later result updates its call. Snapshot readers can
-revise messages and tool rows in place. Metadata, absence and notes have no id;
+revise messages and tool rows in place. Full mode also emits `thought` rows for
+normalized reasoning text, with the same id, timestamp, text and elision fields
+as messages. Tool rows retain their compact `input` summary and carry recorded
+structured input as the JSON value `arguments`. Argument clipping preserves valid
+JSON and sets `arguments_elided`, `byte_limit` and `elided`. Metadata, absence and notes have no id;
 metadata can change with attribution, availability, source-window counts and
 terminal state. `byte_limit: true` and `elided: true` disclose clipped text; tool
 results carry their own `elided`. Full text means the recorded content: external
@@ -2723,9 +2729,12 @@ messages, 4,000 characters per message or reasoning text and 2,000 per tool
 payload field. These limits live in `tapes-core/src/backend/opencode.rs` as
 `MAX_DB_MESSAGES`, `MAX_DB_TEXT_CHARS`, `MAX_DB_TOOL_CHARS` and
 `database_part_row`. Normalized OpenCode text may be cut without a per-row
-marker; full mode retains whatever that reader returns. Snapshots emit only
-new or changed rows. The CLI retains its own
-message, tool-summary and per-batch tail bounds.
+marker; full mode retains whatever that reader returns. Where normalized turns
+retain truncation evidence, full-mode rows set `elided`, and tool results also
+set `result.elided`. A tool part's flag can describe clipping in its input or
+result. Snapshots emit only
+new or changed rows. The CLI retains its own message, tool-summary and per-batch
+tail bounds and folds reasoning into omission counts.
 
 `Options::events(after_sequence)` selects lifecycle records only.
 `Options::event_log(after_sequence)` also repairs the retained state and backfills

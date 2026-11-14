@@ -3824,6 +3824,7 @@ mod tests {
             .map(|index| exchange::Entry {
                 id: format!("entry-{index}"),
                 ts: None,
+                details: None,
                 body: exchange::Body::Message(exchange::Message {
                     speaker: Speaker::Assistant,
                     text: "x".repeat(2000),

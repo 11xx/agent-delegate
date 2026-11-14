@@ -111,6 +111,22 @@ pub(crate) fn entry_record_with(entry: &Entry, options: Options, full: bool) -> 
             })
         }
     };
+    if full {
+        if let Some(details) = &entry.details {
+            if details.thought {
+                row["kind"] = json!("thought");
+            }
+            if let Some(arguments) = &details.arguments {
+                row["arguments"] = arguments.clone();
+            }
+            if details.elided {
+                row["elided"] = json!(true);
+                if row["result"].is_object() {
+                    row["result"]["elided"] = json!(true);
+                }
+            }
+        }
+    }
     row["id"] = json!(source_id(entry));
     row["timestamp"] = json!(timestamp);
     row
