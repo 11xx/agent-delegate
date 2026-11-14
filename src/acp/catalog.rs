@@ -7,15 +7,23 @@
 //!
 //! The parsed list is cached in
 //! `${XDG_CACHE_HOME:-$HOME/.cache}/agent-delegate/acp/routes.json` under the
-//! `route_version` it came from. A session is answered from the cache
-//! whenever one exists, however old, without waiting on routing. A cache an
-//! hour old or older, or one whose `route_version` differs from what a
-//! prompt's route resolution reports, is refreshed from routing in the
-//! background, bounded by a minute, and the refreshed list serves the next
-//! session. A refresh still running when the process ends is abandoned, and
-//! the cache is only ever replaced whole. With no cache, a session waits for
-//! routing up to five seconds and fails with the cause after that, or when
-//! routing fails.
+//! `route_version` it came from and the routing source that produced it: the
+//! resolved path of the routing program and the repository it answers from,
+//! as `agent-routing root` prints it. A front uses a cache only when that
+//! source is its own; a cache another source wrote, a fixture routing a probe
+//! ran, say, is ignored as if there were none. A session is answered from a
+//! cache of its own source whenever one exists, however old, without waiting
+//! on routing. A cache an hour old or older, or one whose `route_version`
+//! differs from what a prompt's route resolution reports, is refreshed from
+//! routing in the background, bounded by a minute, and the refreshed list
+//! serves the next session. A refresh still running when the process ends is
+//! abandoned, and the cache is only ever replaced whole. With no usable
+//! cache, a session waits for routing up to five seconds and fails with the
+//! cause after that, or when routing fails. A route a client selects, or a
+//! loaded session records, that the cached list lacks is looked up in
+//! routing's list first, within the same five seconds, and is refused only
+//! when routing does not list it either, naming the `route_version` the list
+//! came from.
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -25,7 +33,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -201,10 +209,23 @@ impl Catalog {
     }
 }
 
+/// The routing source a catalog came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Origin {
+    /// The routing program's resolved path.
+    program: PathBuf,
+    /// The repository routing answers from, as `agent-routing root` prints
+    /// it; none when it does not say.
+    #[serde(default)]
+    root: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct CacheFile {
     schema: String,
     fetched_at: DateTime<Utc>,
+    #[serde(default)]
+    origin: Option<Origin>,
     catalog: Catalog,
 }
 
@@ -214,6 +235,7 @@ pub struct CatalogSource {
     program: OsString,
     cache: Option<PathBuf>,
     refreshing: Arc<AtomicBool>,
+    origin: Arc<OnceLock<Option<Origin>>>,
 }
 
 impl CatalogSource {
@@ -222,7 +244,44 @@ impl CatalogSource {
             program: program.into(),
             cache,
             refreshing: Arc::new(AtomicBool::new(false)),
+            origin: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Routing's list now, looked up because `route` is missing from the
+    /// cached one, within the uncached wait.
+    pub fn fetch_for(&self, route: &str) -> Option<Catalog> {
+        match self.fetch(UNCACHED_DEADLINE) {
+            Ok(catalog) => Some(catalog),
+            Err(error) => {
+                subprocess::diagnostic(&format!(
+                    "route catalog not refreshed for {route}: {error:#}"
+                ));
+                None
+            }
+        }
+    }
+
+    /// The source this front's routing program is, resolved once.
+    fn origin(&self) -> Option<Origin> {
+        self.origin
+            .get_or_init(|| {
+                let program = resolve_program(&self.program)?;
+                let root = subprocess::run(
+                    &self.program,
+                    &["root".to_owned()],
+                    None,
+                    UNCACHED_DEADLINE,
+                    None,
+                )
+                .ok()
+                .filter(|finished| finished.status.success())
+                .and_then(|finished| String::from_utf8(finished.stdout).ok())
+                .map(|root| root.trim().to_owned())
+                .filter(|root| !root.is_empty());
+                Some(Origin { program, root })
+            })
+            .clone()
     }
 
     /// `agent-routing` on `PATH`, cached in the user's cache directory.
@@ -269,11 +328,13 @@ impl CatalogSource {
         });
     }
 
+    /// The cached catalog, when this front's routing source produced it.
     fn read_cache(&self) -> Option<CacheFile> {
         let bytes = crate::state_file::read(self.cache.as_deref()?).ok()?;
+        let origin = self.origin()?;
         serde_json::from_slice::<CacheFile>(&bytes)
             .ok()
-            .filter(|cache| cache.schema == CACHE_SCHEMA)
+            .filter(|cache| cache.schema == CACHE_SCHEMA && cache.origin.as_ref() == Some(&origin))
     }
 
     fn fetch(&self, deadline: Duration) -> Result<Catalog> {
@@ -302,6 +363,7 @@ impl CatalogSource {
             let cache = CacheFile {
                 schema: CACHE_SCHEMA.to_owned(),
                 fetched_at: Utc::now(),
+                origin: self.origin(),
                 catalog: catalog.clone(),
             };
             if let Err(error) = write_cache(path, &cache) {
@@ -310,6 +372,24 @@ impl CatalogSource {
         }
         Ok(catalog)
     }
+}
+
+/// `program`'s resolved path: itself when it names a path, else the first
+/// executable of that name on `PATH`.
+fn resolve_program(program: &std::ffi::OsStr) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let named = Path::new(program);
+    let found = if named.components().count() > 1 {
+        Some(named.to_path_buf())
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join(named))
+            .find(|candidate| {
+                std::fs::metadata(candidate)
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            })
+    };
+    std::fs::canonicalize(found?).ok()
 }
 
 fn write_cache(path: &Path, cache: &CacheFile) -> Result<()> {

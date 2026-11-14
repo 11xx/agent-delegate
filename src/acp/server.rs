@@ -987,19 +987,34 @@ impl Front {
         let id = string_param(params, "sessionId")?;
         let option = string_param(params, "configId")?;
         let value = string_param(params, "value")?;
+        if option != "model" {
+            return Err(RpcError::invalid_params(format!(
+                "unknown config option {option}"
+            )));
+        }
+        let offered = self
+            .sessions()
+            .get(id)
+            .ok_or_else(|| RpcError::not_found(format!("unknown session {id}")))?
+            .catalog
+            .contains(value);
+        // A route the session's list lacks is looked up in routing's list
+        // before it is refused: the list may be older than the route.
+        let refreshed = (!offered)
+            .then(|| self.config.catalog.fetch_for(value))
+            .flatten();
         let (options, thread) = {
             let mut sessions = self.sessions();
             let session = sessions
                 .get_mut(id)
                 .ok_or_else(|| RpcError::not_found(format!("unknown session {id}")))?;
-            if option != "model" {
-                return Err(RpcError::invalid_params(format!(
-                    "unknown config option {option}"
-                )));
+            if let Some(catalog) = refreshed {
+                session.catalog = catalog;
             }
             if !session.catalog.contains(value) {
                 return Err(RpcError::invalid_params(format!(
-                    "{value} is not a route this session offers"
+                    "{value} is not a route agent-routing offers: the route list came from agent-routing at route_version {}",
+                    session.catalog.route_version
                 )));
             }
             (
@@ -1238,13 +1253,24 @@ impl Front {
     fn load(&self, params: &Value) -> Result<Value, RpcError> {
         let id = string_param(params, "sessionId")?;
         let store = self.store()?;
-        let catalog = self.catalog()?;
+        let mut catalog = self.catalog()?;
         let record = match store.read(id).ok().flatten() {
             Some(record) => record,
             None => self
                 .front_run(&store, id, &catalog)?
                 .ok_or_else(|| RpcError::not_found(format!("unknown session {id}")))?,
         };
+        // A recorded route the cached list lacks is looked up in routing's
+        // list, so the session is answered with the list that has it.
+        if let Some(route) = record
+            .route
+            .as_deref()
+            .filter(|route| !catalog.contains(route))
+        {
+            if let Some(refreshed) = self.config.catalog.fetch_for(route) {
+                catalog = refreshed;
+            }
+        }
         let options = catalog.config_options(record.route.as_deref());
         self.sessions().insert(
             id.to_owned(),

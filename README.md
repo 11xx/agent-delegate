@@ -872,11 +872,18 @@ MCP credential reaches no process the front starts.
 The client's model selector lists the launchable routes that
 `agent-routing routes --json` reports, as `<backend>/<profile>` or
 `<backend>/<profile>:<variant>`, without prohibited tiers. The list is
-cached in `${XDG_CACHE_HOME:-~/.cache}/agent-delegate/acp/routes.json` and
-answered from the cache however old it is, refreshed in the background once
-it is an hour old or when a launch resolves a newer routing version. With no
-cache and no answer from routing within five seconds, a new session fails
-naming the cause.
+cached in `${XDG_CACHE_HOME:-~/.cache}/agent-delegate/acp/routes.json` with
+the routing source that produced it: the resolved path of the routing
+program and the repository `agent-routing root` names. A front uses the
+cache only when that source is its own, and ignores one another routing
+wrote. It answers from its own source's cache however old it is, refreshed
+in the background once it is an hour old or when a launch resolves a newer
+routing version. With no usable cache and no answer from routing within
+five seconds, a new session fails naming the cause. A route a client
+selects, or a loaded session records, that the cached list lacks is looked
+up in routing's list first, within those five seconds, and is refused only
+when routing does not list it either; the refusal names the route and the
+`route_version` the list came from.
 
 Changing the selection while the conversation's run is alive changes that
 run's route through [`reroute`](#reroute). The thread says how it was

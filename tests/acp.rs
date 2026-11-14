@@ -3725,3 +3725,106 @@ fn a_turn_on_an_abandoned_reroute_says_how_to_continue() {
     fs::remove_file(&hold).unwrap();
     front.close();
 }
+
+/// Claim: a cached route catalog is used only by a front whose routing
+/// source produced it: a cache with no recorded source, or one recorded from
+/// another routing program, is ignored and replaced with this source's list.
+/// Rejects a front that offers whatever catalog another routing, a fixture
+/// a probe ran, last wrote into the shared cache.
+#[test]
+fn a_cached_catalog_from_another_routing_source_is_ignored() {
+    let fixture = Fixture::new();
+    let cache = fixture.cache.join("agent-delegate/acp/routes.json");
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    let foreign = |origin: Value| {
+        json!({"schema": "agent-delegate-acp-routes/1", "fetched_at": chrono::Utc::now(),
+               "origin": origin,
+               "catalog": {"route_version": "foreign", "routes": [
+                   {"profile": "implement", "variant": "invented", "backend": "claude",
+                    "provider": "lab-z", "model": "invented-zeta", "effort": "low",
+                    "stability": "stable", "default": false}]}})
+    };
+    for origin in [
+        Value::Null,
+        json!({"program": "/elsewhere/bin/agent-routing", "root": "/elsewhere/routing"}),
+    ] {
+        fs::write(&cache, foreign(origin.clone()).to_string()).unwrap();
+        let mut front = fixture.start(&[]);
+        let created = front.result(
+            "session/new",
+            json!({"cwd": fixture.cwd(), "mcpServers": []}),
+        );
+        assert_eq!(
+            model_values(&created["configOptions"]),
+            LAUNCHABLE,
+            "origin {origin}"
+        );
+        front.close();
+        let written: Value = serde_json::from_str(&fs::read_to_string(&cache).unwrap()).unwrap();
+        assert_eq!(written["catalog"]["route_version"], "v1", "origin {origin}");
+        assert!(
+            written["origin"]["program"]
+                .as_str()
+                .is_some_and(|program| program.ends_with("agent-routing")
+                    && !program.starts_with("/elsewhere")),
+            "{written}"
+        );
+    }
+}
+
+/// Claim: a route a session records or a client selects that this source's
+/// cached list lacks is looked up in routing's list before the front
+/// answers: a loaded session is answered with the refreshed list, which has
+/// its route, and the selection is accepted; a route routing does not list
+/// either is refused naming the `route_version` the list came from. Rejects
+/// refusing a real route because a cached list is older than it.
+#[test]
+fn a_route_missing_from_a_stale_cache_is_looked_up_in_routing() {
+    let fixture = Fixture::new();
+    let thread = [("T3CODE_THREAD_ID", "thread:delegated-task:fixture%3Astale")];
+    let cwd = fixture.cwd();
+    let mut front = fixture.start(&thread);
+    let session = front.new_session(&cwd);
+    front.select(&session, "codex/implement:deep");
+    front.prompt(&session, t3_first_prompt("Fix the parser."));
+    front.close();
+    let cache = fixture.cache.join("agent-delegate/acp/routes.json");
+    let mut cached: Value = serde_json::from_str(&fs::read_to_string(&cache).unwrap()).unwrap();
+    let routes = cached["catalog"]["routes"].as_array_mut().unwrap();
+    routes.retain(|route| route["variant"] != "deep");
+    fs::write(&cache, cached.to_string()).unwrap();
+
+    let mut front = fixture.start(&[]);
+    let loaded = front.result(
+        "session/load",
+        json!({"sessionId": session, "cwd": cwd, "mcpServers": []}),
+    );
+    assert_eq!(
+        loaded["configOptions"][0]["currentValue"],
+        "codex/implement:deep"
+    );
+    assert!(model_values(&loaded["configOptions"]).contains(&"codex/implement:deep".to_owned()));
+    front.close();
+
+    let mut cached: Value = serde_json::from_str(&fs::read_to_string(&cache).unwrap()).unwrap();
+    let routes = cached["catalog"]["routes"].as_array_mut().unwrap();
+    routes.retain(|route| route["variant"] != "deep");
+    fs::write(&cache, cached.to_string()).unwrap();
+    let mut front = fixture.start(&[]);
+    let fresh = front.new_session(&cwd);
+    let selected = front.select(&fresh, "codex/implement:deep");
+    assert_eq!(
+        selected["configOptions"][0]["currentValue"],
+        "codex/implement:deep"
+    );
+    let refused = front.request(
+        "session/set_config_option",
+        json!({"sessionId": fresh, "configId": "model", "value": "claude/nowhere"}),
+    );
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("claude/nowhere") && message.contains("route_version v1"),
+        "{refused}"
+    );
+    front.close();
+}

@@ -29,9 +29,11 @@
 //! - `session/new`: a new session id and the config options. It records
 //!   nothing under the state directory and starts nothing, so a client may
 //!   call `initialize` and `session/new` as a health probe. It answers from
-//!   the route catalog's cache whenever one exists, however old, without
-//!   waiting on routing; with no cache it waits for routing up to five
-//!   seconds and fails with the cause after that ([`catalog`]).
+//!   the route catalog's cache whenever one its own routing source wrote
+//!   exists, however old, without waiting on routing; with no such cache it
+//!   waits for routing up to five seconds and fails with the cause after
+//!   that ([`catalog`]). A selected or recorded route the cached list lacks
+//!   is looked up in routing's list before it is refused.
 //! - Config options: one select, `id: "model"`, `category: "model"`, whose
 //!   values are the launchable routes routing allows. Its current value is
 //!   `""` until the session selects a route.
