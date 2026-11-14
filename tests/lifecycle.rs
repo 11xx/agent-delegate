@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/process_state.rs"]
+mod process_state;
 #[path = "common/slice_guard.rs"]
 mod slice_guard;
 use common::executable;
@@ -84,9 +86,11 @@ prune() {
   : > "$temporary"
   while IFS='|' read -r id pid detail; do
     [ -n "$id" ] || continue
-    if kill -0 "$pid" 2>/dev/null; then
-      printf '%s|%s|%s\n' "$id" "$pid" "$detail" >> "$temporary"
-    fi
+    stat=$(cat "/proc/$pid/stat" 2>/dev/null) || continue
+    case "${stat##*) }" in
+      Z\ *|X\ *) ;;
+      *) printf '%s|%s|%s\n' "$id" "$pid" "$detail" >> "$temporary" ;;
+    esac
   done < "$state"
   mv "$temporary" "$state"
 }
@@ -1427,7 +1431,10 @@ fn ordinary_cancel_is_terminal_and_command_ids_are_idempotent() {
     let exit = paths.read_exit().unwrap().unwrap();
     assert_eq!(exit.status, 143);
     let group = paths.read_meta().unwrap().child_pid.unwrap() as i32;
-    assert_eq!(unsafe { libc::kill(-group, 0) }, -1);
+    assert!(
+        !process_state::group_is_alive(group),
+        "the cancelled process group still has a live member"
+    );
     let events = agent_delegate::events::read(&paths).unwrap();
     let requested = events
         .iter()
@@ -2390,7 +2397,7 @@ fn computer_use_release_survives_a_worker_action_that_explains_itself() {
 }
 
 fn process_is_alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    process_state::is_alive(pid)
 }
 
 #[test]

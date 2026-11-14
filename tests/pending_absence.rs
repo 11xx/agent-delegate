@@ -5,6 +5,8 @@
 
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/process_state.rs"]
+mod process_state;
 #[path = "common/slice_guard.rs"]
 mod slice_guard;
 
@@ -200,7 +202,7 @@ impl Drop for Fixture {
 }
 
 fn alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, 0) == 0 }
+    process_state::is_alive(pid)
 }
 
 fn stop(pid: u32) {
