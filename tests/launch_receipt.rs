@@ -166,12 +166,12 @@ fn printed_handle(output: &Output) -> String {
         .to_owned()
 }
 
-/// Claim: a launched run and its resume each write a receipt naming the
-/// handle the command printed and the route it recorded, with no Arc
-/// dispatch event when none was asked for. Rejects a receipt that is absent,
-/// names another run, or lacks the route.
+/// Claim: a launched run, its resume and its fork each write a receipt
+/// naming the handle the command printed and the route it recorded, with no
+/// Arc dispatch event when none was asked for. Rejects a receipt that is
+/// absent, names another run, or lacks the route.
 #[test]
-fn a_launch_and_its_resume_write_receipts_naming_their_runs() {
+fn a_launch_its_resume_and_its_fork_write_receipts_naming_their_runs() {
     let fixture = Fixture::new();
     let path = fixture.receipt_path("run");
     let output = fixture.run(&path, &[]).output().unwrap();
@@ -203,6 +203,24 @@ fn a_launch_and_its_resume_write_receipts_naming_their_runs() {
     assert_eq!(written["outcome"], "launched");
     assert_eq!(written["handle"], printed_handle(&output).as_str());
     assert_ne!(written["handle"], handle.as_str());
+    fixture.wait(written["handle"].as_str().unwrap());
+
+    let forked = fixture.receipt_path("fork");
+    let output = fixture
+        .command()
+        .arg("fork")
+        .arg(&handle)
+        .arg("--brief")
+        .arg(&fixture.brief)
+        .arg("--receipt")
+        .arg(&forked)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let written = receipt(&forked);
+    assert_eq!(written["outcome"], "launched");
+    assert_eq!(written["handle"], printed_handle(&output).as_str());
+    assert_eq!(written["route"]["model"], "fixture-model");
     fixture.wait(written["handle"].as_str().unwrap());
 }
 
@@ -278,4 +296,36 @@ fn refusals_name_their_kind_and_routing_keeps_its_payload() {
         .unwrap();
     assert!(!output.status.success());
     assert_eq!(receipt(&path)["kind"], "launch-failed");
+}
+
+/// Claim: a receipt that cannot be written once the run has started fails
+/// the command, saying so and naming the run, and no refusal is written in
+/// its place; a written launch receipt carries a warnings list. Rejects a
+/// launch that succeeds without its receipt, or reports a started run as
+/// refused.
+#[test]
+fn an_unwritable_receipt_fails_the_launch_and_names_the_run() {
+    let fixture = Fixture::new();
+    let path = fixture.receipt_path("blocked");
+    fs::create_dir_all(path.join("occupied")).unwrap();
+    let output = fixture.run(&path, &[]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(stderr.contains("launch receipt"), "{stderr}");
+    let runs: Vec<_> = fs::read_dir(fixture.state.join("agent-delegate/runs"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    let [handle] = <[String; 1]>::try_from(runs).unwrap();
+    assert!(stderr.contains(&handle), "{stderr}");
+    assert!(path.is_dir(), "a refusal replaced the occupied path");
+    fixture.wait(&handle);
+
+    let path = fixture.receipt_path("written");
+    let output = fixture.run(&path, &[]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let written = receipt(&path);
+    assert_eq!(written["warnings"], serde_json::json!([]), "{written}");
+    fixture.wait(&printed_handle(&output));
 }

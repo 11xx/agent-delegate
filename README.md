@@ -2028,11 +2028,16 @@ run is required: `--hosted` refuses it. A launched run writes, once it is
 live and before the dispatch lines print:
 
 ```json
-{"schema":"agent-delegate-launch-receipt/1","outcome":"launched","handle":"HANDLE","route":{"...":"..."},"arc_dispatch_event":null}
+{"schema":"agent-delegate-launch-receipt/1","outcome":"launched","handle":"HANDLE","route":{"...":"..."},"arc_dispatch_event":null,"warnings":[]}
 ```
 
 `route` is the route the run recorded and `arc_dispatch_event` the Arc
-dispatch event's ID, or `null`. A command that starts no run writes
+dispatch event's ID, or `null`. Once the backend has started the receipt is
+`launched` whatever fails afterwards, and `warnings` lists those failures,
+such as metadata that could not be updated. A receipt that cannot be written
+then fails the command, which names the started run on stderr and writes no
+refusal; a program that started it finds the run by its label. A command
+that starts no run writes
 `"outcome":"refused"` with `kind`, `message` (the error it printed) and
 `refusal`:
 

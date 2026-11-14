@@ -6,13 +6,16 @@
 //!
 //! ```json
 //! {"schema":"agent-delegate-launch-receipt/1","outcome":"launched","handle":"HANDLE",
-//!  "route":{...},"arc_dispatch_event":"EVENT-ID"}
+//!  "route":{...},"arc_dispatch_event":"EVENT-ID","warnings":[]}
 //! ```
 //!
 //! once the run is live, before the command prints its dispatch lines.
-//! `route` is the run's recorded route and `arc_dispatch_event` the Arc
-//! dispatch event's id, or `null` without one. A command that starts no run
-//! writes
+//! `route` is the run's recorded route, `arc_dispatch_event` the Arc
+//! dispatch event's id, or `null` without one, and `warnings` what failed
+//! after the backend started, which leaves the run live and the receipt
+//! `launched`. A receipt that cannot be written then fails the command,
+//! which names the run on stderr and writes no refusal. A command that
+//! starts no run writes
 //!
 //! ```json
 //! {"schema":"agent-delegate-launch-receipt/1","outcome":"refused","kind":"routing",
@@ -53,6 +56,9 @@ pub enum Receipt {
         handle: String,
         route: Value,
         arc_dispatch_event: Option<String>,
+        /// What failed after the run started; the run is live regardless.
+        #[serde(default)]
+        warnings: Vec<String>,
     },
     Refused {
         kind: RefusalKind,
@@ -91,11 +97,17 @@ impl std::fmt::Display for AdmissionRefused {
 impl std::error::Error for AdmissionRefused {}
 
 impl Receipt {
-    pub fn launched(handle: &str, route: &Route, arc_dispatch_event: Option<&str>) -> Self {
+    pub fn launched(
+        handle: &str,
+        route: &Route,
+        arc_dispatch_event: Option<&str>,
+        warnings: Vec<String>,
+    ) -> Self {
         Self::Launched {
             handle: handle.to_owned(),
             route: serde_json::to_value(route).unwrap_or(Value::Null),
             arc_dispatch_event: arc_dispatch_event.map(str::to_owned),
+            warnings,
         }
     }
 
@@ -212,6 +224,7 @@ mod tests {
             handle: "h".into(),
             route: json!({"profile": "explore"}),
             arc_dispatch_event: None,
+            warnings: vec!["pool-run-unregistered".into()],
         };
         let value = receipt.to_json();
         assert_eq!(value["outcome"], "launched");

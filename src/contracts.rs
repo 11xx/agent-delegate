@@ -824,8 +824,10 @@ carries command_id and confirmed_by with its exit fields. executor-lost
 carries the recorded supervisor and child identities as evidence.
 run, resume and fork --receipt FILE write one agent-delegate-launch-receipt/1
 JSON object, replaced atomically: {schema, outcome: launched, handle, route,
-arc_dispatch_event} once the run is live, or {schema, outcome: refused, kind,
-message, refusal} when none started. kind is routing (refusal is routing's
+arc_dispatch_event, warnings} once the run is live, whatever fails after the
+backend started (warnings lists it), or {schema, outcome: refused, kind,
+message, refusal} when none started. A receipt that cannot be written after
+the start fails the command, naming the run, and no refusal is written. kind is routing (refusal is routing's
 own agent-routing-refusal/1 object), memory-admission, invalid-arguments or
 launch-failed; refusal is null for every kind but routing.
 steer HANDLE (--message TEXT | --brief FILE) [--command-id ID] [--json]

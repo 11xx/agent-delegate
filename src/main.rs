@@ -1374,11 +1374,13 @@ fn validate_run_arguments(arguments: &[String]) -> std::result::Result<(), Strin
 
 /// Where this process writes its launch receipt, from `--receipt`.
 static RECEIPT: OnceLock<PathBuf> = OnceLock::new();
-/// Whether this process has written a launch receipt naming a run.
-static RECEIPT_LAUNCHED: AtomicBool = AtomicBool::new(false);
+/// Whether this process has started a run, after which it never writes a
+/// refusal.
+static RUN_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// Run `launch` with its receipt written to `path`: the launch receipt by
-/// [`start_plan`], or, when `launch` fails without one, the refusal.
+/// [`start_plan`], or, when `launch` fails before starting a run, the
+/// refusal.
 fn with_receipt<T>(path: Option<PathBuf>, launch: impl FnOnce() -> Result<T>) -> Result<T> {
     let Some(path) = path else {
         return launch();
@@ -1386,7 +1388,7 @@ fn with_receipt<T>(path: Option<PathBuf>, launch: impl FnOnce() -> Result<T>) ->
     let _ = RECEIPT.set(path.clone());
     let result = launch();
     if let Err(error) = &result {
-        if !RECEIPT_LAUNCHED.load(AtomicOrdering::SeqCst) {
+        if !RUN_STARTED.load(AtomicOrdering::SeqCst) {
             if let Err(write) = agent_delegate::receipt::Receipt::refused(error).write(&path) {
                 eprintln!("warning: launch-receipt-unwritten: {write:#}");
             }
@@ -1395,23 +1397,25 @@ fn with_receipt<T>(path: Option<PathBuf>, launch: impl FnOnce() -> Result<T>) ->
     result
 }
 
-/// Write the launch receipt of the run at `paths`, when one was asked for.
-fn write_launch_receipt(paths: &RunPaths, meta: &RunMeta) {
+/// Write the launch receipt of the started run at `paths`, when one was
+/// asked for, with what failed after it started.
+fn write_launch_receipt(paths: &RunPaths, meta: &RunMeta, warnings: Vec<String>) -> Result<()> {
     let Some(path) = RECEIPT.get() else {
-        return;
+        return Ok(());
     };
     let event = meta
         .arc
         .as_ref()
         .and_then(|arc| arc.dispatch_event_id.as_deref());
-    match agent_delegate::receipt::Receipt::launched(&paths.handle, &meta.route, event).write(path)
-    {
-        Ok(()) => RECEIPT_LAUNCHED.store(true, AtomicOrdering::SeqCst),
-        Err(error) => eprintln!(
-            "warning: launch-receipt-unwritten: run {}: {error:#}",
-            paths.handle
-        ),
-    }
+    agent_delegate::receipt::Receipt::launched(&paths.handle, &meta.route, event, warnings)
+        .write(path)
+        .with_context(|| {
+            format!(
+                "run {} was started, but its launch receipt {} could not be written",
+                paths.handle,
+                path.display()
+            )
+        })
 }
 
 /// Parse the command line. A launch whose arguments do not parse still
@@ -2693,6 +2697,7 @@ fn start_plan(
             }
         }
     }
+    let mut warnings = Vec::new();
     let printed_child_pid = if let Some(parent_handle) = &plan.queue_parent {
         if let Err(error) =
             enqueue_follow_up(store, parent_handle, &paths, plan.supersedes.as_deref())
@@ -2718,27 +2723,35 @@ fn start_plan(
                 return Err(error);
             }
         };
-        let recorded = paths.modify_meta(|meta| {
+        RUN_STARTED.store(true, AtomicOrdering::SeqCst);
+        if let Err(error) = paths.modify_meta(|meta| {
             if meta.codex_daemon.is_none() && meta.child_pid.is_none() {
                 meta.child_pid = Some(child_pid);
             }
-        })?;
-        let _ = recorded;
+        }) {
+            warnings.push(format!("child-pid-unrecorded: {error:#}"));
+        }
         Some(child_pid)
     };
+    RUN_STARTED.store(true, AtomicOrdering::SeqCst);
     if let Some(reservation) = reservation {
         // The run is live, so the pool keeps what it holds for every store's
         // launches. The registration takes that charge over from the
         // reservation; one that cannot be written leaves the reservation
         // charging the run.
         if let Err(error) = reservation.publish(store, &paths) {
-            eprintln!(
-                "warning: pool-run-unregistered: run {}: {error:#}; the pool keeps charging it through its reservation",
-                paths.handle
-            );
+            warnings.push(format!(
+                "pool-run-unregistered: {error:#}; the pool keeps charging it through its reservation"
+            ));
         }
     }
-    let mut recorded_meta = paths.read_meta()?;
+    let mut recorded_meta = match paths.read_meta() {
+        Ok(recorded) => recorded,
+        Err(error) => {
+            warnings.push(format!("meta-unread: {error:#}"));
+            meta.clone()
+        }
+    };
     if let Some(reason) = recorded_meta
         .supervisor_unit
         .as_ref()
@@ -2754,7 +2767,10 @@ fn start_plan(
             recorded_meta = meta;
         }
     }
-    write_launch_receipt(&paths, &recorded_meta);
+    for warning in &warnings {
+        eprintln!("warning: {warning}: run {}", paths.handle);
+    }
+    write_launch_receipt(&paths, &recorded_meta, warnings)?;
     let watch = arm_dispatch_watch(
         &paths,
         plan.arm_watch,
