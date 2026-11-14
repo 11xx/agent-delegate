@@ -123,6 +123,9 @@ esac
 /// `$BACKEND_GATE`;
 /// `scenario: fail` exits 3. Its
 /// final message is `final: ` and its prompt's last line.
+/// `scenario: huge` records a message over 4 MiB, which its recording's
+/// reader refuses; `scenario: unrecorded` records nothing and only prints its
+/// result, and with `scenario: silent` not even that.
 const CLAUDE: &str = r#"#!/usr/bin/env python3
 import datetime, json, os, select, sys, time, uuid
 args = sys.argv[1:]
@@ -150,7 +153,14 @@ def record(kind, content):
 streamed = '--input-format' in args
 text = (read_text() or '') if streamed else sys.stdin.read()
 print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid}), flush=True)
+last = text.strip().splitlines()[-1] if text.strip() else ''
+if 'scenario: unrecorded' in text:
+    if 'scenario: silent' not in text:
+        print(json.dumps({'type': 'result', 'session_id': sid, 'result': 'final: ' + last}), flush=True)
+    sys.exit(0)
 record('user', [{'type': 'text', 'text': text}])
+if 'scenario: huge' in text:
+    record('assistant', [{'type': 'text', 'text': 'x' * (5 << 20)}])
 if 'scenario: tool' in text:
     record('assistant', [{'type': 'thinking', 'thinking': 'weighing the listing'}])
     record('assistant', [{'type': 'tool_use', 'id': 'call-1', 'name': 'Bash', 'input': {'command': 'ls'}}])
@@ -169,7 +179,6 @@ if 'scenario: hold' in text:
                 record('user', [{'type': 'text', 'text': steer}])
                 record('assistant', [{'type': 'text', 'text': 'steered: ' + steer}])
             break
-last = text.strip().splitlines()[-1] if text.strip() else ''
 record('assistant', [{'type': 'text', 'text': 'final: ' + last}])
 print(json.dumps({'type': 'result', 'session_id': sid, 'result': 'final: ' + last}), flush=True)
 sys.exit(3 if 'scenario: fail' in text else 0)
@@ -460,6 +469,18 @@ impl Fixture {
     }
 
     /// The handles session `session` fronts.
+    /// The position a session's last turn recorded, if any.
+    fn position(&self, session: &str) -> Option<Value> {
+        let path = self
+            .state
+            .join("agent-delegate/acp/sessions")
+            .join(session)
+            .join("position.json");
+        fs::read_to_string(path)
+            .ok()
+            .map(|text| serde_json::from_str(&text).unwrap())
+    }
+
     /// Every run in the store.
     fn runs(&self) -> Vec<String> {
         fs::read_dir(self.state.join("agent-delegate/runs"))
@@ -625,6 +646,18 @@ impl Front {
                 .messages
                 .recv_timeout(left)
                 .unwrap_or_else(|_| panic!("no update {what}"));
+            assert!(message.get("id").is_none(), "an answer: {message}");
+            self.notifications.push(message);
+        }
+    }
+
+    /// Keep reading for `period`, failing if any request is answered.
+    fn quiet_for(&mut self, period: Duration) {
+        let until = Instant::now() + period;
+        while let Ok(message) = self
+            .messages
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+        {
             assert!(message.get("id").is_none(), "an answer: {message}");
             self.notifications.push(message);
         }
@@ -2522,5 +2555,64 @@ fn a_run_whose_receipt_was_not_written_is_found_by_its_label() {
     let text = front.agent_text(&session);
     assert!(text.contains("final: look around"), "{text}");
     assert!(text.contains("launch receipt"), "{text}");
+    front.close();
+}
+
+/// Claim: when a live run's recording cannot be read, the thread is told
+/// once, with the reason, and the turn still follows the run to its end,
+/// reporting its result, without recording a finished position. Rejects a
+/// turn that ends at the failure while its run goes on.
+#[test]
+fn an_unreadable_recording_is_reported_once_and_the_run_followed_to_its_end() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("gate");
+    let mut front = fixture.start_launching(&[("BACKEND_GATE", gate.to_str().unwrap())]);
+    let session = launching_session(&mut front, &fixture);
+    let id = front.start_prompt(&session, "scenario: huge\nscenario: hold\nlook around");
+    front.until(&session, "the recording failure", |update| {
+        agent_chunk(update).is_some_and(|chunk| {
+            chunk.contains("cannot be read") || chunk.contains("could not be followed")
+        })
+    });
+    front.quiet_for(Duration::from_millis(800));
+    fs::write(&gate, "").unwrap();
+    let answer = front.answer(id);
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    let text = front.agent_text(&session);
+    assert_eq!(text.matches("cannot be read").count(), 1, "{text}");
+    assert!(text.contains("final: look around"), "{text}");
+    if let Some(position) = fixture.position(&session) {
+        let cursor: Value =
+            serde_json::from_str(position["cursor"]["payload"].as_str().unwrap()).unwrap();
+        assert_ne!(cursor["finished"], true, "{cursor}");
+    }
+    front.close();
+}
+
+/// Claim: a run that ends with no readable recording still answers in the
+/// thread: with its retained final report, or, without one, with how it
+/// ended and the command that shows its output. Rejects a turn that ends
+/// in silence because the run exited 0.
+#[test]
+fn a_run_with_no_readable_recording_still_answers_in_the_thread() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start_launching(&[]);
+    let reported = launching_session(&mut front, &fixture);
+    front.prompt(&reported, text_prompt("scenario: unrecorded\nreport this"));
+    let text = front.agent_text(&reported);
+    assert!(text.contains("final: report this"), "{text}");
+
+    let silent = launching_session(&mut front, &fixture);
+    front.prompt(
+        &silent,
+        text_prompt("scenario: unrecorded\nscenario: silent\nsay nothing"),
+    );
+    let [handle] = <[String; 1]>::try_from(fixture.handles(&silent)).unwrap();
+    let text = front.agent_text(&silent);
+    assert!(text.contains("exit status 0"), "{text}");
+    assert!(
+        text.contains(&format!("agent-delegate log {handle}")),
+        "{text}"
+    );
     front.close();
 }

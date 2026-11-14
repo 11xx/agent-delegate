@@ -86,7 +86,10 @@ ACP FRONT (T3 CODE)
   to it, and the run or resume command holds the reservation until it exits,
   so after a front dies mid-launch the next prompt on the thread waits, then
   binds the run carrying the label instead of launching another. A turn follows one run to its end as message, thought and
-  tool updates, adding an outcome message unless the run exited 0. A message
+  tool updates, adding an outcome message unless the run exited 0; a run
+  with no readable recording answers with its final report, or how it ended
+  and log HANDLE, and a live run whose recording fails is followed by its
+  lifecycle to its end after one message saying why. A message
   whose text grows sends the addition; one replaced by text that does not
   extend it is sent whole after a revision line. Rows are capped at 256 KiB,
   and shortened text ends with a line giving the bytes omitted and naming

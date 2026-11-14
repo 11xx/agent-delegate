@@ -28,8 +28,15 @@
 //! with the run: after the final
 //! message of a run that exited 0, nothing more is sent; any other end adds
 //! one agent message stating the outcome, its status or reason, and the
-//! handle. Where a turn stopped is kept as the session's position, so the
-//! next turn, in this process or another, continues from there.
+//! handle. A run of which no assistant message was shown, its recording
+//! absent or unreadable, ends with its retained final report, or, without
+//! one, a message giving how it ended and naming `agent-delegate log HANDLE`.
+//! When the recording of a live run cannot be read, the turn says so once,
+//! follows the run's lifecycle to its end and then ends the same way, with
+//! the final report or that message; that turn records no position, so the
+//! next one reads the recording afresh. Otherwise where a
+//! turn stopped is kept as the session's position, so the next turn, in
+//! this process or another, continues from there.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -79,6 +86,9 @@ struct Position {
     handle: String,
     cursor: Cursor,
     shown: BTreeMap<String, Shown>,
+    /// Whether an assistant message of the run was sent.
+    #[serde(default)]
+    answered: bool,
 }
 
 /// What a turn already sent for one row.
@@ -502,9 +512,15 @@ impl Launcher {
                     }
                 }
                 Some(Item::Event(_)) => {}
+                Some(Item::Terminal(Outcome::Failed { reason })) => {
+                    turn.update(Update::AgentMessage(subprocess::redact(&format!(
+                        "The recording of run {handle} cannot be read: {reason}. The run goes on, and this turn follows it until it ends.\n\n"
+                    ))));
+                    return self.await_end(session, &paths, turn);
+                }
                 Some(Item::Terminal(outcome)) => {
                     follower.save(&sessions, &session.session);
-                    if let Some(text) = outcome_message(handle, &outcome) {
+                    for text in ending(&paths, &outcome, follower.rows.answered) {
                         turn.update(Update::AgentMessage(text));
                     }
                     deliver(session, &paths);
@@ -519,6 +535,48 @@ impl Launcher {
             if saved.elapsed() >= SAVE_EVERY {
                 follower.save(&sessions, &session.session);
                 saved = Instant::now();
+            }
+        }
+    }
+}
+
+impl Launcher {
+    /// Follow the lifecycle of the run at `paths`, whose recording cannot be
+    /// read, until it ends, then report its result. Nothing is recorded as
+    /// the session's position, so the next turn reads the recording afresh.
+    fn await_end(
+        &self,
+        session: &SessionRecord,
+        paths: &RunPaths,
+        turn: &Turn,
+    ) -> Result<StopReason> {
+        let mut lifecycle = Subscription::open(
+            paths.clone(),
+            crate::exchange::Stores::from_env(),
+            Options::events(0),
+            None,
+        )?;
+        loop {
+            if turn.is_cancelled() {
+                return Ok(StopReason::Cancelled);
+            }
+            match lifecycle.next(FOLLOW_POLL) {
+                Some(Item::Terminal(Outcome::Failed { reason })) => {
+                    turn.update(Update::AgentMessage(subprocess::redact(&format!(
+                        "The run {} cannot be followed either: {reason}. `agent-delegate status {}` shows it.",
+                        paths.handle, paths.handle
+                    ))));
+                    return Ok(StopReason::EndTurn);
+                }
+                Some(Item::Terminal(outcome)) => {
+                    for text in ending(paths, &outcome, false) {
+                        turn.update(Update::AgentMessage(text));
+                    }
+                    deliver(session, paths);
+                    return Ok(StopReason::EndTurn);
+                }
+                None if lifecycle.is_finished() => return Ok(StopReason::EndTurn),
+                _ => {}
             }
         }
     }
@@ -566,8 +624,13 @@ impl Runs for Launcher {
                         }
                     }
                     Item::Event(_) => {}
+                    Item::Terminal(failed @ Outcome::Failed { .. }) => {
+                        if let Some(text) = outcome_message(handle, &failed) {
+                            updates.send(&Update::AgentMessage(subprocess::redact(&text)));
+                        }
+                    }
                     Item::Terminal(outcome) => {
-                        if let Some(text) = outcome_message(handle, &outcome) {
+                        for text in ending(&paths, &outcome, follower.rows.answered) {
                             updates.send(&Update::AgentMessage(text));
                         }
                     }
@@ -607,9 +670,9 @@ struct Follower {
 
 impl Follower {
     fn open(paths: &RunPaths, position: Option<Position>, operator: bool) -> Result<Self> {
-        let (cursor, shown) = match position {
-            Some(position) => (Some(position.cursor), position.shown),
-            None => (None, BTreeMap::new()),
+        let (cursor, shown, answered) = match position {
+            Some(position) => (Some(position.cursor), position.shown, position.answered),
+            None => (None, BTreeMap::new(), false),
         };
         let subscription = Subscription::open(
             paths.clone(),
@@ -623,6 +686,7 @@ impl Follower {
                 handle: paths.handle.clone(),
                 shown,
                 operator,
+                answered,
             },
         })
     }
@@ -636,6 +700,7 @@ impl Follower {
             handle: self.rows.handle.clone(),
             cursor: self.subscription.cursor(),
             shown: self.rows.shown.clone(),
+            answered: self.rows.answered,
         };
         if let Err(error) = sessions.set_position(session, &position) {
             subprocess::diagnostic(&format!(
@@ -652,6 +717,8 @@ struct Rows {
     shown: BTreeMap<String, Shown>,
     /// Whether operator rows are shown, as on replay.
     operator: bool,
+    /// Whether an assistant message was sent.
+    answered: bool,
 }
 
 impl Rows {
@@ -708,7 +775,10 @@ impl Rows {
                 );
                 match (kind, operator) {
                     ("thought", _) => vec![Update::AgentThought(added)],
-                    (_, false) => vec![Update::AgentMessage(added)],
+                    (_, false) => {
+                        self.answered = true;
+                        vec![Update::AgentMessage(added)]
+                    }
                     (_, true) if self.operator => vec![Update::UserMessage(added)],
                     (_, true) => Vec::new(),
                 }
@@ -819,6 +889,43 @@ fn tool_kind(name: &str) -> &'static str {
         "think" | "todowrite" | "update_plan" => "think",
         _ => "other",
     }
+}
+
+/// The agent messages a run's end adds: when no assistant message of it was
+/// `answered`, its retained final report, or how it ended and the command
+/// that shows its output; then its outcome, unless it exited 0.
+fn ending(paths: &RunPaths, outcome: &Outcome, answered: bool) -> Vec<String> {
+    let handle = &paths.handle;
+    let mut texts = Vec::new();
+    if !answered {
+        texts.push(retained_report(paths).unwrap_or_else(|| {
+            let how = match outcome {
+                Outcome::Ended { event, data } => match (event.as_str(), data["status"].as_i64()) {
+                    ("exited", Some(status)) => format!(" with exit status {status}"),
+                    (event, Some(status)) => format!(" ({event}, exit status {status})"),
+                    (event, None) => format!(" ({event})"),
+                },
+                Outcome::Failed { .. } => String::new(),
+            };
+            format!(
+                "The run {handle} ended{how} with no readable recording or final report; `agent-delegate log {handle}` shows its output.\n\n"
+            )
+        }));
+    }
+    texts.extend(outcome_message(handle, outcome));
+    texts
+}
+
+/// The final report the run at `paths` retained, when it has one.
+fn retained_report(paths: &RunPaths) -> Option<String> {
+    let path = paths
+        .read_meta()
+        .ok()
+        .and_then(|meta| meta.report_path)
+        .unwrap_or_else(|| paths.report.clone());
+    std::fs::read_to_string(path)
+        .ok()
+        .filter(|report| !report.trim().is_empty())
 }
 
 /// The agent message a run's end adds, or none for a run that exited 0.
@@ -950,6 +1057,7 @@ mod tests {
             handle: "h".into(),
             shown: BTreeMap::new(),
             operator,
+            answered: false,
         };
         rows.iter()
             .flat_map(|row| state.show(row))

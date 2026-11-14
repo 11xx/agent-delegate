@@ -906,7 +906,12 @@ steers are not echoed. A message whose recorded text grows sends only what
 was added; one whose text is replaced by text that does not extend what was
 sent is sent again whole, after a line saying the earlier text was revised.
 A run that exits 0 ends with its final message; any other end adds one
-message naming the outcome, the exit status or reason, and the handle.
+message naming the outcome, the exit status or reason, and the handle. A run
+whose recording is absent or unreadable still answers: with its retained
+final report, or else with how it ended and `agent-delegate log HANDLE` to
+read its output. When a live run's recording cannot be read, the turn says
+so once, with the reason, and keeps following the run's lifecycle until it
+ends; the next prompt reads the recording afresh.
 
 Following reads the run's exchange with each row capped at 256 KiB of JSON.
 A message, thought or tool result the cap shortened ends with a line giving
