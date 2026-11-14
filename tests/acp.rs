@@ -851,3 +851,41 @@ fn no_credential_reaches_the_state_directory() {
         );
     }
 }
+
+/// Claim: with routing unreachable and no cached catalog, `session/new`
+/// fails with a JSON-RPC error naming the cause, and a cached catalog still
+/// serves once routing fails. Rejects a session offered with an empty or
+/// invented model list, and a cache that stops serving when routing does.
+#[test]
+fn without_routing_or_a_cache_a_new_session_fails_naming_the_cause() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("routes.json"), "not routing output").unwrap();
+    let mut front = fixture.start(&[]);
+    let failed = front.request(
+        "session/new",
+        json!({"cwd": fixture.cwd(), "mcpServers": []}),
+    );
+    let message = failed["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("route catalog") && message.contains("agent-routing routes"),
+        "{failed}"
+    );
+    front.close();
+
+    fs::write(fixture.root.join("routes.json"), ROUTES).unwrap();
+    let mut front = fixture.start(&[]);
+    front.new_session(&fixture.cwd());
+    front.close();
+    let cache = fixture.cache.join("agent-delegate/acp/routes.json");
+    let mut cached: Value = serde_json::from_str(&fs::read_to_string(&cache).unwrap()).unwrap();
+    cached["fetched_at"] = json!("2000-01-01T00:00:00Z");
+    fs::write(&cache, cached.to_string()).unwrap();
+    fs::write(fixture.root.join("routes.json"), "not routing output").unwrap();
+    let mut front = fixture.start(&[]);
+    let created = front.result(
+        "session/new",
+        json!({"cwd": fixture.cwd(), "mcpServers": []}),
+    );
+    assert_eq!(model_values(&created["configOptions"]), LAUNCHABLE);
+    front.close();
+}
