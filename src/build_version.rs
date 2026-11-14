@@ -159,7 +159,7 @@ mod tests {
                 .args(args)
                 .env("GIT_AUTHOR_DATE", &self.date)
                 .env("GIT_COMMITTER_DATE", &self.date)
-                .env("TZ", "Pacific/Honolulu")
+                .env("TZ", "Etc/GMT+10")
                 .status()
                 .unwrap();
             assert!(status.success(), "git {args:?} failed");

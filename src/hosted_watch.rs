@@ -110,7 +110,7 @@ pub(crate) enum Answer {
     },
 }
 
-/// An `observed` answer that agrees with C6 and names the run's session.
+/// An `observed` answer the adapter gave for this run's own session.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Observed {
     session_status: String,

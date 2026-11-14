@@ -807,7 +807,7 @@ mod tests {
     fn a_pool_refusal_names_the_model_the_plan_and_the_alternative() {
         let stderr = concat!(
             "agent-routing: cannot resolve profile 'review' for backend 'pi': refused\n",
-            r#"{"schema":"agent-routing-refusal/1","kind":"pool","message":"m","model":"frontier-model-1","plan":"GOAT, a small flat subscription","alternative":"openai-codex","override":"--allow-cross-pool"}"#,
+            r#"{"schema":"agent-routing-refusal/1","kind":"pool","message":"m","model":"frontier-model-1","plan":"Fixture plan, a small flat subscription","alternative":"openai-codex","override":"--allow-cross-pool"}"#,
             "\n"
         );
         let refusal = parse_refusal(stderr).expect("payload on the last line");
@@ -815,7 +815,7 @@ mod tests {
         let rendered = describe_refusal(&refusal);
         assert!(rendered.contains("frontier-model-1"), "{rendered}");
         assert!(
-            rendered.contains("GOAT, a small flat subscription"),
+            rendered.contains("Fixture plan, a small flat subscription"),
             "{rendered}"
         );
         assert!(rendered.contains("openai-codex"), "{rendered}");
