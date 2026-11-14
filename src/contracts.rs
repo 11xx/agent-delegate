@@ -703,7 +703,8 @@ MAX_DB_TOOL_CHARS and database_part_row. Normalized text may be cut without a
 per-row marker; full mode retains what that backend returns. Recorded source
 truncation evidence sets elided and, for tool results, result.elided.
 Full Claude/Codex/Pi message and tool-result text uses the caller's serialized-row byte
-cap (at least 1024); byte_limit and elided disclose clipping. A record over 4 MiB
+cap (at least 1024); byte_limit and elided disclose clipping, and a shortened
+text or result.text carries omitted_bytes beside it. A record over 4 MiB
 is a stream failure. Persisted-output references retain their recorded previews.
 Full mode emits thought rows for normalized reasoning and tool arguments as a
 JSON value alongside the compact input summary. Function-call JSON encodings

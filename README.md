@@ -2857,7 +2857,8 @@ Argument clipping preserves valid
 JSON and sets `arguments_elided`, `byte_limit` and `elided`. Metadata, absence and notes have no id;
 metadata can change with attribution, availability, source-window counts and
 terminal state. `byte_limit: true` and `elided: true` disclose clipped text; tool
-results carry their own `elided`. Full text means the recorded content: external
+results carry their own `elided`. Text the row cap shortened, a row's `text` or
+its `result.text`, carries `omitted_bytes` beside it: how many bytes were cut. Full text means the recorded content: external
 persisted-output references remain references and recorded previews.
 
 File sources advance by complete records, buffering unfinished suffixes and

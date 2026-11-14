@@ -57,7 +57,9 @@ pub struct Options {
 impl Options {
     /// Complete Claude, Codex and Pi messages and tool results, bounded by the
     /// serialized exchange row's
-    /// UTF-8 byte size. Clipping is disclosed by `byte_limit` and `elided`.
+    /// UTF-8 byte size. Clipping is disclosed by `byte_limit` and `elided`,
+    /// and a shortened `text` or `result.text` by the `omitted_bytes` beside
+    /// it.
     /// Individual native and event records over 4 MiB are source failures.
     pub fn full(max_row_bytes: usize) -> Self {
         Self {
@@ -555,6 +557,9 @@ impl ExchangeState {
 }
 
 fn cap_row(row: &mut Value, cap: usize) -> Result<()> {
+    let original = |row: &Value, key: &str| row.pointer(key).and_then(Value::as_str).map(str::len);
+    let message_bytes = original(row, "/text");
+    let result_bytes = original(row, "/result/text");
     while serde_json::to_vec(row)?.len() > cap {
         let fields = [
             "/text",
@@ -601,6 +606,13 @@ fn cap_row(row: &mut Value, cap: usize) -> Result<()> {
         }
         if row["result"].is_object() {
             row["result"]["elided"] = json!(true);
+        }
+        match key {
+            "/text" => row["omitted_bytes"] = json!(message_bytes.unwrap_or(size) - end),
+            "/result/text" => {
+                row["result"]["omitted_bytes"] = json!(result_bytes.unwrap_or(size) - end);
+            }
+            _ => {}
         }
     }
     Ok(())

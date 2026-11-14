@@ -1515,7 +1515,8 @@ fn subscription_streams_every_initial_batch() {
 }
 
 /// Claim: caller-selected byte caps preserve valid UTF-8, ids and elision
-/// evidence. Rejects unbounded full rows and silent text truncation.
+/// evidence, and a shortened text says how many bytes it lost. Rejects
+/// unbounded full rows and silent text truncation.
 #[test]
 fn subscription_caps_serialized_rows_and_discloses_clipping() {
     use agent_delegate::exchange::Stores;
@@ -1539,6 +1540,12 @@ fn subscription_caps_serialized_rows_and_discloses_clipping() {
     let message = rows.iter().find(|row| row["kind"] == "message").unwrap();
     assert_eq!(message["byte_limit"], true);
     assert_eq!(message["elided"], true);
+    assert_eq!(
+        message["omitted_bytes"].as_u64().unwrap() as usize
+            + message["text"].as_str().unwrap().len(),
+        "é🐈".repeat(3000).len(),
+        "{message}"
+    );
     assert!(message["id"].as_str().unwrap().starts_with("source:"));
 }
 
