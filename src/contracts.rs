@@ -99,10 +99,11 @@ ACP FRONT (T3 CODE)
   status HANDLE --json, whose backend_session_file holds it whole; OpenCode
   text is also bounded by its reader. session/cancel answers at once and
   records a pending cancel on the session before it answers the prompt
-  cancelled. A Stop belongs to the conversation: every Stop advances the
-  session's stop generation once, when recorded or else when carried out, and a turn in any
-  front that started before it launches and resumes nothing, dropping text
-  it holds with a message that the conversation was stopped. The cancel names the conversation's current launch, the run a
+  cancelled. A Stop belongs to the conversation: every recorded Stop
+  advances the session's stop generation once, and a turn in any front that
+  started before it launches and resumes nothing, dropping text it holds with
+  a message that the conversation was stopped. The cancel names the
+  conversation's current launch, the run a
   reserved, unbound launch produces, else the latest run, and its window ends
   after AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS (1500): a prompt read inside the
   window, by any front on the thread, withdraws it once the run takes the

@@ -51,17 +51,19 @@
 //!   `AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS`, later. Only then is the prompt
 //!   answered `stopReason: "cancelled"`; the cancel claims the answer before
 //!   it stops the turn, so the turn never answers it first. A cancel that
-//!   cannot be recorded is carried out directly before the answer, then
-//!   advances the stop generation of each session on the chain whose record
-//!   can be written, or is reported in the thread when it fails. A cancel reaches a turn at
-//!   every stage: while its route resolves, which is abandoned, while it
-//!   waits for another process's launch, and in the seam. Every Stop
-//!   advances the conversation's stop generation once under the update
-//!   lock, when it is recorded or, failing that, carried out, and a turn reserves a launch or resume, under
-//!   that lock, only while the generation is the one it started under, so a
-//!   launch is either not started or named by the cancel, whichever front
-//!   took the Stop; a turn holding text drops it and says the conversation
-//!   was stopped. A launch already started is bound before the turn stops. Under the
+//!   cannot be recorded is carried out directly before the answer, writing
+//!   no session record, or is reported in the thread when it fails. A
+//!   cancel reaches a turn at every stage: while its route resolves, which
+//!   is abandoned, while it waits for another process's launch, and in the
+//!   seam. Every recorded Stop advances the conversation's stop generation
+//!   once under the update lock, and a turn reserves a launch or resume,
+//!   under that lock, only while the generation is the one it started under,
+//!   so a launch is either not started or named by the cancel, whichever
+//!   front took the Stop; a turn holding text drops it and says the
+//!   conversation was stopped. Held text is also given only to a run that
+//!   ended on its own, which needs no record: a run whose end is a
+//!   cancellation drops it. A launch already started is bound before the
+//!   turn stops. Under the
 //!   thread's update lock, a prompt read inside the window,
 //!   by this process or another on the thread, holds the cancel while it is
 //!   delivered and withdraws it once the run takes it as live input, as text

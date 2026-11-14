@@ -960,11 +960,10 @@ pending, and only then answers the prompt `cancelled`. The pending cancel
 names the conversation's current launch: while a launch or resume is
 reserved and not yet bound, the run that launch produces; otherwise the
 latest run. A Stop belongs to the conversation, whichever front took it:
-every Stop advances the session's stop generation once, when it is recorded
-(or, if it cannot be, when it is carried out), and a turn that started before it, in any front, starts no launch or resume
-afterwards. A turn holding text drops it and says in the thread that the
-conversation was stopped. The
-window ends 1.5 seconds, or `AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS`
+every recorded Stop advances the session's stop generation once, and a turn
+that started before it, in any front, starts no launch or resume afterwards.
+A turn holding text drops it and says in the thread that the conversation
+was stopped. The window ends 1.5 seconds, or `AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS`
 milliseconds, after the cancel. A prompt read inside the window, by this
 front or by another serving the same thread, is a steer: once the run takes
 it, as live input, text the turn holds for the run's end, or a resume, the
@@ -984,10 +983,10 @@ in the conversation carries it out before it is taken. A prompt read after
 the window ended waits for the cancel, then resumes the cancelled run.
 
 A cancel the front cannot record, such as on an unwritable session store,
-is carried out at once instead, and the prompt is answered after it; once it
-succeeds, the stop generation of every session in the conversation whose
-record can be written is advanced; when
-that fails too the thread says so, and nothing records the Stop. A front
+is carried out at once instead, and the prompt is answered after it; it
+writes no session record, and text another front holds for the cancelled run
+is dropped because the run's end is a cancellation. When the direct cancel
+fails too the thread says so, and nothing records the Stop. A front
 that dies between reading a cancel and answering it leaves the prompt
 unanswered and the cancel possibly unrecorded.
 

@@ -3215,10 +3215,11 @@ fn a_resend_repeats_the_first_directive_as_well_as_its_task() {
 /// Claim: held text is given to its run only when the run ended on its own.
 /// When front A cannot record its Stop and cancels the run directly, front
 /// B, holding text for that run, drops the text, starts nothing and says
-/// the run was stopped, and the direct cancel advances the stop generation
-/// of every session of the conversation it can write. Rejects a held turn
-/// guarded only by the recorded stop generation, which the unrecorded Stop
-/// never advanced, so B resumed the cancelled run with its text.
+/// the run was stopped; the direct cancel writes no session record. Rejects
+/// a held turn guarded only by the recorded stop generation, which the
+/// unrecorded Stop never advanced, so B resumed the cancelled run with its
+/// text, and a fallback that rewrites records from a snapshot taken before
+/// its cancel.
 #[test]
 fn held_text_is_dropped_when_an_unrecorded_stop_cancels_its_run() {
     let fixture = Fixture::new();
@@ -3239,13 +3240,16 @@ fn held_text_is_dropped_when_an_unrecorded_stop_cancels_its_run() {
     let held = second.start_prompt(&other, "next brief");
     second.until(&other, "held", says("cannot take live input"));
     let dir = fixture.session_dir(&session);
+    let records = || {
+        [&session, &other].map(|id| fs::read(fixture.session_dir(id).join("session.json")).unwrap())
+    };
+    let before = records();
     set_mode(&dir, 0o500);
     first.cancel(&session);
     let answer = first.answer(id);
     set_mode(&dir, 0o700);
     assert_eq!(answer["result"]["stopReason"], "cancelled");
-    let advanced = &fixture.session_record(&other).unwrap()["stops"];
-    assert_eq!(advanced, 1, "the direct cancel left the generation");
+    assert!(records() == before, "the fallback rewrote a session record");
     let answer = second.answer(held);
     assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
     assert!(was_cancelled(&fixture, &run));
