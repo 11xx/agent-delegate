@@ -126,6 +126,10 @@ enum Command {
     Cancel(CancelArgs),
     /// Steer a live run that accepts input (Codex, Claude and Pi default to enabled).
     Steer(SteerArgs),
+    /// Change the route of a live run: its effort, or its model within the
+    /// run's backend and provider.
+    #[command(after_help = REROUTE_HELP)]
+    Reroute(RerouteArgs),
     /// Resume when a run ends, or resume a terminal run immediately.
     /// The keeper and its resume run this executable's own image. Status and
     /// completion notices report retained follow-up outcomes and rejection reasons.
@@ -1272,6 +1276,53 @@ struct SteerArgs {
     json: bool,
 }
 
+const REROUTE_HELP: &str = "The route is named as run names it: --variant of the run's profile, a directed tuple (--model, --effort, --provider, --reason), or neither for the profile's default route. It is resolved or validated through agent-routing as a dispatch's is, and a prohibited tier, an effort the backend cannot run, another backend or another provider is refused with the run untouched. A Claude stream-json or Pi RPC run takes the route on its live session, from the next model request of its running turn, and keeps its process and handle (applied: live). Any other run has its turn interrupted and its backend session resumed under the route as a new run, inheriting repository, memory cap, sandbox, Arc subject, caller and consumer, with a brief saying to continue (applied: resumed); the handle forwards to that run. --message or --brief is delivered with the change. An ended run is refused: resume it with a route. So are hosted runs, computer-use rounds, runs with a queued follow-up and shared-daemon Codex turns.";
+
+#[derive(Debug, Args)]
+struct RerouteArgs {
+    #[arg(value_name = "HANDLE")]
+    handle: String,
+    /// A variant of the run's profile to resolve.
+    #[arg(long)]
+    variant: Option<String>,
+    #[command(flatten)]
+    directed: DirectedArgs,
+    /// The backend the route runs on; a route change keeps the run's.
+    #[arg(long)]
+    backend: Option<Backend>,
+    #[arg(long)]
+    allow_experimental: bool,
+    /// The operator named this exact directed tuple: routing accepts a tier
+    /// it does not seat. Bans and pool support still refuse.
+    #[arg(long, conflicts_with = "allow_experimental")]
+    operator_named: bool,
+    /// Spend this pool's allowance on a model another subscription pays for.
+    #[arg(long)]
+    allow_cross_pool: bool,
+    /// Text delivered to the run with the change.
+    #[arg(long, conflicts_with = "brief")]
+    message: Option<String>,
+    /// A file whose text is delivered to the run with the change.
+    #[arg(long, value_name = "FILE", conflicts_with = "message")]
+    brief: Option<PathBuf>,
+    /// The Arc coordinate commits carry after the change, for an Arc-bound
+    /// run whose --on-behalf-of subject does not name its route's model and
+    /// effort.
+    #[arg(long = "on-behalf-of")]
+    on_behalf_of: Option<String>,
+    /// Harness of the session asking for the change, overriding the harness
+    /// session variables.
+    #[arg(long, requires = "caller_session")]
+    caller_harness: Option<String>,
+    /// Native id of the session asking for the change.
+    #[arg(long, requires = "caller_harness")]
+    caller_session: Option<String>,
+    #[arg(long)]
+    command_id: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Debug, Args)]
 struct FollowUpControlArgs {
     /// Attach an image to the queued Codex exec prompt; repeatable.
@@ -1549,6 +1600,10 @@ fn run_cli() -> Result<Option<i32>> {
             command_steer(args)?;
             Ok(None)
         }
+        Command::Reroute(args) => {
+            command_reroute(args)?;
+            Ok(None)
+        }
         Command::FollowUp(args) => {
             command_follow_up_control(args)?;
             Ok(None)
@@ -1584,9 +1639,10 @@ fn run_cli() -> Result<Option<i32>> {
         }
         Command::Exchange(args) => {
             let store = RunStore::from_env()?;
+            let paths = forwarded_paths(&store, &args.handle, "exchange")?;
             agent_delegate::exchange_cli::run(
                 &store,
-                &args.handle,
+                &paths.handle,
                 agent_delegate::exchange_cli::Options {
                     json_output: args.json,
                     follow: args.follow,
@@ -1600,12 +1656,13 @@ fn run_cli() -> Result<Option<i32>> {
         }
         Command::Follow(args) => {
             let store = RunStore::from_env()?;
-            if hosted_meta(&store.paths(&args.handle)?).is_none() {
-                refuse_hosted_options(&args.handle, &args.hosted)?;
+            let paths = forwarded_paths(&store, &args.handle, "follow")?;
+            if hosted_meta(&paths).is_none() {
+                refuse_hosted_options(&paths.handle, &args.hosted)?;
             }
             agent_delegate::follow::follow(
                 &store,
-                &args.handle,
+                &paths.handle,
                 &args.consumer,
                 args.json,
                 &mut CliStdout::lock(),
@@ -2223,7 +2280,10 @@ fn kill_stalled_run(paths: &RunPaths, meta: &RunMeta) -> Result<ExitRecord> {
 fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Result<()> {
     let direct_selection =
         directed_values(&args.options.directed, args.options.variant.as_deref())?.is_some();
-    reject_recorded_route_overrides(&args.options, direct_selection)?;
+    reject_recorded_route_overrides(
+        &args.options,
+        direct_selection || args.options.variant.is_some() || args.options.profile.is_some(),
+    )?;
     let parent_paths = store.paths(&args.target)?;
     let parent = parent_paths.read_meta()?;
     if agent_delegate::hosted::is_hosted(&parent) {
@@ -2248,7 +2308,23 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
     if direct_selection && args.options.author.is_some() {
         bail!("refused: --author cannot accompany a directed tuple");
     }
-    let route = if direct_selection {
+    let reresolved = reresolved_profile(&args.options, &parent, backend)?;
+    let route = if let Some((base, variant)) = reresolved.filter(|_| !direct_selection) {
+        if args.options.operator_named {
+            bail!("refused: --operator-named names a directed tuple, and --profile and --variant resolve one");
+        }
+        let author = args.options.author.as_deref().or((base == "review")
+            .then_some(parent.route.author.as_deref())
+            .flatten());
+        resolve_requested_route(
+            &base,
+            backend,
+            variant,
+            args.options.allow_experimental,
+            args.options.allow_cross_pool,
+            author,
+        )?
+    } else if direct_selection {
         let profile = parent
             .route
             .base_profile
@@ -3019,6 +3095,9 @@ fn print_started(
     child_pid: Option<u32>,
     watch: &DispatchWatch,
 ) -> Result<()> {
+    if QUIET_LAUNCH.load(AtomicOrdering::SeqCst) {
+        return Ok(());
+    }
     outln!("handle: {}", one_line(&paths.handle));
     outln!(
         "route: model={} effort={} provider={} stability={} route_version={} backend={}",
@@ -3193,7 +3272,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
     let store = RunStore::from_env()?;
     if args.json {
         let handle = args.handle.context("status --json requires a handle")?;
-        let paths = store.paths(&handle)?;
+        let paths = forwarded_paths(&store, &handle, "status")?;
         if let Some(meta) = hosted_meta(&paths) {
             outln!(
                 "{}",
@@ -3234,12 +3313,13 @@ fn command_status(args: StatusArgs) -> Result<()> {
             "backend_session_file": signals.backend_session,
             "state": state,
             "usage": usage,
+            "route": route_status(&paths, &paths.read_meta()?),
         });
         outln!("{}", serde_json::to_string(&object)?);
         return Ok(());
     }
     let paths = if let Some(handle) = args.handle {
-        vec![store.paths(&handle)?]
+        vec![forwarded_paths(&store, &handle, "status")?]
     } else {
         outln!("{}", render_memory_budget(&store));
         store
@@ -3269,6 +3349,9 @@ fn command_status(args: StatusArgs) -> Result<()> {
         match inspection {
             Ok(signals) => out!("{}", render_status(&signals)),
             Err(error) => outln!("handle: {}\nstatus: unavailable ({error:#})", paths.handle),
+        }
+        if let Some(route) = render_route_status(&paths) {
+            outln!("{route}");
         }
         if let Some(usage) = agent_delegate::usage::run_usage(&paths) {
             outln!("{}", agent_delegate::usage::render_run_usage(&usage));
@@ -3376,7 +3459,7 @@ fn command_dash(args: DashArgs) -> Result<()> {
 
 fn command_cancel(args: CancelArgs) -> Result<()> {
     let store = RunStore::from_env()?;
-    let paths = store.paths(&args.handle)?;
+    let paths = forwarded_paths(&store, &args.handle, "cancel")?;
     if !paths.meta.is_file() {
         bail!("unknown run handle {}", args.handle);
     }
@@ -3405,6 +3488,62 @@ fn command_cancel(args: CancelArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The run `handle` names, through its forwards: the run doing its work now.
+/// A handle that forwards is said so once, naming `command`.
+fn forwarded_paths(store: &RunStore, handle: &str, command: &str) -> Result<RunPaths> {
+    let resolved = agent_delegate::reroute::resolve(store, handle)?;
+    resolved.note(command);
+    Ok(resolved.paths)
+}
+
+/// The route in force and the run's route changes, for `status`.
+fn route_status(paths: &RunPaths, meta: &RunMeta) -> serde_json::Value {
+    let record = agent_delegate::reroute::read(paths).unwrap_or_default();
+    serde_json::json!({
+        "in_force": agent_delegate::reroute::RouteCoordinate::from(&meta.route),
+        "changes": record.changes,
+        "forwarded_from": record.forwarded_from,
+        "forwarded_to": record.forwarded_to,
+    })
+}
+
+/// The human lines of [`route_status`], when the run's route ever changed.
+fn render_route_status(paths: &RunPaths) -> Option<String> {
+    let record = agent_delegate::reroute::read(paths).ok()?;
+    if record.changes.is_empty() && record.forwarded_from.is_none() {
+        return None;
+    }
+    let meta = paths.read_meta().ok()?;
+    let mut lines = vec![format!(
+        "route in force: {}",
+        agent_delegate::reroute::RouteCoordinate::from(&meta.route)
+    )];
+    if let Some(handle) = &record.forwarded_from {
+        lines.push(format!("continues: {handle}"));
+    }
+    for change in &record.changes {
+        let by = change
+            .requester
+            .as_ref()
+            .map(|caller| format!(" by {}:{}", caller.harness, caller.session))
+            .unwrap_or_default();
+        let continued = change
+            .continued_by
+            .as_deref()
+            .map(|handle| format!(" as {handle}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "route change: {} {} -> {} on {}, {}{continued}{by}",
+            change.at.to_rfc3339(),
+            change.from,
+            change.to,
+            change.run,
+            change.applied.as_str()
+        ));
+    }
+    Some(lines.join("\n"))
 }
 
 fn control_command_id(prefix: &str) -> String {
@@ -3455,7 +3594,7 @@ fn print_control_outcome(
 
 fn command_steer(args: SteerArgs) -> Result<()> {
     let store = RunStore::from_env()?;
-    let paths = store.paths(&args.handle)?;
+    let paths = forwarded_paths(&store, &args.handle, "steer")?;
     if !paths.meta.is_file() {
         bail!("unknown run handle {}", args.handle);
     }
@@ -3471,6 +3610,484 @@ fn command_steer(args: SteerArgs) -> Result<()> {
         &agent_delegate::control::request_steer(&paths, &id, &text)?,
         args.json,
     )
+}
+
+/// Set while a command prints its own account of a launch it makes, so the
+/// launch's own lines are left out.
+static QUIET_LAUNCH: AtomicBool = AtomicBool::new(false);
+
+/// What `reroute` did, as its `--json` answer.
+#[derive(Debug, Serialize)]
+struct RerouteAnswer {
+    handle: String,
+    command_id: String,
+    applied: agent_delegate::reroute::Applied,
+    from: agent_delegate::reroute::RouteCoordinate,
+    to: agent_delegate::reroute::RouteCoordinate,
+    /// The run doing the work after the change.
+    run: String,
+    /// Why the change could not be applied on the live session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_behalf_of: Option<String>,
+    /// The outcome of the text delivered with a live change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+fn command_reroute(args: RerouteArgs) -> Result<()> {
+    let store = RunStore::from_env()?;
+    let resolved = agent_delegate::reroute::resolve(&store, &args.handle)?;
+    resolved.note("reroute");
+    let paths = resolved.paths;
+    if !paths.meta.is_file() {
+        bail!("unknown run handle {}", args.handle);
+    }
+    let meta = paths.read_meta()?;
+    let backend = parse_backend(&meta.backend)?;
+    let route = reroute_route(&args, &paths, &meta, backend)?;
+    let coordinate = reroute_coordinate(&args, &meta, &route)?;
+    let message = match (&args.message, &args.brief) {
+        (Some(message), _) => Some(message.clone()),
+        (None, Some(path)) => Some(read_brief(path)?),
+        (None, None) => None,
+    };
+    let (requester, _) = agent_delegate::events::capture_caller(
+        args.caller_harness.as_deref(),
+        args.caller_session.as_deref(),
+    );
+    let command_id = args
+        .command_id
+        .clone()
+        .unwrap_or_else(|| control_command_id("reroute"));
+    let trailer = coordinate.as_ref().and_then(|new| {
+        meta.arc
+            .as_ref()
+            .and_then(|arc| arc.on_behalf_of.as_deref())
+            .filter(|old| *old != new)
+            .map(|old| (old.to_owned(), new.clone()))
+    });
+    let answer = match agent_delegate::control::live_reroute_unavailable(&paths)? {
+        None => reroute_live(
+            &paths,
+            &meta,
+            &route,
+            &command_id,
+            requester,
+            coordinate,
+            trailer,
+            message.as_deref(),
+        )?,
+        Some(reason) => reroute_by_resume(
+            &store,
+            &paths,
+            &meta,
+            route,
+            &command_id,
+            requester,
+            coordinate,
+            trailer,
+            message.as_deref(),
+            reason,
+        )?,
+    };
+    if args.json {
+        outln!("{}", serde_json::to_string(&answer)?);
+    } else {
+        outln!("handle: {}", answer.handle);
+        outln!("command id: {}", answer.command_id);
+        outln!("applied: {}", answer.applied.as_str());
+        outln!("route: {} -> {}", answer.from, answer.to);
+        if let Some(reason) = &answer.reason {
+            outln!("not live: {reason}");
+        }
+        if answer.run != answer.handle {
+            outln!("forwarded to: {}", answer.run);
+            let new_paths = store.paths(&answer.run)?;
+            outln!("log: {}", one_line(&new_paths.log.display().to_string()));
+        }
+        if let Some(subject) = &answer.on_behalf_of {
+            outln!("on behalf of: {subject}");
+        }
+        if let Some(message) = &answer.message {
+            outln!("message: {message}");
+        }
+    }
+    Ok(())
+}
+
+/// The route `args` names for the run, resolved or validated through
+/// routing, after the refusals that leave the run untouched.
+fn reroute_route(
+    args: &RerouteArgs,
+    paths: &RunPaths,
+    meta: &RunMeta,
+    backend: Backend,
+) -> Result<Route> {
+    let handle = &paths.handle;
+    if agent_delegate::hosted::is_hosted(meta) {
+        bail!("refused: run {handle} is hosted; its provider session's route was fixed when it was created, and a new route is a new run --hosted");
+    }
+    if paths.read_exit()?.is_some() {
+        bail!("refused: run {handle} has ended; resume its session under the new route instead: agent-delegate resume {handle} --variant VARIANT --brief FILE");
+    }
+    if meta.lifecycle.as_ref().is_some_and(|lifecycle| {
+        lifecycle.state == agent_delegate::WorkerLifecycleState::AwaitingContext
+    }) {
+        bail!("refused: run {handle} is a queued computer-use follow-up that has not started; cancel it and queue it again under the new route");
+    }
+    if meta.lifecycle.is_some() {
+        bail!("refused: run {handle} is a computer-use round in flight, whose route holds for the round; let it end, then resume it under the new route");
+    }
+    if meta.codex_daemon.is_some() {
+        bail!("refused: run {handle} is a shared-daemon Codex turn, which cannot be resumed and whose interrupt can leave tools running; cancel it and start a new run under the new route");
+    }
+    if let Some(command) = agent_delegate::control::queued_follow_up(paths)? {
+        bail!("refused: run {handle} has a follow-up queued ({command}) that resumes its session when it ends; let the follow-up run, then reroute the run it starts, or cancel the run and resume it under the new route");
+    }
+    if let Some(requested) = args.backend {
+        if requested != backend {
+            bail!("refused: run {handle} runs on {backend}, and a route change keeps the backend: another backend cannot continue its session; start a new run there instead");
+        }
+    }
+    let base = meta
+        .route
+        .base_profile
+        .clone()
+        .unwrap_or_else(|| split_profile(&meta.route.profile).0.to_owned());
+    let directed = directed_values(&args.directed, args.variant.as_deref())?.is_some();
+    let author = (!directed && base == "review")
+        .then_some(meta.route.author.as_deref())
+        .flatten();
+    let route = requested_follow_route(
+        &base,
+        backend,
+        &args.directed,
+        args.variant.as_deref(),
+        SelectionOptIns {
+            allow_experimental: args.allow_experimental,
+            operator_named: args.operator_named,
+            allow_cross_pool: args.allow_cross_pool,
+        },
+        author,
+    )?;
+    if route.provider != meta.route.provider {
+        bail!(
+            "refused: {}#{} is paid by {}, and run {handle} runs under {}; a route change keeps the provider",
+            route.model,
+            route.effort,
+            route.provider,
+            meta.route.provider
+        );
+    }
+    if route.model == meta.route.model && route.effort == meta.route.effort {
+        bail!(
+            "refused: run {handle} already runs {}#{}",
+            route.model,
+            route.effort
+        );
+    }
+    Ok(route)
+}
+
+/// The Arc coordinate an Arc-bound run's later commits carry: the one given,
+/// else its subject rewritten to the new route.
+fn reroute_coordinate(args: &RerouteArgs, meta: &RunMeta, route: &Route) -> Result<Option<String>> {
+    let Some(arc) = meta.arc.as_ref() else {
+        if args.on_behalf_of.is_some() {
+            bail!("refused: --on-behalf-of names the Arc coordinate of an Arc-bound run, and this run has no Arc subject");
+        }
+        return Ok(None);
+    };
+    if let Some(given) = &args.on_behalf_of {
+        return Ok(Some(given.clone()));
+    }
+    let Some(subject) = arc.on_behalf_of.as_deref() else {
+        return Ok(None);
+    };
+    agent_delegate::reroute::rewrite_coordinate(subject, &meta.route, route)
+        .map(Some)
+        .with_context(|| {
+            format!(
+                "refused: the run's Arc subject {subject} does not name its route {}#{}; pass --on-behalf-of with the coordinate its commits carry after the change",
+                meta.route.model, meta.route.effort
+            )
+        })
+}
+
+/// Apply `route` on the run's live session, roll its Arc dispatch over to
+/// the new coordinate, and deliver the notice and message.
+#[allow(clippy::too_many_arguments)]
+fn reroute_live(
+    paths: &RunPaths,
+    meta: &RunMeta,
+    route: &Route,
+    command_id: &str,
+    requester: Option<agent_delegate::events::Caller>,
+    coordinate: Option<String>,
+    trailer: Option<(String, String)>,
+    message: Option<&str>,
+) -> Result<RerouteAnswer> {
+    let outcome = agent_delegate::control::request_live_reroute(
+        paths,
+        command_id,
+        route,
+        requester,
+        coordinate.clone(),
+    )?;
+    if outcome.outcome != "applied" {
+        bail!(
+            "the route change was {} on the live session, and run {} keeps its recorded route: {}",
+            outcome.outcome,
+            paths.handle,
+            outcome.detail.unwrap_or_default()
+        );
+    }
+    roll_arc_dispatch(paths, route, coordinate.as_deref());
+    let notice = (trailer.is_some() || message.is_some()).then(|| {
+        agent_delegate::reroute::continuation_brief(
+            &meta.route,
+            route,
+            false,
+            trailer
+                .as_ref()
+                .map(|(old, new)| (old.as_str(), new.as_str())),
+            message,
+        )
+    });
+    let delivered = notice.map(|text| {
+        match agent_delegate::control::request_steer(paths, &format!("{command_id}-notice"), &text)
+        {
+            Ok(steer) => match steer.detail {
+                Some(detail) => format!("{}: {detail}", steer.outcome),
+                None => steer.outcome,
+            },
+            Err(error) => format!("not delivered: {error:#}"),
+        }
+    });
+    Ok(RerouteAnswer {
+        handle: paths.handle.clone(),
+        command_id: command_id.to_owned(),
+        applied: agent_delegate::reroute::Applied::Live,
+        from: (&meta.route).into(),
+        to: route.into(),
+        run: paths.handle.clone(),
+        reason: None,
+        on_behalf_of: coordinate,
+        message: delivered,
+    })
+}
+
+/// End the run's Arc dispatch at a live route change and dispatch and bind
+/// a new one under `coordinate`, so each commit's covering dispatch names
+/// the route that wrote it. Best effort, as every Arc ceremony.
+fn roll_arc_dispatch(paths: &RunPaths, route: &Route, coordinate: Option<&str>) {
+    let Ok(meta) = paths.read_meta() else {
+        return;
+    };
+    let Some(arc) = meta.arc.clone() else {
+        return;
+    };
+    if arc.end_recorded || !matches!(paths.claim_arc_end(), Ok(true)) {
+        return;
+    }
+    let repo = if meta.repo.as_os_str().is_empty() {
+        meta.cwd.clone()
+    } else {
+        meta.repo.clone()
+    };
+    if let Some(dispatch) = arc.dispatch_event_id.as_deref() {
+        agent_delegate::record_end(
+            &repo,
+            arc.main_checkout.as_deref(),
+            dispatch,
+            agent_delegate::ArcOutcome::Stopped,
+            Some("route-changed"),
+            arc.on_behalf_of.as_deref(),
+        );
+    }
+    let options = ArcOptions {
+        change: arc.change.clone(),
+        journal: arc.journal.clone(),
+        on_behalf_of: coordinate.map(str::to_owned).or(arc.on_behalf_of.clone()),
+    };
+    let dispatch = record_dispatch(route, &repo, &options, &paths.handle);
+    let recorded = paths.modify_meta(|meta| {
+        if let Some(arc) = meta.arc.as_mut() {
+            arc.dispatch_event_id = dispatch.clone();
+            arc.on_behalf_of = options.on_behalf_of.clone();
+            arc.bind_event_id = None;
+            arc.bound_session = None;
+            arc.bind_failure = None;
+            arc.end_recorded = false;
+        }
+    });
+    paths.release_arc_end();
+    paths.release_arc_bind();
+    if recorded.is_err() {
+        eprintln!(
+            "warning: arc-dispatch-result-unrecorded: run {}",
+            paths.handle
+        );
+        return;
+    }
+    bind_identified_executor(paths);
+}
+
+/// Interrupt the run's turn and resume its backend session under `route` as
+/// a new run that inherits the run's settings, then forward the handle.
+#[allow(clippy::too_many_arguments)]
+fn reroute_by_resume(
+    store: &RunStore,
+    paths: &RunPaths,
+    meta: &RunMeta,
+    route: Route,
+    command_id: &str,
+    requester: Option<agent_delegate::events::Caller>,
+    coordinate: Option<String>,
+    trailer: Option<(String, String)>,
+    message: Option<&str>,
+    reason: String,
+) -> Result<RerouteAnswer> {
+    let handle = &paths.handle;
+    let backend = parse_backend(&meta.backend)?;
+    let session_id = match meta.session_id.clone() {
+        Some(session_id) => session_id,
+        None => {
+            let session_id = agent_delegate::logged_session_id(paths).with_context(|| {
+                format!("refused: run {handle} has no backend session yet to resume; reroute it once its session is identified")
+            })?;
+            paths.modify_meta(|meta| {
+                meta.session_id.get_or_insert_with(|| session_id.clone());
+            })?;
+            session_id
+        }
+    };
+    let sandbox = recorded_sandbox(backend, meta)?;
+    check_preconditions(
+        backend,
+        sandbox,
+        &meta.repo,
+        true,
+        recorded_clean_room(meta),
+    )?;
+    let (memory, budget) = memory::selected_continuing(None, meta.memory.as_ref())?;
+    let brief = agent_delegate::reroute::continuation_brief(
+        &meta.route,
+        &route,
+        true,
+        trailer
+            .as_ref()
+            .map(|(old, new)| (old.as_str(), new.as_str())),
+        message,
+    );
+    let arc = meta.arc.as_ref().map(|arc| ArcOptions {
+        change: arc.change.clone(),
+        journal: arc.journal.clone(),
+        on_behalf_of: coordinate.clone().or(arc.on_behalf_of.clone()),
+    });
+    let plan = LaunchPlan {
+        attachments: Vec::new(),
+        codex_daemon: false,
+        memory,
+        budget,
+        memory_overcommit: false,
+        caller: meta.caller.clone(),
+        caller_candidates: meta.caller_candidates.clone(),
+        consumer: meta.consumer.clone(),
+        route: route.clone(),
+        backend,
+        repo: meta.repo.clone(),
+        sandbox,
+        pi_options: recorded_pi_options(meta),
+        operation: OperationPlan::Resume { session_id },
+        mode: RunMode::Resume,
+        label: meta.label.clone(),
+        parent_handle: Some(handle.clone()),
+        rerouted_from: None,
+        first_output_timeout_secs: if meta.first_output_timeout_secs == 0 {
+            default_first_output_timeout(backend.as_str())
+        } else {
+            meta.first_output_timeout_secs
+        },
+        stall_after_secs: meta.stall_after_secs,
+        round_timeout_secs: None,
+        playground: None,
+        arc,
+        context: None,
+        queue_parent: None,
+        supersedes: None,
+        steerable: false,
+        no_steerable: agent_delegate::control::steer_support(meta).is_none(),
+        arm_watch: paths.read_completion_watch().ok().flatten().is_some(),
+    };
+    // An effort or model the backend cannot run is refused here, before the
+    // turn is interrupted, by building the invocation the resume would run.
+    build_invocation(&plan, None, &brief, None)?;
+    agent_delegate::reroute::begin_forward(paths, command_id)?;
+    let interrupt = format!("{command_id}-interrupt");
+    let cancelled = agent_delegate::cancel_run(paths, &interrupt, Some("reroute"));
+    let exit = paths.read_exit()?;
+    let interrupted = cancelled
+        .as_ref()
+        .is_ok_and(|outcome| matches!(outcome.outcome.as_str(), "applied" | "accepted"))
+        && exit
+            .as_ref()
+            .is_some_and(|exit| exit.kind.as_deref() == Some("cancelled"));
+    if !interrupted {
+        let why = match (&cancelled, &exit) {
+            (Err(error), _) => format!("its interrupt failed: {error:#}"),
+            (Ok(_), Some(_)) => "it ended before it could be interrupted".to_owned(),
+            (Ok(outcome), None) => format!(
+                "its interrupt was {}{}",
+                outcome.outcome,
+                outcome
+                    .reason
+                    .as_deref()
+                    .map(|reason| format!(": {reason}"))
+                    .unwrap_or_default()
+            ),
+        };
+        agent_delegate::reroute::abandon_forward(paths, command_id, &why);
+        bail!("run {handle} was not rerouted: {why}; resume it under the new route once it has ended: agent-delegate resume {handle} --variant VARIANT --brief FILE");
+    }
+    if let Some(exit) = &exit {
+        record_arc_end(paths, exit);
+    }
+    QUIET_LAUNCH.store(true, AtomicOrdering::SeqCst);
+    let started = start_plan(store, plan, brief, format!("reroute {command_id}"));
+    QUIET_LAUNCH.store(false, AtomicOrdering::SeqCst);
+    let new_paths = match started {
+        Ok(new_paths) => new_paths,
+        Err(error) => {
+            agent_delegate::reroute::abandon_forward(paths, command_id, "the resume failed");
+            bail!("run {handle} was interrupted, but its session could not be resumed under {}#{}: {error:#}; resume it with: agent-delegate resume {handle} --variant VARIANT --brief FILE", route.model, route.effort);
+        }
+    };
+    let change = agent_delegate::reroute::RouteChange {
+        at: Utc::now(),
+        command_id: command_id.to_owned(),
+        requester,
+        from: (&meta.route).into(),
+        to: (&route).into(),
+        applied: agent_delegate::reroute::Applied::Resumed,
+        run: handle.clone(),
+        continued_by: Some(new_paths.handle.clone()),
+        on_behalf_of: coordinate.clone(),
+    };
+    agent_delegate::reroute::complete_forward(paths, &new_paths, &change)?;
+    Ok(RerouteAnswer {
+        handle: handle.clone(),
+        command_id: command_id.to_owned(),
+        applied: agent_delegate::reroute::Applied::Resumed,
+        from: (&meta.route).into(),
+        to: (&route).into(),
+        run: new_paths.handle.clone(),
+        reason: Some(reason),
+        on_behalf_of: coordinate,
+        message: None,
+    })
 }
 
 fn command_follow_up_control(args: FollowUpControlArgs) -> Result<()> {
@@ -3784,8 +4401,8 @@ fn emit_wait_refusal(
 
 fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
     let store = RunStore::from_env()?;
-    let paths = store.paths(&args.handle)?;
-    let meta = paths.read_meta()?;
+    let mut paths = forwarded_paths(&store, &args.handle, "wait")?;
+    let mut meta = paths.read_meta()?;
     if agent_delegate::hosted::is_hosted(&meta) {
         return command_wait_hosted(&paths, &args);
     }
@@ -3807,7 +4424,7 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
     let started_waiting = Instant::now();
     let overall_timeout = args.timeout.map(Duration::from_secs);
     let mut followed_log = FollowedLog::default();
-    let first_output_deadline = args
+    let mut first_output_deadline = args
         .first_output_timeout
         .map(|seconds| deadline_from(meta.start_timestamp, seconds))
         .unwrap_or(meta.first_output_deadline);
@@ -3823,6 +4440,34 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
             let _ = agent_delegate::reconcile_lost_executor(&paths);
         }
         if let Some(exit) = paths.read_exit()? {
+            // A rerouted run's end is not the work's: the wait follows the
+            // run that continues it, and waits while that run is starting.
+            match agent_delegate::reroute::forward(&paths)? {
+                agent_delegate::reroute::Forward::To(handle) => {
+                    let next = agent_delegate::reroute::resolve(&store, &handle)?.paths;
+                    eprintln!(
+                        "agent-delegate: {} was rerouted; wait continues on {}",
+                        paths.handle, next.handle
+                    );
+                    paths = next;
+                    meta = paths.read_meta()?;
+                    first_output_deadline = args
+                        .first_output_timeout
+                        .map(|seconds| deadline_from(meta.start_timestamp, seconds))
+                        .unwrap_or(meta.first_output_deadline);
+                    continue;
+                }
+                agent_delegate::reroute::Forward::Pending => {
+                    if overall_timeout.is_some_and(|timeout| started_waiting.elapsed() >= timeout) {
+                        eprintln!("wait timeout for {}; it is being rerouted", paths.handle);
+                        print_wait_outcome(&paths, args.json, "timeout", None)?;
+                        return Ok(Some(WAIT_TIMEOUT_EXIT));
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                agent_delegate::reroute::Forward::None => {}
+            }
             warn_unverified_memory_once(&paths);
             let cleanup_pending = computer_use
                 && paths
@@ -4248,10 +4893,10 @@ fn named_runs(
 ) -> Result<Vec<RunPaths>> {
     runs.iter()
         .map(|handle| {
-            let paths = store.paths(handle)?;
-            if !paths.dir.is_dir() {
+            if !store.paths(handle)?.dir.is_dir() {
                 bail!("run {handle} does not exist");
             }
+            let paths = forwarded_paths(store, handle, refuse_hosted.unwrap_or("events"))?;
             if let Some(command) = refuse_hosted {
                 agent_delegate::hosted::refuse_unwatched(&paths, command)?;
             }
@@ -5694,7 +6339,7 @@ mod list_window_tests {
 
 fn command_log(args: LogArgs) -> Result<()> {
     let store = RunStore::from_env()?;
-    let paths = store.paths(&args.handle)?;
+    let paths = forwarded_paths(&store, &args.handle, "log")?;
     if !args.follow {
         let log =
             fs::read(&paths.log).with_context(|| format!("read log {}", paths.log.display()))?;
@@ -6573,18 +7218,49 @@ fn recorded_clean_room(meta: &RunMeta) -> bool {
         .all(|flag| meta.argv.iter().any(|argument| argument == flag))
 }
 
-fn reject_recorded_route_overrides(options: &FollowOptions, direct_selection: bool) -> Result<()> {
-    if options.profile.is_some()
-        || options.backend.is_some()
-        || options.repo.is_some()
+fn reject_recorded_route_overrides(options: &FollowOptions, selection: bool) -> Result<()> {
+    if options.repo.is_some()
         || options.sandbox.is_some()
-        || options.variant.is_some()
-        || ((options.allow_experimental || options.allow_cross_pool) && !direct_selection)
+        || ((options.allow_experimental || options.allow_cross_pool) && !selection)
         || options.clean_room
     {
         bail!("refused: a stored handle supplies its original route, cwd, and isolation")
     }
     Ok(())
+}
+
+/// The profile a stored handle's route is re-resolved in, when the
+/// continuation names `--profile` or `--variant`: the run's own base
+/// profile, on its own backend.
+fn reresolved_profile(
+    options: &FollowOptions,
+    parent: &RunMeta,
+    backend: Backend,
+) -> Result<Option<(String, Option<String>)>> {
+    if let Some(requested) = options.backend {
+        if requested != backend {
+            bail!("refused: a stored handle keeps its backend ({backend}); another backend cannot continue its session");
+        }
+    }
+    if options.profile.is_none() && options.variant.is_none() {
+        return Ok(None);
+    }
+    let base = parent
+        .route
+        .base_profile
+        .clone()
+        .unwrap_or_else(|| split_profile(&parent.route.profile).0.to_owned());
+    let (named, qualified) = match options.profile.as_deref() {
+        Some(profile) => {
+            let (named, variant) = split_profile(profile);
+            (named.to_owned(), variant.map(str::to_owned))
+        }
+        None => (base.clone(), None),
+    };
+    if named != base {
+        bail!("refused: a stored handle keeps its profile ({base}); --profile and --variant choose a route of it");
+    }
+    Ok(Some((base, options.variant.clone().or(qualified))))
 }
 
 fn parse_backend(value: &str) -> Result<Backend> {
