@@ -3152,3 +3152,61 @@ fn a_stop_in_another_front_drops_the_text_this_front_holds() {
     first.close();
     second.close();
 }
+
+/// Claim: a wrapped prompt is a resend only when its directive and its task
+/// both equal the session's first prompt, compared before anything is
+/// stripped: a different `handle` directive fronts that run, a different
+/// `run` directive is refused, and an identical prompt is adopted. Rejects
+/// comparing only the brief left after the directive is stripped, which
+/// takes either changed directive for a resend.
+#[test]
+fn a_resend_repeats_the_first_directive_as_well_as_its_task() {
+    let fixture = Fixture::new();
+    let one = fixture.run_directly("first run", &[]);
+    let two = fixture.run_directly("second run", &[]);
+    let mut front = fixture.start(&[("T3CODE_THREAD_ID", "thread:fixture-resend-handle")]);
+    let session = front.new_session(&fixture.cwd());
+    front.select(&session, "claude/implement");
+    front.prompt(
+        &session,
+        t3_first_prompt(&format!("agent-delegate: handle {one}")),
+    );
+    front.prompt(
+        &session,
+        t3_first_prompt(&format!("agent-delegate: handle {two}")),
+    );
+    let attach = fixture.turns().last().unwrap()["work"].clone();
+    assert_eq!(attach, json!({"work": "attach", "handle": two}));
+    front.prompt(
+        &session,
+        t3_first_prompt(&format!("agent-delegate: handle {one}")),
+    );
+    assert_eq!(fixture.turns().last().unwrap()["work"]["work"], "adopt");
+    front.close();
+
+    let mut front = fixture.start(&[("T3CODE_THREAD_ID", "thread:fixture-resend-run")]);
+    let session = front.new_session(&fixture.cwd());
+    front.select(&session, "claude/implement");
+    front.prompt(
+        &session,
+        t3_first_prompt("agent-delegate: run --label one\n\nThe task."),
+    );
+    let turns = fixture.turns().len();
+    front.prompt(
+        &session,
+        t3_first_prompt("agent-delegate: run --label two\n\nThe task."),
+    );
+    assert_eq!(
+        fixture.turns().len(),
+        turns,
+        "a changed run directive was entered"
+    );
+    let text = front.agent_text(&session);
+    assert!(text.contains("new thread"), "{text}");
+    front.prompt(
+        &session,
+        t3_first_prompt("agent-delegate: run --label one\n\nThe task."),
+    );
+    assert_eq!(fixture.turns().last().unwrap()["work"]["work"], "adopt");
+    front.close();
+}

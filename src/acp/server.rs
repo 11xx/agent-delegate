@@ -231,11 +231,7 @@ enum Prepared {
         plan: Box<LaunchPlan>,
         title: Option<String>,
     },
-    Attach {
-        handle: String,
-        /// The prompt's brief, recorded so a resend of it is recognised.
-        brief: String,
-    },
+    Attach(String),
 }
 
 struct Front {
@@ -1333,9 +1329,9 @@ impl Front {
                             cancel,
                         )?);
                     }
-                    Some(Prepared::Attach { handle, brief }) => {
+                    Some(Prepared::Attach(handle)) => {
                         let stops = store.read(id).map_err(fault)?.map_or(0, |own| own.stops);
-                        store.write_brief(id, &brief).map_err(fault)?;
+                        store.write_task(id, &task.text).map_err(fault)?;
                         let mut record =
                             SessionRecord::new(id, cwd, selection.clone(), thread.clone());
                         record.stops = stops;
@@ -1370,6 +1366,7 @@ impl Front {
                         };
                         let stops = store.read(id).map_err(fault)?.map_or(0, |own| own.stops);
                         store.write_brief(id, &plan.brief).map_err(fault)?;
+                        store.write_task(id, &task.text).map_err(fault)?;
                         let mut record = SessionRecord::new(id, cwd, Some(route), thread.clone());
                         record.stops = stops;
                         record.launch = Some(LaunchIntent {
@@ -1701,10 +1698,11 @@ impl Front {
 
     /// The work of a prompt on a session that already has a run. A plain
     /// prompt is input to the run. A prompt in the client's first-prompt
-    /// framing is the client resending the conversation when its task, read
-    /// as a first prompt's is, equals the brief of the chain's first launch;
-    /// otherwise it is input too, its preamble kept, unless it carries a
-    /// directive: `handle` fronts that run, and `run` or `swarm` is refused.
+    /// framing is the client resending the conversation when its whole task,
+    /// directive line included and nothing stripped, equals the first task
+    /// recorded on the chain; otherwise it is input too, its preamble kept,
+    /// unless it carries a directive: `handle` fronts that run, and `run` or
+    /// `swarm` is refused.
     fn later_work(
         &self,
         store: &SessionStore,
@@ -1716,14 +1714,14 @@ impl Front {
                 text: task.text.clone(),
             });
         }
-        let parsed = prompt::parse_task(task).map_err(Ended::Refused)?;
         let first = Self::chain(store, record)
             .map_err(fault)?
             .iter()
-            .find_map(|member| store.read_brief(&member.session).ok().flatten());
-        if first.is_some_and(|first| first.trim() == parsed.brief.trim()) {
+            .find_map(|member| store.read_task(&member.session).ok().flatten());
+        if first.is_some_and(|first| first.trim() == task.text.trim()) {
             return Ok(Work::Adopt);
         }
+        let parsed = prompt::parse_task(task).map_err(Ended::Refused)?;
         match parsed.directive {
             None => Ok(Work::Input { text: parsed.brief }),
             Some(Directive::Handle(handle)) => {
@@ -1762,10 +1760,7 @@ impl Front {
             }
             Some(Directive::Handle(handle)) => {
                 self.known_run(&handle)?;
-                return Ok(Prepared::Attach {
-                    handle,
-                    brief: parsed.brief,
-                });
+                return Ok(Prepared::Attach(handle));
             }
             Some(Directive::Run(flags)) => flags,
             None => Vec::new(),

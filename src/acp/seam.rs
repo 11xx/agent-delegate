@@ -74,8 +74,9 @@ pub enum Work {
     /// prompt on a session that adopted its thread's recorded session.
     Input { text: String },
     /// A prompt in the client's first-prompt framing, on a session that
-    /// already has a run, whose task is the session's first brief: the
-    /// client resending its conversation, not new input. The turn follows
+    /// already has a run, whose whole task, directive included, is the
+    /// session's first: the client resending its conversation, not new
+    /// input. The turn follows
     /// the session's latest run without giving it the text.
     Adopt,
 }

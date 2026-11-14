@@ -2,9 +2,9 @@
 //!
 //! ```text
 //! acp/sessions/<session-id>/session.json   the session record
-//! acp/sessions/<session-id>/brief.md       its first prompt's brief: the one its
-//!                                          launch plan names, or the text beside
-//!                                          a handle directive
+//! acp/sessions/<session-id>/brief.md       the brief its launch plan names
+//! acp/sessions/<session-id>/task.md        its first prompt's whole task, directive
+//!                                          line included, as a JSON string
 //! acp/sessions/<session-id>/input/         later prompts' text, as briefs for
 //!                                          steer and resume, and
 //!                                          the receipt of each launch with
@@ -360,11 +360,26 @@ impl SessionStore {
         Ok(self.session_dir(session)?.join("brief.md"))
     }
 
-    /// The session's first brief, if it recorded one.
-    pub fn read_brief(&self, session: &str) -> Result<Option<String>> {
-        let path = self.brief_path(session)?;
-        match fs::read_to_string(&path) {
-            Ok(brief) => Ok(Some(brief)),
+    fn task_path(&self, session: &str) -> Result<PathBuf> {
+        Ok(self.session_dir(session)?.join("task.md"))
+    }
+
+    /// Record `task`, a first prompt's whole task with its directive line,
+    /// as the session's first task.
+    pub fn write_task(&self, session: &str, task: &str) -> Result<()> {
+        let path = self.task_path(session)?;
+        let dir = path.parent().context("task path has no parent")?;
+        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        crate::store::write_json_atomic(&path, &task)
+    }
+
+    /// The session's first task, if it recorded one.
+    pub fn read_task(&self, session: &str) -> Result<Option<String>> {
+        let path = self.task_path(session)?;
+        match crate::state_file::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .with_context(|| format!("parse {}", path.display())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
         }
