@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::FromStr;
 
+use crate::route::named;
 use crate::Route;
 
 /// A backend executable and its fully constructed child-process invocation.
@@ -304,12 +305,15 @@ pub fn build_codex_invocation(
         }
     }
 
-    args.extend([
-        "-m".to_owned(),
-        route.model.clone(),
-        "-c".to_owned(),
-        format!("model_reasoning_effort=\"{}\"", route.effort),
-    ]);
+    if let Some(model) = named(&route.model) {
+        args.extend(["-m".to_owned(), model.to_owned()]);
+    }
+    if let Some(effort) = named(&route.effort) {
+        args.extend([
+            "-c".to_owned(),
+            format!("model_reasoning_effort=\"{effort}\""),
+        ]);
+    }
 
     if let Some(report_path) = report_path {
         args.extend(["-o".to_owned(), path_argument(report_path)]);
@@ -440,9 +444,10 @@ pub fn build_codex_steerable_invocation(
                 "never"
             }
         ),
-        "-c".into(),
-        format!("model_reasoning_effort=\"{}\"", route.effort),
     ];
+    if let Some(effort) = named(&route.effort) {
+        args.extend(["-c".into(), format!("model_reasoning_effort=\"{effort}\"")]);
+    }
     if sandbox == CodexSandbox::AutoReview {
         args.extend(["-c".into(), "approvals_reviewer=\"auto_review\"".into()]);
     }
@@ -587,12 +592,13 @@ pub fn build_claude_invocation_with_steering(
         CodexSandbox::DangerFullAccess => bail!("danger-full-access is a Codex-specific mode"),
         CodexSandbox::AutoReview => bail!("approve-for-me is a Codex-specific mode"),
     };
-    let mut args = vec![
-        "-p".to_owned(),
-        "--model".to_owned(),
-        route.model.clone(),
-        "--effort".to_owned(),
-        route.effort.clone(),
+    let mut args = vec!["-p".to_owned()];
+    for (flag, value) in [("--model", &route.model), ("--effort", &route.effort)] {
+        if let Some(value) = named(value) {
+            args.extend([flag.to_owned(), value.to_owned()]);
+        }
+    }
+    args.extend([
         "--output-format".to_owned(),
         "stream-json".to_owned(),
         "--verbose".to_owned(),
@@ -606,7 +612,7 @@ pub fn build_claude_invocation_with_steering(
         system_prompt,
         "--settings".to_owned(),
         ClaudeBashTimeouts::default().settings(),
-    ];
+    ]);
 
     match mode {
         ClaudeMode::Fresh => {}
@@ -734,14 +740,16 @@ pub fn build_pi_invocation_with_steering(
 ) -> Result<Invocation> {
     ensure_backend(route, Backend::Pi)?;
     let prompt = prompt.into();
-    let mut args = vec![
-        "--provider".to_owned(),
-        route.provider.clone(),
-        "--model".to_owned(),
-        route.model.clone(),
-        "--thinking".to_owned(),
-        route.effort.clone(),
-    ];
+    let mut args = Vec::new();
+    for (flag, value) in [
+        ("--provider", &route.provider),
+        ("--model", &route.model),
+        ("--thinking", &route.effort),
+    ] {
+        if let Some(value) = named(value) {
+            args.extend([flag.to_owned(), value.to_owned()]);
+        }
+    }
     if steerable {
         args.extend(["--mode".to_owned(), "rpc".to_owned()]);
     } else {
@@ -815,7 +823,7 @@ pub fn build_opencode_invocation(
     prompt: impl Into<String>,
 ) -> Result<Invocation> {
     ensure_backend(route, Backend::OpenCode)?;
-    if route.effort != OPENCODE_DEFAULT_EFFORT {
+    if named(&route.effort).is_some_and(|effort| effort != OPENCODE_DEFAULT_EFFORT) {
         bail!(
             "refused: {OPENCODE_PROGRAM} run cannot honor model {:?} at requested effort {:?}: OpenCode cannot honor any effort currently resolved by agent-routing because provider {:?} declares no variants",
             route.model,
@@ -823,11 +831,17 @@ pub fn build_opencode_invocation(
             route.provider
         )
     }
-    let mut args = vec![
-        "run".to_owned(),
-        "-m".to_owned(),
-        format!("{}/{}", route.provider, route.model),
-    ];
+    let mut args = vec!["run".to_owned()];
+    match (named(&route.provider), named(&route.model)) {
+        (Some(provider), Some(model)) => {
+            args.extend(["-m".to_owned(), format!("{provider}/{model}")]);
+        }
+        (None, Some(model)) => args.extend(["-m".to_owned(), model.to_owned()]),
+        (Some(provider), None) => bail!(
+            "refused: {OPENCODE_PROGRAM} run names provider {provider:?} only as part of a model; name --model as well"
+        ),
+        (None, None) => {}
+    }
 
     match mode {
         OpenCodeMode::Fresh => {}
@@ -873,6 +887,7 @@ mod tests {
             stability: "stable".to_owned(),
             cross_pool: None,
             operator_named: false,
+            unrouted: None,
             base_profile: None,
             canonical_model: None,
             backend_model: None,
@@ -880,6 +895,74 @@ mod tests {
             direction: None,
             baseline: None,
         }
+    }
+
+    fn unrouted(backend: &str, model: Option<&str>, effort: Option<&str>) -> Route {
+        crate::route::unrouted_route(
+            crate::route::UnroutedRequest {
+                profile: "implement".into(),
+                backend: backend.into(),
+                model: model.map(str::to_owned),
+                effort: effort.map(str::to_owned),
+                provider: (backend == "pi").then(|| "fixture-provider".to_owned()),
+                ..Default::default()
+            },
+            crate::route::UnroutedCause::Absent,
+        )
+        .unwrap()
+    }
+
+    /// An unrouted run hands the backend exactly the values its caller
+    /// named and leaves out the rest, so the backend's own default runs. A
+    /// builder that wrote an empty `--model` would ask the backend for a
+    /// model named "".
+    #[test]
+    fn an_unrouted_invocation_passes_only_the_named_values() {
+        let repo = Path::new("/tmp");
+        let named = unrouted("claude", Some("fixture-model"), Some("high"));
+        let claude =
+            build_claude_invocation(&named, repo, CodexSandbox::WorkspaceWrite, ClaudeMode::Fresh, "x")
+                .unwrap();
+        assert!(claude.args.windows(2).any(|pair| pair == ["--model", "fixture-model"]));
+        assert!(claude.args.windows(2).any(|pair| pair == ["--effort", "high"]));
+        let bare = unrouted("claude", None, None);
+        let claude =
+            build_claude_invocation(&bare, repo, CodexSandbox::WorkspaceWrite, ClaudeMode::Fresh, "x")
+                .unwrap();
+        assert!(!claude.args.iter().any(|arg| arg == "--model" || arg == "--effort" || arg.is_empty()));
+
+        let codex = build_codex_invocation(
+            &unrouted("codex", None, Some("low")),
+            repo,
+            CodexSandbox::ReadOnly,
+            CodexMode::Fresh,
+            None,
+            "x",
+        )
+        .unwrap();
+        assert!(!codex.args.contains(&"-m".to_owned()), "{:?}", codex.args);
+        assert!(codex.args.contains(&"model_reasoning_effort=\"low\"".to_owned()));
+
+        let pi = build_pi_invocation(
+            &unrouted("pi", Some("fixture-model"), None),
+            repo,
+            PiOperationOptions::read_only(),
+            PiOperation::Fresh { session_id: "fixture-session".into() },
+            "x",
+        )
+        .unwrap();
+        assert!(pi.args.windows(2).any(|pair| pair == ["--model", "fixture-model"]));
+        assert!(pi.args.windows(2).any(|pair| pair == ["--provider", "fixture-provider"]));
+        assert!(!pi.args.contains(&"--thinking".to_owned()), "{:?}", pi.args);
+
+        let opencode = build_opencode_invocation(
+            &unrouted("opencode", None, None),
+            repo,
+            OpenCodeMode::Fresh,
+            "x",
+        )
+        .unwrap();
+        assert!(!opencode.args.contains(&"-m".to_owned()), "{:?}", opencode.args);
     }
 
     fn assert_prompt(invocation: &Invocation, prompt: &str) {
@@ -1795,6 +1878,7 @@ mod tests {
             stability: "experimental".to_owned(),
             cross_pool: None,
             operator_named: false,
+            unrouted: None,
             base_profile: None,
             canonical_model: None,
             backend_model: None,

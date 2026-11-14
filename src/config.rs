@@ -30,6 +30,10 @@ pub(crate) struct Config {
     /// The provider adapter a hosted run invokes. It must be absolute.
     #[serde(default)]
     pub hosted_adapter: Option<PathBuf>,
+    /// How commands consult agent-routing: `auto`, `required` or `off`.
+    /// A command's `--routing` takes precedence.
+    #[serde(default)]
+    pub routing: Option<crate::route::RoutingSetting>,
 }
 
 pub(crate) fn path() -> Result<PathBuf> {

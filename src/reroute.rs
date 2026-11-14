@@ -74,15 +74,21 @@ impl Applied {
     }
 }
 
-/// The parts of a route a change is stated in.
+/// The parts of a route a change is stated in. An unrouted route's
+/// coordinate leaves out each value the backend's default supplies.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RouteCoordinate {
     pub profile: String,
     pub backend: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub provider: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub effort: String,
     pub selection_kind: SelectionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unrouted: Option<crate::Unrouted>,
 }
 
 impl From<&Route> for RouteCoordinate {
@@ -94,17 +100,26 @@ impl From<&Route> for RouteCoordinate {
             model: route.model.clone(),
             effort: route.effort.clone(),
             selection_kind: route.selection_kind,
+            unrouted: route.unrouted.clone(),
         }
     }
 }
 
 impl std::fmt::Display for RouteCoordinate {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = |value: &str| crate::route::named(value).unwrap_or("default").to_owned();
         write!(
             formatter,
             "{}#{} ({}, {})",
-            self.model, self.effort, self.profile, self.provider
-        )
+            shown(&self.model),
+            shown(&self.effort),
+            self.profile,
+            shown(&self.provider)
+        )?;
+        if let Some(unrouted) = &self.unrouted {
+            write!(formatter, " unrouted: {}", unrouted.cause.describe())?;
+        }
+        Ok(())
     }
 }
 
@@ -373,6 +388,17 @@ fn resume_command(
                 "--reason".to_owned(),
                 "continue the work an abandoned reroute interrupted".to_owned(),
             ]);
+        }
+        SelectionKind::Unrouted => {
+            for (flag, value) in [
+                ("--model", &route.model),
+                ("--effort", &route.effort),
+                ("--provider", &route.provider),
+            ] {
+                if let Some(value) = crate::route::named(value) {
+                    words.extend([flag.to_owned(), value.to_owned()]);
+                }
+            }
         }
     }
     if let Some(arc) = arc {

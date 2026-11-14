@@ -72,8 +72,10 @@ pub use process::{
     spawn_detached_with_supervisor, spawn_helper, spawn_queue_keeper, CancelOutcome,
 };
 pub use route::{
-    resolve_route, resolve_route_from, route_command_args, validate_command_args,
-    validate_selection, DirectedRequest, OptIn, Route, RouteRequest, SelectionKind,
+    resolve_route, resolve_route_from, route_command_args, routing, routing_setting,
+    unrouted_route, validate_command_args, validate_selection, DirectedRequest, OptIn, Route,
+    RouteRequest, Routing, RoutingSetting, SelectionKind, Unrouted, UnroutedCause,
+    UnroutedRequest, ROUTING_VARIABLE,
 };
 pub use status::{
     detect_first_artifact, inspect_status, inspect_status_with_observations, is_process_alive,

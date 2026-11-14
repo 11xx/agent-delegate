@@ -1,7 +1,131 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
+use std::path::Path;
 use std::process::{Command, Stdio};
+
+/// The routing command, looked up on `PATH`.
+pub const ROUTING_PROGRAM: &str = "agent-routing";
+
+/// The routing setting a command's `--routing` carries to every process it
+/// starts. A backend's environment never carries it.
+pub const ROUTING_VARIABLE: &str = "AGENT_DELEGATE_ROUTING";
+
+/// How a command consults agent-routing: `--routing` (carried as
+/// [`ROUTING_VARIABLE`]), else `routing` in the configuration file, else
+/// `auto`.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, Eq, PartialEq, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum RoutingSetting {
+    /// Route through agent-routing when it is on `PATH`; run unrouted when it
+    /// is not.
+    #[default]
+    Auto,
+    /// Route through agent-routing; a command that selects a route refuses
+    /// when it is not on `PATH`.
+    Required,
+    /// Never ask agent-routing; every run is unrouted.
+    Off,
+}
+
+impl RoutingSetting {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Required => "required",
+            Self::Off => "off",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "required" => Some(Self::Required),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// Why a run was not routed.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnroutedCause {
+    /// The setting is `auto` and `agent-routing` is not on `PATH`.
+    Absent,
+    /// The setting is `off`.
+    Off,
+}
+
+impl UnroutedCause {
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Absent => "agent-routing is not on PATH",
+            Self::Off => "routing is off",
+        }
+    }
+}
+
+/// Whether a command's routes come from agent-routing.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Routing {
+    Routed,
+    Unrouted(UnroutedCause),
+}
+
+/// The routing setting in force and where it was set.
+pub fn routing_setting() -> Result<(RoutingSetting, String)> {
+    if let Some(value) = std::env::var_os(ROUTING_VARIABLE).filter(|value| !value.is_empty()) {
+        let text = value.to_string_lossy();
+        let setting = RoutingSetting::parse(&text).with_context(|| {
+            format!("{ROUTING_VARIABLE}={text:?} is not a routing setting: use auto, required or off")
+        })?;
+        return Ok((setting, format!("--routing {}", setting.as_str())));
+    }
+    if let Some(setting) = crate::config::load()?.routing {
+        return Ok((
+            setting,
+            format!("routing = {} in {}", setting.as_str(), crate::config::path()?.display()),
+        ));
+    }
+    Ok((RoutingSetting::Auto, "the default routing = auto".to_owned()))
+}
+
+/// Whether this command's routes come from agent-routing, from the setting
+/// and from `PATH` alone. A routing command that is on `PATH` and fails is
+/// still routing: only its absence makes a run unrouted, and under
+/// `required` its absence refuses.
+pub fn routing() -> Result<Routing> {
+    let (setting, source) = routing_setting()?;
+    match setting {
+        RoutingSetting::Off => Ok(Routing::Unrouted(UnroutedCause::Off)),
+        _ if routing_on_path() => Ok(Routing::Routed),
+        RoutingSetting::Auto => Ok(Routing::Unrouted(UnroutedCause::Absent)),
+        RoutingSetting::Required => bail!(
+            "refused: routing is required ({source}) and {ROUTING_PROGRAM} is not on PATH"
+        ),
+    }
+}
+
+/// Whether any `PATH` directory holds an entry named [`ROUTING_PROGRAM`].
+/// Any entry counts, a dangling link or a file that cannot run included, so
+/// a broken install is asked, and refuses, rather than skipped.
+pub fn routing_on_path() -> bool {
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .any(|dir| std::fs::symlink_metadata(dir.join(Path::new(ROUTING_PROGRAM))).is_ok())
+    })
+}
+
+/// Refuse to ask routing when the setting is `off`.
+fn ensure_routing_asked() -> Result<()> {
+    let (setting, source) = routing_setting()?;
+    if setting == RoutingSetting::Off {
+        bail!("refused: routing is off ({source}); nothing asks {ROUTING_PROGRAM}");
+    }
+    Ok(())
+}
 
 /// Present on every [`Route`] so it cannot be built outside this crate. It
 /// carries no data; its only job is to be unnameable outside this crate.
@@ -23,6 +147,9 @@ pub enum SelectionKind {
     /// and that the profile or its escalation sources seat: a directed
     /// selection routing policy accepts without an experimental opt-in.
     OperatorEscalation,
+    /// No routing was asked: the backend ran what the caller named, and its
+    /// own default for the rest, and nothing validated it.
+    Unrouted,
 }
 
 impl SelectionKind {
@@ -32,6 +159,7 @@ impl SelectionKind {
             Self::Resolved => "resolved",
             Self::OperatorDirected => "operator-directed",
             Self::OperatorEscalation => "operator-escalation",
+            Self::Unrouted => "unrouted",
         }
     }
 
@@ -66,14 +194,25 @@ pub struct Route {
     pub(crate) validated: Validated,
     pub selection_kind: SelectionKind,
     pub backend: String,
+    /// Empty only on an unrouted route whose caller named none, where the
+    /// backend's default runs; an empty value is not recorded.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub effort: String,
     /// The model identity handed to the backend CLI. For an
     /// operator-directed route this is the validated `backend_model`, which is
-    /// not always the roster id the caller named.
+    /// not always the roster id the caller named. Empty only on an unrouted
+    /// route whose caller named none.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub model: String,
     pub profile: String,
+    /// Empty only on an unrouted route whose caller named none.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub provider: String,
+    /// The routing version that answered; empty on an unrouted route.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub route_version: String,
+    /// The routing stability of the tuple; empty on an unrouted route.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub stability: String,
     /// The plan whose allowance this route spends on a model another
     /// subscription already pays for. Present only when a caller crossed
@@ -110,6 +249,20 @@ pub struct Route {
     /// experiment. Absent from the record when false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub operator_named: bool,
+    /// Unrouted only: why no routing was asked, and what the backend chose
+    /// for itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unrouted: Option<Unrouted>,
+}
+
+/// What an unrouted run records beside the values its caller named.
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct Unrouted {
+    pub cause: UnroutedCause,
+    /// Each of `model`, `effort` and `provider` the run did not name, which
+    /// the backend's own default supplies.
+    #[serde(default)]
+    pub backend_default: Vec<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -125,11 +278,16 @@ pub(crate) struct RouteJson {
     #[serde(default)]
     review: Option<serde_json::Value>,
     backend: String,
+    #[serde(default)]
     effort: String,
+    #[serde(default)]
     model: String,
     profile: String,
+    #[serde(default)]
     provider: String,
+    #[serde(default)]
     route_version: String,
+    #[serde(default)]
     stability: String,
     #[serde(default)]
     cross_pool: Option<String>,
@@ -149,6 +307,8 @@ pub(crate) struct RouteJson {
     baseline: Option<String>,
     #[serde(default)]
     operator_named: bool,
+    #[serde(default)]
+    unrouted: Option<Unrouted>,
 }
 
 #[cfg(test)]
@@ -185,6 +345,7 @@ impl From<RouteJson> for Route {
             direction: route.direction,
             baseline: route.baseline,
             operator_named: route.operator_named,
+            unrouted: route.unrouted,
         }
     }
 }
@@ -247,6 +408,7 @@ impl From<SelectionJson> for Route {
             direction: selection.direction,
             baseline: selection.baseline,
             operator_named: false,
+            unrouted: None,
         }
     }
 }
@@ -344,11 +506,138 @@ impl DirectedRequest {
     }
 }
 
+/// What a caller asked an unrouted run for. Every value is passed to the
+/// backend as given; one left out is the backend's own default.
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct UnroutedRequest {
+    pub profile: String,
+    pub backend: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub provider: Option<String>,
+    /// The instruction that named the values, recorded as given.
+    pub reason: Option<String>,
+    /// Diff author coordinate; valid only for a review profile.
+    pub author: Option<String>,
+}
+
+/// Build the route of a run no routing is asked about.
+///
+/// A variant names a route routing resolves, so one is refused. A review
+/// records its author and that nothing assessed its independence.
+pub fn unrouted_route(request: UnroutedRequest, cause: UnroutedCause) -> Result<Route> {
+    if request.profile.contains(':') {
+        bail!(
+            "refused: a variant names a route agent-routing resolves, and this run is unrouted ({}); name --model and --effort instead",
+            cause.describe()
+        );
+    }
+    if request.author.is_some() && request.profile != "review" {
+        bail!("refused: --author requires --profile review");
+    }
+    let named = |value: Option<String>| value.filter(|value| !value.is_empty());
+    let (model, effort, provider) = (
+        named(request.model),
+        named(request.effort),
+        named(request.provider),
+    );
+    let backend_default = [("model", &model), ("effort", &effort), ("provider", &provider)]
+        .into_iter()
+        .filter(|(_, value)| value.is_none())
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    let review = (request.profile == "review").then(|| {
+        serde_json::json!({
+            "author": request.author,
+            "independence": "unassessed",
+            "reason": format!(
+                "unrouted ({}): no routing assessed this review's independence or the reviewer's eligibility",
+                cause.describe()
+            ),
+        })
+    });
+    Ok(Route {
+        author: request.author,
+        review,
+        validated: Validated,
+        selection_kind: SelectionKind::Unrouted,
+        backend: request.backend,
+        effort: effort.unwrap_or_default(),
+        model: model.unwrap_or_default(),
+        profile: request.profile,
+        provider: provider.unwrap_or_default(),
+        route_version: String::new(),
+        stability: String::new(),
+        cross_pool: None,
+        base_profile: None,
+        canonical_model: None,
+        backend_model: None,
+        reason: named(request.reason),
+        direction: None,
+        baseline: None,
+        operator_named: false,
+        unrouted: Some(Unrouted {
+            cause,
+            backend_default,
+        }),
+    })
+}
+
+/// `value`, or `None` when the route leaves it to the backend.
+pub fn named(value: &str) -> Option<&str> {
+    (!value.is_empty()).then_some(value)
+}
+
 impl Route {
+    /// Whether no routing was asked about this route.
+    pub fn is_unrouted(&self) -> bool {
+        self.selection_kind == SelectionKind::Unrouted
+    }
+
+    /// The unrouted request that keeps this route's own values, for a
+    /// follow-up of its run that names nothing new.
+    pub fn unrouted_request(&self) -> UnroutedRequest {
+        UnroutedRequest {
+            profile: self
+                .base_profile
+                .clone()
+                .unwrap_or_else(|| self.profile.split(':').next().unwrap_or("").to_owned()),
+            backend: self.backend.clone(),
+            model: named(self.canonical_model.as_deref().unwrap_or(&self.model)).map(str::to_owned),
+            effort: named(&self.effort).map(str::to_owned),
+            provider: named(&self.provider).map(str::to_owned),
+            reason: self.reason.clone(),
+            author: self.author.clone(),
+        }
+    }
+
+    /// An unrouted route's line for a launch, `status` or a log: why it is
+    /// unrouted and each value, named or the backend's default.
+    pub fn describe_unrouted(&self) -> Option<String> {
+        let unrouted = self.unrouted.as_ref()?;
+        let shown = |value: &str| named(value).unwrap_or("backend default").to_owned();
+        Some(format!(
+            "unrouted ({}): model={} effort={} provider={} backend={}; nothing validated it",
+            unrouted.cause.describe(),
+            shown(&self.model),
+            shown(&self.effort),
+            shown(&self.provider),
+            self.backend
+        ))
+    }
+
     /// Check an author against the retained review route without switching its tuple.
     pub fn resolve_review_author(&self, author: &str) -> Result<Route> {
         if self.selection_kind.is_directed() {
             bail!("refused: --author cannot accompany a directed tuple");
+        }
+        if self.is_unrouted() {
+            let Routing::Unrouted(cause) = routing()? else {
+                bail!("refused: this run is unrouted and agent-routing is now on PATH; resume it with --profile or --variant to resolve a route");
+            };
+            let mut request = self.unrouted_request();
+            request.author = Some(author.to_owned());
+            return unrouted_route(request, cause);
         }
         let (profile, variant) = self
             .profile
@@ -686,20 +975,45 @@ pub(crate) fn parse_route(raw_json: &str) -> Result<Route> {
     route.backend_model = None;
     route.reason = None;
     route.operator_named = false;
+    route.unrouted = None;
+    require_answered(&route)?;
     Ok(route)
+}
+
+/// Refuse a routing answer that leaves out part of the route, which a
+/// stored record may lack only when it is unrouted.
+fn require_answered(route: &Route) -> Result<()> {
+    for (name, value) in [
+        ("backend", &route.backend),
+        ("model", &route.model),
+        ("effort", &route.effort),
+        ("provider", &route.provider),
+        ("route_version", &route.route_version),
+        ("stability", &route.stability),
+    ] {
+        if value.is_empty() {
+            bail!("agent-routing answered a route with no {name}");
+        }
+    }
+    Ok(())
 }
 
 /// Parse JSON obtained directly from the selection validator.
 pub(crate) fn parse_selection(raw_json: &str) -> Result<Route> {
     let selection: SelectionJson =
         serde_json::from_str(raw_json).context("parse agent-routing selection JSON")?;
-    Ok(selection.into())
+    let route = selection.into();
+    require_answered(&route)?;
+    Ok(route)
 }
 
 /// Resolve a route through the separate `agent-routing` policy CLI, found on
 /// `PATH`.
+///
+/// Refused when the routing setting is `off`.
 pub fn resolve_route(request: &RouteRequest) -> Result<Route> {
-    resolve_route_from("agent-routing", request)
+    ensure_routing_asked()?;
+    resolve_route_from(ROUTING_PROGRAM, request)
 }
 
 /// Resolve a route through the policy CLI at `program`.
@@ -761,8 +1075,11 @@ pub(crate) fn interpret_resolution(
 /// membership, stability — and reports each refusal as a kind and a message.
 /// Delegate adds no policy of its own here. `offered` is the stability
 /// opt-ins the caller can pass, which a refusal names instead of routing's.
+///
+/// Refused when the routing setting is `off`.
 pub fn validate_selection(request: &DirectedRequest, offered: &[OptIn]) -> Result<Route> {
-    let output = Command::new("agent-routing")
+    ensure_routing_asked()?;
+    let output = Command::new(ROUTING_PROGRAM)
         .args(validate_command_args(request))
         .stdin(Stdio::null())
         .output()
@@ -1124,5 +1441,94 @@ mod tests {
             rendered.contains("prohibited: fixture-model-b at max"),
             "{rendered}"
         );
+    }
+
+    fn unrouted(model: Option<&str>, effort: Option<&str>) -> Route {
+        unrouted_route(
+            UnroutedRequest {
+                profile: "implement".into(),
+                backend: "claude".into(),
+                model: model.map(str::to_owned),
+                effort: effort.map(str::to_owned),
+                ..UnroutedRequest::default()
+            },
+            UnroutedCause::Absent,
+        )
+        .unwrap()
+    }
+
+    /// An unrouted record names what the caller asked for and which values
+    /// the backend chose, and fills no routing field: a record carrying a
+    /// route version, a stability or an invented model would read as a
+    /// route routing resolved.
+    #[test]
+    fn an_unrouted_route_records_only_what_was_named() {
+        let json = serde_json::to_value(unrouted(Some("fixture-model"), None)).unwrap();
+        assert_eq!(json["selection_kind"], "unrouted");
+        assert_eq!(json["model"], "fixture-model");
+        assert_eq!(json["unrouted"]["cause"], "absent");
+        assert_eq!(
+            json["unrouted"]["backend_default"],
+            serde_json::json!(["effort", "provider"])
+        );
+        for field in ["effort", "provider", "route_version", "stability", "review"] {
+            assert!(json.get(field).is_none(), "{field} invented: {json}");
+        }
+        let bare = serde_json::to_value(unrouted(None, None)).unwrap();
+        assert!(bare.get("model").is_none(), "{bare}");
+        let stored: Route = serde_json::from_value::<RouteJson>(json.clone())
+            .unwrap()
+            .into();
+        assert_eq!(serde_json::to_value(stored).unwrap(), json, "a run record round-trips it");
+    }
+
+    #[test]
+    fn an_unrouted_route_refuses_a_variant() {
+        let error = unrouted_route(
+            UnroutedRequest {
+                profile: "implement:fixture".into(),
+                backend: "claude".into(),
+                ..UnroutedRequest::default()
+            },
+            UnroutedCause::Off,
+        )
+        .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("variant") && text.contains("routing is off"), "{text}");
+    }
+
+    /// An unrouted review says nothing assessed its independence, so no
+    /// reader takes it for an independent review.
+    #[test]
+    fn an_unrouted_review_claims_no_independence() {
+        let route = unrouted_route(
+            UnroutedRequest {
+                profile: "review".into(),
+                backend: "codex".into(),
+                author: Some("fixture-author#high".into()),
+                ..UnroutedRequest::default()
+            },
+            UnroutedCause::Absent,
+        )
+        .unwrap();
+        let review = route.review.as_ref().unwrap();
+        assert_eq!(review["independence"], "unassessed");
+        assert_eq!(review["author"], "fixture-author#high");
+        assert!(review["reason"].as_str().unwrap().contains("agent-routing is not on PATH"));
+    }
+
+    /// A routing answer that leaves out part of the route is data that does
+    /// not parse, never an unrouted route.
+    #[test]
+    fn a_routing_answer_missing_its_model_is_refused() {
+        let error = parse_route(
+            r#"{"backend":"codex","effort":"low","profile":"extract","provider":"p","route_version":"v","stability":"stable"}"#,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("no model"), "{error:#}");
+        let unrouted_claim = parse_route(
+            r#"{"backend":"codex","profile":"extract","selection_kind":"unrouted","unrouted":{"cause":"off"}}"#,
+        );
+        assert!(unrouted_claim.is_err(), "a resolver cannot answer an unrouted route");
     }
 }

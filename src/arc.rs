@@ -544,6 +544,7 @@ mod tests {
             stability: "stable".to_owned(),
             cross_pool: None,
             operator_named: false,
+            unrouted: None,
             base_profile: None,
             canonical_model: None,
             backend_model: None,

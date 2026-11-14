@@ -91,8 +91,14 @@ fn thread_request(meta: &RunMeta, requested_thread: Option<&str>) -> Result<Valu
         crate::codex_sandbox(&meta.argv).context("app-server invocation has no sandbox mode")?;
     let sandbox = mode.as_str();
     let auto_review = mode == crate::CodexSandbox::AutoReview;
-    let mut params = json!({"model":meta.route.model,"cwd":meta.repo,"sandbox":sandbox,
-        "approvalPolicy":if auto_review { "on-request" } else { "never" },"config":{"model_reasoning_effort":meta.route.effort}});
+    let mut params = json!({"cwd":meta.repo,"sandbox":sandbox,
+        "approvalPolicy":if auto_review { "on-request" } else { "never" },"config":{}});
+    if let Some(model) = crate::route::named(&meta.route.model) {
+        params["model"] = json!(model);
+    }
+    if let Some(effort) = crate::route::named(&meta.route.effort) {
+        params["config"]["model_reasoning_effort"] = json!(effort);
+    }
     if auto_review {
         params["approvalsReviewer"] = json!("auto_review");
     }
@@ -368,8 +374,7 @@ fn drive(
                                 &request(
                                     3,
                                     "turn/start",
-                                    json!({"threadId":id,
-                                "effort":meta.route.effort,"input":input(&paths.read_brief()?)}),
+                                    turn_start(id, &meta.route, input(&paths.read_brief()?)),
                                 ),
                             )?;
                         }
@@ -445,6 +450,16 @@ fn drive(
             bail!("app-server steering receipt timed out");
         }
     }
+}
+
+/// A `turn/start` request's parameters, naming the effort only when the
+/// route names one.
+fn turn_start(thread: &str, route: &crate::Route, input: Value) -> Value {
+    let mut params = json!({"threadId":thread,"input":input});
+    if let Some(effort) = crate::route::named(&route.effort) {
+        params["effort"] = json!(effort);
+    }
+    params
 }
 
 #[cfg(test)]

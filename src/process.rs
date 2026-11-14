@@ -376,11 +376,13 @@ fn scrub_caller_private_env(command: &mut Command) {
 }
 
 /// A launch's CPU quota and its best-effort designation are recorded in the
-/// run's memory settings. Clearing their transport keeps a backend from
-/// treating its parent's request as its own.
+/// run's memory settings, and its routing setting in its route. Clearing
+/// their transport keeps a backend from treating its parent's request as its
+/// own: an executor that delegates again consults its own routing setting.
 fn scrub_launch_quota_env(command: &mut Command) {
     command.env_remove(crate::memory::CPU_QUOTA_VARIABLE);
     command.env_remove(crate::memory::CPU_QUOTA_BEST_EFFORT_VARIABLE);
+    command.env_remove(crate::route::ROUTING_VARIABLE);
 }
 
 /// Spawn the Rust supervisor and return the backend child pid without waiting
@@ -4313,6 +4315,7 @@ mod tests {
                 stability: "stable".to_owned(),
                 cross_pool: None,
                 operator_named: false,
+                unrouted: None,
                 base_profile: None,
                 canonical_model: None,
                 backend_model: None,
@@ -4510,6 +4513,7 @@ mod tests {
             stability: "stable".to_owned(),
             cross_pool: None,
             operator_named: false,
+            unrouted: None,
             base_profile: None,
             canonical_model: None,
             backend_model: None,
