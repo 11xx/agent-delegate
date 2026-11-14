@@ -20,8 +20,12 @@
 //! | operator message (brief, steers) | nothing live; `user_message_chunk` on replay |
 //! | metadata, note, absence          | nothing                         |
 //!
-//! A message row replaced under its id with longer text sends only the text
-//! past what was already shown. The turn ends with the run: after the final
+//! A message row replaced under its id with text that extends what was sent
+//! sends only the addition; replaced with any other text, it is sent whole
+//! after a [`REVISED`] line. Rows are read capped at [`ROW_BYTES`]; text the
+//! cap shortened ends with a line giving the bytes omitted and where the whole
+//! text is, and a call whose arguments were clipped says so. The turn ends
+//! with the run: after the final
 //! message of a run that exited 0, nothing more is sent; any other end adds
 //! one agent message stating the outcome, its status or reason, and the
 //! handle. Where a turn stopped is kept as the session's position, so the
@@ -59,6 +63,9 @@ const FOLLOW_UP_WAIT: Duration = Duration::from_secs(120);
 /// The largest exchange row a turn reads whole.
 const ROW_BYTES: usize = 256 * 1024;
 const RECEIPT_POLL: Duration = Duration::from_millis(20);
+/// The line before a message row sent again whole, its earlier text having
+/// been replaced rather than extended.
+const REVISED: &str = "[revised: the text above was replaced by the following]";
 
 pub struct Launcher {
     program: PathBuf,
@@ -77,8 +84,16 @@ struct Position {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Shown {
-    Text { bytes: usize },
-    Tool { done: bool },
+    /// `bytes` of the row's text were sent, whose SHA-256 is `digest`;
+    /// `noted` when an omission line followed them.
+    Text {
+        bytes: usize,
+        digest: String,
+        noted: bool,
+    },
+    Tool {
+        done: bool,
+    },
 }
 
 /// How a launch subprocess ended.
@@ -566,15 +581,46 @@ impl Rows {
             "message" | "thought" => {
                 let text = row["text"].as_str().unwrap_or("");
                 let operator = kind == "message" && row["role"] == "operator";
-                let shown = match self.shown.get(&key) {
-                    Some(Shown::Text { bytes }) => *bytes,
-                    _ => 0,
+                let what = if kind == "thought" {
+                    "this thought"
+                } else {
+                    "this message"
                 };
-                if text.len() <= shown || !text.is_char_boundary(shown) {
+                let omitted = omission(row, &self.handle, what);
+                let sent = match self.shown.get(&key) {
+                    Some(Shown::Text {
+                        bytes,
+                        digest,
+                        noted,
+                    }) => Some((*bytes, digest.as_str(), *noted)),
+                    _ => None,
+                };
+                let mut added = match sent {
+                    None => text.to_owned(),
+                    Some((_, digest, _)) if *digest == text_digest(text) => String::new(),
+                    Some((bytes, digest, false))
+                        if text.is_char_boundary(bytes)
+                            && *digest == text_digest(&text[..bytes]) =>
+                    {
+                        text[bytes..].to_owned()
+                    }
+                    Some(_) => format!("{REVISED}\n{text}"),
+                };
+                let noted = sent.is_some_and(|(_, _, noted)| noted);
+                if let (Some(note), false) = (&omitted, noted) {
+                    added.push_str(&format!("\n{note}"));
+                }
+                if added.is_empty() {
                     return Vec::new();
                 }
-                self.shown.insert(key, Shown::Text { bytes: text.len() });
-                let added = text[shown..].to_owned();
+                self.shown.insert(
+                    key,
+                    Shown::Text {
+                        bytes: text.len(),
+                        digest: text_digest(text),
+                        noted: noted || omitted.is_some(),
+                    },
+                );
                 match (kind, operator) {
                     ("thought", _) => vec![Update::AgentThought(added)],
                     (_, false) => vec![Update::AgentMessage(added)],
@@ -600,6 +646,15 @@ impl Rows {
                             kind: tool_kind(name).to_owned(),
                             status: ToolStatus::InProgress,
                             raw_input: input.cloned(),
+                            text: (row["arguments_elided"] == true).then(|| {
+                                format!(
+                                    "[the arguments shown are clipped to fit the front's {} KiB row; \
+                                     the whole call is in the run's recording, named as \
+                                     backend_session_file by `agent-delegate status {} --json`]",
+                                    ROW_BYTES / 1024,
+                                    self.handle
+                                )
+                            }),
                         });
                         false
                     }
@@ -613,10 +668,16 @@ impl Rows {
                         } else {
                             ToolStatus::Completed
                         },
-                        text: result
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
+                        text: result.get("text").and_then(Value::as_str).map(
+                            |text| match omission(
+                                &Value::Object(result.clone()),
+                                &self.handle,
+                                "this result",
+                            ) {
+                                Some(note) => format!("{text}\n{note}"),
+                                None => text.to_owned(),
+                            },
+                        ),
                     });
                 }
                 self.shown.insert(
@@ -630,6 +691,23 @@ impl Rows {
             _ => Vec::new(),
         }
     }
+}
+
+/// The line saying how much of `what` the row cap left out of `row`, and
+/// where the whole of it is.
+fn omission(row: &Value, handle: &str, what: &str) -> Option<String> {
+    let omitted = row["omitted_bytes"].as_u64()?;
+    Some(format!(
+        "[{omitted} bytes of {what} omitted: the front shows at most {} KiB of a row; \
+         the whole text is in the run's recording, named as backend_session_file \
+         by `agent-delegate status {handle} --json`]",
+        ROW_BYTES / 1024
+    ))
+}
+
+fn text_digest(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
 /// ACP's kind for a tool, from its name.
@@ -817,6 +895,76 @@ mod tests {
         assert_eq!(updates[4]["content"]["text"], ", really");
         let replayed = follower_rows(&rows[..2], true);
         assert_eq!(replayed[0]["sessionUpdate"], "user_message_chunk");
+    }
+
+    /// Claim: a message row is sent as its new suffix only when its text
+    /// extends what was sent; a row replaced by other text, of any length,
+    /// is sent whole after a line saying the earlier text was revised.
+    /// Rejects tracking rows by length alone.
+    #[test]
+    fn a_replaced_message_is_sent_whole_after_a_revision_marker() {
+        let message =
+            |text: &str| json!({"kind":"message","id":"m","role":"assistant","text":text});
+        let texts = |rows: &[Value]| -> Vec<String> {
+            follower_rows(rows, false)
+                .iter()
+                .map(|update| update["content"]["text"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let revised = |text: &str| format!("{REVISED}\n{text}");
+        assert_eq!(
+            texts(&[message("draft one"), message("draft one, then two")]),
+            ["draft one", ", then two"]
+        );
+        assert_eq!(
+            texts(&[message("draft one"), message("final one")]),
+            ["draft one".to_owned(), revised("final one")]
+        );
+        assert_eq!(
+            texts(&[message("a long draft"), message("short")]),
+            ["a long draft".to_owned(), revised("short")]
+        );
+        assert_eq!(
+            texts(&[message("same"), message("same"), message("same, more")]),
+            ["same", ", more"]
+        );
+    }
+
+    /// Claim: a row the row cap shortened ends with a line saying how many
+    /// bytes were omitted and which command finds the whole row; tool
+    /// results say the same. Rejects dropping the clipping disclosure.
+    #[test]
+    fn a_clipped_row_says_what_was_omitted_and_where() {
+        let rows = [
+            json!({"kind":"message","id":"m","role":"assistant","text":"head","byte_limit":true,"elided":true,"omitted_bytes":4096}),
+            json!({"kind":"tool","id":"c","name":"Bash","arguments":{"command":"ls"},
+                   "result":{"text":"first","error":false,"elided":true,"omitted_bytes":70000},"byte_limit":true}),
+        ];
+        let updates = follower_rows(&rows, false);
+        let message = updates[0]["content"]["text"].as_str().unwrap();
+        assert!(message.starts_with("head\n"), "{message}");
+        let note = message.lines().last().unwrap();
+        assert!(note.contains("4096 bytes"), "{note}");
+        assert!(note.contains("agent-delegate status h --json"), "{note}");
+        let result = updates[2]["content"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(result.starts_with("first\n"), "{result}");
+        assert!(
+            result.lines().last().unwrap().contains("70000 bytes"),
+            "{result}"
+        );
+        let clipped = follower_rows(
+            &[
+                json!({"kind":"tool","id":"d","name":"Write","arguments":{"path":"a"},
+                     "arguments_elided":true,"byte_limit":true,"elided":true,"result":null}),
+            ],
+            false,
+        );
+        let note = clipped[0]["content"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(note.contains("arguments shown are clipped"), "{note}");
     }
 
     #[test]

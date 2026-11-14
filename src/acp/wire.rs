@@ -192,6 +192,8 @@ pub enum Update {
         status: ToolStatus,
         /// The structured input the tool was called with.
         raw_input: Option<Value>,
+        /// Text shown with the call before it has a result.
+        text: Option<String>,
     },
     ToolCallUpdate {
         id: String,
@@ -219,6 +221,7 @@ impl Update {
                 kind,
                 status,
                 raw_input,
+                text,
             } => {
                 let mut update = json!({
                     "sessionUpdate": "tool_call", "toolCallId": id, "title": title,
@@ -226,6 +229,9 @@ impl Update {
                 });
                 if let Some(raw_input) = raw_input {
                     update["rawInput"] = raw_input.clone();
+                }
+                if let Some(text) = text {
+                    update["content"] = tool_content(text);
                 }
                 update
             }
@@ -238,8 +244,7 @@ impl Update {
                     "status": status.as_str()
                 });
                 if let Some(text) = text {
-                    update["content"] =
-                        json!([{"type": "content", "content": {"type": "text", "text": text}}]);
+                    update["content"] = tool_content(text);
                 }
                 update
             }
@@ -253,6 +258,11 @@ impl Update {
             json!({"sessionId": session, "update": self.to_json()}),
         )
     }
+}
+
+/// A tool call's `content`: one text block.
+fn tool_content(text: &str) -> Value {
+    json!([{"type": "content", "content": {"type": "text", "text": text}}])
 }
 
 #[cfg(test)]

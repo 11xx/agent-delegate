@@ -897,12 +897,20 @@ session, inheriting its route, repository, memory cap and Arc subject.
 
 Each turn follows one run to its end. Assistant text, thoughts, tool calls
 with their input, and their results arrive as ACP updates; the brief and
-steers are not echoed. A run that exits 0 ends with its final message; any
-other end adds one message naming the outcome, the exit status or reason,
-and the handle. Following reads the run's exchange, so an OpenCode run shows
-what its reader keeps: at most 1,000 messages, 4,000 characters per message
-or reasoning text and 2,000 per tool payload field, and text may be cut
-without a marker (see [Run subscriptions](#run-subscriptions)).
+steers are not echoed. A message whose recorded text grows sends only what
+was added; one whose text is replaced by text that does not extend what was
+sent is sent again whole, after a line saying the earlier text was revised.
+A run that exits 0 ends with its final message; any other end adds one
+message naming the outcome, the exit status or reason, and the handle.
+
+Following reads the run's exchange with each row capped at 256 KiB of JSON.
+A message, thought or tool result the cap shortened ends with a line giving
+the bytes omitted and naming `agent-delegate status HANDLE --json`, whose
+`backend_session_file` holds the whole text; a tool call whose arguments were
+clipped says so. An OpenCode run shows what its reader keeps: at most 1,000
+messages, 4,000 characters per message or reasoning text and 2,000 per tool
+payload field, and text may be cut without a marker (see
+[Run subscriptions](#run-subscriptions)).
 
 ### Stop and the cancel window
 

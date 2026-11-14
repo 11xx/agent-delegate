@@ -82,8 +82,12 @@ ACP FRONT (T3 CODE)
   HANDLE` fronts an existing run. Refusals are agent messages. Later prompts
   steer a live run, queue a follow-up when it takes no live input, or resume
   an ended one. A turn follows one run to its end as message, thought and
-  tool updates, adding an outcome message unless the run exited 0; OpenCode
-  text is bounded by its reader. session/cancel answers at once and keeps the
+  tool updates, adding an outcome message unless the run exited 0. A message
+  whose text grows sends the addition; one replaced by text that does not
+  extend it is sent whole after a revision line. Rows are capped at 256 KiB,
+  and shortened text ends with a line giving the bytes omitted and naming
+  status HANDLE --json, whose backend_session_file holds it whole; OpenCode
+  text is also bounded by its reader. session/cancel answers at once and keeps the
   run for AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS (1500): a prompt inside steers,
   otherwise the run is cancelled, also when stdin closes or the front is
   signalled first. Sessions (agent-delegate-acp-session/1) live under the run
