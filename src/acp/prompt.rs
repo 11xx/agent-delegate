@@ -248,10 +248,27 @@ pub fn split_words(text: &str) -> Result<Vec<String>, String> {
 /// carry: the run's consumer of record and its launch receipt.
 pub const FRONT_FLAGS: [&str; 2] = ["--consumer", "--receipt"];
 
+/// The flags an unrouted front's `run` directive may not carry: the
+/// selector still chooses the backend and profile, and nothing resolves a
+/// variant, while a model, an effort, a provider and a reason go to the
+/// backend as given.
+pub const UNROUTED_REFUSED_FLAGS: [&str; 5] = [
+    "--profile",
+    "--backend",
+    "--variant",
+    "--operator-named",
+    "--brief",
+];
+
 /// The first flag in `flags` a `run` directive may not carry because it
-/// chooses the route or the brief.
-pub fn refused_flag(flags: &[String]) -> Option<&'static str> {
-    first_of(flags, &REFUSED_FLAGS)
+/// chooses the route or the brief; `unrouted`, the narrower set
+/// [`UNROUTED_REFUSED_FLAGS`].
+pub fn refused_flag(flags: &[String], unrouted: bool) -> Option<&'static str> {
+    if unrouted {
+        first_of(flags, &UNROUTED_REFUSED_FLAGS)
+    } else {
+        first_of(flags, &REFUSED_FLAGS)
+    }
 }
 
 /// The first flag in `flags` the front sets itself.
@@ -440,9 +457,24 @@ mod tests {
     fn route_flags_and_brief_are_refused() {
         for flag in ["--model", "--effort=high", "--brief", "--operator-named"] {
             let flags = vec!["--label".to_owned(), "x".to_owned(), flag.to_owned()];
-            assert!(refused_flag(&flags).is_some(), "{flag}");
+            assert!(refused_flag(&flags, false).is_some(), "{flag}");
         }
-        assert_eq!(refused_flag(&["--repo".into(), "/r".into()]), None);
+        assert_eq!(refused_flag(&["--repo".into(), "/r".into()], false), None);
+    }
+
+    /// Unrouted, a directive names the model the backend runs, and still
+    /// cannot name a variant nothing resolves or move the selector's
+    /// backend.
+    #[test]
+    fn an_unrouted_directive_names_a_model_but_not_a_variant() {
+        let flags = |text: &str| -> Vec<String> { text.split(' ').map(str::to_owned).collect() };
+        assert_eq!(
+            refused_flag(&flags("--model fixture-model --effort high --provider p --reason r"), true),
+            None
+        );
+        for flag in ["--variant", "--backend", "--profile", "--brief"] {
+            assert_eq!(refused_flag(&flags(&format!("{flag} x")), true), Some(flag));
+        }
     }
 
     #[test]

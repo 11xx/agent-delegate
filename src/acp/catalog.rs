@@ -74,8 +74,12 @@ impl CatalogRoute {
         }
     }
 
-    /// The option's readable name: profile, variant, model and effort.
+    /// The option's readable name: profile, variant, model and effort, or,
+    /// unrouted, the backend and that its default runs.
     pub fn name(&self) -> String {
+        if self.model.is_empty() {
+            return format!("{} — backend default ({})", self.backend, self.profile);
+        }
         let variant = self
             .variant
             .as_deref()
@@ -88,6 +92,12 @@ impl CatalogRoute {
     }
 
     fn description(&self) -> String {
+        if self.model.is_empty() {
+            return format!(
+                "{} backend, unrouted: its own default model; a task's first line `agent-delegate: run --model MODEL --effort EFFORT` names one",
+                self.backend
+            );
+        }
         let mut description = format!("{} backend, {}", self.backend, self.provider);
         if !self.stability.is_empty() && self.stability != "stable" {
             description.push_str(&format!(", {}", self.stability));
@@ -147,14 +157,62 @@ impl std::fmt::Display for RouteId {
     }
 }
 
-/// The launchable routes of one routing version, in routing's order.
+/// The launchable routes of one routing version, in routing's order; or,
+/// unrouted, one entry per installed backend, which runs its own default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     pub route_version: String,
     pub routes: Vec<CatalogRoute>,
+    /// Why the list is the installed backends rather than routing's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unrouted: Option<crate::UnroutedCause>,
 }
 
+/// The profile an unrouted front's entries launch: it sets the sandbox and
+/// lifecycle, and names no model.
+pub const UNROUTED_PROFILE: &str = "implement";
+
 impl Catalog {
+    /// One entry per backend whose program is on `PATH`, each running the
+    /// backend's own default under [`UNROUTED_PROFILE`].
+    pub fn installed_backends(cause: crate::UnroutedCause) -> Self {
+        let routes = [
+            (crate::Backend::Claude, "claude"),
+            (crate::Backend::Codex, "codex"),
+            (crate::Backend::Pi, "pi"),
+            (crate::Backend::OpenCode, crate::OPENCODE_PROGRAM),
+        ]
+        .into_iter()
+        .filter(|(_, program)| crate::program_present(std::ffi::OsStr::new(program)))
+        .map(|(backend, _)| CatalogRoute {
+            profile: UNROUTED_PROFILE.to_owned(),
+            variant: None,
+            backend: backend.as_str().to_owned(),
+            provider: String::new(),
+            model: String::new(),
+            effort: String::new(),
+            stability: String::new(),
+            default: true,
+        })
+        .collect();
+        Self {
+            route_version: String::new(),
+            routes,
+            unrouted: Some(cause),
+        }
+    }
+
+    /// Where the list came from, as a refusal names it.
+    pub fn source(&self) -> String {
+        match self.unrouted {
+            Some(cause) => format!(
+                "the installed backends, unrouted because {}",
+                cause.describe()
+            ),
+            None => format!("agent-routing at route_version {}", self.route_version),
+        }
+    }
+
     /// Read `agent-routing routes --json` output and keep the routes this
     /// build can launch.
     pub fn from_routes_json(text: &str) -> Result<Self> {
@@ -181,6 +239,7 @@ impl Catalog {
         Ok(Self {
             route_version: document.route_version,
             routes,
+            unrouted: None,
         })
     }
 
@@ -249,9 +308,18 @@ impl CatalogSource {
         }
     }
 
+    /// Whether this front routes: the routing setting, and whether its
+    /// routing program is there.
+    pub fn routing(&self) -> Result<crate::Routing> {
+        crate::routing_for(&self.program)
+    }
+
     /// Routing's list now, looked up because `route` is missing from the
-    /// cached one, within the uncached wait.
+    /// cached one, within the uncached wait. Unrouted, routing is not asked.
     pub fn fetch_for(&self, route: &str) -> Option<Catalog> {
+        if !matches!(self.routing(), Ok(crate::Routing::Routed)) {
+            return None;
+        }
         match self.fetch(UNCACHED_DEADLINE) {
             Ok(catalog) => Some(catalog),
             Err(error) => {
@@ -292,7 +360,11 @@ impl CatalogSource {
 
     /// The catalog a new or loaded session offers: the cache when there is
     /// one, refreshed behind it when it is old; otherwise routing's answer.
+    /// Unrouted, the installed backends, and no cache is read or written.
     pub fn load(&self) -> Result<Catalog> {
+        if let crate::Routing::Unrouted(cause) = self.routing()? {
+            return Ok(Catalog::installed_backends(cause));
+        }
         if let Some(cache) = self.read_cache() {
             let age = Utc::now() - cache.fetched_at;
             if age < ChronoDuration::zero()

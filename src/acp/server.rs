@@ -29,6 +29,7 @@ use super::wire::{
 };
 use crate::route::{
     check_resolution_request, interpret_resolution, route_command_args, Route, RouteRequest,
+    Routing,
 };
 
 /// Check a `run` argument list, from `run` on, with `run`'s own parser,
@@ -1025,8 +1026,8 @@ impl Front {
             }
             if !session.catalog.contains(value) {
                 return Err(RpcError::invalid_params(format!(
-                    "{value} is not a route agent-routing offers: the route list came from agent-routing at route_version {}",
-                    session.catalog.route_version
+                    "{value} is not a route this front offers: the route list came from {}",
+                    session.catalog.source()
                 )));
             }
             (
@@ -2000,7 +2001,13 @@ impl Front {
                     .to_owned(),
             ));
         };
-        if let Some(flag) = prompt::refused_flag(&flags) {
+        let routing = self
+            .config
+            .catalog
+            .routing()
+            .map_err(|error| Ended::Refused(subprocess::redact(&format!("{error:#}"))))?;
+        let unrouted = matches!(routing, Routing::Unrouted(_));
+        if let Some(flag) = prompt::refused_flag(&flags, unrouted) {
             return Err(Ended::Refused(format!(
                 "agent-delegate: run does not take {flag}: the route is chosen in the client's model selector, and the brief is the task text."
             )));
@@ -2019,13 +2026,17 @@ impl Front {
         })?;
         let (flags, named) = prompt::take_label(&flags);
         let label = launch_label(named.as_deref()).map_err(Ended::Refused)?;
-        let mut request = RouteRequest::new(&route.profile, &route.backend);
-        request.variant = route.variant.clone();
-        request.author = flag_value(&flags, "--author");
-        request.allow_experimental = flags.iter().any(|flag| flag == "--allow-experimental");
-        request.allow_cross_pool = flags.iter().any(|flag| flag == "--allow-cross-pool");
-        let resolved = self.resolve(&request, cancel)?;
-        self.config.catalog.refresh_unless(&resolved.route_version);
+        // Unrouted, the launched run takes the named values as given and
+        // nothing is resolved here.
+        if !unrouted {
+            let mut request = RouteRequest::new(&route.profile, &route.backend);
+            request.variant = route.variant.clone();
+            request.author = flag_value(&flags, "--author");
+            request.allow_experimental = flags.iter().any(|flag| flag == "--allow-experimental");
+            request.allow_cross_pool = flags.iter().any(|flag| flag == "--allow-cross-pool");
+            let resolved = self.resolve(&request, cancel)?;
+            self.config.catalog.refresh_unless(&resolved.route_version);
+        }
         let brief_path = store.brief_path(id).map_err(fault)?;
         let receipt = store.receipt_path(id, &label).map_err(fault)?;
         let consumer = dispatch_consumer(thread, id);
