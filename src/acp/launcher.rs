@@ -541,6 +541,14 @@ impl Launcher {
                     turn.update(Update::AgentMessage(format!("({note})")));
                 }
                 Some(Item::Unreadable(state)) => follower.unreadable = Some(state),
+                Some(Item::Event(event)) if event.kind == "admission-queued" => {
+                    turn.update(Update::AgentMessage(format!(
+                        "queued: {}",
+                        event.data["reason"]
+                            .as_str()
+                            .unwrap_or("awaiting admission")
+                    )));
+                }
                 Some(Item::Event(_)) => {}
                 Some(Item::Terminal(Outcome::Failed { reason })) => {
                     turn.update(Update::AgentMessage(subprocess::redact(&format!(

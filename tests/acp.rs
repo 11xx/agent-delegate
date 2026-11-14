@@ -4055,3 +4055,57 @@ fn routing_that_times_out_is_not_read_as_absent() {
     assert!(message.contains("did not answer within"), "{failed}");
     front.close();
 }
+
+/// Claim: a queued run remains a live ACP turn that says why it waits and
+/// completes normally after a retune. Rejects admission refusals projected as
+/// failed child turns or a front that silently hides the queue.
+#[test]
+fn queued_launch_is_reported_and_the_turn_completes_after_retune() {
+    let fixture = Fixture::new();
+    let cap = fixture
+        .command()
+        .args(["admission", "caps", "backend", "claude", "0"])
+        .output()
+        .unwrap();
+    assert!(
+        cap.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cap.stderr)
+    );
+    let mut front = fixture.start_launching(&[]);
+    let session = launching_session(&mut front, &fixture);
+    let id = front.send(
+        "session/prompt",
+        prompt_params(&session, "scenario: success\nExplain the result."),
+    );
+    let deadline = Instant::now() + ANSWER_WAIT;
+    loop {
+        let message = front
+            .messages
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("queued notice before answer");
+        assert!(
+            message.get("id").is_none(),
+            "queued turn ended early: {message}"
+        );
+        let queued = message.to_string().contains("queued: backend cap");
+        front.notifications.push(message);
+        if queued {
+            break;
+        }
+    }
+    let handles = fixture.handles(&session);
+    assert_eq!(handles.len(), 1);
+    assert!(fixture.exit(&handles[0]).is_none());
+    let cap = fixture
+        .command()
+        .args(["admission", "caps", "backend", "claude", "1"])
+        .output()
+        .unwrap();
+    assert!(cap.status.success());
+    let answer = front.answer(id);
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert_eq!(fixture.exit(&handles[0]).unwrap()["status"], 0);
+    assert!(front.agent_text(&session).contains("queued: backend cap"));
+    front.close();
+}
