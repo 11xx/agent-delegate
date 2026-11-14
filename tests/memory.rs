@@ -246,6 +246,8 @@ struct Fixture {
     slice: String,
     /// The cgroup tree admission reads in place of /sys/fs/cgroup.
     cgroups: PathBuf,
+    /// A real manager's parent budget belongs to this fixture alone.
+    _real_slice: Option<RevertSlice>,
 }
 
 impl Fixture {
@@ -255,11 +257,20 @@ impl Fixture {
 
     /// A fixture whose root directory name ends in `suffix`.
     fn named(suffix: &str, fake_manager: bool) -> Self {
+        let index = NEXT.fetch_add(1, Ordering::Relaxed);
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "target/memory-tests-{}-{}{suffix}",
+            "target/memory-tests-{}-{index}{suffix}",
             std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        let slice = if fake_manager {
+            TEST_SLICE.to_owned()
+        } else {
+            format!(
+                "agent-delegate-test-memory-{}-{index}.slice",
+                std::process::id()
+            )
+        };
+        let real_slice = (!fake_manager).then(|| RevertSlice(slice.clone()));
         let bin = root.join("bin");
         let state = root.join("state");
         let repo = root.join("repo");
@@ -292,8 +303,9 @@ impl Fixture {
             state,
             repo,
             brief,
-            slice: TEST_SLICE.to_owned(),
+            slice,
             cgroups,
+            _real_slice: real_slice,
         }
     }
 
@@ -2270,6 +2282,8 @@ fn scope_available() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+/// A verified scope bounds allocating backends and cancellation reaches their
+/// descendants. Rejects starting the allocation probe without an applied cap.
 #[test]
 fn scope_kills_over_limit_and_cancel_reaches_its_process_group() {
     if !scope_available() {
@@ -2280,6 +2294,16 @@ fn scope_kills_over_limit_and_cancel_reaches_its_process_group() {
     let fixture = Fixture::new(false);
     let (fast, _) = fixture.run("fast", Some("64M"));
     assert_eq!(fixture.wait_exit(&fast, deadline)["status"], 0);
+    assert!(
+        fixture
+            .paths(&fast)
+            .read_meta()
+            .unwrap()
+            .memory
+            .unwrap()
+            .applied,
+        "the allocating backend requires a verified scope"
+    );
     let (oom, _) = fixture.run("oom", Some("64M"));
     let exit = fixture.wait_exit(&oom, deadline);
     assert_eq!(exit["status"], 137);
