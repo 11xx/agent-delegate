@@ -123,6 +123,7 @@ esac
 /// `$BACKEND_GATE`;
 /// `scenario: fail` exits 3. Its
 /// final message is `final: ` and its prompt's last line.
+/// A steer containing `linger` keeps the run alive four more seconds.
 /// `scenario: huge` records a message over 4 MiB, which its recording's
 /// reader refuses; `scenario: unrecorded` records nothing and only prints its
 /// result, and with `scenario: silent` not even that.
@@ -178,6 +179,8 @@ if 'scenario: hold' in text:
             if steer is not None:
                 record('user', [{'type': 'text', 'text': steer}])
                 record('assistant', [{'type': 'text', 'text': 'steered: ' + steer}])
+                if 'linger' in steer:
+                    time.sleep(4)
             break
 record('assistant', [{'type': 'text', 'text': 'final: ' + last}])
 print(json.dumps({'type': 'result', 'session_id': sid, 'result': 'final: ' + last}), flush=True)
@@ -2382,7 +2385,7 @@ fn the_provider_entry_names_this_executable_and_writes_nothing() {
 /// Claim: a prompt on a live run that takes no live input is queued as a
 /// follow-up, the message says so, and the turn follows the run to its end
 /// and then the resumed run the follow-up starts, which keeps the session
-/// as its caller. Rejects a prompt lost, steered into a run that cannot take
+/// as its consumer of record. Rejects a prompt lost, steered into a run that cannot take
 /// it, or launched as a second fresh run.
 #[test]
 fn a_prompt_on_a_run_without_live_input_is_queued_as_a_follow_up() {
@@ -2614,5 +2617,147 @@ fn a_run_with_no_readable_recording_still_answers_in_the_thread() {
         text.contains(&format!("agent-delegate log {handle}")),
         "{text}"
     );
+    front.close();
+}
+
+/// Whether `handle`'s events record a cancellation.
+fn was_cancelled(fixture: &Fixture, handle: &str) -> bool {
+    fixture
+        .events(handle)
+        .iter()
+        .any(|event| event["kind"] == "cancelled")
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Claim: a prompt that another front on the thread delivers as a steer
+/// inside the cancel window withdraws the pending cancel, so the front that
+/// took the cancel neither cancels the run when its window ends nor when
+/// its stdin closes. Rejects a cancel window kept only in one process.
+#[test]
+fn a_steer_from_another_front_inside_the_window_keeps_the_run() {
+    let fixture = Fixture::new();
+    let thread = ("T3CODE_THREAD_ID", "thread:fixture-steer-elsewhere");
+    let window = ("AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS", "2500");
+    let mut first = fixture.start_launching(&[thread, window]);
+    let session = launching_session(&mut first, &fixture);
+    let (id, handle) = holding(&mut first, &fixture, &session, "scenario: hold\nkeep going");
+    first.cancel(&session);
+    let cancelled_at = Instant::now();
+    assert_eq!(first.answer(id)["result"]["stopReason"], "cancelled");
+    let mut second = fixture.start_launching(&[thread, window]);
+    let steering = launching_session(&mut second, &fixture);
+    let answer = second.prompt(&steering, text_prompt("linger, then finish"));
+    assert_eq!(answer["stopReason"], "end_turn", "{answer}");
+    assert!(cancelled_at.elapsed() > Duration::from_millis(2500));
+    let exit = fixture.wait_exit(&handle);
+    assert_eq!(exit["status"], 0, "{exit}");
+    first.close();
+    assert!(!was_cancelled(&fixture, &handle));
+    second.close();
+}
+
+/// Claim: a cancel that fails stays pending on the session, recorded with
+/// the failure, and is retried until it is carried out. Rejects a failed
+/// cancel that is dropped with its window.
+#[test]
+fn a_cancel_that_fails_stays_pending_until_it_is_carried_out() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start_launching(&[]);
+    let session = launching_session(&mut front, &fixture);
+    let (id, handle) = holding(&mut front, &fixture, &session, "scenario: hold\nwait here");
+    let meta = fixture.run_file(&handle, "meta.json");
+    set_mode(&meta, 0o000);
+    front.cancel(&session);
+    assert_eq!(front.answer(id)["result"]["stopReason"], "cancelled");
+    wait_for("a failed attempt", || {
+        fixture
+            .session_record(&session)
+            .is_some_and(|record| record["pending_cancel"]["attempts"].as_u64() >= Some(1))
+    });
+    let pending = &fixture.session_record(&session).unwrap()["pending_cancel"];
+    assert!(pending["last_error"].is_string(), "{pending}");
+    assert_eq!(pending["handle"], handle.as_str());
+    set_mode(&meta, 0o644);
+    fixture.wait_exit(&handle);
+    assert!(was_cancelled(&fixture, &handle));
+    wait_for("the pending cancel to clear", || {
+        fixture
+            .session_record(&session)
+            .is_some_and(|record| record["pending_cancel"].is_null())
+    });
+    front.close();
+}
+
+/// Claim: a cancel still failing when its front exits is reported in the
+/// thread and left pending, and the next front on the thread carries it out
+/// before taking its prompt. Rejects a pending cancel lost with its front.
+#[test]
+fn a_cancel_left_pending_at_exit_is_carried_out_by_the_next_front() {
+    let fixture = Fixture::new();
+    let thread = ("T3CODE_THREAD_ID", "thread:fixture-cancel-handover");
+    let mut first = fixture.start_launching(&[thread]);
+    let session = launching_session(&mut first, &fixture);
+    let (id, handle) = holding(&mut first, &fixture, &session, "scenario: hold\nwait here");
+    let meta = fixture.run_file(&handle, "meta.json");
+    set_mode(&meta, 0o000);
+    first.cancel(&session);
+    assert_eq!(first.answer(id)["result"]["stopReason"], "cancelled");
+    drop(first.stdin.take());
+    first.wait_exit();
+    let written = first.written();
+    assert!(written.contains("could not cancel"), "{written}");
+    assert!(!fixture.session_record(&session).unwrap()["pending_cancel"].is_null());
+    set_mode(&meta, 0o644);
+
+    let mut second = fixture.start_launching(&[thread]);
+    let next = launching_session(&mut second, &fixture);
+    let answer = second.prompt(&next, text_prompt("start again"));
+    assert_eq!(answer["stopReason"], "end_turn", "{answer}");
+    assert!(was_cancelled(&fixture, &handle));
+    second.close();
+}
+
+/// Claim: a cancel no prompt answers stops the run and every follow-up a
+/// prompt queued behind it: the queued follow-up is withdrawn before it
+/// starts, and no successor runs. Rejects a cancel that stops only the
+/// parent, after which the follow-up starts anyway.
+#[test]
+fn a_cancel_withdraws_the_follow_ups_queued_behind_the_run() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("gate");
+    let mut front = fixture.start_launching(&[("BACKEND_GATE", gate.to_str().unwrap())]);
+    let session = launching_session(&mut front, &fixture);
+    let (id, first) = holding(
+        &mut front,
+        &fixture,
+        &session,
+        "agent-delegate: run --no-steerable\n\nscenario: hold\nplain hold",
+    );
+    front.cancel(&session);
+    assert_eq!(front.answer(id)["result"]["stopReason"], "cancelled");
+    let id = front.start_prompt(&session, "next brief");
+    front.until(&session, "queued", says("queued as follow-up"));
+    front.cancel(&session);
+    assert_eq!(front.answer(id)["result"]["stopReason"], "cancelled");
+    fixture.wait_exit(&first);
+    assert!(was_cancelled(&fixture, &first));
+    let controls = fixture.run_file(&first, "controls.json");
+    wait_for("the follow-up to settle", || {
+        fs::read_to_string(&controls)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .is_some_and(|controls| controls["follow_up"][0]["outcome"] != "accepted")
+    });
+    thread::sleep(Duration::from_secs(1));
+    let controls: Value = serde_json::from_str(&fs::read_to_string(&controls).unwrap()).unwrap();
+    assert_eq!(
+        controls["follow_up"][0]["outcome"], "withdrawn",
+        "{controls}"
+    );
+    assert_eq!(fixture.runs(), [first]);
     front.close();
 }

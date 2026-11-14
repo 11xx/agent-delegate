@@ -89,9 +89,11 @@ pub trait Runs: Send + Sync {
     /// Stream `session`'s history through `updates` for `session/load`.
     fn replay(&self, session: &SessionRecord, updates: &Updates) -> Result<()>;
 
-    /// Cancel `session`'s latest run, if it is still running: the end of a
-    /// cancel window no prompt closed.
-    fn cancel(&self, session: &SessionRecord) -> Result<()>;
+    /// Cancel the run `handle` of `session`, if it is still running, with
+    /// every follow-up the session's prompts queued behind it, under the
+    /// command id `attempt`. An error is a cancel that failed or was
+    /// rejected; it is retried under another id.
+    fn cancel(&self, session: &SessionRecord, handle: &str, attempt: &str) -> Result<()>;
 }
 
 /// The `session/update` stream of one session.
@@ -153,6 +155,19 @@ impl Cancel {
 type Bind<'a> = Box<dyn Fn(&str) -> Result<()> + Send + Sync + 'a>;
 type Reserve<'a> = Box<dyn Fn(&str, &str) -> Result<Reservation> + Send + Sync + 'a>;
 type Descriptor<'a> = Box<dyn Fn() -> Option<std::os::fd::RawFd> + Send + Sync + 'a>;
+type Delivered<'a> = Box<dyn Fn() -> Result<()> + Send + Sync + 'a>;
+
+/// What a turn asks of the front that runs it.
+pub struct Hooks<'a> {
+    /// Record durably that the session fronts a run.
+    pub bind: Bind<'a>,
+    /// Reserve a launch: its label and the run it continues.
+    pub reserve: Reserve<'a>,
+    /// The descriptor of the turn's launch lock.
+    pub launch_lock: Descriptor<'a>,
+    /// Record that the prompt became input to the session's run.
+    pub delivered: Delivered<'a>,
+}
 
 /// The answer to [`Turn::reserve`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,25 +185,15 @@ pub enum Reservation {
 pub struct Turn<'a> {
     updates: Updates,
     cancel: &'a Cancel,
-    bind: Bind<'a>,
-    reserve: Reserve<'a>,
-    launch_lock: Descriptor<'a>,
+    hooks: Hooks<'a>,
 }
 
 impl<'a> Turn<'a> {
-    pub fn new(
-        updates: Updates,
-        cancel: &'a Cancel,
-        bind: Bind<'a>,
-        reserve: Reserve<'a>,
-        launch_lock: Descriptor<'a>,
-    ) -> Self {
+    pub fn new(updates: Updates, cancel: &'a Cancel, hooks: Hooks<'a>) -> Self {
         Self {
             updates,
             cancel,
-            bind,
-            reserve,
-            launch_lock,
+            hooks,
         }
     }
 
@@ -197,7 +202,7 @@ impl<'a> Turn<'a> {
     /// that sees the reservation waits for it to settle, and settles it by
     /// the label when its launch has ended unbound.
     pub fn reserve(&self, label: &str, parent: &str) -> Result<Reservation> {
-        (self.reserve)(label, parent)
+        (self.hooks.reserve)(label, parent)
     }
 
     /// The descriptor of the launch lock this turn holds while its launch is
@@ -205,7 +210,14 @@ impl<'a> Turn<'a> {
     /// reservation lasts as long as the launch, whatever becomes of the
     /// front.
     pub fn launch_lock(&self) -> Option<std::os::fd::RawFd> {
-        (self.launch_lock)()
+        (self.hooks.launch_lock)()
+    }
+
+    /// Record that the prompt is now input to the session's run: a steer it
+    /// accepted, a follow-up queued behind it, or a resume of it. A cancel
+    /// the prompt was sent inside the window of is withdrawn.
+    pub fn delivered(&self) -> Result<()> {
+        (self.hooks.delivered)()
     }
 
     pub fn update(&self, update: Update) {
@@ -220,7 +232,7 @@ impl<'a> Turn<'a> {
     /// launched run also ends the session's launch reservation, so a launcher
     /// binds as soon as the run's handle exists.
     pub fn bind(&self, handle: &str) -> Result<()> {
-        (self.bind)(handle)
+        (self.hooks.bind)(handle)
     }
 
     /// Whether the client has sent `session/cancel` for this turn.

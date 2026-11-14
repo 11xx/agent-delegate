@@ -147,8 +147,10 @@ impl Runs for Double {
         }
     }
 
-    fn cancel(&self, session: &SessionRecord) -> Result<()> {
-        self.append(json!({"call": "cancel", "session": session.session}))
+    fn cancel(&self, session: &SessionRecord, handle: &str, attempt: &str) -> Result<()> {
+        self.append(
+            json!({"call": "cancel", "session": session.session, "handle": handle, "attempt": attempt}),
+        )
     }
 
     fn replay(&self, session: &SessionRecord, updates: &Updates) -> Result<()> {

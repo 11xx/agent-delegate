@@ -69,6 +69,10 @@ const FOLLOW_UP_WAIT: Duration = Duration::from_secs(120);
 /// The largest exchange row a turn reads whole.
 const ROW_BYTES: usize = 256 * 1024;
 const RECEIPT_POLL: Duration = Duration::from_millis(20);
+/// The reason a cancel from the client records.
+const STOP_REASON: &str = "stopped from the ACP client";
+/// The start of the command id of every follow-up a prompt queues.
+const FOLLOW_UP_PREFIX: &str = "acp-follow-up-";
 /// How often a turn retries a reservation another launch holds.
 const RESERVE_POLL: Duration = Duration::from_millis(100);
 /// The line before a message row sent again whole, its earlier text having
@@ -336,7 +340,7 @@ impl Launcher {
                 Reservation::Moved(handle) => return self.input(session, &handle, text, turn),
                 Reservation::Busy if Instant::now() >= until => {
                     turn.update(Update::AgentMessage(
-                        "Another agent-delegate process is still starting this conversation's run; send the message again shortly."
+                        "Another agent-delegate process is still starting or steering this conversation's run; send the message again shortly."
                             .to_owned(),
                     ));
                     return Ok(StopReason::EndTurn);
@@ -363,6 +367,9 @@ impl Launcher {
             receipt.display().to_string(),
         ];
         let launched = self.launch(args, &meta.repo, &receipt, &label, turn)?;
+        if let Launched::Bound { .. } = launched {
+            turn.delivered()?;
+        }
         self.follow_launched(session, launched, turn)
     }
 
@@ -395,6 +402,7 @@ impl Launcher {
                 "--json".to_owned(),
             ])?;
             if answer["outcome"] == "accepted" {
+                turn.delivered()?;
                 return self.follow(session, handle, true, turn);
             }
             if paths.read_exit()?.is_some() {
@@ -439,6 +447,7 @@ impl Launcher {
             )));
             return Ok(StopReason::EndTurn);
         }
+        turn.delivered()?;
         turn.update(Update::AgentMessage(format!(
             "The run {} cannot take live input ({reason}), so the message is queued as follow-up {id}; it starts when the run ends.\n\n",
             paths.handle
@@ -541,6 +550,28 @@ impl Launcher {
 }
 
 impl Launcher {
+    /// Cancel the run `handle` under the command id `attempt`, failing when
+    /// `cancel` fails or rejects it.
+    fn cancel_one(&self, handle: &str, attempt: &str) -> Result<()> {
+        let answer = self.control(&[
+            "cancel".to_owned(),
+            handle.to_owned(),
+            "--command-id".to_owned(),
+            attempt.to_owned(),
+            "--reason".to_owned(),
+            STOP_REASON.to_owned(),
+            "--json".to_owned(),
+        ])?;
+        match answer["outcome"].as_str() {
+            Some("applied" | "accepted" | "in-flight") => Ok(()),
+            outcome => bail!(
+                "the cancel of {handle} was {}: {}",
+                outcome.unwrap_or("unanswered"),
+                answer["reason"].as_str().unwrap_or("no reason given")
+            ),
+        }
+    }
+
     /// Follow the lifecycle of the run at `paths`, whose recording cannot be
     /// read, until it ends, then report its result. Nothing is recorded as
     /// the session's position, so the next turn reads the recording afresh.
@@ -641,24 +672,49 @@ impl Runs for Launcher {
         Ok(())
     }
 
-    fn cancel(&self, session: &SessionRecord) -> Result<()> {
-        let Some(handle) = session.handles.last() else {
-            return Ok(());
-        };
+    fn cancel(&self, _session: &SessionRecord, handle: &str, attempt: &str) -> Result<()> {
         let paths = self.runs().paths(handle)?;
-        if paths.read_exit()?.is_some() {
-            return Ok(());
+        let mut stopped = Vec::new();
+        for queued in crate::control::follow_up_outcomes_stored(&paths)? {
+            if !queued.command_id.starts_with(FOLLOW_UP_PREFIX) {
+                continue;
+            }
+            let after = match queued.outcome.as_str() {
+                "accepted" => crate::control::withdraw_follow_up(
+                    &paths,
+                    &queued.command_id,
+                    &format!("withdrawn: {STOP_REASON}"),
+                )?
+                .unwrap_or(queued),
+                _ => queued,
+            };
+            stopped.push(after.command_id);
         }
-        self.control(&[
-            "cancel".to_owned(),
-            handle.clone(),
-            "--command-id".to_owned(),
-            command_id("cancel", &session.session),
-            "--reason".to_owned(),
-            "stopped from the ACP client".to_owned(),
-            "--json".to_owned(),
-        ])
-        .map(|_| ())
+        if paths.read_exit()?.is_none() {
+            self.cancel_one(handle, attempt)?;
+        }
+        let until = Instant::now() + FOLLOW_UP_WAIT;
+        for (index, id) in stopped.iter().enumerate() {
+            let successor = loop {
+                let outcome = crate::control::follow_up_outcomes_stored(&paths)?
+                    .into_iter()
+                    .find(|outcome| &outcome.command_id == id);
+                match outcome {
+                    Some(outcome) if outcome.outcome == "dispatching" && Instant::now() < until => {
+                        thread::sleep(FOLLOW_POLL);
+                    }
+                    Some(outcome) => break outcome.new_handle,
+                    None => break None,
+                }
+            };
+            let Some(successor) = successor else {
+                continue;
+            };
+            if self.runs().paths(&successor)?.read_exit()?.is_none() {
+                self.cancel_one(&successor, &format!("{attempt}-follow-up-{index}"))?;
+            }
+        }
+        Ok(())
     }
 }
 

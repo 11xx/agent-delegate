@@ -11,9 +11,11 @@
 //! `null` id.
 //!
 //! The front is not a supervisor: runs outlive it, and its ending stops
-//! none of them except through the cancel window. Closing stdin, or
-//! SIGTERM, SIGINT or SIGHUP, first carries out every pending cancel, then
-//! ends the process.
+//! none of them except by carrying out the pending cancels it holds.
+//! Closing stdin, or SIGTERM, SIGINT or SIGHUP, first carries those out,
+//! whether or not their windows have ended, then ends the process; a cancel
+//! that still fails is reported in its session and left pending for the
+//! next front.
 //!
 //! The front speaks ACP v1 whatever version the client offers, and answers
 //! `initialize` without an `info` key, which a client reads as v1. An unknown
@@ -43,16 +45,27 @@
 //!   is answered with an internal error and frees its session.
 //! - `session/cancel` (notification): answers the session's running prompt
 //!   `stopReason: "cancelled"` at once and stops its turn, without stopping
-//!   its run, and opens the session's cancel window: 1.5 seconds, or the
-//!   whole milliseconds in `AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS`. A prompt
-//!   read inside the window closes it, and is a steer like any prompt on a
-//!   live run. A window that ends with no prompt cancels the session's run
-//!   through the seam ([`seam::Runs::cancel`]). A cancel reaches a turn at
+//!   its run, after recording on the session's record a pending cancel of
+//!   its latest run ([`store::PendingCancel`]) whose window ends 1.5
+//!   seconds, or the whole milliseconds in
+//!   `AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS`, later. A cancel reaches a turn at
 //!   every stage: while its route resolves, which is abandoned, while it
 //!   waits for another process's launch, and in the seam; a launch already
-//!   started is bound before the turn stops, so the window can cancel it. A
-//!   prompt read while the cancelled turn is still stopping, or after its
-//!   window ended, waits for both.
+//!   started is bound before the turn stops, so the cancel can reach its
+//!   run. Under the thread's update lock, a prompt read inside the window,
+//!   by this process or another on the thread, holds the cancel while it is
+//!   delivered and withdraws it once the run takes it as live input, a
+//!   queued follow-up or a resume; a prompt that never reaches the run hands
+//!   it back. A cancel still pending when its window ends is carried out
+//!   through the seam ([`seam::Runs::cancel`]), which also withdraws the
+//!   follow-ups prompts queued behind the run and cancels any run they
+//!   started. The window's end, stdin closing and termination each re-read
+//!   the record under the lock and cancel only what is still pending. A
+//!   cancel that fails or is rejected stays pending, recorded with the
+//!   failure, and is retried with backoff while the process lives; any
+//!   front taking a prompt on the thread carries out a cancel whose window
+//!   ended, and watches one still open. A prompt read after the window ended
+//!   waits for the cancel, then resumes the cancelled run.
 //! - `session/list`: the recorded sessions, then the retained runs no
 //!   session fronts, each as a session whose id is `run.` and its handle;
 //!   filtered by `cwd` when given (a run by its repository or working
@@ -135,8 +148,8 @@
 //! A refusal is anything the user can correct: a prompt over one MiB, a
 //! malformed directive or one naming a route flag, an unknown handle, no
 //! selected route, a route routing refuses or does not resolve in time, a
-//! flag `run`'s parser rejects, a launch another process is still starting
-//! after a minute, or a seam that cannot carry the work out. A refusal is sent
+//! flag `run`'s parser rejects, a launch or steer another process is still
+//! carrying out after a minute, or a seam that cannot carry the work out. A refusal is sent
 //! as an agent message, and the turn ends with `end_turn`. A protocol fault,
 //! such as an unknown session, malformed parameters, an unwritable session
 //! store or a turn that panicked, is a JSON-RPC error.

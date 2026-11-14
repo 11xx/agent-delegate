@@ -13,6 +13,8 @@
 //! acp/locks/thread-<sha256>.lock           a thread's update lock
 //! acp/locks/session-<session-id>.lock      the update lock of a session with no thread
 //! acp/locks/launch-<session-id>.lock       held while a reserved launch is unbound
+//! acp/locks/steer-<session-id>.lock        held while a prompt is delivered as a
+//!                                          steer against a pending cancel
 //! ```
 //!
 //! Several front processes can serve one thread at once. Every change to a
@@ -34,6 +36,13 @@
 //! Sessions on one thread form a chain through `adopted_from` and
 //! `adopted_by`; a reservation anywhere on the chain holds back every launch
 //! and adoption on it until it is settled.
+//!
+//! A cancel the client asked for is a [`PendingCancel`] on the record of the
+//! session that received it, until a front carries it out or withdraws it,
+//! each under the update lock. A front delivering a prompt as a steer
+//! against it marks it `steering` and holds the session's steer lock; a
+//! marked cancel whose steer lock is free belongs to a front that ended, and
+//! is carried out when due.
 //!
 //! The thread index names one session for a thread: the first session
 //! recorded on it, then each session that adopts the indexed one. Saving a
@@ -89,8 +98,35 @@ pub struct SessionRecord {
     pub adopted_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// A cancel the client asked for and no front has carried out or
+    /// withdrawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_cancel: Option<PendingCancel>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// A cancel the client asked for: the run is cancelled once `until` passes,
+/// unless a prompt delivered as a steer before then withdraws it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingCancel {
+    /// Unique to this cancel; each attempt's command id extends it.
+    pub id: String,
+    /// The run to cancel, or none when the session's launch was still
+    /// unbound, in which case its latest run is cancelled.
+    pub handle: Option<String>,
+    /// When the cancel window ends.
+    pub until: DateTime<Utc>,
+    pub requested_at: DateTime<Utc>,
+    /// Whether a front is delivering a prompt as a steer, holding the
+    /// session's steer lock while it does.
+    #[serde(default)]
+    pub steering: bool,
+    /// Attempts made that failed or were rejected.
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 impl SessionRecord {
@@ -112,6 +148,7 @@ impl SessionRecord {
             adopted_from: None,
             adopted_by: None,
             title: None,
+            pending_cancel: None,
             created_at: now,
             updated_at: now,
         }
@@ -158,7 +195,7 @@ pub struct StoreLock {
     _file: File,
 }
 
-/// A held launch lock: the reservation it guards is live while it is held.
+/// A held launch or steer lock: what it guards is live while it is held.
 pub struct LaunchLock {
     file: File,
 }
@@ -261,6 +298,22 @@ impl SessionStore {
     /// Whether some holder has the launch lock of `session`.
     pub fn launch_is_live(&self, session: &str) -> Result<bool> {
         Ok(self.claim_launch(session)?.is_none())
+    }
+
+    /// Take the steer lock of `session`, held while a front delivers a
+    /// prompt as a steer against its pending cancel, or `None` when another
+    /// holder has it.
+    pub fn claim_steer(&self, session: &str) -> Result<Option<LaunchLock>> {
+        crate::store::validate_handle(session)?;
+        let path = self.lock_path(&format!("steer-{session}"))?;
+        Ok(crate::events::lock(&path, Some(Instant::now()))
+            .ok()
+            .map(|file| LaunchLock { file }))
+    }
+
+    /// Whether some front holds the steer lock of `session`.
+    pub fn steer_is_live(&self, session: &str) -> Result<bool> {
+        Ok(self.claim_steer(session)?.is_none())
     }
 
     pub fn brief_path(&self, session: &str) -> Result<PathBuf> {

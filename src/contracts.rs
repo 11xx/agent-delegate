@@ -74,7 +74,7 @@ ACP FRONT (T3 CODE)
   resume --receipt, with the T3 thread (--consumer t3:THREAD) or the ACP
   session (acp:SESSION) as consumer of record and no caller unless a
   directive names one, and closing the front stops none of them
-  except through the cancel window. The model selector lists the launchable
+  except through a pending cancel. The model selector lists the launchable
   routes of agent-routing routes --json, cached and refreshed hourly. A first
   prompt launches the selected route with the text as brief, --repo
   defaulting to the session's cwd (T3's diff view follows the thread's
@@ -94,10 +94,15 @@ ACP FRONT (T3 CODE)
   extend it is sent whole after a revision line. Rows are capped at 256 KiB,
   and shortened text ends with a line giving the bytes omitted and naming
   status HANDLE --json, whose backend_session_file holds it whole; OpenCode
-  text is also bounded by its reader. session/cancel answers at once and keeps the
-  run for AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS (1500): a prompt inside steers,
-  otherwise the run is cancelled, also when stdin closes or the front is
-  signalled first. Sessions (agent-delegate-acp-session/1) live under the run
+  text is also bounded by its reader. session/cancel answers at once and
+  records a pending cancel on the session, its window ending after
+  AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS (1500): a prompt read inside the window,
+  by any front on the thread, withdraws it once the run takes the prompt;
+  otherwise the run is cancelled when the window ends, with the follow-ups
+  the conversation queued behind it withdrawn and any successor they started
+  cancelled. A front that ends carries out its pending cancels first; a
+  cancel that fails stays pending and is retried, one still failing at exit
+  is reported in the thread, and the next prompt carries it out. Sessions (agent-delegate-acp-session/1) live under the run
   store's acp/ directory; session/list adds unfronted runs in the cwd as
   run.HANDLE, and session/load replays a session's runs. Structured surfaces
   are agent-delegate-acp-session/1, agent-delegate-acp-routes/1 (the route

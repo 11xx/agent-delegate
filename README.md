@@ -925,12 +925,25 @@ payload field, and text may be cut without a marker (see
 ### Stop and the cancel window
 
 T3 steers a running turn by sending `session/cancel` and then the new
-prompt. The front answers the cancel at once but keeps the run for a window,
-1.5 seconds or `AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS` milliseconds; a prompt
-inside it is a steer and never cancels the run. A window no prompt closes
-cancels the run, so Stop takes effect only once the window ends. A front
-that ends during a window, by its stdin closing or by SIGTERM, SIGINT or
-SIGHUP, cancels the run first.
+prompt. The front answers the cancel at once and records it on the session
+as pending, naming the run and when its window ends: 1.5 seconds, or
+`AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS` milliseconds, after the cancel. A
+prompt read inside the window, by this front or by another serving the same
+thread, is a steer: once the run takes it, as live input, a queued
+follow-up or a resume, the pending cancel is withdrawn. A prompt that never
+reaches the run leaves the cancel pending.
+
+A cancel still pending when its window ends is carried out: the run is
+cancelled, every follow-up the conversation's prompts queued behind it is
+withdrawn before it starts, and a run such a follow-up already started is
+cancelled too. Stop therefore takes effect when the window ends. A front
+that ends, by its stdin closing or by SIGTERM, SIGINT or SIGHUP, first
+carries out the pending cancels it holds, whether or not their windows have
+ended. A cancel that fails or is rejected stays pending, with the failure
+recorded, and is retried with backoff while the front lives; one still
+failing when the front ends is reported in the thread, and the next prompt
+in the conversation carries it out before it is taken. A prompt read after
+the window ended waits for the cancel, then resumes the cancelled run.
 
 ### Sessions
 
@@ -939,7 +952,8 @@ root:
 
 ```text
 acp/sessions/<id>/session.json   agent-delegate-acp-session/1: cwd, selected route,
-                                 T3 thread, the runs it fronted, title
+                                 T3 thread, the runs it fronted, title, an
+                                 unbound launch reservation, a pending cancel
 acp/sessions/<id>/brief.md       the first launch's brief
 acp/sessions/<id>/input/         later prompts given to runs, and each launch's
                                  receipt and output
