@@ -1412,8 +1412,11 @@ fn a_continuation_that_never_finished_launching_is_failed_not_forwarded_to() {
 /// abandonment from the run's record, with its reason and the exact command
 /// that continues the session, and that command does: `wait --json`,
 /// `follow --json`'s summary, `exchange` (snapshot and `--follow`, the run
-/// subscription's terminal item) and `status --json`. Rejects views that
-/// show the reroute's own interrupt as a plain cancellation with no way on.
+/// subscription's terminal item) and `status --json`; the resumed run is
+/// dispatched to Arc for the run's change under the coordinate the reroute
+/// rewrote. Rejects views that show the reroute's own interrupt as a plain
+/// cancellation with no way on, and a resume recorded under the old
+/// coordinate.
 #[test]
 fn terminal_views_of_an_abandoned_reroute_say_how_to_continue() {
     let fixture = Fixture::new();
@@ -1425,6 +1428,8 @@ fn terminal_views_of_an_abandoned_reroute_say_how_to_continue() {
             "--arc",
             "--change",
             "change-1",
+            "--on-behalf-of",
+            "codex:invented-model#low",
         ],
     );
     fixture.open("block-dispatch");
@@ -1437,7 +1442,9 @@ fn terminal_views_of_an_abandoned_reroute_say_how_to_continue() {
     reroute.kill().unwrap();
     reroute.wait().unwrap();
     fixture.wait_for("the handoff's end", || !is_alive(handoff as u64));
-    let resume = format!("agent-delegate resume {old} --variant high --brief ");
+    let resume = format!(
+        "agent-delegate resume {old} --variant high --arc --change change-1 --on-behalf-of codex:invented-model#high --brief "
+    );
     let carries = |notice: &Value, view: &str| {
         assert!(
             notice["resume"]
@@ -1505,6 +1512,7 @@ fn terminal_views_of_an_abandoned_reroute_say_how_to_continue() {
     path.push(":");
     path.push(std::env::var_os("PATH").unwrap());
     fs::remove_file(fixture.root.join("block-dispatch")).unwrap();
+    let before = fixture.runs();
     let resumed = Command::new("sh")
         .arg("-c")
         .arg(format!("{command} --no-steerable --no-watch"))
@@ -1540,6 +1548,26 @@ fn terminal_views_of_an_abandoned_reroute_say_how_to_continue() {
             .unwrap()
             .contains("do not start it over"),
         "{launch}"
+    );
+    let handle = fixture
+        .runs()
+        .into_iter()
+        .find(|handle| !before.contains(handle))
+        .expect("no resumed run");
+    let arc = &fixture.meta(&handle)["arc"];
+    assert_eq!(arc["change"], "change-1", "{arc}");
+    assert_eq!(arc["on_behalf_of"], "codex:invented-model#high", "{arc}");
+    let line: usize = arc["dispatch_event_id"]
+        .as_str()
+        .and_then(|event| event.strip_prefix("01DISPATCH"))
+        .and_then(|line| line.parse().ok())
+        .unwrap_or_else(|| panic!("no Arc dispatch: {arc}"));
+    let dispatch = &fixture.arc_calls()[line - 1];
+    assert!(
+        dispatch.starts_with("run dispatch --route invented-model#high via codex")
+            && dispatch.contains("--change change-1")
+            && dispatch.contains("--on-behalf-of codex:invented-model#high"),
+        "{dispatch}"
     );
 }
 

@@ -1395,6 +1395,10 @@ never starts a continuation. It ends in one of two states:
   asked for, with the brief its continuation would have had
   (`reroute-resume-brief.md` in the run directory), for example
   `agent-delegate resume HANDLE --variant high --brief RUN_DIR/reroute-resume-brief.md`.
+  For a run bound to Arc the command names the run's change (or journal
+  artifact) and the `--on-behalf-of` coordinate the continuation would have
+  been recorded under, for example `--arc --change CHANGE --on-behalf-of
+  HARNESS:MODEL#high`.
 
 When a run's end was the interrupt of a reroute that was then abandoned,
 every terminal view of the run keeps the run's own outcome, a cancellation,

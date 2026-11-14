@@ -974,7 +974,9 @@ complete ends launch-failed and the reservation is withdrawn (abandoned),
 recorded in route.json's abandoned list with its reason, whether the
 reroute's interrupt had ended the run, and the resume command that continues
 the kept session under the route asked for, with the brief its continuation
-would have had (reroute-resume-brief.md in the run directory). A run whose
+would have had (reroute-resume-brief.md in the run directory) and, for a run
+bound to Arc, its subject and the --on-behalf-of coordinate the continuation
+would have been recorded under. A run whose
 end was the interrupt of an abandoned reroute keeps its cancelled outcome,
 and every terminal view adds the abandonment: a paragraph naming the
 reroute, its reason and the resume command, and the JSON abandoned_reroute

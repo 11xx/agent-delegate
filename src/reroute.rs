@@ -266,8 +266,17 @@ pub fn abandoned_reroute(paths: &RunPaths) -> Option<AbandonedReroute> {
 
 /// The command that resumes `paths`'s session with the brief at `brief`,
 /// selecting its route with `selection`, the reroute's own arguments, or,
-/// when it gave none, with what `route` records.
-fn resume_command(paths: &RunPaths, selection: &[String], route: &Route, brief: &Path) -> String {
+/// when it gave none, with what `route` records. A run bound to Arc resumes
+/// bound to the same subject under `on_behalf_of`, the coordinate the
+/// reroute's continuation would have been recorded under.
+fn resume_command(
+    paths: &RunPaths,
+    selection: &[String],
+    route: &Route,
+    arc: Option<&crate::store::ArcMeta>,
+    on_behalf_of: Option<&str>,
+    brief: &Path,
+) -> String {
     let mut words = vec![
         "agent-delegate".to_owned(),
         "resume".to_owned(),
@@ -296,6 +305,18 @@ fn resume_command(paths: &RunPaths, selection: &[String], route: &Route, brief: 
                 "--reason".to_owned(),
                 "continue the work an abandoned reroute interrupted".to_owned(),
             ]);
+        }
+    }
+    if let Some(arc) = arc {
+        words.push("--arc".to_owned());
+        if let Some(change) = &arc.change {
+            words.extend(["--change".to_owned(), change.clone()]);
+        }
+        if let Some(journal) = &arc.journal {
+            words.extend(["--journal".to_owned(), journal.clone()]);
+        }
+        if let Some(subject) = on_behalf_of.or(arc.on_behalf_of.as_deref()) {
+            words.extend(["--on-behalf-of".to_owned(), subject.to_owned()]);
         }
     }
     words.extend(["--brief".to_owned(), brief.display().to_string()]);
@@ -873,9 +894,9 @@ pub fn abandon(paths: &RunPaths, command_id: &str, reason: &str) {
 /// route the reroute asked for.
 fn resume_brief(paths: &RunPaths, reservation: &Reservation) -> Result<String> {
     let requested = reservation.route()?;
-    let from = paths.read_meta()?.route;
+    let meta = paths.read_meta()?;
     let text = continuation_brief(
-        &from,
+        &meta.route,
         &requested,
         true,
         reservation
@@ -890,6 +911,8 @@ fn resume_brief(paths: &RunPaths, reservation: &Reservation) -> Result<String> {
         paths,
         &reservation.selection,
         &requested,
+        meta.arc.as_ref(),
+        reservation.on_behalf_of.as_deref(),
         &brief,
     ))
 }
