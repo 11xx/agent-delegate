@@ -29,7 +29,8 @@
 //!   holds, then records the prompt as delivered, as a steer that completes
 //!   after a later Stop would.
 //! - `double: reserve-after-cancel` (input): waits for the turn to be
-//!   cancelled, then tries to reserve a resume and logs
+//!   cancelled and the Stop to be recorded, advancing the session's stop
+//!   generation, then tries to reserve a resume and logs
 //!   `{"call":"reserved","outcome":...}`.
 
 use anyhow::{Context, Result};
@@ -116,9 +117,19 @@ impl Double {
         after_cancel: bool,
     ) -> Result<StopReason> {
         let parent = session.handles.last().context("no run to resume")?;
-        let label = format!("double-resume-{}", session.session);
+        let label = if after_cancel {
+            format!("double-late-{}", session.session)
+        } else {
+            format!("double-resume-{}", session.session)
+        };
         if after_cancel {
             turn.wait_cancelled(WAIT_LIMIT);
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while recorded(&session.session)["stops"].as_u64() <= Some(session.stops)
+                && std::time::Instant::now() < until
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         let outcome = match turn.reserve(&label, parent)? {
             Reservation::Held => "held",

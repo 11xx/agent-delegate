@@ -2864,7 +2864,7 @@ fn a_cancel_that_cannot_be_recorded_is_carried_out_before_the_answer() {
 /// Claim: a Stop that arrives while a resume is reserved and not yet bound
 /// applies to the run that resume produces: once it binds, the pending
 /// cancel is carried out on it, not on the ended run it continues. A resume
-/// reserved after the Stop is refused instead of launched. Rejects a cancel
+/// reserved after the Stop is recorded is refused instead of launched. Rejects a cancel
 /// naming the handle read at the moment of the Stop, which leaves the
 /// resumed run alive with no Stop pending or done.
 #[test]
