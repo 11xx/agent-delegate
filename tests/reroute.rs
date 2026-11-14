@@ -125,7 +125,9 @@ print(json.dumps({'type': 'result', 'session_id': sid, 'result': 'done'}), flush
 /// ends when `gate` exists, or `gate-resume` for a resume, which exits with
 /// the status `resume-status` holds when it exists. While `slow-term` exists
 /// it ends two seconds after SIGTERM rather than at once. As `codex queue` it
-/// logs the call to `queue.jsonl` and accepts it.
+/// logs the call to `queue.jsonl` and accepts it. As `codex app-server`,
+/// which a queued follow-up resumes the session with, it ends when
+/// `gate-resume` exists.
 const CODEX: &str = r#"#!/usr/bin/env python3
 import json, os, signal, sys, time
 d = os.environ['FAKE_DIR']
@@ -137,6 +139,10 @@ if args and args[0] == 'queue':
         print('Usage: codex queue [OPTIONS] --thread <THREAD> --message <TEXT>')
     else:
         print('queued message id=fixture')
+    sys.exit(0)
+if args and args[0] == 'app-server':
+    while not os.path.exists(os.path.join(d, 'gate-resume')):
+        time.sleep(0.02)
     sys.exit(0)
 resumed = 'resume' in args
 prompt = sys.stdin.read()
