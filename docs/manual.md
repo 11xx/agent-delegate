@@ -2767,11 +2767,13 @@ requests outside every run's span.
 A price table puts tapes' `list_price_estimate` beside the session figure,
 each span, the remainder and each served model. It sits next to any harness
 `money` and never replaces it. `status --prices FILE` names the table;
-otherwise it is the file `TAPES_PRICES` names, then tapes' default
-`$XDG_CONFIG_HOME/tapes/prices.toml`. A named or `TAPES_PRICES` table that is
-missing or invalid refuses `status` and `list --usage`. An invalid default is
-reported on stderr and leaves estimates absent, as does any unusable table for
-`wait` and `follow`, which never withhold a result for it.
+otherwise it is the file `TAPES_PRICES` names, then tapes' configured
+`$XDG_CONFIG_HOME/tapes/prices.toml` merged over the table `tapes prices
+update` fetched. A named or `TAPES_PRICES` table that is missing or invalid
+refuses `status` and `list --usage`. An invalid configured table is reported
+on stderr and leaves estimates absent, as does any unusable table for `wait`
+and `follow`, which never withhold a result for it; a fetched table tapes sets
+aside is reported on stderr as a warning.
 
 Counter completeness is tapes' own answer. `measurement.incomplete` maps each
 counter that is not completely measured (`input`, `output`, `reasoning`,

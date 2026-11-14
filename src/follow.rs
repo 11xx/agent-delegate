@@ -976,14 +976,14 @@ mod tests {
 mod final_drain_tests {
     use super::*;
     use agent_tapes_core::{backend, model};
-    use std::cell::Cell;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     struct FinishingRecording {
         backend: backend::claude::ClaudeBackend,
         paths: RunPaths,
         recording: PathBuf,
-        finished: Cell<bool>,
+        finished: AtomicBool,
     }
 
     impl backend::Backend for FinishingRecording {
@@ -1004,7 +1004,7 @@ mod final_drain_tests {
         }
         fn transcript(&self, session: &model::Session, tail: usize) -> Result<model::Transcript> {
             let snapshot = self.backend.transcript(session, tail)?;
-            if !self.finished.replace(true) {
+            if !self.finished.swap(true, Ordering::SeqCst) {
                 OpenOptions::new()
                     .append(true)
                     .open(&self.recording)?
@@ -1056,7 +1056,7 @@ mod final_drain_tests {
                 backend: backend::claude::ClaudeBackend::new(root.join("recordings")),
                 paths: paths.clone(),
                 recording,
-                finished: Cell::new(false),
+                finished: AtomicBool::new(false),
             }));
             let mut output = Vec::new();
             assert_eq!(

@@ -56,9 +56,11 @@ const SPANS_UNREADABLE: &str = "session-spans-unreadable";
 static PRICES: OnceLock<Option<PriceTable>> = OnceLock::new();
 
 /// Load the price table that list-price estimates use: `named` (`--prices`),
-/// then the file `TAPES_PRICES` names, then tapes' default location. A named
-/// or environment table that is missing or invalid refuses; an invalid
-/// default table is reported on stderr and leaves estimates absent.
+/// then the file `TAPES_PRICES` names, then tapes' configured table merged
+/// over its fetched one. A named or environment table that is missing or
+/// invalid refuses; an invalid configured table, and what the lookup set
+/// aside, are reported on stderr, and an invalid configured table leaves
+/// estimates absent.
 pub fn load_prices(named: Option<&Path>) -> Result<()> {
     let table = lookup_prices(named)?;
     let _ = PRICES.set(table);
@@ -66,12 +68,16 @@ pub fn load_prices(named: Option<&Path>) -> Result<()> {
 }
 
 fn lookup_prices(named: Option<&Path>) -> Result<Option<PriceTable>> {
-    Ok(match agent_tapes_core::pricing::lookup(named)? {
+    let lookup = agent_tapes_core::pricing::lookup(named)?;
+    for warning in &lookup.warnings {
+        eprintln!("warning: {warning}");
+    }
+    Ok(match lookup.found {
         PriceLookup::Loaded(loaded) => Some(loaded.table),
         PriceLookup::Absent => None,
-        PriceLookup::DefaultInvalid { path, error } => {
+        PriceLookup::ConfigInvalid { path, error } => {
             eprintln!(
-                "warning: the default price table {} is not used, so no list-price estimate is given: {error}",
+                "warning: the configured price table {} is not used, so no list-price estimate is given: {error}",
                 path.display()
             );
             None
