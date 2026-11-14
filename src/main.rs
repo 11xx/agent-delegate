@@ -59,6 +59,21 @@ const MEMORY_HELP: &str = "Memory: each backend runs in the strongest mechanism 
 
 const PROMPT_HELP: &str = "Prompts use stdin with no prompt argument at every size, including ordered follow-up batches and computer-use runtime context. Ordinary local Codex, Claude and Pi runs use live input by default; --no-steerable selects plain input. Codex --attach uses exec; OpenCode and computer-use rounds keep plain input. A run whose dispatch records a caller hands its backend a prompt whose first line is `tapes-parent: <harness>:<session-id>`, naming that caller, with the brief after it; a run with no caller the marker can name hands over the brief as written.";
 
+const ACP_HELP: &str = "With no subcommand, serves ACP v1 as newline-delimited JSON-RPC on stdin and stdout until stdin closes. The client's model selector lists the launchable routes agent-routing offers; a first prompt launches a run of the selected route, or names one with `agent-delegate: run <flags>` or `agent-delegate: handle <HANDLE>` on its first line. Later prompts steer the live run or resume the ended one. A cancel keeps the run for AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS (default 1500) so a following prompt can steer it, then cancels it. The front is not a supervisor: ending it stops no run except through a pending cancel.";
+
+#[derive(Debug, Args)]
+struct AcpArgs {
+    #[command(subcommand)]
+    action: Option<AcpAction>,
+}
+
+#[derive(Debug, Subcommand)]
+enum AcpAction {
+    /// Print the T3 Code provider-instance entry that launches this front.
+    /// It writes nothing.
+    T3Provider,
+}
+
 fn launch_help() -> String {
     format!("{MEMORY_HELP}\n\n{PROMPT_HELP}")
 }
@@ -69,9 +84,10 @@ enum Command {
     Swarm(agent_delegate::swarm::SwarmArgs),
     /// Use Chat On Steroids workers through the optional cos-bridge CLI.
     Cos(CosArgs),
-    /// Serve the Agent Client Protocol on stdin and stdout.
-    #[command(hide = true)]
-    Acp,
+    /// Front runs for an Agent Client Protocol client, such as T3 Code,
+    /// over stdin and stdout.
+    #[command(after_help = ACP_HELP)]
+    Acp(AcpArgs),
     /// Run a retained swarm controller.
     #[command(hide = true)]
     SwarmController {
@@ -1440,8 +1456,20 @@ fn run_cli() -> Result<Option<i32>> {
             )
             .map(Some)
         }
-        Command::Acp => {
-            agent_delegate::acp::serve_stdio(validate_run_arguments);
+        Command::Acp(args) => {
+            match args.action {
+                None => agent_delegate::acp::serve_stdio(validate_run_arguments),
+                Some(AcpAction::T3Provider) => {
+                    let executable =
+                        std::env::current_exe().context("resolve this executable's path")?;
+                    outln!(
+                        "{}",
+                        serde_json::to_string_pretty(&agent_delegate::acp::t3_provider_entry(
+                            &executable
+                        ))?
+                    );
+                }
+            }
             Ok(None)
         }
         Command::ComputerUse => {

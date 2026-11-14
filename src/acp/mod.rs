@@ -152,6 +152,19 @@ use std::sync::Arc;
 
 pub use server::{serve, Config, ValidateRun};
 
+/// The T3 Code provider-instance entry that starts this front as a local
+/// ACP command: `executable acp`.
+pub fn t3_provider_entry(executable: &std::path::Path) -> serde_json::Value {
+    serde_json::json!({
+        "driver": "acpRegistry",
+        "config": {
+            "source": "local",
+            "commandPath": executable,
+            "commandArgs": ["acp"],
+        },
+    })
+}
+
 /// Serve ACP on this process's stdin and stdout.
 pub fn serve_stdio(validate: ValidateRun) {
     let state_root = crate::RunStore::from_env()

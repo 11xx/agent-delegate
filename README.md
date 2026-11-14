@@ -834,6 +834,107 @@ session, and a hosted run's provider session is not a native recording; its
 final states end a turn, not the task. Hosted work reaches Arc through
 collection.
 
+## ACP front
+
+`agent-delegate acp` serves the Agent Client Protocol, version 1, as
+newline-delimited JSON-RPC on stdin and stdout, so an ACP client shows
+agent-delegate runs as conversations. T3 Code starts it as a local ACP
+command. `agent-delegate acp t3-provider` prints the provider-instance entry
+naming this executable, for T3's settings; it writes nothing:
+
+```json
+{"driver": "acpRegistry", "config": {"source": "local", "commandPath": "/path/to/agent-delegate", "commandArgs": ["acp"]}}
+```
+
+### A front, not a supervisor
+
+Every run the front starts is an ordinary run in the run store, launched by
+this executable's own `run` or `resume` with a [launch receipt](#run) and
+dispatched with the T3 thread as its caller, or with the ACP session outside
+T3 (see [`events`](#events)). The thread is the run's completion consumer:
+no harness adapter delivers the run's result anywhere else, and the front
+acknowledges consumer `t3` (or `acp`) when it shows the outcome. A run keeps
+going when the front exits; closing the front stops no run except through
+the cancel window below. No T3 variable reaches a run's backend, and T3's
+MCP credential reaches no process the front starts.
+
+### Models
+
+The client's model selector lists the launchable routes that
+`agent-routing routes --json` reports, as `<backend>/<profile>` or
+`<backend>/<profile>:<variant>`, without prohibited tiers. The list is
+cached in `${XDG_CACHE_HOME:-~/.cache}/agent-delegate/acp/routes.json` and
+answered from the cache however old it is, refreshed in the background once
+it is an hour old or when a launch resolves a newer routing version. With no
+cache and no answer from routing within five seconds, a new session fails
+naming the cause.
+
+### Prompts
+
+A session's first prompt launches the selected route with the prompt as the
+brief. Its first line may be a directive instead:
+
+- `agent-delegate: run <flags>` launches with `run`'s own flags, such as
+  `--label`, `--repo`, `--arc --change ID` or `--memory-max`. A flag that
+  chooses the route or the brief (`--profile`, `--backend`, `--variant`,
+  `--model`, `--effort`, `--provider`, `--reason`, `--operator-named`,
+  `--brief`) is refused: the route is chosen in the client.
+- `agent-delegate: handle <HANDLE>` fronts an existing run: the turn follows
+  it from its first row until it ends, or replays it when it has ended.
+
+A refusal, such as no selected route, a refused flag, an unknown handle, a
+flag `run` rejects, or routing or memory admission refusing the launch, is
+the turn's agent message in its own words, and the turn ends normally.
+
+`--repo` defaults to the session's working directory. T3's diff view
+follows the thread's workspace, not a directive's `--repo`: changes a run
+makes in another repository do not show there.
+
+A later prompt steers the live run. A run that cannot take live input gets
+it as a queued [`follow-up`](#follow-up), and the turn follows the run the
+follow-up starts. A prompt after the run ended resumes the same backend
+session, inheriting its route, repository, memory cap and Arc subject.
+
+Each turn follows one run to its end. Assistant text, thoughts, tool calls
+with their input, and their results arrive as ACP updates; the brief and
+steers are not echoed. A run that exits 0 ends with its final message; any
+other end adds one message naming the outcome, the exit status or reason,
+and the handle. Following reads the run's exchange, so an OpenCode run shows
+what its reader keeps: at most 1,000 messages, 4,000 characters per message
+or reasoning text and 2,000 per tool payload field, and text may be cut
+without a marker (see [Run subscriptions](#run-subscriptions)).
+
+### Stop and the cancel window
+
+T3 steers a running turn by sending `session/cancel` and then the new
+prompt. The front answers the cancel at once but keeps the run for a window,
+1.5 seconds or `AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS` milliseconds; a prompt
+inside it is a steer and never cancels the run. A window no prompt closes
+cancels the run, so Stop takes effect only once the window ends. A front
+that ends during a window, by its stdin closing or by SIGTERM, SIGINT or
+SIGHUP, cancels the run first.
+
+### Sessions
+
+A session is recorded at its first accepted prompt, under the run store's
+root:
+
+```text
+acp/sessions/<id>/session.json   agent-delegate-acp-session/1: cwd, selected route,
+                                 T3 thread, the runs it fronted, title
+acp/sessions/<id>/brief.md       the first launch's brief
+acp/sessions/<id>/input/         later prompts given to runs, and launch receipts
+acp/sessions/<id>/position.json  where its last turn stopped following (owner-only)
+acp/threads/<sha256>.json        the session a T3 thread's prompts belong to
+```
+
+T3 starts a front per message, so a later prompt in a new process finds its
+session through the thread and continues from the recorded position.
+`session/load` replays a session's runs in order as user, agent, thought
+and tool updates. `session/list` shows the sessions for a working
+directory, then each retained run there that no session fronts, as
+`run.<HANDLE>`; loading that id records a session fronting the run.
+
 ## Boundaries
 
 The sibling tools have separate authorities because each answers a different
@@ -1085,7 +1186,7 @@ launch-parent marker, and a backend child does not inherit the variable.
 
 A caller whose harness is `t3` is a T3 Code thread, and its session is the
 thread's ID; one whose harness is `acp` is an ACP session with no T3 thread,
-named by its session ID. The ACP front, `agent-delegate acp`, dispatches
+named by its session ID. The [ACP front](#acp-front) dispatches
 every run it starts with one of the two. Such a run belongs to that thread
 or session: no harness adapter selects it, no completion watch is armed for
 it, and the front acknowledges the consumer named by the caller's harness

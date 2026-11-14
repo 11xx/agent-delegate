@@ -2190,3 +2190,31 @@ fn a_front_launched_run_has_no_second_completion_delivery() {
     );
     front.close();
 }
+
+/// Claim: `acp t3-provider` prints the T3 provider-instance entry that
+/// starts this executable as a local ACP command, writes nothing, and the
+/// no-argument guide names it beside the front. Rejects an entry naming
+/// another program or arguments, and a verb that records anything.
+#[test]
+fn the_provider_entry_names_this_executable_and_writes_nothing() {
+    let fixture = Fixture::new();
+    let before = snapshot(&fixture.root);
+    let output = fixture
+        .command()
+        .args(["acp", "t3-provider"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let entry: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let executable = fs::canonicalize(env!("CARGO_BIN_EXE_agent-delegate")).unwrap();
+    assert_eq!(
+        entry,
+        json!({"driver": "acpRegistry", "config": {"source": "local",
+               "commandPath": executable, "commandArgs": ["acp"]}})
+    );
+    assert_eq!(snapshot(&fixture.root), before);
+    let guide = fixture.command().output().unwrap();
+    let guide = String::from_utf8_lossy(&guide.stdout);
+    assert!(guide.contains("ACP FRONT (T3 CODE)"), "{guide}");
+    assert!(guide.contains("agent-delegate acp t3-provider"), "{guide}");
+}

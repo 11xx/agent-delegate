@@ -65,6 +65,33 @@ MANAGED SWARMS
   agent-delegate-swarm-outcome/1, agent-delegate-swarm-handoff/1 and
   agent-delegate-swarm-report/1.
 
+ACP FRONT (T3 CODE)
+  agent-delegate acp serves ACP v1 as newline-delimited JSON-RPC on stdin and
+  stdout; agent-delegate acp t3-provider prints the T3 Code provider-instance
+  entry that starts it ({driver: acpRegistry, config: {source: local,
+  commandPath, commandArgs: [acp]}}) and writes nothing. It is a front, not a
+  supervisor: runs are ordinary runs launched by this executable's run and
+  resume --receipt, dispatched with the T3 thread (t3) or the ACP session
+  (acp) as caller and consumer, and closing the front stops none of them
+  except through the cancel window. The model selector lists the launchable
+  routes of agent-routing routes --json, cached and refreshed hourly. A first
+  prompt launches the selected route with the text as brief, --repo
+  defaulting to the session's cwd (T3's diff view follows the thread's
+  workspace, not --repo); a first line `agent-delegate: run <flags>` adds
+  run's flags, refusing route and brief flags, and `agent-delegate: handle
+  HANDLE` fronts an existing run. Refusals are agent messages. Later prompts
+  steer a live run, queue a follow-up when it takes no live input, or resume
+  an ended one. A turn follows one run to its end as message, thought and
+  tool updates, adding an outcome message unless the run exited 0; OpenCode
+  text is bounded by its reader. session/cancel answers at once and keeps the
+  run for AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS (1500): a prompt inside steers,
+  otherwise the run is cancelled, also when stdin closes or the front is
+  signalled first. Sessions (agent-delegate-acp-session/1) live under the run
+  store's acp/ directory; session/list adds unfronted runs in the cwd as
+  run.HANDLE, and session/load replays a session's runs. Structured surfaces
+  are agent-delegate-acp-session/1, agent-delegate-acp-routes/1 (the route
+  cache) and agent-delegate-launch-receipt/1.
+
 Default runs use unfenced access: Claude runs use bypassPermissions, Pi runs
 keep their default tools and Codex runs default to danger-full-access.
 Read-only on Claude and Pi is an instruction. A Claude or Pi run on any profile other than
