@@ -13,6 +13,10 @@
 //! - `double: wait`: the turn lasts until it is cancelled.
 //! - `double: bind <HANDLE>` (input): binds `HANDLE`.
 //! - `double: panic`: the call panics.
+//! - `double: env` (launch): starts `env` with a plain
+//!   [`std::process::Command`], as a library inside the front would, and
+//!   logs `{"call":"env","t3":[...]}` with the names of the `T3`-prefixed
+//!   variables it saw.
 //! - `double: die-before-bind` (launch): creates the run directory
 //!   `double-<session-id>` with a `meta.json` carrying the plan's label, then
 //!   ends the process before binding, as a launcher that died there would.
@@ -33,6 +37,7 @@ const WAIT_MARKER: &str = "double: wait";
 const BIND_MARKER: &str = "double: bind ";
 const PANIC_MARKER: &str = "double: panic";
 const DIE_MARKER: &str = "double: die-before-bind";
+const ENV_MARKER: &str = "double: env";
 const WAIT_LIMIT: Duration = Duration::from_secs(60);
 
 pub struct Double {
@@ -55,6 +60,17 @@ impl Double {
             .with_context(|| format!("open {}", self.log.display()))?;
         file.write_all(format!("{line}\n").as_bytes())?;
         Ok(())
+    }
+
+    fn log_environment(&self) -> Result<()> {
+        let output = std::process::Command::new("env").output()?;
+        let names: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(name, _)| name.to_owned())
+            .filter(|name| name.starts_with("T3"))
+            .collect();
+        self.append(json!({"call": "env", "t3": names}))
     }
 
     fn finish(turn: &Turn, text: &str) -> StopReason {
@@ -95,6 +111,9 @@ impl Runs for Double {
             Work::Launch(plan) => {
                 assert!(!plan.brief.contains(PANIC_MARKER), "the double panics");
                 let handle = format!("double-{}", session.session);
+                if plan.brief.contains(ENV_MARKER) {
+                    self.log_environment()?;
+                }
                 if plan.brief.contains(DIE_MARKER) {
                     Self::die_before_bind(&handle, &plan);
                 }

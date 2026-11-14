@@ -1,11 +1,14 @@
 //! The subprocesses the front starts, and what may leave the front.
 //!
 //! A process T3 starts carries T3's MCP credential and thread in its
-//! environment ([`T3_VARIABLES`]). The front keeps them in its own process,
-//! but every subprocess it starts, the launcher of runs included, is built by
-//! [`child_command`], which removes them. Text that leaves the front, on
-//! stdout or stderr, passes [`redact`], which replaces the credential's value
-//! wherever a subprocess or anything else put it.
+//! environment ([`T3_VARIABLES`]). Before serving, the front moves them out
+//! of its environment into memory ([`withhold_t3_variables`], read back with
+//! [`t3_variable`]), so no process anything in the front starts, a library's
+//! included, inherits them. Every subprocess the front starts itself, the
+//! launcher of runs included, is built by [`child_command`], which removes
+//! them as well. Text that leaves the front, on stdout or stderr, passes
+//! [`redact`], which replaces the credential's value wherever a subprocess
+//! or anything else put it.
 
 use std::ffi::OsStr;
 use std::io::Read;
@@ -53,12 +56,40 @@ pub fn child_command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
+/// The T3 variables this process was started with, once withheld.
+static WITHHELD: OnceLock<Vec<(&'static str, String)>> = OnceLock::new();
+
+/// Move [`T3_VARIABLES`] out of this process's environment into memory.
+/// It must run before the process starts a second thread.
+pub fn withhold_t3_variables() {
+    let values = T3_VARIABLES
+        .iter()
+        .filter_map(|name| std::env::var(name).ok().map(|value| (*name, value)))
+        .collect();
+    if WITHHELD.set(values).is_ok() {
+        for name in T3_VARIABLES {
+            std::env::remove_var(name);
+        }
+    }
+}
+
+/// The value of the T3 variable `name` this process was started with.
+pub fn t3_variable(name: &str) -> Option<String> {
+    match WITHHELD.get() {
+        Some(values) => values
+            .iter()
+            .find(|(withheld, _)| *withheld == name)
+            .map(|(_, value)| value.clone()),
+        None => std::env::var(name).ok(),
+    }
+}
+
 fn credentials() -> &'static [String] {
     static VALUES: OnceLock<Vec<String>> = OnceLock::new();
     VALUES.get_or_init(|| {
         CREDENTIAL_VARIABLES
             .iter()
-            .filter_map(|name| std::env::var(name).ok())
+            .filter_map(|name| t3_variable(name))
             .filter(|value| !value.trim().is_empty())
             .collect()
     })

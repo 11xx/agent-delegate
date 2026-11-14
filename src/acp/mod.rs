@@ -132,8 +132,9 @@
 //! # Credentials
 //!
 //! T3 gives the process its MCP credential and thread in the environment.
-//! The front keeps them in its own process and starts every subprocess
-//! without them ([`subprocess::child_command`]); it never reads the
+//! The front moves them from its environment into its own memory before it
+//! serves, and starts every subprocess without them
+//! ([`subprocess::child_command`]); it never reads the
 //! `mcpServers` of `session/new` and `session/load`. Every line the front
 //! writes, and every error built from a subprocess's output, passes
 //! [`subprocess::redact`], which removes the credential's value.
@@ -167,6 +168,7 @@ pub fn t3_provider_entry(executable: &std::path::Path) -> serde_json::Value {
 
 /// Serve ACP on this process's stdin and stdout.
 pub fn serve_stdio(validate: ValidateRun) {
+    subprocess::withhold_t3_variables();
     let state_root = crate::RunStore::from_env()
         .map(|store| store.root().to_owned())
         .map_err(|error| format!("{error:#}"));
@@ -182,7 +184,8 @@ pub fn serve_stdio(validate: ValidateRun) {
         catalog: catalog::CatalogSource::from_env(),
         state_root,
         routing: "agent-routing".into(),
-        t3_thread: crate::events::capture_t3_thread(),
+        t3_thread: subprocess::t3_variable(crate::events::T3_THREAD_VARIABLE)
+            .filter(|thread| !thread.is_empty()),
         cancel_window: server::cancel_window_from_env(),
         signals: true,
     };

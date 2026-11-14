@@ -2264,3 +2264,32 @@ fn a_prompt_on_a_run_without_live_input_is_queued_as_a_follow_up() {
     assert_eq!(fixture.exit(&first).unwrap()["status"], 0);
     front.close();
 }
+
+/// Claim: the serving front holds none of T3's variables in its own
+/// environment, so a subprocess started inside it with a plain command, as
+/// a library reading an OpenCode session starts one, inherits none of them,
+/// the MCP credential included. Rejects a front that scrubs only the
+/// subprocesses it builds itself.
+#[test]
+fn a_subprocess_started_inside_the_front_inherits_no_t3_variable() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start(&[
+        ("T3CODE_THREAD_ID", "thread:fixture-inside"),
+        ("T3_ACP_MCP_AUTHORIZATION", "Bearer inside-secret"),
+        ("T3_ACP_MCP_ENDPOINT", "http://127.0.0.1:9/mcp"),
+        ("T3_ACP_MCP_NODE", "/opt/fixture/node"),
+        ("T3_ACP_MCP_ENTRYPOINT", "/opt/fixture/entry"),
+    ]);
+    let session = front.new_session(&fixture.cwd());
+    front.select(&session, "claude/implement");
+    front.prompt(&session, text_prompt("double: env\nLook around."));
+    let calls = fixture.double_calls();
+    let env = calls
+        .iter()
+        .find(|call| call["call"] == "env")
+        .expect("the double started its command");
+    assert_eq!(env["t3"], json!([]), "{env}");
+    let turn = &fixture.turns()[0];
+    assert_eq!(turn["work"]["t3_thread"], "thread:fixture-inside");
+    front.close();
+}
