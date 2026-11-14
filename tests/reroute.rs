@@ -1827,8 +1827,8 @@ fn a_scoped_launch_whose_scope_cannot_be_emptied_holds_the_reroute() {
     let meta = fixture.meta(&new);
     let unit = meta["memory"]["unit"].as_str().unwrap().to_owned();
     let cgroup = meta["memory"]["cgroup"].as_str().unwrap().to_owned();
-    // With the manager unreachable and the scope's cgroup.kill and
-    // cgroup.procs closed to this user, nothing can empty the scope.
+    // With the scope's cgroup.kill and cgroup.procs closed to this user,
+    // nothing can empty the scope.
     let scope = Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'));
     let restrict = |kill: u32, procs: u32| {
         use std::os::unix::fs::PermissionsExt;
@@ -1866,8 +1866,8 @@ fn a_scoped_launch_whose_scope_cannot_be_emptied_holds_the_reroute() {
     assert_eq!(held["run"], new.as_str(), "{held}");
     assert_eq!(held["unit"], unit.as_str(), "{held}");
     let failure = held["failure"].as_str().unwrap();
-    assert!(failure.contains("systemctl --user stop"), "{failure}");
     assert!(failure.contains("cgroup.kill"), "{failure}");
+    assert!(failure.contains("cgroup.procs"), "{failure}");
     let message = held["message"].as_str().unwrap();
     assert!(message.contains("is held"), "{message}");
     assert!(
@@ -1913,6 +1913,122 @@ fn a_scoped_launch_whose_scope_cannot_be_emptied_holds_the_reroute() {
     assert_eq!(fixture.exit(&new).unwrap()["kind"], "launch-failed");
     assert!(fixture.record(&old)["abandoned"][0].is_object());
     assert!(started.iter().all(|pid| !is_alive(u64::from(*pid))));
+}
+
+/// Claim: recovery acts only on the scope generation the launch started.
+/// With that scope stopped and a separate process started in a new scope of
+/// the same name, at the same control group path, recovery from the
+/// untouched old record, with or without the user bus, leaves the separate
+/// process running and, finding the launch's own scope gone, ends the launch
+/// launch-failed and abandons the reroute. Rejects cleanup that kills
+/// whatever scope now carries the recorded name or path.
+#[test]
+fn recovery_from_a_stale_record_spares_a_scope_started_again_under_its_name() {
+    for bus in [true, false] {
+        let Some(fixture) = Fixture::with_user_manager() else {
+            eprintln!("skipping scoped launch test: no user manager starts a memory scope here");
+            return;
+        };
+        let (old, new, started) = orphan_an_unrecorded_backend(&fixture, true);
+        let meta = fixture.meta(&new);
+        let unit = meta["memory"]["unit"].as_str().unwrap().to_owned();
+        let cgroup = meta["memory"]["cgroup"].as_str().unwrap().to_owned();
+        let recorded: Value = serde_json::from_slice(
+            &fs::read(fixture.run_dir(&new).join("scope-identity")).unwrap(),
+        )
+        .unwrap();
+        let stopped = Command::new("systemctl")
+            .args(["--user", "stop", &format!("{unit}.scope")])
+            .output()
+            .unwrap();
+        assert!(stopped.status.success(), "{}", text(&stopped.stderr));
+        fixture.wait_for("the original scope's end", || {
+            started.iter().all(|pid| !is_alive(u64::from(*pid)))
+        });
+        let mut replacement = None;
+        fixture.wait_for("a new scope under the same name", || {
+            let mut child = Command::new("systemd-run")
+                .args(["--user", "--scope", "--quiet"])
+                .arg(format!("--unit={unit}"))
+                .arg("-p")
+                .arg(format!("Slice={}", fixture.slice.as_deref().unwrap()))
+                .args(["--", "sleep", "300"])
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let joined = (0..100).any(|_| {
+                thread::sleep(Duration::from_millis(20));
+                fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                    .is_ok_and(|line| line.trim() == format!("0::{cgroup}"))
+                    && fs::read_to_string(format!("/proc/{pid}/comm"))
+                        .is_ok_and(|comm| comm.trim() == "sleep")
+            });
+            if joined {
+                replacement = Some(Replacement(child, unit.clone()));
+            } else {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            joined
+        });
+        let replacement = replacement.unwrap();
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            let found =
+                fs::metadata(Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/')))
+                    .unwrap();
+            (found.dev(), found.ino())
+        };
+        assert_ne!(
+            (
+                recorded["dev"].as_u64().unwrap(),
+                recorded["ino"].as_u64().unwrap()
+            ),
+            identity,
+            "the new scope shares the recorded identity"
+        );
+
+        let mut recover = fixture.command();
+        recover
+            .args(["wait", &old, "--json", "--timeout", "30"])
+            .args(["--allow-watched-wait", "--reason", "test"]);
+        if !bus {
+            recover
+                .env_remove("XDG_RUNTIME_DIR")
+                .env_remove("DBUS_SESSION_BUS_ADDRESS");
+        }
+        let waited = recover.output().unwrap();
+        let answer: Value = serde_json::from_slice(&waited.stdout).unwrap();
+        assert!(
+            is_alive(u64::from(replacement.0.id())),
+            "bus {bus}: recovery killed the process of another scope"
+        );
+        assert_eq!(answer["terminal"], "cancelled", "bus {bus}: {answer}");
+        assert_eq!(
+            fixture.exit(&new).unwrap()["kind"],
+            "launch-failed",
+            "bus {bus}"
+        );
+        assert!(
+            fixture.record(&old)["abandoned"][0].is_object(),
+            "bus {bus}: {}",
+            fixture.record(&old)
+        );
+    }
+}
+
+/// A process in a scope a test started, stopped with its scope.
+struct Replacement(Child, String);
+
+impl Drop for Replacement {
+    fn drop(&mut self) {
+        let _ = Command::new("systemctl")
+            .args(["--user", "stop", &format!("{}.scope", self.1)])
+            .output();
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 /// Start a reroute of a new run whose continuation's supervisor is killed

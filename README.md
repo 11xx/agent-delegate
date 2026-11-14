@@ -1379,13 +1379,27 @@ A backend its supervisor has started but not yet recorded is known only to
 that supervisor, so it does not outlive it. A direct backend starts with a
 parent-death signal and dies with its supervisor. A backend in a memory
 scope is reached through the scope, whose unit and control group the
-supervisor records before starting it. A process concluding such a launch
-ends the run `launch-failed` only on evidence read from the cgroup tree,
-not from the user manager, that no process is left in the scope: its
-control group is gone or reports itself unpopulated. A scope that still
-holds processes is stopped through the user manager and, when that fails or
-cannot be reached, killed through its control group (`cgroup.kill`, or a
-signal to each process `cgroup.procs` lists), then checked again.
+supervisor records before starting it; the scope helper, from inside the
+scope and before it starts the backend, records the identity of that
+generation of the scope (its control group directory's device and inode, in
+`scope-identity`). A process concluding such a launch ends the run
+`launch-failed` only on evidence read from the cgroup tree, not from the
+user manager, that no process of that generation is left, and acts on no
+other: a scope stopped and started again under the same name has the same
+path and another identity.
+
+- With an identity recorded, the control group directory is opened and
+  checked against it, and everything after goes through the open
+  directory. A directory that is gone or has another identity means this
+  launch's scope is gone. One that still holds processes is killed through
+  it (`cgroup.kill`, or a signal to each process its `cgroup.procs` lists),
+  then checked again. Nothing is stopped through the user manager, which
+  knows the scope only by name.
+- With none recorded, the helper never reached the point where it records
+  it, which comes before it starts any backend, so the scope holds at most
+  the helper, which dies with its supervisor or gives up within its
+  five-second wait for readiness. Nothing is signalled: the control group
+  at the path, whichever generation it is, must be gone or unpopulated.
 
 A scope that cannot be emptied holds the reservation: it is neither
 forwarded nor abandoned, and the work is not reported stopped. The
@@ -3595,6 +3609,7 @@ route.json             # route changes, forwarding links and a handoff's reserva
 reroute.log            # diagnostics of the process carrying out a handoff
 reroute-resume-brief.md  # brief an abandoned reroute's resume command passes
 .launch.lock           # launch fence: supervisor's last exit check to recording its child
+scope-identity         # identity of the memory scope generation the backend starts in
 exit                   # written after the child exits
 .arc-bind-claimed      # Arc-enabled runs only, while a bind is in flight or done
 .arc-end-claimed       # Arc-enabled runs only, while an end is in flight or done

@@ -967,9 +967,15 @@ launch-failed, so the supervisor either records its child or finds the run
 ended and starts no backend, and the reservation stays pending while the
 fence is held. A direct backend started but not yet recorded dies with its
 supervisor; a scoped one's unit and control group are recorded before it
-starts, and a launch is concluded launch-failed only on cgroup-tree evidence
-that its scope holds no process, after stopping the scope through the user
-manager or, failing that, killing it through cgroup.kill or cgroup.procs. A
+starts, and its helper records the scope generation's identity
+(scope-identity: the control group directory's device and inode) before
+starting it. A launch is concluded launch-failed only on cgroup-tree
+evidence that no process of that generation is left: with an identity, the
+directory is opened and checked against it, a missing directory or another
+identity counts as gone, and a populated one is killed through the open
+directory (cgroup.kill or cgroup.procs), never through the user manager;
+with none, the scope holds at most the helper, nothing is signalled, and
+the path must show no process. A
 scope that cannot be emptied holds the reservation (route.reservation.held:
 run, unit, cgroup, failure, at): nothing is forwarded or abandoned, the next
 concluding command retries, and status (route.held_reroute), a timed-out

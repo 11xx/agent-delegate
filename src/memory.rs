@@ -1767,35 +1767,76 @@ pub fn stop(unit: &str) {
         .output();
 }
 
-/// Empty the scope `unit`, whose control group is `cgroup`: stopped through
-/// the user manager, or, when that fails, killed through its control group.
-/// `Ok` only on evidence read from the cgroup tree that no process is left in
-/// it; otherwise what failed.
-pub fn empty_scope(unit: &str, cgroup: &str) -> std::result::Result<(), String> {
-    if !scope_holds_processes(cgroup)? {
+/// The control group a scope helper found itself in, before it started any
+/// backend: its path and the identity of its directory, which a scope of the
+/// same name started again does not share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeIdentity {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// Empty the scope a launch started, whose control group is at `cgroup`:
+/// `Ok` only on evidence read from the cgroup tree that no process of it is
+/// left, otherwise what failed.
+///
+/// With the `identity` its helper recorded, only that generation of the
+/// scope is read or killed, through its directory opened and checked against
+/// the identity; that generation being gone is the evidence. Nothing is
+/// stopped through the user manager, which knows the scope only by name.
+///
+/// With none recorded, the helper never reached the point where it records
+/// it, which comes before it starts any backend. The scope can then hold at
+/// most the helper itself, which dies with its supervisor and otherwise gives
+/// up within its five-second wait for readiness. Nothing is signalled: the
+/// path, whichever generation it holds, must show no process.
+pub fn empty_scope(
+    cgroup: &str,
+    identity: Option<ScopeIdentity>,
+) -> std::result::Result<(), String> {
+    let root = Path::new(CGROUP_FS);
+    if !root.join("cgroup.controllers").is_file() {
+        return Err(format!("no cgroup v2 tree is mounted at {CGROUP_FS}"));
+    }
+    let path = root.join(cgroup.trim_start_matches('/'));
+    let Some(identity) = identity else {
+        return match holds_processes(&path, cgroup)? {
+            false => Ok(()),
+            true => Err(format!(
+                "control group {cgroup} holds processes and the launch recorded no identity for its scope, so none of them is signalled"
+            )),
+        };
+    };
+    let dir = match fs::File::open(&path) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("open control group {cgroup}: {error}")),
+    };
+    let opened = dir
+        .metadata()
+        .map_err(|error| format!("stat control group {cgroup}: {error}"))?;
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened.dev(), opened.ino()) != (identity.dev, identity.ino) {
+            return Ok(());
+        }
+    }
+    // Every read and kill below goes through the directory opened above,
+    // which a scope started again under the same name is not.
+    let base = {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+    };
+    if !holds_processes(&base, cgroup)? {
         return Ok(());
     }
     let mut failures = Vec::new();
-    match crate::user_unit::probe(
-        Command::new("systemctl").args(["--user", "stop", &format!("{unit}.scope")]),
-        crate::user_unit::launch_deadline(),
-    ) {
-        Ok(output) if output.status.success() => {}
-        Ok(output) => failures.push(format!(
-            "systemctl --user stop {unit}.scope failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )),
-        Err(error) => failures.push(format!("systemctl --user stop {unit}.scope: {error}")),
-    }
-    if !scope_holds_processes(cgroup)? {
-        return Ok(());
-    }
-    if let Err(error) = kill_cgroup(&Path::new(CGROUP_FS).join(cgroup.trim_start_matches('/'))) {
+    if let Err(error) = kill_cgroup(&base, cgroup) {
         failures.push(error);
     }
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        if !scope_holds_processes(cgroup)? {
+        if !holds_processes(&base, cgroup)? {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -1807,70 +1848,70 @@ pub fn empty_scope(unit: &str, cgroup: &str) -> std::result::Result<(), String> 
 /// The cgroup filesystem the scopes of runs are found in.
 const CGROUP_FS: &str = "/sys/fs/cgroup";
 
-/// Whether the control group `cgroup` holds a process: `false` when it is
-/// gone from a mounted cgroup tree or its `cgroup.events` reports it
-/// unpopulated, an error when neither can be read.
-fn scope_holds_processes(cgroup: &str) -> std::result::Result<bool, String> {
-    let root = Path::new(CGROUP_FS);
-    let dir = root.join(cgroup.trim_start_matches('/'));
-    let events = dir.join("cgroup.events");
-    match fs::read_to_string(&events) {
+/// Whether the control group at `dir`, named `cgroup` in messages, holds a
+/// process: `false` when it is gone or its `cgroup.events` reports it
+/// unpopulated, an error when that cannot be read.
+fn holds_processes(dir: &Path, cgroup: &str) -> std::result::Result<bool, String> {
+    match fs::read_to_string(dir.join("cgroup.events")) {
         Ok(text) => text
             .lines()
             .find_map(|line| {
                 let (name, value) = line.split_once(char::is_whitespace)?;
                 (name == "populated").then(|| value.trim() != "0")
             })
-            .ok_or_else(|| format!("{} has no populated field", events.display())),
+            .ok_or_else(|| format!("{cgroup}/cgroup.events has no populated field")),
+        // A control group is removed only once empty.
         Err(error)
             if error.kind() == std::io::ErrorKind::NotFound
-                && root.join("cgroup.controllers").is_file()
-                && !dir.exists() =>
+                || error.raw_os_error() == Some(libc::ENODEV) =>
         {
             Ok(false)
         }
-        Err(error) => Err(format!("read {}: {error}", events.display())),
+        Err(error) => Err(format!("read {cgroup}/cgroup.events: {error}")),
     }
 }
 
-/// Kill every process in the control group at `dir` and its descendants:
-/// through `cgroup.kill` where the kernel offers it, otherwise, or when it
-/// cannot be written, by signalling each process `cgroup.procs` lists.
-fn kill_cgroup(dir: &Path) -> std::result::Result<(), String> {
+/// Kill every process in the control group at `dir`, named `cgroup` in
+/// messages, and its descendants: through `cgroup.kill` where the kernel
+/// offers it, otherwise, or when it cannot be written, by signalling each
+/// process `cgroup.procs` lists that is still listed once pinned.
+fn kill_cgroup(dir: &Path, cgroup: &str) -> std::result::Result<(), String> {
     let kill = dir.join("cgroup.kill");
     let mut failures = Vec::new();
     if kill.is_file() {
         match fs::write(&kill, b"1") {
             Ok(()) => return Ok(()),
-            Err(error) => failures.push(format!("write {}: {error}", kill.display())),
+            Err(error) => failures.push(format!("write {cgroup}/cgroup.kill: {error}")),
         }
     }
-    let mut pending = vec![dir.to_path_buf()];
-    while let Some(group) = pending.pop() {
+    let mut pending = vec![(dir.to_path_buf(), cgroup.to_owned())];
+    while let Some((group, name)) = pending.pop() {
         let procs = group.join("cgroup.procs");
-        match fs::read_to_string(&procs) {
-            Ok(text) => {
-                for pid in text
-                    .split_whitespace()
-                    .filter_map(|pid| pid.parse::<i32>().ok())
-                {
-                    // SAFETY: kill(2) on a process the control group lists.
-                    if unsafe { libc::kill(pid, libc::SIGKILL) } == -1 {
-                        let error = std::io::Error::last_os_error();
-                        if error.raw_os_error() != Some(libc::ESRCH) {
-                            failures.push(format!("kill {pid}: {error}"));
-                        }
+        let listed = |procs: &Path| -> std::io::Result<Vec<i32>> {
+            Ok(fs::read_to_string(procs)?
+                .split_whitespace()
+                .filter_map(|pid| pid.parse().ok())
+                .collect())
+        };
+        match listed(&procs) {
+            Ok(pids) => {
+                for pid in pids {
+                    if let Err(error) = signal_listed(pid, || listed(&procs)) {
+                        failures.push(format!("kill {pid}: {error}"));
                     }
                 }
             }
-            Err(error) => failures.push(format!("read {}: {error}", procs.display())),
+            Err(error) => failures.push(format!("read {name}/cgroup.procs: {error}")),
         }
         if let Ok(entries) = fs::read_dir(&group) {
             pending.extend(
                 entries
                     .flatten()
                     .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                    .map(|entry| entry.path()),
+                    .map(|entry| {
+                        let child = format!("{name}/{}", entry.file_name().to_string_lossy());
+                        (entry.path(), child)
+                    }),
             );
         }
     }
@@ -1879,6 +1920,45 @@ fn kill_cgroup(dir: &Path) -> std::result::Result<(), String> {
     } else {
         Err(failures.join("; "))
     }
+}
+
+/// SIGKILL the process `pid`, pinned by a pidfd, only when `listed` still
+/// names it once pinned, so a reused pid outside the control group is never
+/// signalled. A process already gone is no failure.
+fn signal_listed(pid: i32, listed: impl Fn() -> std::io::Result<Vec<i32>>) -> std::io::Result<()> {
+    // SAFETY: pidfd_open(2) with a pid and no flags; the result is checked.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd == -1 {
+        let error = std::io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    // SAFETY: `fd` is a pidfd this function owns from here on.
+    let pidfd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd as i32) };
+    if !listed()?.contains(&pid) {
+        return Ok(());
+    }
+    // SAFETY: pidfd_send_signal(2) on the pinned process, with no siginfo.
+    let sent = unsafe {
+        use std::os::fd::AsRawFd;
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if sent == -1 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

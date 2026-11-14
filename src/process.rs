@@ -37,6 +37,10 @@ const PLAYGROUND_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const PLAYGROUND_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
 const PLAYGROUND_READINESS_POLL: Duration = Duration::from_millis(50);
 
+/// The run-directory file holding the identity of the scope generation a
+/// launch's helper runs in.
+const SCOPE_IDENTITY: &str = "scope-identity";
+
 #[derive(serde::Deserialize, serde::Serialize)]
 struct ScopeChild {
     pid: u32,
@@ -93,6 +97,23 @@ pub fn run_scope_exec(run_dir: &Path) -> Result<i32> {
             }
         }
     })?;
+    // The identity of this generation of the scope, recorded before any
+    // backend starts and before the cgroup is announced, so recovery acts on
+    // no other scope of the same name.
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        let found = fs::metadata(&path)?;
+        memory::ScopeIdentity {
+            dev: found.dev(),
+            ino: found.ino(),
+        }
+    };
+    let identity_file = paths.dir.join(SCOPE_IDENTITY);
+    let staging = paths
+        .dir
+        .join(format!(".{SCOPE_IDENTITY}.tmp-{}", std::process::id()));
+    fs::write(&staging, serde_json::to_vec(&identity)?)?;
+    fs::rename(&staging, &identity_file)?;
     // Publish atomically: the supervisor may poll the file at any time, and
     // an empty or partial read must never look like the scope's cgroup.
     let cgroup_file = paths.dir.join("scope-cgroup");
@@ -3118,9 +3139,10 @@ pub fn conclude_launch(paths: &RunPaths, reason: &str) -> Result<LaunchConclusio
     }
     if let Some(memory) = meta.memory.as_ref() {
         if let Some(unit) = memory.unit.as_deref() {
-            let emptied = match memory.cgroup.as_deref() {
-                Some(cgroup) => memory::empty_scope(unit, cgroup),
-                None => Err("the run records no control group for the scope".to_owned()),
+            let emptied = match (memory.cgroup.as_deref(), scope_identity(paths)) {
+                (Some(cgroup), Ok(identity)) => memory::empty_scope(cgroup, identity),
+                (Some(_), Err(failure)) => Err(failure),
+                (None, _) => Err("the run records no control group for the scope".to_owned()),
             };
             if let Err(failure) = emptied {
                 return Ok(LaunchConclusion::ScopeHeld {
@@ -3142,6 +3164,22 @@ pub fn conclude_launch(paths: &RunPaths, reason: &str) -> Result<LaunchConclusio
         "launch-failed",
     )?;
     Ok(LaunchConclusion::Failed)
+}
+
+/// The identity of the scope generation the helper of `paths` recorded, none
+/// when it recorded none.
+fn scope_identity(paths: &RunPaths) -> std::result::Result<Option<memory::ScopeIdentity>, String> {
+    let file = paths.dir.join(SCOPE_IDENTITY);
+    match fs::read(&file) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| format!("read the scope identity {}: {error}", file.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "read the scope identity {}: {error}",
+            file.display()
+        )),
+    }
 }
 
 pub fn reconcile_lost_executor(paths: &RunPaths) -> Result<Option<ExitRecord>> {
