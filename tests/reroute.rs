@@ -9,6 +9,8 @@
 
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/process_state.rs"]
+mod process_state;
 #[allow(dead_code)]
 #[path = "common/run_wait.rs"]
 mod run_wait;
@@ -504,7 +506,7 @@ fn text(bytes: &[u8]) -> String {
 }
 
 fn is_alive(pid: u64) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    process_state::is_alive(u32::try_from(pid).expect("a process id fits in u32"))
 }
 
 /// Wait up to `limit` for `child` to exit, answering its output.
