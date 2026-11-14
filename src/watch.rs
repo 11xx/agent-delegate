@@ -312,6 +312,21 @@ pub fn run_completion_watcher(run_dir: &Path, attempt: u32) -> Result<()> {
         }
     };
 
+    // A rerouted run's end is not the work's: the run continuing it is
+    // watched for its caller, so this one wakes nobody.
+    loop {
+        match crate::reroute::forward(&paths)? {
+            crate::reroute::Forward::Pending => thread::sleep(Duration::from_millis(50)),
+            crate::reroute::Forward::To(handle) => {
+                return revoke_completion_watch_attempt(
+                    &paths,
+                    attempt,
+                    &format!("rerouted to {handle}, whose watch reports the result"),
+                );
+            }
+            crate::reroute::Forward::None => break,
+        }
+    }
     let follow_up = match completion_follow_up_outcomes(&paths, attempt) {
         Ok(Some(outcomes)) => outcomes,
         Ok(None) => return Ok(()),

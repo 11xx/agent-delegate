@@ -448,6 +448,14 @@ pub fn follow(
     )
 }
 
+/// Where following one run ended.
+enum Step {
+    /// The run's end, with the follow's exit status.
+    Ended(i32),
+    /// The run was rerouted; the work continues in this run.
+    Forwarded(String),
+}
+
 fn follow_with_stores(
     store: &RunStore,
     handle: &str,
@@ -456,6 +464,38 @@ fn follow_with_stores(
     out: &mut impl Write,
     stores: &mut Stores,
 ) -> Result<i32> {
+    let mut handle = handle.to_owned();
+    loop {
+        match follow_one(store, &handle, consumer, json_output, out, stores)? {
+            Step::Ended(status) => return Ok(status),
+            Step::Forwarded(next) => {
+                emit(
+                    out,
+                    json_output,
+                    "forwarded",
+                    &handle,
+                    json!({"to": next}),
+                    &format!("{handle} was rerouted; following {next}"),
+                )?;
+                handle = next;
+            }
+        }
+    }
+}
+
+/// The run an ended run's work continues in, once a forward of it settles.
+fn continued(store: &RunStore, paths: &RunPaths) -> Result<Option<String>> {
+    Ok(crate::reroute::continuation(store, paths, None)?.map(|next| next.handle))
+}
+
+fn follow_one(
+    store: &RunStore,
+    handle: &str,
+    consumer: &str,
+    json_output: bool,
+    out: &mut impl Write,
+    stores: &mut Stores,
+) -> Result<Step> {
     let paths = store.paths(handle)?;
     let _claim = claim(&paths, consumer)?;
     let monitor = EventMonitor::new(&store.runs_dir())?;
@@ -467,9 +507,12 @@ fn follow_with_stores(
         .iter()
         .find(|event| events::is_terminal(&event.kind))
     {
+        if let Some(next) = continued(store, &paths)? {
+            return Ok(Step::Forwarded(next));
+        }
         let status = summary(out, stores, &paths, &meta, terminal, &progress, json_output)?;
         crate::delivery::take(&paths, consumer, "follow")?;
-        return Ok(status);
+        return Ok(Step::Ended(status));
     }
     let arc = meta.arc.as_ref().and_then(|arc| arc.change.as_deref());
     emit(
@@ -542,9 +585,12 @@ fn follow_with_stores(
                     message(out, json_output, handle, &entry)?;
                 }
                 progress.tools(out, json_output, handle)?;
+                if let Some(next) = continued(store, &paths)? {
+                    return Ok(Step::Forwarded(next));
+                }
                 let status = summary(out, stores, &paths, &meta, &event, &progress, json_output)?;
                 crate::delivery::take(&paths, consumer, "follow")?;
-                return Ok(status);
+                return Ok(Step::Ended(status));
             }
             progress.event(out, json_output, &event)?;
             if progress.has_active_tools() {
