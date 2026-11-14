@@ -1,13 +1,15 @@
 //! `${XDG_CONFIG_HOME:-$HOME/.config}/agent-delegate/config.json`: optional
 //! operator defaults. Unknown keys refuse, so a misspelled key never passes
-//! for an absent one.
+//! for an absent one. A process reads the file once, so every decision one
+//! command makes, its route and its memory admission, sees the same file.
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
     #[serde(default)]
@@ -45,8 +47,17 @@ pub(crate) fn path() -> Result<PathBuf> {
     Ok(config_home.join("agent-delegate/config.json"))
 }
 
-/// The configuration file's contents, or the defaults when it is absent.
+/// The configuration file's contents, or the defaults when it is absent,
+/// as this process first read them.
 pub(crate) fn load() -> Result<Config> {
+    static LOADED: OnceLock<std::result::Result<Config, String>> = OnceLock::new();
+    LOADED
+        .get_or_init(|| read().map_err(|error| format!("{error:#}")))
+        .clone()
+        .map_err(anyhow::Error::msg)
+}
+
+fn read() -> Result<Config> {
     let path = path()?;
     match fs::read(&path) {
         Ok(bytes) => {
