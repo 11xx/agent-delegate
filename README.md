@@ -1339,29 +1339,65 @@ rerouted, or that forwards, naming the run to queue it on.
 
 #### The handoff
 
-A resumed change reserves the handoff in the run's `route.json` and starts a detached `__reroute` process that inherits the route lock and
-carries it out:
+A resumed change reserves the handoff in the run's `route.json` and starts
+one detached `__reroute` process, which inherits the route lock, holds it
+until the forward is published, and carries the reservation out:
 
 1. It interrupts the run with its own cancel command id, and counts the run's
    end as its interrupt only when that command signalled it.
 2. It launches the continuation under a label fixed by the run and the
-   command (`<label>-<12 hex>`), so every attempt shares it. A continuation
-   that cannot start under the route asked for resumes the session under the
-   run's own route, and the answer's `requested` names the route asked for.
+   command (`<label>-<12 hex>`). A continuation that cannot start under the
+   route asked for resumes the session under the run's own route, and the
+   answer's `requested` names the route asked for.
 3. It binds the continuation: the completion watch is handed over, the
    continuation's history is written, and then the old run links to it.
 
-The reservation outlives the command that made it. The next process to read
-the run with its route lock free recovers it: a continuation carrying the
-label is bound, an interrupt that left no continuation is followed by another
-launch attempt (up to three), and a reroute that never interrupted the run,
-or whose run ended otherwise, is withdrawn with its reason. Repeating
-`reroute` with the same `--command-id` carries a standing reservation out, or
-answers what the command did.
+The route lock is also the continuation's launch lock. A launch completes
+when the run's supervisor and backend child are both recorded, and the
+handoff holds the lock until then and beyond, so a process that takes the
+lock knows every launch of the reservation either completed or never will.
 
-A cancel of the run during a reroute is a cancel of the work: it is recorded
-on the reservation, the handoff launches no continuation after it, a
-continuation it launched is cancelled, and `cancel` waits for the reroute to
+The reservation outlives the command that made it. Once its handoff is gone,
+the commands that read a run's forwarding conclude it: `wait`,
+`events --follow`, `log --follow`, `follow`, `events --pending`, `cancel`,
+`reroute`, `follow-up`, the completion watch and the ACP front. Concluding
+never starts a continuation. It ends in one of two states:
+
+- **forwarded**: a run carrying the label whose launch completed is bound as
+  the continuation.
+- **abandoned**: anything else. Every run carrying the label whose launch did
+  not complete ends `launch-failed`, so nothing waits on it, and the
+  reservation is withdrawn. The old run's `abandoned` list records the
+  command, the reason and whether the reroute's own interrupt had ended the
+  run. When it had, the session is kept, and
+  `agent-delegate resume HANDLE --variant VARIANT --brief FILE` continues
+  the work; `wait` on the old handle returns the run's end and says the
+  reroute was abandoned.
+
+| The handoff ended | The reservation concludes |
+| --- | --- |
+| before it interrupted the run | abandoned; the run keeps its route |
+| after signalling the run, before the run ended | stays pending until the run ends, then as the next row |
+| after the interrupt ended the run, before a launch | abandoned; `resume` continues the session |
+| during a launch, before its supervisor and child were recorded | abandoned; that run ends `launch-failed` |
+| after a launch completed | forwarded to that run |
+
+A reservation stands while the run its reroute signalled has not ended.
+`status HANDLE` shows it: `reroute reserved:` with the interrupt's stage
+(`not-interrupted`, `interrupting`, `interrupted` or `overtaken`) and the
+handoff `running` or `gone`; `status --json` has the same under
+`route.reservation` as `stage` and `handoff`. With the handoff gone and the
+run still interrupting, `agent-delegate cancel HANDLE` stops the work, and
+repeating `agent-delegate reroute HANDLE --command-id ID` withdraws the
+reroute and leaves the run its route. Repeating a reroute that settled
+answers what it did.
+
+A cancel of the run during a reroute is a cancel of the work. It is recorded
+on the reservation, and the handoff launches no continuation after it.
+Publishing the forward moves the cancel the reservation holds at that moment
+onto the old run's record (`cancel`), and the handoff, or the next process
+to read the forward, cancels the continuation from it, whether or not the
+cancel's own command is still running. `cancel` waits for the reroute to
 settle and reaches the run doing the work. A cancel from the ACP front or
 `dash` takes the same path.
 
@@ -1403,19 +1439,22 @@ Every route change is recorded in the run's `route.json`
 read-back named another route than the run recorded: `to` is then that
 route, now in force, and `requested` the route asked for. On a resumed
 change, `requested` appears when the continuation runs another route than
-the one asked for. While a handoff
-is under way the record holds `reservation`: `command_id`, `since`, `label`,
-`interrupt` (the interrupt's cancel command id), the requested `route`,
-`requester`, `reason`, `on_behalf_of`, `trailer`, `message`, `attempts`, and
-`cancel` (`command_id`, `at`) once a cancel of the work arrived. The
+the one asked for. While a handoff is under way the record holds
+`reservation`: `command_id`, `since`, `label`, `interrupt` (the interrupt's
+cancel command id), the requested `route`, `requester`, `reason`,
+`on_behalf_of`, `trailer`, `message`, and `cancel` (`command_id`, `at`) once
+a cancel of the work arrived. A published forward keeps that cancel as the
+record's `cancel`. `abandoned` lists the reroutes withdrawn without
+forwarding the run: `command_id`, `at`, `reason` and `interrupted`. The
 continuation's history is written before the old run links to it, so
 `status` on either handle shows the route in force and every change (`route`
-in `status --json`: `in_force`, `changes`, `forwarded_from`, `forwarded_to`).
-Events mark each step: `route-changed` on the run the route applies to,
-`forward-pending` (`command_id`, `label`) when the handoff is reserved,
-`forwarded` (`to`, `command_id`) once the continuation is bound, and
-`forward-abandoned` (`command_id`, `reason`) when the reservation is
-withdrawn, leaving the old handle the run's own.
+in `status --json`: `in_force`, `changes`, `forwarded_from`, `forwarded_to`,
+`reservation` and `abandoned`). Events mark each step: `route-changed` on
+the run the route applies to, `forward-pending` (`command_id`, `label`) when
+the handoff is reserved, `forwarded` (`to`, `command_id`) once the
+continuation is bound, and `forward-abandoned` (`command_id`, `reason`,
+`interrupted`) when the reservation is withdrawn, leaving the old handle the
+run's own.
 
 #### Arc
 
@@ -3484,8 +3523,8 @@ report                 # optional Codex report
 watch.json             # durable completion notification state, when armed
 route.json             # route changes, forwarding links and a handoff's reservation
 .route.lock            # route-record write lock
-.reroute.lock          # route lock: one route change, or follow-up queueing, at a time
-reroute.log            # diagnostics of the processes carrying out a handoff
+.reroute.lock          # route lock: one route change, follow-up queueing or handoff at a time
+reroute.log            # diagnostics of the process carrying out a handoff
 exit                   # written after the child exits
 .arc-bind-claimed      # Arc-enabled runs only, while a bind is in flight or done
 .arc-end-claimed       # Arc-enabled runs only, while an end is in flight or done

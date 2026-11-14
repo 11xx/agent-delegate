@@ -125,14 +125,20 @@ print(json.dumps({'type': 'result', 'session_id': sid, 'result': 'done'}), flush
 /// ends when `gate` exists, or `gate-resume` for a resume, which exits with
 /// the status `resume-status` holds when it exists. While `slow-term` exists
 /// it ends two seconds after SIGTERM rather than at once. As `codex queue` it
-/// logs the call to `queue.jsonl` and accepts it. As `codex app-server`,
-/// which a queued follow-up resumes the session with, it ends when
-/// `gate-resume` exists.
+/// logs the call to `queue.jsonl` and accepts it; while `hold-watch-arm`
+/// exists, its `--help` probe, which arming a completion watch makes, marks
+/// `watch-arm-waiting` and waits. As `codex app-server`, which a queued
+/// follow-up resumes the session with, it ends when `gate-resume` exists.
 const CODEX: &str = r#"#!/usr/bin/env python3
 import json, os, signal, sys, time
 d = os.environ['FAKE_DIR']
 args = sys.argv[1:]
 if args and args[0] == 'queue':
+    hold = os.path.join(d, 'hold-watch-arm')
+    if '--help' in args and os.path.exists(hold):
+        open(os.path.join(d, 'watch-arm-waiting'), 'w').close()
+        while os.path.exists(hold):
+            time.sleep(0.02)
     with open(os.path.join(d, 'queue.jsonl'), 'a') as f:
         f.write(json.dumps(args) + '\n')
     if '--help' in args:
@@ -224,10 +230,15 @@ while not os.path.exists(os.path.join(d, 'gate')):
 respond({'type': 'agent_settled'})
 "#;
 
-/// An `arc` that logs each call and names a dispatch event.
+/// An `arc` that logs each call and names a dispatch event. While
+/// `block-dispatch` exists, a dispatch marks `at-dispatch` and waits.
 const ARC: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_DIR/arc.log"
 if [ "$2" = dispatch ]; then
+  if [ -e "$FAKE_DIR/block-dispatch" ]; then
+    : > "$FAKE_DIR/at-dispatch"
+    while [ -e "$FAKE_DIR/block-dispatch" ]; do sleep 0.02; done
+  fi
   printf 'event: 01DISPATCH%s\n' "$(wc -l < "$FAKE_DIR/arc.log" | tr -d ' ')"
 fi
 exit 0
@@ -454,6 +465,19 @@ impl Fixture {
             .unwrap()
     }
 
+    /// The process carrying out a reservation of run `handle`.
+    fn handoff_pid(&self, handle: &str) -> Option<i32> {
+        let dir = self.run_dir(handle);
+        fs::read_dir("/proc").ok()?.flatten().find_map(|entry| {
+            let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+            let cmdline = fs::read(entry.path().join("cmdline")).ok()?;
+            let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
+            (args.contains(&b"__reroute".as_slice())
+                && args.contains(&dir.as_os_str().as_encoded_bytes()))
+            .then_some(pid)
+        })
+    }
+
     fn wait_for(&self, what: &str, mut ready: impl FnMut() -> bool) {
         let limit = Duration::from_secs(20).mul_f64(run_wait::load_scale());
         let started = Instant::now();
@@ -466,6 +490,9 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        for hold in ["block-dispatch", "hold-watch-arm", "hold-handoff"] {
+            let _ = fs::remove_file(self.root.join(hold));
+        }
         for gate in ["gate", "gate-resume"] {
             let _ = fs::write(self.root.join(gate), "");
         }
@@ -494,6 +521,45 @@ fn finish(mut child: Child, limit: Duration) -> Option<Output> {
 
 fn still_running(child: &mut Child) -> bool {
     child.try_wait().unwrap().is_none()
+}
+
+/// Kill process `pid` at once.
+fn kill(pid: i32) {
+    // SAFETY: kill(2) with a pid the test found running.
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+}
+
+/// Wait up to `limit` for each of `children` to exit, answering their
+/// outputs; one still running then is killed and the test fails.
+fn finish_all(children: Vec<Child>, limit: Duration, what: &str) -> Vec<Output> {
+    let started = Instant::now();
+    let mut outputs = Vec::new();
+    for mut child in children {
+        let left = limit.saturating_sub(started.elapsed());
+        let pid = child.id();
+        match finish_ref(&mut child, left) {
+            Some(()) => outputs.push(child.wait_with_output().unwrap()),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{what} {pid} never returned");
+            }
+        }
+    }
+    outputs
+}
+
+fn finish_ref(child: &mut Child, limit: Duration) -> Option<()> {
+    let started = Instant::now();
+    while started.elapsed() < limit {
+        if child.try_wait().unwrap().is_some() {
+            return Some(());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    None
 }
 
 /// Claim: a route routing refuses (a prohibited tier), another backend and
@@ -1181,14 +1247,14 @@ fn the_handoff_outlives_the_reroute_command() {
     assert_eq!(fixture.runs().len(), 2);
 }
 
-/// Claim: a handoff that ends at any of its steps is recovered from the
-/// reservation it left: before the interrupt the run keeps its route and
-/// the reroute says it was not applied; after the interrupt the
-/// continuation is launched by a later attempt; after the launch the
-/// continuation that started is bound, not launched again. Rejects
-/// abandoning interrupted work, and a second continuation.
+/// Claim: a handoff that ends at any of its steps is concluded from the
+/// reservation it left, never launched again: before the interrupt the run
+/// keeps its route; after the interrupt and before the launch the reroute is
+/// abandoned on the run, which says that resuming its session continues the
+/// work; after the launch the continuation that started is bound. Rejects a
+/// second launch of one reroute, and a reservation nothing concludes.
 #[test]
-fn a_handoff_ended_at_any_step_is_recovered() {
+fn a_handoff_ended_at_any_step_is_concluded() {
     for step in ["reserved", "interrupted", "launched"] {
         let fixture = Fixture::new();
         let old = fixture.run("codex", &["--no-steerable", "--no-watch"]);
@@ -1198,25 +1264,146 @@ fn a_handoff_ended_at_any_step_is_recovered() {
             .env("AGENT_DELEGATE_REROUTE_FAULT", step)
             .output()
             .unwrap();
+        let record = fixture.record(&old);
+        assert!(record["reservation"].is_null(), "{step}: {record}");
+        if step == "launched" {
+            assert!(output.status.success(), "{step}: {}", text(&output.stderr));
+            let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(answer["applied"], "resumed", "{step}: {answer}");
+            let new = answer["run"].as_str().unwrap();
+            assert_eq!(record["forwarded_to"], new, "{step}");
+            assert_eq!(fixture.runs().len(), 2, "{step}");
+            assert_eq!(fixture.lines("launches.jsonl").len(), 2, "{step}");
+            continue;
+        }
+        assert!(!output.status.success(), "{step}: {}", text(&output.stdout));
+        assert_eq!(fixture.runs(), vec![old.clone()], "{step}");
+        assert_eq!(fixture.lines("launches.jsonl").len(), 1, "{step}");
+        let abandoned = &record["abandoned"][0];
         if step == "reserved" {
-            assert!(!output.status.success(), "{step}: {}", text(&output.stdout));
             assert!(
                 text(&output.stderr).contains("before it interrupted the run"),
                 "{step}: {}",
                 text(&output.stderr)
             );
             assert!(fixture.exit(&old).is_none(), "{step}");
-            assert_eq!(fixture.runs(), vec![old.clone()], "{step}");
-            continue;
+            assert_eq!(abandoned["interrupted"], false, "{step}: {record}");
+        } else {
+            assert!(
+                text(&output.stderr).contains(&format!("agent-delegate resume {old}")),
+                "{step}: {}",
+                text(&output.stderr)
+            );
+            assert_eq!(fixture.exit(&old).unwrap()["kind"], "cancelled", "{step}");
+            assert_eq!(abandoned["interrupted"], true, "{step}: {record}");
         }
-        assert!(output.status.success(), "{step}: {}", text(&output.stderr));
-        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(answer["applied"], "resumed", "{step}: {answer}");
-        let new = answer["run"].as_str().unwrap();
-        assert_eq!(fixture.record(&old)["forwarded_to"], new, "{step}");
-        assert_eq!(fixture.runs().len(), 2, "{step}");
-        assert_eq!(fixture.lines("launches.jsonl").len(), 2, "{step}");
     }
+}
+
+/// Claim: a handoff that ends once the continuation's metadata is published
+/// and before its launch records a supervisor and child, with the reroute
+/// command gone too, is concluded by the readers that come next: the
+/// continuation that never started ends launch-failed, the reroute is
+/// abandoned on the old run, and two waiters on the old handle both return
+/// in bounded time, saying the reroute was abandoned. Rejects forwarding to
+/// a run that never ran, which leaves every waiter waiting forever.
+#[test]
+fn a_continuation_that_never_finished_launching_is_failed_not_forwarded_to() {
+    let fixture = Fixture::new();
+    let old = fixture.run(
+        "codex",
+        &[
+            "--no-steerable",
+            "--no-watch",
+            "--arc",
+            "--change",
+            "change-1",
+        ],
+    );
+    fixture.open("block-dispatch");
+    let mut reroute = fixture.spawn(&["reroute", &old, "--variant", "high", "--json"]);
+    fixture.wait_for("the continuation's dispatch", || {
+        fixture.root.join("at-dispatch").exists()
+    });
+    let handoff = fixture.handoff_pid(&old).expect("no handoff process");
+    kill(handoff);
+    reroute.kill().unwrap();
+    reroute.wait().unwrap();
+    fixture.wait_for("the handoff's end", || !is_alive(handoff as u64));
+    let [new] = <[String; 1]>::try_from(
+        fixture
+            .runs()
+            .into_iter()
+            .filter(|handle| *handle != old)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert!(fixture.meta(&new)["supervisor_pid"].is_null());
+    let waiters = vec![fixture.spawn_wait(&old), fixture.spawn_wait(&old)];
+    for output in finish_all(waiters, Duration::from_secs(30), "a waiter") {
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(answer["handle"], old.as_str(), "{answer}");
+        assert!(
+            text(&output.stderr).contains("which was abandoned"),
+            "{}",
+            text(&output.stderr)
+        );
+    }
+    assert_eq!(fixture.exit(&new).unwrap()["kind"], "launch-failed");
+    let record = fixture.record(&old);
+    assert!(record["forwarded_to"].is_null(), "{record}");
+    assert!(record["reservation"].is_null(), "{record}");
+    assert_eq!(record["abandoned"][0]["interrupted"], true, "{record}");
+    assert_eq!(fixture.lines("launches.jsonl").len(), 1);
+}
+
+/// Claim: a cancel recorded on the reservation while the handoff is binding
+/// the continuation reaches the continuation after the cancel's own command
+/// is gone: the publication moves the cancel onto the old run's record, and
+/// the continuation is cancelled from it. Rejects a publication that clears
+/// the reservation with the cancel it held, leaving the work running.
+#[test]
+fn a_cancel_recorded_during_publication_reaches_the_continuation() {
+    const THREAD: &str = "019f0000-0000-7000-8000-0000000000c8";
+    let fixture = Fixture::new();
+    let rollout = fixture
+        .root
+        .join(".codex/sessions/2026/10/24")
+        .join(format!("rollout-2026-10-24T12-00-00-000Z-{THREAD}.jsonl"));
+    fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+    fs::write(
+        &rollout,
+        format!(
+            "{}\n",
+            serde_json::json!({"type": "session_meta", "payload": {"id": THREAD}})
+        ),
+    )
+    .unwrap();
+    let old = fixture.run("codex", &["--no-steerable", "--no-watch"]);
+    let watched = fixture.invoke(&["watch", &old, "--notify", THREAD]);
+    assert!(watched.status.success(), "{}", text(&watched.stderr));
+    fixture.open("hold-watch-arm");
+    let reroute = fixture.spawn(&["reroute", &old, "--variant", "high", "--json"]);
+    fixture.wait_for("the watch's arming", || {
+        fixture.root.join("watch-arm-waiting").exists()
+    });
+    let mut cancel = fixture.spawn(&["cancel", &old, "--command-id", "operator-stop", "--json"]);
+    fixture.wait_for("the cancel on the reservation", || {
+        fixture.record(&old)["reservation"]["cancel"]["command_id"] == "operator-stop"
+    });
+    cancel.kill().unwrap();
+    cancel.wait().unwrap();
+    fs::remove_file(fixture.root.join("hold-watch-arm")).unwrap();
+    let output = finish(reroute, Duration::from_secs(60)).expect("the reroute never returned");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let new = answer["run"].as_str().unwrap();
+    fixture.wait_for("the continuation's end", || fixture.exit(new).is_some());
+    assert_eq!(fixture.exit(new).unwrap()["kind"], "cancelled");
+    assert_eq!(
+        fixture.record(&old)["cancel"]["command_id"],
+        "operator-stop"
+    );
 }
 
 /// Claim: everything an interrupt-and-resume fallback needs is established
@@ -1288,6 +1475,42 @@ fn a_partial_switch_left_by_an_abandoned_reroute_is_recorded() {
             .is_some_and(|reason| reason.contains("invented-lesser")),
         "{record}"
     );
+}
+
+/// Claim: `status` shows a standing reservation, how far its interrupt got
+/// and whether its handoff process is alive. Rejects a reservation that
+/// shows nowhere until a reader concludes it.
+#[test]
+fn status_shows_a_standing_reservation_and_its_handoff() {
+    let fixture = Fixture::new();
+    let old = fixture.run("codex", &["--no-steerable", "--no-watch"]);
+    let hold = fixture.root.join("hold-handoff");
+    fs::write(&hold, "").unwrap();
+    let reroute = fixture
+        .command()
+        .args(["reroute", &old, "--variant", "high", "--json"])
+        .env(
+            "AGENT_DELEGATE_REROUTE_HOLD",
+            format!("interrupted:{}", hold.display()),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    fixture.wait_for("the interrupt", || fixture.exit(&old).is_some());
+    let reservation = fixture.status(&old)["route"]["reservation"].clone();
+    assert_eq!(reservation["handoff"], "running", "{reservation}");
+    assert_eq!(reservation["stage"], "interrupted", "{reservation}");
+    let shown = fixture.invoke(&["status", &old]);
+    assert!(
+        text(&shown.stdout).contains("reroute reserved:"),
+        "{}",
+        text(&shown.stdout)
+    );
+    fs::remove_file(&hold).unwrap();
+    let output = finish(reroute, Duration::from_secs(60)).expect("the reroute never returned");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(fixture.status(&old)["route"]["reservation"].is_null());
 }
 
 /// Claim: the continuation is watched for exactly the session the old run

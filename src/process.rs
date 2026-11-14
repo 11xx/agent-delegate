@@ -3029,6 +3029,33 @@ fn recorded_process_gone(pid: Option<u32>, start: Option<u64>) -> bool {
     }
 }
 
+/// End `paths` launch-failed with `reason`: its launcher is gone, and its
+/// supervisor and child were not both recorded, so the launch will never
+/// complete. A supervisor still starting finds the exit and starts nothing,
+/// or stops the child it started; a child recorded after that check is
+/// stopped here.
+pub fn fail_unlaunched(paths: &RunPaths, reason: &str) -> Result<()> {
+    paths.write_terminal_once(
+        &ExitRecord {
+            kind: None,
+            signal: None,
+            status: 1,
+            end_timestamp: Utc::now(),
+            reason: Some(reason.to_owned()),
+        },
+        "launch-failed",
+    )?;
+    let meta = paths.read_meta()?;
+    if let (Some(pid), StopAttempt::Terminated) = (meta.child_pid, validate_ordinary_child(&meta)) {
+        // SAFETY: kill(2) on the process group of a child whose recorded
+        // start identity was just validated.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    Ok(())
+}
+
 pub fn reconcile_lost_executor(paths: &RunPaths) -> Result<Option<ExitRecord>> {
     let meta = paths.read_meta()?;
     if meta.hosted.is_some() {
