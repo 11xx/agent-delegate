@@ -266,7 +266,7 @@ impl Fixture {
             TEST_SLICE.to_owned()
         } else {
             format!(
-                "agent-delegate-test-memory-{}-{index}.slice",
+                "agent-delegate-test-memory{}_{index}.slice",
                 std::process::id()
             )
         };
@@ -317,6 +317,7 @@ impl Fixture {
         command
             .env("PATH", path)
             .env("HOME", &self.root)
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
             .env("XDG_STATE_HOME", &self.state)
             .env("CLAUDE_CONFIG_DIR", self.state.join("claude"))
             .env("CODEX_HOME", self.state.join("codex"))

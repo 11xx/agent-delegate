@@ -314,7 +314,7 @@ impl Fixture {
         let mut fixture = Self::new();
         fs::remove_file(fixture.bin.join("systemctl")).unwrap();
         fixture.slice = Some(format!(
-            "agent-delegate-test-reroute-{}_{}.slice",
+            "agent-delegate-test-reroute{}_{}.slice",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -328,6 +328,7 @@ impl Fixture {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-delegate"));
         command
             .env("PATH", path)
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
             .env("XDG_STATE_HOME", &self.state)
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("HOME", &self.root)
@@ -2080,7 +2081,10 @@ fn orphan_an_unrecorded_backend(fixture: &Fixture, scoped: bool) -> (String, Str
     reroute.wait().unwrap();
     kill(supervisor as i32);
     fixture.wait_for("the supervisor's end", || !is_alive(u64::from(supervisor)));
-    assert!(fixture.exit(&new).is_none(), "the launch was already failed");
+    assert!(
+        fixture.exit(&new).is_none(),
+        "the launch was already failed"
+    );
     assert!(fixture.record(&old)["reservation"].is_object());
     if scoped {
         let backend: Value = serde_json::from_slice(
