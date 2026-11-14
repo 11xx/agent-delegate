@@ -1,6 +1,8 @@
 mod common;
 #[path = "common/process_state.rs"]
 mod process_state;
+#[path = "common/run_wait.rs"]
+mod run_wait;
 #[path = "common/slice_guard.rs"]
 mod slice_guard;
 use common::executable;
@@ -2174,11 +2176,16 @@ fn guardian_exits_on_terminal_run_while_waiter_is_stopped() {
     assert!(gone);
 }
 
+/// An output-producing round expires as task-timeout, retains uncertainty,
+/// and stays terminal after cancellation. Rejects a lost or misclassified deadline.
 #[test]
 fn computer_use_round_deadline_records_uncertain_output_and_is_idempotent() {
     let mut fixture = ComputerUseFixture::new();
-    let handle = fixture.launch("loop", 1, 1);
-    let waited = fixture.wait(&handle, 5);
+    let round_timeout = Duration::from_secs(5)
+        .mul_f64(run_wait::load_scale())
+        .as_secs();
+    let handle = fixture.launch("loop", round_timeout, round_timeout * 2);
+    let waited = fixture.wait(&handle, round_timeout + 5);
     assert_eq!(waited.status.code(), Some(137));
     assert!(String::from_utf8_lossy(&waited.stderr).contains("task-timeout"));
 
@@ -2366,11 +2373,29 @@ fn computer_use_rounds_get_fresh_cu_sessions_without_losing_backend_context() {
     assert_eq!(calls.matches("session end").count(), 2);
 }
 
+/// Updating an action's explanation preserves reservation ownership and cleanup.
+/// Rejects matching ownership against mutable action details.
 #[test]
 fn computer_use_release_survives_a_worker_action_that_explains_itself() {
     let mut fixture = ComputerUseFixture::new();
-    let handle = fixture.launch("why", 3, 2);
-    let waited = fixture.wait(&handle, 5);
+    let timeout = run_wait::QUIET.mul_f64(run_wait::load_scale()).as_secs();
+    let handle = fixture.launch("why", timeout, timeout);
+    let paths = fixture.paths(&handle);
+    run_wait::until(
+        &paths,
+        "the worker action and reservation cleanup settle",
+        || {
+            paths.read_exit().unwrap().is_some()
+                && paths
+                    .read_meta()
+                    .unwrap()
+                    .lifecycle
+                    .is_some_and(|lifecycle| {
+                        lifecycle.cu_reservation_cleanup != Some(WorkerCleanupState::Pending)
+                    })
+        },
+    );
+    let waited = fixture.wait(&handle, 0);
     assert_eq!(
         waited.status.code(),
         Some(0),
@@ -2378,7 +2403,6 @@ fn computer_use_release_survives_a_worker_action_that_explains_itself() {
         String::from_utf8_lossy(&waited.stderr)
     );
 
-    let paths = fixture.paths(&handle);
     let exit = paths.read_exit().unwrap().unwrap();
     assert_eq!(exit.reason, None, "the round ends cleanly: {exit:?}");
     let lifecycle = paths.read_meta().unwrap().lifecycle.unwrap();
