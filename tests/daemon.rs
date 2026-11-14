@@ -1,5 +1,7 @@
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/process_state.rs"]
+mod process_state;
 #[path = "common/slice_guard.rs"]
 mod slice_guard;
 use agent_delegate::{events, RunStore};
@@ -364,7 +366,7 @@ fn supervisor_loss_is_unknown_even_while_the_proxy_survives() {
         thread::sleep(Duration::from_millis(20));
     };
     let proxy = meta.codex_daemon.unwrap().proxy_pid.unwrap();
-    assert!(agent_delegate::is_process_alive(proxy));
+    assert!(process_state::is_alive(proxy));
     assert!(Command::new("kill")
         .args(["-KILL", &meta.supervisor_pid.unwrap().to_string()])
         .status()
@@ -379,7 +381,7 @@ fn supervisor_loss_is_unknown_even_while_the_proxy_survives() {
     };
     assert_eq!(exit.kind.as_deref(), Some("executor-lost"));
     assert!(exit.reason.unwrap().contains("unknown"));
-    assert!(agent_delegate::is_process_alive(proxy));
+    assert!(process_state::is_alive(proxy));
     let _ = Command::new("kill")
         .args(["-KILL", &proxy.to_string()])
         .status();

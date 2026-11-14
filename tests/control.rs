@@ -1,5 +1,7 @@
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/process_state.rs"]
+mod process_state;
 #[path = "common/run_wait.rs"]
 mod run_wait;
 #[path = "common/slice_guard.rs"]
@@ -1309,7 +1311,7 @@ fn codex_rejects_without_a_live_turn_and_cancellation_stops_server() {
         .unwrap();
     fixture.wait_for(|| paths.read_exit().unwrap().is_some());
     assert_ne!(paths.read_exit().unwrap().unwrap().status, 0);
-    assert!(!agent_delegate::is_process_alive(
+    assert!(!process_state::is_alive(
         paths.read_meta().unwrap().child_pid.unwrap()
     ));
 }
