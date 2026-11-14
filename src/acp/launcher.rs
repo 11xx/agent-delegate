@@ -570,6 +570,11 @@ impl Launcher {
                         .clone()
                         .or_else(|| retained_report(&paths))
                     {
+                        if matches!(&outcome, Outcome::Ended { event, data } if event == "exited" && data["status"] == 0)
+                            && turn.final_message().as_deref() != Some(&message)
+                        {
+                            turn.update(Update::AgentMessage(message.clone()));
+                        }
                         turn.retain_final_message(message);
                     }
                     deliver(session, &paths);

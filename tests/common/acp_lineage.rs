@@ -15,6 +15,9 @@ with open(root+'/bridge.jsonl','a') as f:
 if a['mode']=='async':
     print(json.dumps({'structuredContent':{'taskId':'task:'+handle,'childThreadId':'thread:'+handle},'isError':False}))
     sys.exit(0)
+until=time.monotonic()+60
+while os.path.exists(root+'/bridge.fail-late') and time.monotonic()<until:
+    time.sleep(0.02)
 if os.path.exists(root+'/bridge.fail'):
     print('bridge refused '+os.environ['T3_ACP_MCP_AUTHORIZATION'],file=sys.stderr)
     sys.exit(1)
@@ -47,7 +50,9 @@ impl Fixture {
             &brief,
             format!(
                 "scenario: hold\n{}\n{name}",
-                if name.starts_with("failing-") {
+                if name.starts_with("final-hold-") {
+                    "scenario: final-hold"
+                } else if name.starts_with("failing-") {
                     "scenario: fail"
                 } else {
                     ""
@@ -650,5 +655,43 @@ fn lineage_swarm_stop_cancels_lanes() {
     });
     assert_eq!(swarm_state(&f)["paused"], true);
     assert!(controller.wait().unwrap().success());
+    front.close();
+}
+
+/// Claim: a late projection diagnostic stays visible without becoming the
+/// delegated run's result. Rejects ending a successful turn with a bridge
+/// warning after the backend's final reply has already streamed.
+#[test]
+fn lineage_projection_warning_preserves_parent_result() {
+    let f = Fixture::new();
+    let parent = f.lineage_run("final-hold-parent", None);
+    let executor = f.meta(&parent)["session_id"].as_str().unwrap().to_owned();
+    let child = f.lineage_run("child", Some(&executor));
+    fs::write(f.root.join("bridge.fail"), "").unwrap();
+    fs::write(f.root.join("bridge.fail-late"), "").unwrap();
+    let mut front = f.lineage_front("parent-thread");
+    let (session, id) = view(&mut front, &f, &parent);
+    wait_for("projection call", || f.bridge_calls().len() == 1);
+    fs::write(f.root.join("final-hold-parent.done"), "").unwrap();
+    front.until(
+        &session,
+        "backend final reply",
+        says("final: final-hold-parent"),
+    );
+    fs::remove_file(f.root.join("bridge.fail-late")).unwrap();
+    front.until(
+        &session,
+        "late projection warning",
+        says("Descendants are not shown"),
+    );
+    fs::write(f.root.join("final-hold-parent.done.exit"), "").unwrap();
+    assert_eq!(front.answer(id)["result"]["stopReason"], "end_turn");
+    f.finish_lineage("child", &child);
+    assert!(
+        front
+            .agent_text(&session)
+            .ends_with("final: final-hold-parent"),
+        "projection warning replaced the run result"
+    );
     front.close();
 }

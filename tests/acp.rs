@@ -133,6 +133,7 @@ esac
 /// `$BACKEND_GATE`;
 /// `scenario: fail` exits 3. Its
 /// final message is `final: ` and its prompt's last line.
+/// `scenario: final-hold` waits after that reply for `$BACKEND_GATE.exit`.
 /// A steer containing `linger` keeps the run alive four more seconds. A
 /// control request on its input is answered with success and its request
 /// logged to `$BACKEND_LOG.control`; `apply_flag_settings` changes the
@@ -221,6 +222,10 @@ if 'scenario: hold' in text:
                     time.sleep(4)
             break
 record('assistant', [{'type': 'text', 'text': 'final: ' + last}])
+if 'scenario: final-hold' in text:
+    until = time.monotonic() + 60
+    while not os.path.exists(os.environ['BACKEND_GATE'] + '.exit') and time.monotonic() < until:
+        time.sleep(0.02)
 print(json.dumps({'type': 'result', 'session_id': sid, 'result': 'final: ' + last}), flush=True)
 sys.exit(3 if 'scenario: fail' in text else 0)
 "#;
