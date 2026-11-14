@@ -52,7 +52,10 @@
 //!   answered `stopReason: "cancelled"`; the cancel claims the answer before
 //!   it stops the turn, so the turn never answers it first. A cancel that
 //!   cannot be recorded is carried out directly before the answer, writing
-//!   no session record, or is reported in the thread when it fails. A
+//!   no session record, or is reported in the thread when it fails. That
+//!   direct cancel is all such a Stop guarantees: no other front serving the
+//!   conversation is told, so text one holds for the run is still delivered
+//!   when the run ended on its own before the cancel reached it. A
 //!   cancel reaches a turn at every stage: while its route resolves, which
 //!   is abandoned, while it waits for another process's launch, and in the
 //!   seam. Every recorded Stop advances the conversation's stop generation

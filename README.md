@@ -984,9 +984,12 @@ the window ended waits for the cancel, then resumes the cancelled run.
 
 A cancel the front cannot record, such as on an unwritable session store,
 is carried out at once instead, and the prompt is answered after it; it
-writes no session record, and text another front holds for the cancelled run
-is dropped because the run's end is a cancellation. When the direct cancel
-fails too the thread says so, and nothing records the Stop. A front
+writes no session record. That direct cancel is all such a Stop guarantees.
+The front cannot tell another front serving the same conversation, so text
+that front holds for the run is dropped when the cancel ends the run, but is
+still delivered if the run ended on its own before the cancel reached it.
+When the direct cancel fails too the thread says so, and nothing records the
+Stop. A front
 that dies between reading a cancel and answering it leaves the prompt
 unanswered and the cancel possibly unrecorded.
 

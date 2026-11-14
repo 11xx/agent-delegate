@@ -109,7 +109,9 @@ ACP FRONT (T3 CODE)
   window, by any front on the thread, withdraws it once the run takes the
   prompt; otherwise the run is cancelled when the window ends. A cancel that
   cannot be recorded is carried out before the answer, or reported in the
-  thread. A front that ends carries out its pending cancels first; a cancel
+  thread; that direct cancel is all it guarantees: another front serving the
+  conversation is not told, and text it holds for the run is still delivered
+  if the run ended on its own before the cancel reached it. A front that ends carries out its pending cancels first; a cancel
   that fails stays pending and is retried, one still failing at exit is
   reported in the thread, and the next prompt carries it out. No front holds
   a thread's update lock while it awaits a cancel, a run or a timer; a prompt
