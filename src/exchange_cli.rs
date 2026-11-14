@@ -59,12 +59,12 @@ fn source_id(entry: &Entry) -> String {
     format!("source:{hash:016x}")
 }
 
-/// The row saying the run's end was the interrupt of an abandoned reroute,
-/// from its notice.
-fn abandoned_row(notice: Value) -> Value {
+/// The row of kind `kind` carrying a reroute notice: an abandoned reroute
+/// whose interrupt ended the run, or one a continuation's scope holds.
+fn notice_row(kind: &str, notice: Value) -> Value {
     let mut row = notice;
     row["rendered"] = row["message"].clone();
-    row["kind"] = json!("abandoned-reroute");
+    row["kind"] = json!(kind);
     row
 }
 
@@ -187,7 +187,7 @@ fn run_inner(
                     out,
                     options.json_output,
                     handle,
-                    abandoned_row(notice.json()),
+                    notice_row("abandoned-reroute", notice.json()),
                 )?;
             }
         }
@@ -210,9 +210,14 @@ fn run_inner(
                 emit(out, options.json_output, handle, row)?;
             }
             Some(Item::Terminal(Outcome::Ended { data, .. })) => {
-                if data["abandoned_reroute"].is_object() {
-                    let row = abandoned_row(data["abandoned_reroute"].clone());
-                    emit(out, options.json_output, handle, row)?;
+                for (field, kind) in [
+                    ("abandoned_reroute", "abandoned-reroute"),
+                    ("held_reroute", "held-reroute"),
+                ] {
+                    if data[field].is_object() {
+                        let row = notice_row(kind, data[field].clone());
+                        emit(out, options.json_output, handle, row)?;
+                    }
                 }
                 return Ok(0);
             }

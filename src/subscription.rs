@@ -410,8 +410,26 @@ impl Subscription {
         }
         if let Some(outcome) = &self.cursor.outcome {
             match crate::reroute::forward(&self.paths)? {
-                // The run is being rerouted: its end is not the work's.
-                crate::reroute::Forward::Pending => {}
+                // The run is being rerouted: its end is not the work's, unless
+                // a continuation's scope holds the reroute, which ends the
+                // subscription saying so.
+                crate::reroute::Forward::Pending => {
+                    if let (Outcome::Ended { event, data }, Some(notice)) =
+                        (outcome, crate::reroute::held_reroute(&self.paths))
+                    {
+                        let mut data = data.clone();
+                        if !data.is_object() {
+                            data = serde_json::json!({});
+                        }
+                        data["held_reroute"] = notice.json();
+                        self.cursor
+                            .pending
+                            .push_back(Item::Terminal(Outcome::Ended {
+                                event: event.clone(),
+                                data,
+                            }));
+                    }
+                }
                 crate::reroute::Forward::To(handle) => self.forward_to(&handle)?,
                 crate::reroute::Forward::None => {
                     let outcome = with_abandoned_reroute(&self.paths, outcome.clone());

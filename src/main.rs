@@ -3505,10 +3505,16 @@ fn command_cancel(args: CancelArgs) -> Result<()> {
                 outcome = cancel_through_reroutes(&paths, &command_id, args.reason.as_deref())?;
             }
             agent_delegate::reroute::Settled::Pending => {
-                eprintln!(
-                    "agent-delegate: {} is being rerouted and its handoff has not settled; the cancel is recorded on the reroute, which carries it to the work",
-                    paths.handle
-                );
+                match agent_delegate::reroute::held_reroute(&paths) {
+                    Some(notice) => eprintln!(
+                        "agent-delegate: the cancel is recorded on the reroute, which carries it to the work. {}",
+                        notice.text
+                    ),
+                    None => eprintln!(
+                        "agent-delegate: {} is being rerouted and its handoff has not settled; the cancel is recorded on the reroute, which carries it to the work",
+                        paths.handle
+                    ),
+                }
                 break;
             }
             _ => break,
@@ -3575,6 +3581,7 @@ fn route_status(paths: &RunPaths, meta: &RunMeta) -> serde_json::Value {
         "reservation": reservation,
         "abandoned": record.abandoned,
         "abandoned_reroute": agent_delegate::reroute::abandoned_reroute(paths).map(|notice| notice.json()),
+        "held_reroute": agent_delegate::reroute::held_reroute(paths).map(|notice| notice.json()),
     })
 }
 
@@ -3646,7 +3653,9 @@ fn render_route_status(paths: &RunPaths) -> Option<String> {
             reservation.label,
             stage.unwrap_or("unknown")
         ));
-        if state == "gone" && stage == Some("interrupting") {
+        if let Some(notice) = agent_delegate::reroute::held_reroute(paths) {
+            lines.push(format!("  {}", notice.text));
+        } else if state == "gone" && stage == Some("interrupting") {
             lines.push(format!(
                 "  the run has not ended since the reroute interrupted it; `agent-delegate cancel {handle}` stops the work, and `agent-delegate reroute {handle} --command-id {}` withdraws the reroute",
                 reservation.command_id,
@@ -3918,6 +3927,7 @@ fn reroute_once(
         trailer: trailer.clone(),
         message: message.clone(),
         cancel: None,
+        held: None,
     };
     // Everything an interrupt-and-resume continuation needs is established
     // before the first command that can change the backend, so a live
@@ -4003,10 +4013,15 @@ fn hand_off(
                     .unwrap_or_else(|| format!("its handoff process ended with {status}"));
                 bail!("run {} was not rerouted: {why}", paths.handle);
             }
-            agent_delegate::reroute::Forward::Pending if Instant::now() >= deadline => bail!(
+            agent_delegate::reroute::Forward::Pending if Instant::now() >= deadline => {
+                if let Some(notice) = agent_delegate::reroute::held_reroute(paths) {
+                    bail!("{}", notice.text);
+                }
+                bail!(
                 "run {handle}'s reroute has not settled: the run has not ended since the reroute interrupted it, and its reservation stands until it does. `agent-delegate cancel {handle}` stops the work; repeating `agent-delegate reroute {handle} --command-id {command_id}` withdraws the reroute and leaves the run its route",
                 handle = paths.handle,
-            ),
+            )
+            }
             agent_delegate::reroute::Forward::Pending => thread::sleep(Duration::from_millis(50)),
         }
     }
@@ -4471,6 +4486,10 @@ fn reroute_handoff(run_dir: &Path, command_id: &str) -> Result<()> {
     let meta = paths.read_meta()?;
     let session_id = continuation_session(&paths, &meta)?;
     let requested = reservation.route()?;
+    // A failed launch whose memory scope could not be shown empty holds the
+    // reservation: nothing else is launched beside it and it is not
+    // abandoned.
+    let held = std::cell::RefCell::new(None);
     let launch = |route: &Route| {
         QUIET_LAUNCH.store(true, AtomicOrdering::SeqCst);
         let started = continuation_plan(&paths, &meta, &reservation, route, &session_id).and_then(
@@ -4505,11 +4524,18 @@ fn reroute_handoff(run_dir: &Path, command_id: &str) -> Result<()> {
                     agent_delegate::reroute::Launches::InProgress => {
                         thread::sleep(Duration::from_millis(50))
                     }
+                    agent_delegate::reroute::Launches::ScopeHeld(scope) => {
+                        *held.borrow_mut() = Some(scope);
+                        return Err(error);
+                    }
                 }
             }
         })
     };
     let started = launch(&requested).or_else(|error| {
+        if held.borrow().is_some() {
+            return Err((error, anyhow::anyhow!("not attempted")));
+        }
         eprintln!(
             "agent-delegate: the continuation of run {} could not start under {}#{}: {error:#}; resuming it under its own route",
             paths.handle, requested.model, requested.effort
@@ -4518,6 +4544,15 @@ fn reroute_handoff(run_dir: &Path, command_id: &str) -> Result<()> {
     });
     let next = match started {
         Ok(next) => next,
+        Err(_) if held.borrow().is_some() => {
+            if let Some(scope) = held.take() {
+                agent_delegate::reroute::hold(&paths, command_id, scope)?;
+            }
+            if let Some(notice) = agent_delegate::reroute::held_reroute(&paths) {
+                eprintln!("agent-delegate: {}", notice.text);
+            }
+            return Ok(());
+        }
         Err((error, fallback)) => {
             agent_delegate::reroute::abandon(
                 &paths,
@@ -4905,7 +4940,14 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
                 }
                 agent_delegate::reroute::Forward::Pending => {
                     if overall_timeout.is_some_and(|timeout| started_waiting.elapsed() >= timeout) {
-                        eprintln!("wait timeout for {}; it is being rerouted", paths.handle);
+                        match agent_delegate::reroute::held_reroute(&paths) {
+                            Some(notice) => {
+                                eprintln!("wait timeout for {}; {}", paths.handle, notice.text)
+                            }
+                            None => {
+                                eprintln!("wait timeout for {}; it is being rerouted", paths.handle)
+                            }
+                        }
                         print_wait_outcome(&paths, args.json, "timeout", None)?;
                         return Ok(Some(WAIT_TIMEOUT_EXIT));
                     }
@@ -5303,6 +5345,9 @@ fn print_wait_outcome(
         });
         if let Some(evidence) = evidence {
             object["evidence"] = evidence.into();
+        }
+        if let Some(notice) = agent_delegate::reroute::held_reroute(paths) {
+            object["held_reroute"] = notice.json();
         }
         outln!("{}", serde_json::to_string(&object)?);
     }

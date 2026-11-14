@@ -1754,6 +1754,172 @@ fn a_scoped_backend_started_but_unrecorded_ends_with_its_scope() {
 }
 
 fn abandoned_after_an_unrecorded_backend(fixture: Fixture, scoped: bool) {
+    let (old, new, started) = orphan_an_unrecorded_backend(&fixture, scoped);
+    finish_all(
+        vec![fixture.spawn_wait(&old)],
+        Duration::from_secs(60),
+        "wait",
+    );
+    assert_eq!(fixture.exit(&new).unwrap()["kind"], "launch-failed");
+    assert!(fixture.record(&old)["abandoned"][0].is_object());
+    fixture.wait_for("the backend's end", || {
+        started.iter().all(|pid| !is_alive(u64::from(*pid)))
+    });
+}
+
+/// Claim: recovery of a scoped launch from a reader that cannot reach the
+/// user manager ends the launch failed and abandons the reroute only once
+/// no process is left in the launch's scope, killing the scope through its
+/// control group when the manager cannot stop it; failing that, the
+/// reservation stands and says why. Rejects a recovery that ignores a
+/// failed stop and reports the work stopped while its backend lives.
+#[test]
+fn a_scoped_launch_recovered_without_the_bus_fails_only_once_its_scope_is_empty() {
+    let Some(fixture) = Fixture::with_user_manager() else {
+        eprintln!("skipping scoped launch test: no user manager starts a memory scope here");
+        return;
+    };
+    let (old, new, started) = orphan_an_unrecorded_backend(&fixture, true);
+    let waited = fixture
+        .command()
+        .args(["wait", &old, "--json", "--timeout", "10"])
+        .args(["--allow-watched-wait", "--reason", "test"])
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .output()
+        .unwrap();
+    let alive: Vec<_> = started
+        .iter()
+        .filter(|pid| is_alive(u64::from(**pid)))
+        .collect();
+    let record = fixture.record(&old);
+    if record["reservation"]["held"].is_object() {
+        eprintln!("the scope was retained: {}", record["reservation"]["held"]);
+        let answer: Value = serde_json::from_slice(&waited.stdout).unwrap();
+        assert_eq!(answer["outcome"], "timeout", "{answer}");
+        assert!(answer["held_reroute"].is_object(), "{answer}");
+        assert!(record["abandoned"].is_null(), "{record}");
+    } else {
+        eprintln!("the scope was emptied by the bus-less reader");
+        assert!(
+            alive.is_empty(),
+            "scope processes {alive:?} outlived the abandonment"
+        );
+        assert_eq!(fixture.exit(&new).unwrap()["kind"], "launch-failed");
+        assert!(record["abandoned"][0].is_object(), "{record}");
+    }
+}
+
+/// Claim: a scoped launch whose scope recovery cannot empty or show empty
+/// holds the reroute: the reservation stands recording the scope and what
+/// failed, `wait` returns at its timeout and,
+/// like `status` and the run subscription's terminal item, says the reroute
+/// is held, what failed and how to empty the scope; once the scope can be
+/// emptied, the next recovery concludes it. Rejects abandoning the reroute,
+/// or reporting the work stopped, while a process of the scope may live.
+#[test]
+fn a_scoped_launch_whose_scope_cannot_be_emptied_holds_the_reroute() {
+    let Some(fixture) = Fixture::with_user_manager() else {
+        eprintln!("skipping scoped launch test: no user manager starts a memory scope here");
+        return;
+    };
+    let (old, new, started) = orphan_an_unrecorded_backend(&fixture, true);
+    let meta = fixture.meta(&new);
+    let unit = meta["memory"]["unit"].as_str().unwrap().to_owned();
+    let cgroup = meta["memory"]["cgroup"].as_str().unwrap().to_owned();
+    // With the manager unreachable and the scope's cgroup.kill and
+    // cgroup.procs closed to this user, nothing can empty the scope.
+    let scope = Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'));
+    let restrict = |kill: u32, procs: u32| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(scope.join("cgroup.kill"), fs::Permissions::from_mode(kill)).unwrap();
+        fs::set_permissions(
+            scope.join("cgroup.procs"),
+            fs::Permissions::from_mode(procs),
+        )
+        .unwrap();
+    };
+    restrict(0o000, 0o000);
+    let unreachable = |args: &[&str]| {
+        fixture
+            .command()
+            .args(args)
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .output()
+            .unwrap()
+    };
+
+    let waited = unreachable(&[
+        "wait",
+        &old,
+        "--json",
+        "--timeout",
+        "2",
+        "--allow-watched-wait",
+        "--reason",
+        "test",
+    ]);
+    let answer: Value = serde_json::from_slice(&waited.stdout).unwrap();
+    assert_eq!(answer["outcome"], "timeout", "{answer}");
+    let held = &answer["held_reroute"];
+    assert_eq!(held["run"], new.as_str(), "{held}");
+    assert_eq!(held["unit"], unit.as_str(), "{held}");
+    let failure = held["failure"].as_str().unwrap();
+    assert!(failure.contains("systemctl --user stop"), "{failure}");
+    assert!(failure.contains("cgroup.kill"), "{failure}");
+    let message = held["message"].as_str().unwrap();
+    assert!(message.contains("is held"), "{message}");
+    assert!(
+        message.contains(&format!("systemctl --user stop {unit}.scope")),
+        "{message}"
+    );
+    let stderr = text(&waited.stderr);
+    assert!(stderr.contains("is held"), "{stderr}");
+    assert!(!stderr.contains("stopped the work"), "{stderr}");
+    let record = fixture.record(&old);
+    assert!(record["abandoned"].is_null(), "{record}");
+    assert_eq!(record["reservation"]["held"]["unit"], unit.as_str());
+    assert!(
+        started.iter().any(|pid| is_alive(u64::from(*pid))),
+        "the backend is not running in its scope"
+    );
+
+    let status = unreachable(&["status", &old, "--json"]);
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert!(
+        status["route"]["held_reroute"]["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("is held")),
+        "{status}"
+    );
+    let shown = text(&unreachable(&["status", &old]).stdout);
+    assert!(shown.contains("is held"), "{shown}");
+    let followed = text(&unreachable(&["exchange", &old, "--follow", "--json"]).stdout);
+    assert!(
+        followed
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|row| row["kind"] == "held-reroute" && row["unit"] == unit.as_str()),
+        "{followed}"
+    );
+
+    restrict(0o200, 0o644);
+    finish_all(
+        vec![fixture.spawn_wait(&old)],
+        Duration::from_secs(60),
+        "wait",
+    );
+    assert_eq!(fixture.exit(&new).unwrap()["kind"], "launch-failed");
+    assert!(fixture.record(&old)["abandoned"][0].is_object());
+    assert!(started.iter().all(|pid| !is_alive(u64::from(*pid))));
+}
+
+/// Start a reroute of a new run whose continuation's supervisor is killed
+/// after starting its backend and before recording it, with the reroute's
+/// handoff and requester killed too: the old run, the continuation and the
+/// processes the supervisor had started.
+fn orphan_an_unrecorded_backend(fixture: &Fixture, scoped: bool) -> (String, String, Vec<u32>) {
     let old = fixture.run(
         "codex",
         &["--no-steerable", "--no-watch", "--memory-overcommit"],
@@ -1782,6 +1948,10 @@ fn abandoned_after_an_unrecorded_backend(fixture: Fixture, scoped: bool) {
     let meta = fixture.meta(&new);
     assert!(meta["child_pid"].is_null(), "{meta}");
     assert_eq!(meta["memory"]["unit"].is_string(), scoped, "{meta}");
+    if scoped {
+        let reported = fs::read_to_string(fixture.run_dir(&new).join("scope-cgroup")).unwrap();
+        assert_eq!(meta["memory"]["cgroup"], reported.trim(), "{meta}");
+    }
     let supervisor = meta["supervisor_pid"].as_u64().unwrap() as u32;
     let started = descendants(supervisor);
     assert!(!started.is_empty(), "the supervisor started no backend");
@@ -1791,16 +1961,7 @@ fn abandoned_after_an_unrecorded_backend(fixture: Fixture, scoped: bool) {
     reroute.kill().unwrap();
     reroute.wait().unwrap();
     fixture.wait_for("the handoff's end", || !is_alive(handoff as u64));
-    finish_all(
-        vec![fixture.spawn_wait(&old)],
-        Duration::from_secs(60),
-        "wait",
-    );
-    assert_eq!(fixture.exit(&new).unwrap()["kind"], "launch-failed");
-    assert!(fixture.record(&old)["abandoned"][0].is_object());
-    fixture.wait_for("the backend's end", || {
-        started.iter().all(|pid| !is_alive(u64::from(*pid)))
-    });
+    (old, new, started)
 }
 
 /// Every process descending from `pid`.

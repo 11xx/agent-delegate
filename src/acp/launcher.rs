@@ -782,10 +782,16 @@ impl Runs for Launcher {
             match crate::reroute::settle(&runs, &paths, Some(Instant::now() + forward_wait()))? {
                 crate::reroute::Settled::To(next) => paths = *next,
                 crate::reroute::Settled::Ended => return Ok(()),
-                crate::reroute::Settled::Pending => bail!(
-                    "run {} is being rerouted and its handoff has not settled; the Stop is recorded on the reroute, which carries it to the work",
-                    paths.handle
-                ),
+                crate::reroute::Settled::Pending => match crate::reroute::held_reroute(&paths) {
+                    Some(notice) => bail!(
+                        "the Stop is recorded on the reroute, which carries it to the work. {}",
+                        notice.text
+                    ),
+                    None => bail!(
+                        "run {} is being rerouted and its handoff has not settled; the Stop is recorded on the reroute, which carries it to the work",
+                        paths.handle
+                    ),
+                },
             }
             if paths.read_exit()?.is_some() {
                 return Ok(());
@@ -1099,19 +1105,26 @@ fn ending(paths: &RunPaths, outcome: &Outcome, answered: bool) -> Vec<String> {
     }
     texts.extend(outcome_message(handle, outcome));
     if let Outcome::Ended { data, .. } = outcome {
-        if let Some(message) = data["abandoned_reroute"]["message"].as_str() {
-            texts.push(format!("\n\n{message}"));
+        for notice in ["abandoned_reroute", "held_reroute"] {
+            if let Some(message) = data[notice]["message"].as_str() {
+                texts.push(format!("\n\n{message}"));
+            }
         }
     }
     texts
 }
 
 /// How a turn that followed a run to `outcome` ends: `refusal` when the
-/// run's end was the interrupt of an abandoned reroute, so the work stopped
-/// short of what was asked, and `end_turn` otherwise.
+/// run's end was the interrupt of a reroute that was abandoned, or is held
+/// by a continuation's scope, so the work stopped short of what was asked,
+/// and `end_turn` otherwise.
 fn stop_reason(outcome: &Outcome) -> StopReason {
     match outcome {
-        Outcome::Ended { data, .. } if data["abandoned_reroute"].is_object() => StopReason::Refusal,
+        Outcome::Ended { data, .. }
+            if data["abandoned_reroute"].is_object() || data["held_reroute"].is_object() =>
+        {
+            StopReason::Refusal
+        }
         _ => StopReason::EndTurn,
     }
 }

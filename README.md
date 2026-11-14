@@ -1378,8 +1378,26 @@ reservation stays pending.
 A backend its supervisor has started but not yet recorded is known only to
 that supervisor, so it does not outlive it. A direct backend starts with a
 parent-death signal and dies with its supervisor. A backend in a memory
-scope is reached through the scope, which the supervisor records before
-starting it and which a process ending the run `launch-failed` stops first.
+scope is reached through the scope, whose unit and control group the
+supervisor records before starting it. A process concluding such a launch
+ends the run `launch-failed` only on evidence read from the cgroup tree,
+not from the user manager, that no process is left in the scope: its
+control group is gone or reports itself unpopulated. A scope that still
+holds processes is stopped through the user manager and, when that fails or
+cannot be reached, killed through its control group (`cgroup.kill`, or a
+signal to each process `cgroup.procs` lists), then checked again.
+
+A scope that cannot be emptied holds the reservation: it is neither
+forwarded nor abandoned, and the work is not reported stopped. The
+reservation records the continuation, the unit, its control group and what
+failed (`route.reservation.held`), and the next command that concludes
+reservations tries again. `status` shows the held reroute (`held_reroute`
+in `status --json`), a `wait` that reaches its `--timeout` prints it on
+stderr and as `held_reroute` in `--json`, a run subscription's terminal item
+carries it in its `data`, `exchange --follow` adds a `held-reroute` row, and
+the ACP front shows it and ends the turn `refusal`. Each names the unit,
+what failed and how to empty the scope: `systemctl --user stop UNIT.scope`,
+or writing `1` to its `cgroup.kill`.
 
 The reservation outlives the command that made it. Once its handoff is gone,
 the commands that read a run's forwarding conclude it: `wait`,
@@ -1425,7 +1443,7 @@ command.
 | after the interrupt ended the run, before a launch | abandoned; `resume` continues the session |
 | during a launch, before its supervisor took the launch fence | abandoned; that run ends `launch-failed`, and its supervisor starts no backend |
 | while its supervisor held the launch fence | stays pending until the child is recorded, then as the next row |
-| while its supervisor held the launch fence, and the supervisor then died | abandoned; that run ends `launch-failed`, and the backend its supervisor started ends with it |
+| while its supervisor held the launch fence, and the supervisor then died | abandoned; that run ends `launch-failed`, and the backend its supervisor started ends with it; a scope that cannot be emptied holds the reservation instead |
 | after a launch completed | forwarded to that run |
 
 A reservation stands while the run its reroute signalled has not ended.

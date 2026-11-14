@@ -198,6 +198,9 @@
 //! session ([`crate::reroute::abandoned_reroute`]), and the turn ends
 //! `refusal`: the work stopped short of what was asked, which `end_turn`
 //! would report as done and `cancelled` as a Stop the client did not send.
+//! A reroute held by a continuation's memory scope that recovery could not
+//! empty ends the turn the same way, saying the reroute is held, what failed
+//! and how to empty the scope ([`crate::reroute::held_reroute`]).
 //! A resume is reserved like a first launch: while another
 //! launch on the thread is reserved the prompt waits, and when that launch
 //! moved the conversation to a newer run, the prompt is input to that run.

@@ -965,7 +965,18 @@ ended until it records its child, and a process concluding the reservation
 decides under it whether the launch completed and otherwise ends the run
 launch-failed, so the supervisor either records its child or finds the run
 ended and starts no backend, and the reservation stays pending while the
-fence is held. The reservation outlives the reroute command. Once its handoff is gone, wait,
+fence is held. A direct backend started but not yet recorded dies with its
+supervisor; a scoped one's unit and control group are recorded before it
+starts, and a launch is concluded launch-failed only on cgroup-tree evidence
+that its scope holds no process, after stopping the scope through the user
+manager or, failing that, killing it through cgroup.kill or cgroup.procs. A
+scope that cannot be emptied holds the reservation (route.reservation.held:
+run, unit, cgroup, failure, at): nothing is forwarded or abandoned, the next
+concluding command retries, and status (route.held_reroute), a timed-out
+wait (stderr and held_reroute in --json), a run subscription's terminal
+item (data.held_reroute), exchange --follow (a held-reroute row) and the ACP
+front (which ends the turn refusal) name the unit, what failed and how to
+empty it. The reservation outlives the reroute command. Once its handoff is gone, wait,
 events --follow, log --follow, follow, events --pending, cancel, reroute,
 follow-up, the completion watch and the ACP front conclude it, never
 starting a continuation: a run under the label whose launch completed is

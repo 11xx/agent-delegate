@@ -1628,11 +1628,13 @@ fn budget_account(pool: &Pool, usage: &Usage, request_bytes: u64, after: u64) ->
     )
 }
 
-/// A memory scope `prepare` readied: its unit and the systemd-run option
-/// that keeps the helper's command line verbatim.
+/// A memory scope `prepare` readied: its unit, the control group it will
+/// have beneath its slice, and the systemd-run option that keeps the
+/// helper's command line verbatim.
 #[derive(Debug, Clone)]
 pub struct Scope {
     pub unit: String,
+    pub cgroup: String,
     pub(crate) verbatim: Option<&'static str>,
 }
 
@@ -1692,8 +1694,30 @@ pub fn prepare(limit: &MemoryLimit, handle: &str) -> std::result::Result<Scope, 
         deadline,
     )
     .map_err(|error| format!("delegated memory scope unavailable: {error}"))?;
+    let slice = crate::user_unit::probe(
+        Command::new("systemctl").args([
+            "--user",
+            "show",
+            "--property=ControlGroup",
+            "--value",
+            limit.slice(),
+        ]),
+        deadline,
+    )
+    .ok()
+    .filter(|output| output.status.success())
+    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    .filter(|path| path.starts_with('/'))
+    .ok_or_else(|| {
+        format!(
+            "delegated memory scope unavailable: the user manager does not report {}'s control group",
+            limit.slice()
+        )
+    })?;
+    let unit = limit.unit(handle);
     Ok(Scope {
-        unit: limit.unit(handle),
+        cgroup: format!("{}/{unit}.scope", slice.trim_end_matches('/')),
+        unit,
         verbatim,
     })
 }
@@ -1741,6 +1765,120 @@ pub fn stop(unit: &str) {
     let _ = Command::new("systemctl")
         .args(["--user", "stop", &format!("{unit}.scope")])
         .output();
+}
+
+/// Empty the scope `unit`, whose control group is `cgroup`: stopped through
+/// the user manager, or, when that fails, killed through its control group.
+/// `Ok` only on evidence read from the cgroup tree that no process is left in
+/// it; otherwise what failed.
+pub fn empty_scope(unit: &str, cgroup: &str) -> std::result::Result<(), String> {
+    if !scope_holds_processes(cgroup)? {
+        return Ok(());
+    }
+    let mut failures = Vec::new();
+    match crate::user_unit::probe(
+        Command::new("systemctl").args(["--user", "stop", &format!("{unit}.scope")]),
+        crate::user_unit::launch_deadline(),
+    ) {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => failures.push(format!(
+            "systemctl --user stop {unit}.scope failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+        Err(error) => failures.push(format!("systemctl --user stop {unit}.scope: {error}")),
+    }
+    if !scope_holds_processes(cgroup)? {
+        return Ok(());
+    }
+    if let Err(error) = kill_cgroup(&Path::new(CGROUP_FS).join(cgroup.trim_start_matches('/'))) {
+        failures.push(error);
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if !scope_holds_processes(cgroup)? {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    failures.push(format!("processes remain in control group {cgroup}"));
+    Err(failures.join("; "))
+}
+
+/// The cgroup filesystem the scopes of runs are found in.
+const CGROUP_FS: &str = "/sys/fs/cgroup";
+
+/// Whether the control group `cgroup` holds a process: `false` when it is
+/// gone from a mounted cgroup tree or its `cgroup.events` reports it
+/// unpopulated, an error when neither can be read.
+fn scope_holds_processes(cgroup: &str) -> std::result::Result<bool, String> {
+    let root = Path::new(CGROUP_FS);
+    let dir = root.join(cgroup.trim_start_matches('/'));
+    let events = dir.join("cgroup.events");
+    match fs::read_to_string(&events) {
+        Ok(text) => text
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(char::is_whitespace)?;
+                (name == "populated").then(|| value.trim() != "0")
+            })
+            .ok_or_else(|| format!("{} has no populated field", events.display())),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && root.join("cgroup.controllers").is_file()
+                && !dir.exists() =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(format!("read {}: {error}", events.display())),
+    }
+}
+
+/// Kill every process in the control group at `dir` and its descendants:
+/// through `cgroup.kill` where the kernel offers it, otherwise, or when it
+/// cannot be written, by signalling each process `cgroup.procs` lists.
+fn kill_cgroup(dir: &Path) -> std::result::Result<(), String> {
+    let kill = dir.join("cgroup.kill");
+    let mut failures = Vec::new();
+    if kill.is_file() {
+        match fs::write(&kill, b"1") {
+            Ok(()) => return Ok(()),
+            Err(error) => failures.push(format!("write {}: {error}", kill.display())),
+        }
+    }
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(group) = pending.pop() {
+        let procs = group.join("cgroup.procs");
+        match fs::read_to_string(&procs) {
+            Ok(text) => {
+                for pid in text
+                    .split_whitespace()
+                    .filter_map(|pid| pid.parse::<i32>().ok())
+                {
+                    // SAFETY: kill(2) on a process the control group lists.
+                    if unsafe { libc::kill(pid, libc::SIGKILL) } == -1 {
+                        let error = std::io::Error::last_os_error();
+                        if error.raw_os_error() != Some(libc::ESRCH) {
+                            failures.push(format!("kill {pid}: {error}"));
+                        }
+                    }
+                }
+            }
+            Err(error) => failures.push(format!("read {}: {error}", procs.display())),
+        }
+        if let Ok(entries) = fs::read_dir(&group) {
+            pending.extend(
+                entries
+                    .flatten()
+                    .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                    .map(|entry| entry.path()),
+            );
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
 }
 
 #[cfg(test)]
@@ -2483,6 +2621,7 @@ mod tests {
         );
         let scope = Scope {
             unit: "fixture".into(),
+            cgroup: "/fixture.slice/fixture.scope".into(),
             verbatim: None,
         };
         let mut command = Command::new("systemd-run");

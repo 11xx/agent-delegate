@@ -181,6 +181,74 @@ pub struct Reservation {
     /// launched after it, and one already launched is cancelled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel: Option<CancelIntent>,
+    /// A continuation's memory scope that recovery could not show empty:
+    /// until it is, the reservation is neither forwarded nor abandoned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<HeldScope>,
+}
+
+/// The memory scope of a continuation that never recorded its child, which
+/// may hold a backend no recoverer can otherwise find.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HeldScope {
+    /// The continuation the scope belongs to.
+    pub run: String,
+    pub unit: String,
+    pub cgroup: Option<String>,
+    /// What failed in emptying it, at the last attempt.
+    pub failure: String,
+    pub at: DateTime<Utc>,
+}
+
+/// What `status`, `wait` and the ACP front say while a reservation is held
+/// by a continuation's memory scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldReroute {
+    pub command_id: String,
+    pub record: HeldScope,
+    /// One paragraph naming the scope, what failed and how to empty it.
+    pub text: String,
+}
+
+impl HeldReroute {
+    /// The notice as JSON: `command_id`, `run`, `unit`, `cgroup`, `failure`,
+    /// `at` and `message`, the text.
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "command_id": self.command_id,
+            "run": self.record.run,
+            "unit": self.record.unit,
+            "cgroup": self.record.cgroup,
+            "failure": self.record.failure,
+            "at": self.record.at,
+            "message": self.text,
+        })
+    }
+}
+
+/// The notice for run `paths` when its reservation is held by a
+/// continuation's memory scope, and none otherwise.
+pub fn held_reroute(paths: &RunPaths) -> Option<HeldReroute> {
+    let reservation = read(paths).ok()?.reservation?;
+    let record = reservation.held?;
+    let kill = record
+        .cgroup
+        .as_deref()
+        .map(|cgroup| format!(", or writing 1 to /sys/fs/cgroup{cgroup}/cgroup.kill,"))
+        .unwrap_or_default();
+    let text = format!(
+        "Run {handle}'s reroute {command} is held: its continuation {run} may have started a backend in memory scope {unit}.scope, which recovery could not show empty: {failure}. The work is not known to be stopped, and the reroute is neither forwarded nor abandoned, until that scope is empty. `systemctl --user stop {unit}.scope`{kill} empties it; the next `agent-delegate wait {handle}` then concludes the reroute.",
+        handle = paths.handle,
+        command = reservation.command_id,
+        run = record.run,
+        unit = record.unit,
+        failure = record.failure.trim_end_matches('.'),
+    );
+    Some(HeldReroute {
+        command_id: reservation.command_id,
+        record,
+        text,
+    })
 }
 
 impl Reservation {
@@ -603,6 +671,10 @@ pub fn conclude(paths: &RunPaths, _lock: &RouteLock, withdraw_in_flight: bool) -
         return Ok(
             match settle_launches(paths, candidates, &reservation, lost)? {
                 Launches::InProgress => Forward::Pending,
+                Launches::ScopeHeld(held) => {
+                    hold(paths, &reservation.command_id, held)?;
+                    Forward::Pending
+                }
                 Launches::Continuation(next) => {
                     complete(paths, &next, &reservation)?;
                     Forward::To(next.handle)
@@ -642,6 +714,29 @@ pub enum Launches {
     None,
     /// A supervisor is between its last check and recording its child.
     InProgress,
+    /// A launch that never recorded its child left a memory scope recovery
+    /// could not show empty.
+    ScopeHeld(HeldScope),
+}
+
+/// Record on the reservation `command_id` of `paths` that `held` keeps it
+/// from concluding; an unchanged record is not rewritten.
+pub fn hold(paths: &RunPaths, command_id: &str, held: HeldScope) -> Result<()> {
+    update(paths, |record| {
+        if let Some(reservation) = record
+            .reservation
+            .as_mut()
+            .filter(|reservation| reservation.command_id == command_id)
+        {
+            let same = reservation.held.as_ref().is_some_and(|known| {
+                known.run == held.run && known.unit == held.unit && known.failure == held.failure
+            });
+            if !same {
+                reservation.held = Some(held);
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Settle the runs launched under `reservation`'s label, once their launcher
@@ -649,7 +744,7 @@ pub enum Launches {
 /// with `reason`, and of those whose launch completed, the first started is
 /// the continuation and any other is cancelled, so the work continues in one
 /// run at most. A launch whose supervisor holds its launch fence leaves them
-/// in progress.
+/// in progress, and one whose memory scope cannot be shown empty holds them.
 pub fn settle_launches(
     paths: &RunPaths,
     candidates: Vec<RunPaths>,
@@ -666,6 +761,19 @@ pub fn settle_launches(
             }
             LaunchConclusion::Failed => {}
             LaunchConclusion::InProgress => return Ok(Launches::InProgress),
+            LaunchConclusion::ScopeHeld {
+                unit,
+                cgroup,
+                failure,
+            } => {
+                return Ok(Launches::ScopeHeld(HeldScope {
+                    run: candidate.handle.clone(),
+                    unit,
+                    cgroup,
+                    failure,
+                    at: Utc::now(),
+                }))
+            }
         }
     }
     launched.sort_by_key(|(started, _)| *started);

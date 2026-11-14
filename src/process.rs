@@ -1041,6 +1041,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
         paths.modify_meta(|meta| {
             if let Some(memory) = meta.memory.as_mut() {
                 memory.unit = Some(scope.unit.clone());
+                memory.cgroup = Some(scope.cgroup.clone());
             }
         })?;
     }
@@ -3084,7 +3085,7 @@ fn recorded_process_gone(pid: Option<u32>, start: Option<u64>) -> bool {
 }
 
 /// How a launch whose launcher is gone stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchConclusion {
     /// Its supervisor and backend child are both recorded.
     Completed,
@@ -3094,12 +3095,19 @@ pub enum LaunchConclusion {
     /// Its supervisor holds the launch fence, between its last check that the
     /// run has not ended and recording the child it starts.
     InProgress,
+    /// It never recorded a child, and the memory scope a backend may have
+    /// started in could not be shown empty, so the run is not ended.
+    ScopeHeld {
+        unit: String,
+        cgroup: Option<String>,
+        failure: String,
+    },
 }
 
 /// Conclude the launch of `paths`, whose launcher is gone, under its launch
 /// fence: completed when its supervisor and child are recorded, otherwise
-/// ended launch-failed with `reason`, after stopping the memory scope a
-/// backend may have started in.
+/// ended launch-failed with `reason` once the memory scope a backend may
+/// have started in is shown empty, and held while it is not.
 pub fn conclude_launch(paths: &RunPaths, reason: &str) -> Result<LaunchConclusion> {
     let Some(_fence) = paths.try_launch_fence()? else {
         return Ok(LaunchConclusion::InProgress);
@@ -3108,12 +3116,20 @@ pub fn conclude_launch(paths: &RunPaths, reason: &str) -> Result<LaunchConclusio
     if meta.supervisor_pid.is_some() && meta.child_pid.is_some() {
         return Ok(LaunchConclusion::Completed);
     }
-    if let Some(unit) = meta
-        .memory
-        .as_ref()
-        .and_then(|memory| memory.unit.as_deref())
-    {
-        memory::stop(unit);
+    if let Some(memory) = meta.memory.as_ref() {
+        if let Some(unit) = memory.unit.as_deref() {
+            let emptied = match memory.cgroup.as_deref() {
+                Some(cgroup) => memory::empty_scope(unit, cgroup),
+                None => Err("the run records no control group for the scope".to_owned()),
+            };
+            if let Err(failure) = emptied {
+                return Ok(LaunchConclusion::ScopeHeld {
+                    unit: unit.to_owned(),
+                    cgroup: memory.cgroup.clone(),
+                    failure,
+                });
+            }
+        }
     }
     paths.write_terminal_once(
         &ExitRecord {
@@ -4334,6 +4350,7 @@ mod tests {
         });
         let scope = memory::Scope {
             unit: "fixture-scope".into(),
+            cgroup: "/fixture.slice/fixture-scope.scope".into(),
             verbatim: None,
         };
         let command = backend_command(&paths, &meta, false, Some(&scope)).unwrap();
