@@ -1002,15 +1002,125 @@ impl Front {
                     "{value} is not a route this session offers"
                 )));
             }
-            session.selection = Some(value.to_owned());
             (
                 session.catalog.config_options(Some(value)),
                 session.thread.clone(),
             )
         };
+        if let Some(refusal) = self.reroute_selection(id, thread.as_deref(), value) {
+            Updates::new(self.output.clone(), id)
+                .send(&Update::AgentMessage(subprocess::redact(&refusal)));
+            let sessions = self.sessions();
+            let session = sessions
+                .get(id)
+                .ok_or_else(|| RpcError::not_found(format!("unknown session {id}")))?;
+            return Ok(
+                json!({"configOptions": session.catalog.config_options(session.selection.as_deref())}),
+            );
+        }
+        if let Some(session) = self.sessions().get_mut(id) {
+            session.selection = Some(value.to_owned());
+        }
         self.persist_selection(id, thread.as_deref(), value)
             .map_err(|error| RpcError::internal(format!("{error:#}")))?;
         Ok(json!({"configOptions": options}))
+    }
+
+    /// Carry a route selection to the session's run: a live run is rerouted
+    /// through the seam, and the way it was applied is said in the thread; an
+    /// ended run takes it at its next resume. Answers why the selection is
+    /// refused, leaving the run and the selection as they were.
+    fn reroute_selection(&self, id: &str, thread: Option<&str>, value: &str) -> Option<String> {
+        let store = self.store().ok()?;
+        let record = store.read(id).ok().flatten()?;
+        // A client re-sends the selection it shows before its prompts; only
+        // a changed selection changes the run.
+        if record.route.as_deref() == Some(value) {
+            return None;
+        }
+        let last = record.handles.last()?.clone();
+        let root = self.config.state_root.as_ref().ok()?;
+        let runs = crate::RunStore::new(root);
+        let paths = match crate::reroute::resolve(&runs, &last) {
+            Ok(resolved) => resolved.paths,
+            Err(error) => return Some(format!("The route was not changed: {error:#}")),
+        };
+        let Ok(meta) = paths.read_meta() else {
+            return None;
+        };
+        let route = RouteId::parse(value)?;
+        let handle = paths.handle.clone();
+        let profile = meta.route.base_profile.clone().unwrap_or_else(|| {
+            meta.route
+                .profile
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .to_owned()
+        });
+        if route.backend != meta.backend {
+            return Some(format!(
+                "The route was not changed: run {handle} runs on {}, and {value} runs on {}, which cannot continue its session. Start a new conversation to run on {}.",
+                meta.backend, route.backend, route.backend
+            ));
+        }
+        if route.profile != profile {
+            return Some(format!(
+                "The route was not changed: run {handle} runs the {profile} profile, and {value} is a route of {}. A run keeps its profile; start a new conversation for another.",
+                route.profile
+            ));
+        }
+        if paths.read_exit().ok().flatten().is_some() && !crate::reroute::ended_into_another(&paths)
+        {
+            return None;
+        }
+        let unchanged = self.sessions().get(id).is_some_and(|session| {
+            session.catalog.routes.iter().any(|listed| {
+                listed.id().to_string() == value
+                    && listed.model == meta.route.model
+                    && listed.effort == meta.route.effort
+                    && listed.provider == meta.route.provider
+            })
+        });
+        if unchanged {
+            return None;
+        }
+        let attempt = format!("acp-reroute-{id}-{}", unique_suffix());
+        match self.config.runs.reroute(&handle, &route, &attempt) {
+            Ok(rerouted) => {
+                let text = if rerouted.run == handle {
+                    format!("Run {handle} now runs {value}: its backend took the route on the running session, and the run keeps its turn.\n\n")
+                } else {
+                    if let Err(error) = self.bind_forwarded(id, thread, &rerouted.run) {
+                        subprocess::diagnostic(&format!(
+                            "bind the rerouted run {} to session {id}: {error:#}",
+                            rerouted.run
+                        ));
+                    }
+                    format!("Run {handle} now runs {value}: its backend cannot change route mid-turn, so the turn was interrupted and its session resumed as run {}, which this conversation follows.\n\n", rerouted.run)
+                };
+                Updates::new(self.output.clone(), id).send(&Update::AgentMessage(text));
+                None
+            }
+            Err(error) => Some(format!("The route was not changed: {error:#}")),
+        }
+    }
+
+    /// Record that session `id` fronts `handle`, the run a reroute
+    /// continued its run in.
+    fn bind_forwarded(&self, id: &str, thread: Option<&str>, handle: &str) -> anyhow::Result<()> {
+        let store = self
+            .store()
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        let lock = store.lock(Scope::of(thread, id))?;
+        let Some(mut record) = store.read(id)? else {
+            return Ok(());
+        };
+        if record.add_handle(handle) {
+            record.updated_at = Utc::now();
+            store.write(&lock, &record)?;
+        }
+        Self::forward(&store, &lock, &record, handle)
     }
 
     /// Record `value` as the route of session `id` when it is recorded.

@@ -33,7 +33,9 @@
 //!   `{"call":"reserved","outcome":...}`.
 //!
 //! A cancel fails while a file named as the log with `.cancel-fails` appended
-//! exists.
+//! exists. A reroute logs `{"call":"reroute","handle":...,"route":...}` and
+//! answers that it applied live, or fails with the text of a file named as
+//! the log with `.reroute-refused` appended while one exists.
 //!
 //! - `double: reserve-after-cancel` (input): waits for the turn to be
 //!   cancelled and the Stop to be recorded, advancing the session's stop
@@ -47,7 +49,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::seam::{LaunchPlan, Reservation, Runs, Turn, Updates, Work};
+use super::catalog::RouteId;
+use super::seam::{LaunchPlan, Rerouted, Reservation, Runs, Turn, Updates, Work};
 use super::store::{SessionRecord, SessionStore};
 use super::wire::{StopReason, Update};
 
@@ -252,6 +255,22 @@ impl Runs for Double {
             anyhow::bail!("the double's cancel fails");
         }
         self.append(json!({"call": "cancel", "handle": handle, "attempt": attempt}))
+    }
+
+    fn reroute(&self, handle: &str, route: &RouteId, attempt: &str) -> Result<Rerouted> {
+        self.append(
+            json!({"call": "reroute", "handle": handle, "route": route.to_string(),
+            "attempt": attempt}),
+        )?;
+        let mut refusing = self.log.clone().into_os_string();
+        refusing.push(".reroute-refused");
+        if let Ok(reason) = fs::read_to_string(&refusing) {
+            anyhow::bail!("{}", reason.trim());
+        }
+        Ok(Rerouted {
+            applied: "live".to_owned(),
+            run: handle.to_owned(),
+        })
     }
 
     fn replay(&self, session: &SessionRecord, updates: &Updates) -> Result<()> {

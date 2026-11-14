@@ -39,6 +39,7 @@ const ACT_AS: &str = "Act as the test sub-agent for this task.";
 const ROUTES: &str = r#"{"schema":"agent-routing-routes/1","route_version":"v1",
  "routes":[
   {"profile":"implement","variant":null,"backend":"claude","provider":"lab-a","model":"invented-alpha","effort":"high","stability":"stable","default":true},
+  {"profile":"implement","variant":"quick","backend":"claude","provider":"lab-a","model":"invented-alpha","effort":"low","stability":"stable","default":false},
   {"profile":"implement","variant":"deep","backend":"codex","provider":"lab-b","model":"invented-beta","effort":"xhigh","stability":"stable","default":false},
   {"profile":"explore","variant":null,"backend":"elsewhere","provider":"lab-c","model":"invented-gamma","effort":"low","stability":"stable","default":true},
   {"profile":"review","variant":null,"backend":"pi","provider":"lab-d","model":"invented-delta","effort":"max","stability":"stable","default":true},
@@ -48,8 +49,9 @@ const ROUTES: &str = r#"{"schema":"agent-routing-routes/1","route_version":"v1",
  "prohibited":[{"model":"invented-delta","effort":"max","reason":"fixture tier"}]}"#;
 
 /// The launchable, unprohibited values of [`ROUTES`], in its order.
-const LAUNCHABLE: [&str; 4] = [
+const LAUNCHABLE: [&str; 5] = [
     "claude/implement",
+    "claude/implement:quick",
     "codex/implement:deep",
     "claude/refused",
     "claude/slow",
@@ -65,6 +67,8 @@ const LAUNCHABLE: [&str; 4] = [
 /// path, every resolve after the first creates `<path>.held` and waits up to
 /// 30 seconds for `<path>.release`. With
 /// `REFUSE_SECOND` naming a file, every resolve after the first refuses.
+/// The variant `quick` resolves to effort `low`, every other route to
+/// `high`.
 const ROUTING: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$ROUTING_LOG"
 [ -n "${CHILD_ENV_DIR:-}" ] && env > "$CHILD_ENV_DIR/routing-$$"
@@ -76,9 +80,13 @@ case "$1" in
     [ -n "${ROUTES_STDERR_BYTES:-}" ] && head -c "$ROUTES_STDERR_BYTES" /dev/zero | tr '\0' e >&2
     cat "$ROUTES_FILE" ;;
   resolve)
-    profile=$2; shift 2; backend=
+    profile=$2; shift 2; backend=; effort=high
     while [ "$#" -gt 0 ]; do
-      case "$1" in --backend) backend=$2; shift 2 ;; *) shift ;; esac
+      case "$1" in
+        --backend) backend=$2; shift 2 ;;
+        --variant) [ "$2" = quick ] && effort=low; shift 2 ;;
+        *) shift ;;
+      esac
     done
     [ -n "${RESOLVE_DELAY:-}" ] && sleep "$RESOLVE_DELAY"
     if [ "$profile" = slow ]; then
@@ -108,7 +116,7 @@ case "$1" in
       printf '%s\n' '{"schema":"agent-routing-refusal/1","kind":"fixture-refusal","message":"the fixture refuses this profile"}' >&2
       exit 2
     fi
-    printf '{"backend":"%s","effort":"high","model":"invented-alpha","profile":"%s","provider":"lab-a","route_version":"v1","stability":"stable"}\n' "$backend" "$profile" ;;
+    printf '{"backend":"%s","effort":"%s","model":"invented-alpha","profile":"%s","provider":"lab-a","route_version":"v1","stability":"stable"}\n' "$backend" "$effort" "$profile" ;;
   *) exit 64 ;;
 esac
 "#;
@@ -123,7 +131,9 @@ esac
 /// `$BACKEND_GATE`;
 /// `scenario: fail` exits 3. Its
 /// final message is `final: ` and its prompt's last line.
-/// A steer containing `linger` keeps the run alive four more seconds.
+/// A steer containing `linger` keeps the run alive four more seconds. A
+/// control request on its input is answered with success and its request
+/// logged to `$BACKEND_LOG.control`.
 /// `scenario: huge` records a message over 4 MiB, which its recording's
 /// reader refuses; `scenario: unrecorded` records nothing and only prints its
 /// result, and with `scenario: silent` not even that.
@@ -136,12 +146,24 @@ with open(os.environ['BACKEND_LOG'], 'a') as log:
     log.write(json.dumps({'argv': args, 'session': sid, 'pid': os.getpid(),
                           'blocked': status['SigBlk'].strip(), 'ignored': status['SigIgn'].strip(),
                           't3': {k: v for k, v in os.environ.items() if k.startswith('T3')}}) + '\n')
-def read_text():
+CONTROL = object()
+def read_message():
     line = sys.stdin.readline()
     if not line:
         return None
-    content = json.loads(line)['message']['content']
+    message = json.loads(line)
+    if message.get('type') == 'control_request':
+        with open(os.environ['BACKEND_LOG'] + '.control', 'a') as log:
+            log.write(json.dumps(message['request']) + '\n')
+        print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': message['request_id'], 'response': {}}}), flush=True)
+        return CONTROL
+    content = message['message']['content']
     return content if isinstance(content, str) else ''.join(part.get('text', '') for part in content)
+def read_text():
+    text = read_message()
+    while text is CONTROL:
+        text = read_message()
+    return text
 project = os.path.join(os.environ['CLAUDE_CONFIG_DIR'], 'projects', 'fixture')
 os.makedirs(project, exist_ok=True)
 recording = os.path.join(project, sid + '.jsonl')
@@ -175,7 +197,9 @@ if 'scenario: hold' in text:
         if not streamed:
             time.sleep(0.05)
         elif select.select([sys.stdin], [], [], 0.05)[0]:
-            steer = read_text()
+            steer = read_message()
+            if steer is CONTROL:
+                continue
             if steer is not None:
                 record('user', [{'type': 'text', 'text': steer}])
                 record('assistant', [{'type': 'text', 'text': 'steered: ' + steer}])
@@ -3362,5 +3386,130 @@ fn a_stop_advances_the_generation_once_however_many_attempts_it_takes() {
         .find(|call| call["call"] == "reserved")
         .expect("a reservation");
     assert_eq!(tried["outcome"], "held", "{tried}");
+    front.close();
+}
+
+fn current_model(options: &Value) -> String {
+    options["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|option| option["id"] == "model")
+        .unwrap()["currentValue"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Claim: changing the model option of a session whose run is live
+/// reroutes that run through the same path as `reroute`: a Claude run takes
+/// the route on its session, keeps its handle and records the change, and
+/// the thread says it was applied live; a selection on another backend is
+/// refused in the thread and leaves the run and the selection as they were.
+/// Rejects an option change that only records a selection the live run
+/// never gets, and one that moves a run's session to another backend.
+#[test]
+fn the_model_option_reroutes_a_live_run_and_refuses_another_backend() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("gate");
+    let gate_text = gate.display().to_string();
+    let mut front = fixture.start_launching(&[("BACKEND_GATE", &gate_text)]);
+    let session = launching_session(&mut front, &fixture);
+    let (id, handle) = holding(&mut front, &fixture, &session, "scenario: hold\nwait here");
+    assert_eq!(fixture.meta(&handle)["route"]["effort"], "high");
+
+    let answer = front.select(&session, "claude/implement:quick");
+    assert_eq!(current_model(&answer), "claude/implement:quick");
+    front.until(
+        &session,
+        "the reroute",
+        says("took the route on the running session"),
+    );
+    assert_eq!(fixture.meta(&handle)["route"]["effort"], "low");
+    assert_eq!(fixture.handles(&session), vec![handle.clone()]);
+    let controls = fs::read_to_string(fixture.root.join("backend.jsonl.control")).unwrap();
+    assert!(controls.contains("\"effortLevel\": \"low\""), "{controls}");
+    let record: Value =
+        serde_json::from_slice(&fs::read(fixture.run_file(&handle, "route.json")).unwrap())
+            .unwrap();
+    assert_eq!(record["changes"][0]["applied"], "live", "{record}");
+
+    let answer = front.select(&session, "codex/implement:deep");
+    assert_eq!(current_model(&answer), "claude/implement:quick");
+    front.until(&session, "the refusal", says("cannot continue its session"));
+    assert_eq!(fixture.meta(&handle)["route"]["effort"], "low");
+    assert_eq!(fixture.meta(&handle)["backend"], "claude");
+
+    fs::write(&gate, "").unwrap();
+    let answered = front.answer(id);
+    assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+    front.close();
+}
+
+/// Claim: a model chosen after the session's run ended is the route the
+/// next prompt's resume runs under. Rejects a resume that keeps the old
+/// route after the selection changed.
+#[test]
+fn an_option_changed_after_the_run_ended_applies_at_the_next_resume() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start_launching(&[]);
+    let session = launching_session(&mut front, &fixture);
+    front.prompt(&session, text_prompt("first task"));
+    let [first] = <[String; 1]>::try_from(fixture.handles(&session)).unwrap();
+    fixture.wait_exit(&first);
+    front.select(&session, "claude/implement:quick");
+    let answer = front.prompt(&session, text_prompt("second step"));
+    assert_eq!(answer["stopReason"], "end_turn");
+    let handles = fixture.handles(&session);
+    assert_eq!(handles.len(), 2, "{handles:?}");
+    assert_eq!(fixture.meta(&handles[1])["route"]["effort"], "low");
+    let launches = fixture.backend_log();
+    let argv = launches[1]["argv"].as_array().unwrap();
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == [json!("--effort"), json!("low")]),
+        "{argv:?}"
+    );
+    assert!(argv.contains(&json!("--resume")));
+    front.close();
+}
+
+/// Claim: when the run a turn follows is rerouted by interrupting it and
+/// resuming its session, the front binds the run that continues it, says
+/// so in the thread and follows it to its end. Rejects a turn that ends
+/// with the interruption, and a continuing run the session never records.
+#[test]
+fn a_rerouted_run_is_bound_and_followed_by_the_front() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start_launching(&[]);
+    let session = launching_session(&mut front, &fixture);
+    let (id, old) = holding(
+        &mut front,
+        &fixture,
+        &session,
+        "agent-delegate: run --no-steerable\n\nscenario: hold\nplain hold",
+    );
+    let output = fixture
+        .command()
+        .args(["reroute", &old, "--variant", "quick", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["applied"], "resumed", "{answer}");
+    let new = answer["run"].as_str().unwrap().to_owned();
+    let answered = front.answer(id);
+    assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+    assert_eq!(fixture.handles(&session), vec![old.clone(), new.clone()]);
+    let text = front.agent_text(&session);
+    assert!(
+        text.contains(&format!("The run {old} was rerouted")),
+        "{text}"
+    );
+    assert!(text.contains("final: "), "{text}");
     front.close();
 }

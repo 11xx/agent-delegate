@@ -106,6 +106,12 @@ impl Options {
 pub enum Item {
     Event(RunEvent),
     Exchange(Value),
+    /// The run was rerouted: its turn was interrupted and its work continues
+    /// in run `to`, which the subscription follows from here on.
+    Forwarded {
+        from: String,
+        to: String,
+    },
     Terminal(Outcome),
 }
 
@@ -382,11 +388,50 @@ impl Subscription {
             }
         }
         if let Some(outcome) = &self.cursor.outcome {
-            self.cursor
-                .pending
-                .push_back(Item::Terminal(outcome.clone()));
+            match crate::reroute::forward(&self.paths)? {
+                // The run is being rerouted: its end is not the work's.
+                crate::reroute::Forward::Pending => {}
+                crate::reroute::Forward::To(handle) => self.forward_to(&handle)?,
+                crate::reroute::Forward::None => self
+                    .cursor
+                    .pending
+                    .push_back(Item::Terminal(outcome.clone())),
+            }
         }
         Ok(())
+    }
+
+    /// Follow the run `handle` that continues this one's work, from its
+    /// first record.
+    fn forward_to(&mut self, handle: &str) -> Result<()> {
+        let from = self.paths.handle.clone();
+        let paths = RunPaths::from_dir(handle.to_owned(), self.paths.dir.with_file_name(handle));
+        let mut options = self.cursor.options.clone();
+        options.after = 0;
+        let pending = std::mem::take(&mut self.cursor.pending);
+        self.cursor = Cursor {
+            schema: CURSOR_SCHEMA.into(),
+            handle: paths.handle.clone(),
+            run_dir: paths.dir.clone(),
+            events: RecordedCursor::default(),
+            exchange: ExchangeState::new(options.row_bytes),
+            pending,
+            outcome: None,
+            finished: false,
+            options,
+        };
+        self.cursor.pending.push_back(Item::Forwarded {
+            from,
+            to: paths.handle.clone(),
+        });
+        self.monitor = EventMonitor::new(&paths.dir).ok();
+        self.paths = paths;
+        Ok(())
+    }
+
+    /// The run the subscription follows now.
+    pub fn handle(&self) -> &str {
+        &self.paths.handle
     }
 }
 

@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use super::catalog::RouteId;
 use super::store::SessionRecord;
 use super::wire::{Output, StopReason, Update};
 use crate::events::Consumer;
@@ -95,6 +96,23 @@ pub trait Runs: Send + Sync {
     /// id `attempt`. An error is a cancel that failed or was rejected; it is
     /// retried under another id.
     fn cancel(&self, handle: &str, attempt: &str) -> Result<()>;
+
+    /// Change the live run `handle` to `route`, a route of its own backend
+    /// and profile, under the command id `attempt`. An error is a change
+    /// refused or failed, with the run as it was unless the error says
+    /// otherwise.
+    fn reroute(&self, handle: &str, route: &RouteId, attempt: &str) -> Result<Rerouted>;
+}
+
+/// How a live run's route was changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rerouted {
+    /// `live` when the backend took the route on its running session, or
+    /// `resumed` when the turn was interrupted and the session resumed as
+    /// another run.
+    pub applied: String,
+    /// The run doing the work after the change.
+    pub run: String,
 }
 
 /// The `session/update` stream of one session.

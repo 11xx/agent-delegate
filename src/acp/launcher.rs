@@ -54,7 +54,8 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::seam::{dispatch_consumer, Reservation, Runs, Spacing, Turn, Updates, Work};
+use super::catalog::RouteId;
+use super::seam::{dispatch_consumer, Rerouted, Reservation, Runs, Spacing, Turn, Updates, Work};
 use super::store::{SessionRecord, SessionStore};
 use super::subprocess::{self, Finished, Stopped};
 use super::wire::{StopReason, ToolStatus, Update};
@@ -380,7 +381,7 @@ impl Launcher {
         std::fs::write(&brief, text).with_context(|| format!("write {}", brief.display()))?;
         let receipt = sessions.receipt_path(&session.session, &label)?;
         let consumer = dispatch_consumer(session.t3_thread.as_deref(), &session.session);
-        let args = vec![
+        let mut args = vec![
             "resume".to_owned(),
             parent.handle.clone(),
             "--brief".to_owned(),
@@ -392,6 +393,7 @@ impl Launcher {
             "--receipt".to_owned(),
             receipt.display().to_string(),
         ];
+        args.extend(selected_route(session, &meta));
         let launched = self.launch(args, &meta.repo, &receipt, &label, turn)?;
         if let Launched::Bound { .. } = launched {
             turn.delivered()?;
@@ -408,7 +410,8 @@ impl Launcher {
         text: &str,
         turn: &Turn,
     ) -> Result<StopReason> {
-        let paths = self.runs().paths(handle)?;
+        let paths = self.current(handle, turn)?;
+        let handle = paths.handle.as_str();
         if paths.read_exit()?.is_some() {
             return self.resume(session, &paths, text, turn);
         }
@@ -497,7 +500,7 @@ impl Launcher {
             .then(|| sessions.position::<Position>(&session.session))
             .flatten()
             .filter(|position| position.handle == handle);
-        let paths = self.runs().paths(handle)?;
+        let mut paths = self.runs().paths(handle)?;
         let mut follower = Follower::open(&paths, position, false)?;
         let mut saved = Instant::now();
         loop {
@@ -505,7 +508,17 @@ impl Launcher {
                 follower.save(&sessions, &session.session);
                 return Ok(StopReason::Cancelled);
             }
+            let handle = paths.handle.clone();
             match follower.subscription.next(FOLLOW_POLL) {
+                Some(Item::Forwarded { from, to }) => {
+                    turn.bind(&to)?;
+                    turn.update(Update::AgentMessage(format!(
+                        "The run {from} was rerouted: its turn was interrupted and its session resumed as run {to}, which this conversation follows from here.\n\n"
+                    )));
+                    paths = self.runs().paths(&to)?;
+                    follower.rows.handle = to;
+                    follower.save(&sessions, &session.session);
+                }
                 Some(Item::Exchange(row)) => {
                     for piece in follower.show(&row) {
                         if piece.continues {
@@ -545,6 +558,24 @@ impl Launcher {
 }
 
 impl Launcher {
+    /// The run doing `handle`'s work: `handle`'s own, or, when it was
+    /// rerouted, the run it forwards to, once a forward in progress settles.
+    /// A forwarded run is bound to the session like any new run.
+    fn current(&self, handle: &str, turn: &Turn) -> Result<RunPaths> {
+        let runs = self.runs();
+        let mut paths = crate::reroute::resolve(&runs, handle)?.paths;
+        if paths.read_exit()?.is_some() {
+            let until = Instant::now() + super::server::LAUNCH_WAIT;
+            if let Some(next) = crate::reroute::continuation(&runs, &paths, Some(until))? {
+                paths = next;
+            }
+        }
+        if paths.handle != handle {
+            turn.bind(&paths.handle)?;
+        }
+        Ok(paths)
+    }
+
     /// Cancel the run `handle` under the command id `attempt`, failing when
     /// `cancel` fails or rejects it.
     fn cancel_one(&self, handle: &str, attempt: &str) -> Result<()> {
@@ -624,10 +655,12 @@ impl Runs for Launcher {
                 self.input(session, handle, &text, turn)
             }
             Work::Adopt => {
-                let handle = session
+                let last = session
                     .handles
                     .last()
                     .context("the session fronts no run")?;
+                let current = self.current(last, turn)?;
+                let handle = &current.handle;
                 let resume = self
                     .sessions()
                     .position::<Position>(&session.session)
@@ -666,6 +699,10 @@ impl Runs for Launcher {
                         }
                     }
                     Item::Event(_) => {}
+                    // The run continuing this one is replayed as the
+                    // session's next run when the session binds it.
+                    Item::Forwarded { to, .. } if session.handles.contains(&to) => break,
+                    Item::Forwarded { to, .. } => follower.rows.handle = to,
                     Item::Terminal(failed @ Outcome::Failed { .. }) => {
                         unreadable = true;
                         if let Some(text) = outcome_message(handle, &failed) {
@@ -688,11 +725,43 @@ impl Runs for Launcher {
         Ok(())
     }
 
-    fn cancel(&self, handle: &str, attempt: &str) -> Result<()> {
-        if self.runs().paths(handle)?.read_exit()?.is_some() {
-            return Ok(());
+    fn reroute(&self, handle: &str, route: &RouteId, attempt: &str) -> Result<Rerouted> {
+        let mut args = vec![
+            "reroute".to_owned(),
+            handle.to_owned(),
+            "--backend".to_owned(),
+            route.backend.clone(),
+            "--command-id".to_owned(),
+            attempt.to_owned(),
+            "--json".to_owned(),
+        ];
+        if let Some(variant) = &route.variant {
+            args.extend(["--variant".to_owned(), variant.clone()]);
         }
-        self.cancel_one(handle, attempt)
+        let answer = self.control(&args)?;
+        Ok(Rerouted {
+            applied: answer["applied"].as_str().unwrap_or("live").to_owned(),
+            run: answer["run"].as_str().unwrap_or(handle).to_owned(),
+        })
+    }
+
+    fn cancel(&self, handle: &str, attempt: &str) -> Result<()> {
+        let runs = self.runs();
+        let mut paths = crate::reroute::resolve(&runs, handle)?.paths;
+        if paths.read_exit()?.is_some() {
+            match crate::reroute::continuation(
+                &runs,
+                &paths,
+                Some(Instant::now() + CONTROL_DEADLINE),
+            )? {
+                Some(next) => paths = next,
+                None => return Ok(()),
+            }
+            if paths.read_exit()?.is_some() {
+                return Ok(());
+            }
+        }
+        self.cancel_one(&paths.handle, attempt)
     }
 }
 
@@ -1088,6 +1157,30 @@ fn deliver(session: &SessionRecord, paths: &RunPaths) {
 }
 
 /// Reap `child` once it exits, without waiting for it here.
+/// The route flags a resume takes from the session's selection: none while
+/// the selection resolves to the route the run ran under, else the selected
+/// profile and variant, so a route chosen after the run ended applies to
+/// the next resume.
+fn selected_route(session: &SessionRecord, meta: &RunMeta) -> Vec<String> {
+    let Some(route) = session.route.as_deref().and_then(RouteId::parse) else {
+        return Vec::new();
+    };
+    let mut request = crate::RouteRequest::new(&route.profile, &route.backend);
+    request.variant = route.variant.clone();
+    if crate::resolve_route(&request).is_ok_and(|resolved| {
+        resolved.model == meta.route.model
+            && resolved.effort == meta.route.effort
+            && resolved.provider == meta.route.provider
+    }) {
+        return Vec::new();
+    }
+    let mut flags = vec!["--profile".to_owned(), route.profile.clone()];
+    if let Some(variant) = route.variant {
+        flags.extend(["--variant".to_owned(), variant]);
+    }
+    flags
+}
+
 fn reap(mut child: std::process::Child) {
     thread::spawn(move || {
         let _ = child.wait();
