@@ -1182,7 +1182,10 @@ Use `--supersedes COMMAND-ID` to withdraw one queued command under the same
 parent when submitting its replacement. The withdrawn command has outcome
 `superseded` and names its replacement in `superseded_by`; the replacement takes
 its own submission position. An unknown, dispatching or terminal target is
-`rejected`. Other queued commands keep their positions and are delivered.
+`rejected`. Other queued commands keep their positions and are delivered. A
+queued command withdrawn before it starts, as the [ACP front](#acp-front)
+withdraws its own when the client stops their run, has outcome `withdrawn`
+and starts nothing.
 
 `accepted` means the brief is retained or dispatching. `applied` means it was
 delivered to a launched resume, with `new_handle` and the ordered `command_ids`

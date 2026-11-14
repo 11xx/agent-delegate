@@ -872,7 +872,8 @@ Dispatch output escapes control characters in every printed value, so each
 field is one line; resume output that repeats a field is rejected.
 Each command has its own queue, dispatch and delivery events. A rejected command
 names the failure; an explicitly superseded command has outcome superseded and
-superseded_by. Pending launches retain the keeper's Linux process ID, boot ID
+superseded_by, and one withdrawn before it started, as the ACP front withdraws
+its own when the client stops their run, has outcome withdrawn. Pending launches retain the keeper's Linux process ID, boot ID
 and process start time. Observing an exited keeper records rejection; a death
 during dispatch marks delivery unverified, so inspect retained results before
 retrying. Terminal pending commands without keeper identity are rejected as
