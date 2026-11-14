@@ -43,23 +43,34 @@
 //!   running turn as soon as it is read, and a session runs one turn at a
 //!   time; a second prompt meanwhile is a JSON-RPC error. A turn that panics
 //!   is answered with an internal error and frees its session.
-//! - `session/cancel` (notification): answers the session's running prompt
-//!   `stopReason: "cancelled"` at once and stops its turn, without stopping
-//!   its run, after recording on the session's record a pending cancel of
-//!   its latest run ([`store::PendingCancel`]) whose window ends 1.5
-//!   seconds, or the whole milliseconds in
-//!   `AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS`, later. A cancel reaches a turn at
+//! - `session/cancel` (notification): stops the session's running turn,
+//!   without stopping its run, records on the session's record a pending
+//!   cancel of the conversation's current launch ([`store::PendingCancel`]):
+//!   a reserved, unbound launch's run, else the latest run, with a window
+//!   ending 1.5 seconds, or the whole milliseconds in
+//!   `AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS`, later. Only then is the prompt
+//!   answered `stopReason: "cancelled"`; the cancel claims the answer before
+//!   it stops the turn, so the turn never answers it first. A cancel that
+//!   cannot be recorded is carried out directly before the answer, or
+//!   reported in the thread when that fails. A cancel reaches a turn at
 //!   every stage: while its route resolves, which is abandoned, while it
-//!   waits for another process's launch, and in the seam; a launch already
-//!   started is bound before the turn stops, so the cancel can reach its
-//!   run. Under the thread's update lock, a prompt read inside the window,
+//!   waits for another process's launch, and in the seam. A turn checks for
+//!   it under the update lock a cancel is recorded under, before it reserves
+//!   a launch, so a launch is either not started or named by the cancel; a
+//!   launch already started is bound before the turn stops. Under the
+//!   thread's update lock, a prompt read inside the window,
 //!   by this process or another on the thread, holds the cancel while it is
 //!   delivered and withdraws it once the run takes it as live input, as text
 //!   the turn holds for the run's end, or as a resume; a prompt that never
 //!   reaches the run hands it back. A cancel still pending when its window
 //!   ends is carried out through the seam ([`seam::Runs::cancel`]). The
 //!   window's end, stdin closing and termination each re-read
-//!   the record under the lock and cancel only what is still pending. A
+//!   the record under the lock and cancel only what is still pending. The
+//!   update lock is held to read and write the record, never across the
+//!   cancel command: the front carrying a cancel out marks it held and
+//!   takes the session's cancel lock, and a prompt meanwhile waits for that
+//!   cancel, not for the update lock. A cancel naming a launch is carried
+//!   out on the run the launch binds, once it exists. A
 //!   cancel that fails or is rejected stays pending, recorded with the
 //!   failure, and is retried with backoff while the process lives; any
 //!   front taking a prompt on the thread carries out a cancel whose window

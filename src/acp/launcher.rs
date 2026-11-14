@@ -336,6 +336,7 @@ impl Launcher {
         loop {
             match turn.reserve(&label, &parent.handle)? {
                 Reservation::Held => break,
+                Reservation::Cancelled => return Ok(StopReason::Cancelled),
                 Reservation::Moved(handle) => return self.input(session, &handle, text, turn),
                 Reservation::Busy if Instant::now() >= until => {
                     turn.update(Update::AgentMessage(

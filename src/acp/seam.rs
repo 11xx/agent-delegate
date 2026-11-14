@@ -178,6 +178,9 @@ pub enum Reservation {
     /// The session's latest run is no longer the one the launch continues:
     /// it is this one.
     Moved(String),
+    /// The turn was cancelled before the launch could be reserved; nothing
+    /// is launched.
+    Cancelled,
 }
 
 /// One prompt turn, as the seam sees it.

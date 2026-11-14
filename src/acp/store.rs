@@ -13,8 +13,9 @@
 //! acp/locks/thread-<sha256>.lock           a thread's update lock
 //! acp/locks/session-<session-id>.lock      the update lock of a session with no thread
 //! acp/locks/launch-<session-id>.lock       held while a reserved launch is unbound
-//! acp/locks/steer-<session-id>.lock        held while a prompt is delivered as a
-//!                                          steer against a pending cancel
+//! acp/locks/cancel-<session-id>.lock       held by the front holding the session's
+//!                                          pending cancel: delivering a prompt as
+//!                                          a steer against it, or carrying it out
 //! ```
 //!
 //! Several front processes can serve one thread at once. Every change to a
@@ -38,11 +39,15 @@
 //! and adoption on it until it is settled.
 //!
 //! A cancel the client asked for is a [`PendingCancel`] on the record of the
-//! session that received it, until a front carries it out or withdraws it,
-//! each under the update lock. A front delivering a prompt as a steer
-//! against it marks it `steering` and holds the session's steer lock; a
-//! marked cancel whose steer lock is free belongs to a front that ended, and
-//! is carried out when due.
+//! session that received it, until a front carries it out or withdraws it.
+//! It names the conversation's current launch: the run a reserved, unbound
+//! launch produces, else the latest run. The update lock is held only to read
+//! and write it, never across the work in between: a front that delivers a
+//! prompt as a steer against it, or runs the cancel command, first marks it
+//! `held` and takes the session's cancel lock, and other fronts wait for that
+//! lock to be released rather than for the update lock. A marked cancel whose
+//! cancel lock is free belongs to a front that ended, and is carried out when
+//! due.
 //!
 //! The thread index names one session for a thread: the first session
 //! recorded on it, then each session that adopts the indexed one. Saving a
@@ -112,21 +117,41 @@ pub struct SessionRecord {
 pub struct PendingCancel {
     /// Unique to this cancel; each attempt's command id extends it.
     pub id: String,
-    /// The run to cancel, or none when the session's launch was still
-    /// unbound, in which case its latest run is cancelled.
-    pub handle: Option<String>,
+    /// What the cancel stops.
+    pub target: CancelTarget,
     /// When the cancel window ends.
     pub until: DateTime<Utc>,
     pub requested_at: DateTime<Utc>,
-    /// Whether a front is delivering a prompt as a steer, holding the
-    /// session's steer lock while it does.
-    #[serde(default)]
-    pub steering: bool,
+    /// Which front holds the cancel, by holding the session's cancel lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Hold>,
     /// Attempts made that failed or were rejected.
     #[serde(default)]
     pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+}
+
+/// What a pending cancel stops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelTarget {
+    /// The run with this handle.
+    Run(String),
+    /// The run the launch reserved under this label produces, once it
+    /// exists; nothing, if that launch ends without starting one.
+    Launch(String),
+}
+
+/// What the front holding a pending cancel is doing with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hold {
+    /// Delivering a prompt read inside the window as a steer, which
+    /// withdraws the cancel once the run takes it.
+    Steer,
+    /// Running the cancel command.
+    Carry,
 }
 
 impl SessionRecord {
@@ -195,7 +220,7 @@ pub struct StoreLock {
     _file: File,
 }
 
-/// A held launch or steer lock: what it guards is live while it is held.
+/// A held launch or cancel lock: what it guards is live while it is held.
 pub struct LaunchLock {
     file: File,
 }
@@ -300,20 +325,19 @@ impl SessionStore {
         Ok(self.claim_launch(session)?.is_none())
     }
 
-    /// Take the steer lock of `session`, held while a front delivers a
-    /// prompt as a steer against its pending cancel, or `None` when another
-    /// holder has it.
-    pub fn claim_steer(&self, session: &str) -> Result<Option<LaunchLock>> {
+    /// Take the cancel lock of `session`, held while a front holds its
+    /// pending cancel, or `None` when another holder has it.
+    pub fn claim_cancel(&self, session: &str) -> Result<Option<LaunchLock>> {
         crate::store::validate_handle(session)?;
-        let path = self.lock_path(&format!("steer-{session}"))?;
+        let path = self.lock_path(&format!("cancel-{session}"))?;
         Ok(crate::events::lock(&path, Some(Instant::now()))
             .ok()
             .map(|file| LaunchLock { file }))
     }
 
-    /// Whether some front holds the steer lock of `session`.
-    pub fn steer_is_live(&self, session: &str) -> Result<bool> {
-        Ok(self.claim_steer(session)?.is_none())
+    /// Whether some front holds the cancel lock of `session`.
+    pub fn cancel_is_held(&self, session: &str) -> Result<bool> {
+        Ok(self.claim_cancel(session)?.is_none())
     }
 
     pub fn brief_path(&self, session: &str) -> Result<PathBuf> {

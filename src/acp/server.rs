@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::io::BufRead;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,7 +19,8 @@ use super::seam::{
     dispatch_consumer, Cancel, Hooks, LaunchPlan, Reservation, Runs, Turn, Updates, Work,
 };
 use super::store::{
-    LaunchIntent, LaunchLock, PendingCancel, Scope, SessionRecord, SessionStore, StoreLock,
+    CancelTarget, Hold, LaunchIntent, LaunchLock, PendingCancel, Scope, SessionRecord,
+    SessionStore, StoreLock,
 };
 use super::subprocess::{self, Stopped};
 use super::wire::{
@@ -58,6 +59,9 @@ const CANCEL_RETRY_MAX: Duration = Duration::from_secs(30);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 /// Attempts an ending front makes at each pending cancel.
 const SHUTDOWN_ATTEMPTS: u32 = 3;
+/// How long an ending front waits for a cancel it could not record to be
+/// carried out directly.
+const UNRECORDED_WAIT: Duration = Duration::from_secs(90);
 
 /// What the front is built from.
 pub struct Config {
@@ -129,7 +133,8 @@ enum Fire {
     Settled,
     /// Its window has not ended.
     NotDue(DateTime<Utc>),
-    /// A front holds it while delivering a prompt as a steer.
+    /// Another front holds it, or the launch it names has not produced its
+    /// run yet.
     Deferred,
     /// The cancel failed or was rejected; it stays pending.
     Failed(anyhow::Error),
@@ -146,8 +151,12 @@ struct SteerClaim {
 
 /// What the pending cancels on a session's chain leave a prompt to do.
 enum Gate {
-    /// Another front is delivering a prompt as a steer against one.
+    /// Another front holds one: delivering a prompt as a steer against it,
+    /// or carrying it out.
     Wait,
+    /// The cancel `pending` of `session` is due and must be carried out
+    /// before the prompt is taken.
+    Due { session: String, pending: String },
     /// Go on, holding the cancel this prompt steers against, if any.
     Proceed(Option<SteerClaim>),
 }
@@ -228,6 +237,8 @@ struct Front {
     /// The pending cancels this process watches, by id, with the session
     /// whose record carries each.
     cancels: Mutex<HashMap<String, String>>,
+    /// Cancels this process could not record and is carrying out directly.
+    unrecorded: AtomicUsize,
     /// This front, for the threads it starts.
     me: std::sync::Weak<Front>,
 }
@@ -286,6 +297,7 @@ pub fn serve(mut input: impl BufRead, output: Output, config: Config) {
         lanes: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(1),
         cancels: Mutex::new(HashMap::new()),
+        unrecorded: AtomicUsize::new(0),
         me: me.clone(),
     });
     if signals {
@@ -447,10 +459,14 @@ impl Front {
         self.answer(&id, answer);
     }
 
-    /// `session/cancel`: the running prompt is answered `cancelled` at once
-    /// and its turn stops, and a cancel of the session's run is recorded as
-    /// pending on its record, to be carried out when the cancel window ends
-    /// unless a prompt read inside the window is delivered as a steer first.
+    /// `session/cancel`: the running prompt's turn stops, a cancel of the
+    /// conversation's current launch is recorded as pending on the session's
+    /// record, to be carried out when the cancel window ends unless a prompt
+    /// read inside the window is delivered as a steer first, and only then is
+    /// the prompt answered `cancelled`. The answer is claimed here before the
+    /// turn is stopped, so the turn never answers a cancelled prompt itself.
+    /// A cancel that cannot be recorded is carried out directly before the
+    /// answer, or reported in the thread when that fails too.
     fn notification(self: &Arc<Self>, method: &str, params: &Value) {
         if method != "session/cancel" {
             return;
@@ -463,24 +479,68 @@ impl Front {
         let Some(running) = state.prompt.take() else {
             return;
         };
+        let answers = !running.answered.swap(true, Ordering::SeqCst);
         running.cancel.cancel();
         drop(state);
         lane.changed.notify_all();
-        // Recorded and watched before the client hears of it, so a front
-        // ended right after the answer still carries it out.
         match self.record_cancel(id) {
             Ok(Some(pending)) => self.watch_cancel(id, &pending),
             Ok(None) => {}
             Err(error) => {
-                subprocess::diagnostic(&format!("record the cancel of session {id}: {error:#}"))
+                subprocess::diagnostic(&format!(
+                    "record the cancel of session {id}, carrying it out now: {error:#}"
+                ));
+                self.cancel_unrecorded(id, &lane);
             }
         }
-        if !running.answered.swap(true, Ordering::SeqCst) {
+        if answers {
             self.answer(
                 &running.id,
                 Ok(json!({"stopReason": StopReason::Cancelled.as_str()})),
             );
         }
+    }
+
+    /// Carry out at once the cancel of session `id` that could not be
+    /// recorded, once its cancelled turn has stopped, or say in the thread
+    /// that it could not be.
+    fn cancel_unrecorded(&self, id: &str, lane: &Lane) {
+        self.unrecorded.fetch_add(1, Ordering::SeqCst);
+        let deadline = Instant::now() + SHUTDOWN_WAIT;
+        drop(lane.wait_until(|state| state.working == 0 || Instant::now() >= deadline));
+        let attempt = format!(
+            "acp-cancel-{id}-{}-direct",
+            self.next_id.fetch_add(1, Ordering::Relaxed)
+        );
+        let cancelled = (|| -> anyhow::Result<()> {
+            let store = self
+                .store()
+                .map_err(|error| anyhow::anyhow!(error.message))?;
+            let Some(record) = store.read(id)? else {
+                return Ok(());
+            };
+            let handle = match Self::target(&store, &record)? {
+                None => return Ok(()),
+                Some(CancelTarget::Run(handle)) => handle,
+                Some(CancelTarget::Launch(label)) => {
+                    store.find_labelled_run(&label)?.ok_or_else(|| {
+                        anyhow::anyhow!("its launch {label} has not started a run yet")
+                    })?
+                }
+            };
+            self.config
+                .runs
+                .cancel(&handle, &attempt)
+                .map_err(|error| error.context(format!("cancel {handle}")))
+        })();
+        if let Err(error) = cancelled {
+            Updates::new(self.output.clone(), id).send(&Update::AgentMessage(subprocess::redact(
+                &format!(
+                    "Stop could not cancel the run: {error:#}. Nothing records the Stop, so the run goes on; `agent-delegate cancel HANDLE` stops it."
+                ),
+            )));
+        }
+        self.unrecorded.fetch_sub(1, Ordering::SeqCst);
     }
 
     fn lane(&self, id: &str) -> Arc<Lane> {
@@ -493,34 +553,49 @@ impl Front {
         Ok(store.read(id)?.and_then(|record| record.t3_thread))
     }
 
-    /// Record a pending cancel on session `id`'s record, naming its latest
-    /// run, and answer its id; none when the session fronts no run and is
-    /// launching none.
+    /// The client thread of session `id` as this process opened it, else as
+    /// its record names it.
+    fn thread_of(&self, store: &SessionStore, id: &str) -> anyhow::Result<Option<String>> {
+        if let Some(session) = self.sessions().get(id) {
+            return Ok(session.thread.clone());
+        }
+        Self::record_scope(store, id)
+    }
+
+    /// Record a pending cancel of the conversation's current launch on
+    /// session `id`'s record, and answer its id; none when the session
+    /// fronts no run and is launching none. It is recorded under the same
+    /// update lock a turn reserves its launches under, and after the turn's
+    /// cancellation is set, so either the turn sees the cancel before it
+    /// reserves, or the cancel sees the reservation.
     fn record_cancel(&self, id: &str) -> anyhow::Result<Option<String>> {
         let store = self
             .store()
             .map_err(|error| anyhow::anyhow!(error.message))?;
-        let thread = Self::record_scope(&store, id)?;
+        let thread = self.thread_of(&store, id)?;
         let lock = store.lock(Scope::of(thread.as_deref(), id))?;
-        let Some(mut record) = store.read(id)? else {
+        let Some(record) = store.read(id)? else {
             return Ok(None);
         };
-        let handle = Self::latest(&store, &record)?;
-        if handle.is_none() && record.launch.is_none() {
+        Self::settle_chain(&store, &lock, &record)?;
+        let mut record = store
+            .read(id)?
+            .ok_or_else(|| anyhow::anyhow!("session {id} has no record"))?;
+        let Some(target) = Self::target(&store, &record)? else {
             return Ok(None);
-        }
+        };
         let now = Utc::now();
         let pending = PendingCancel {
             id: format!(
                 "acp-cancel-{id}-{}",
                 self.next_id.fetch_add(1, Ordering::Relaxed)
             ),
-            handle,
+            target,
             until: now
                 + chrono::Duration::from_std(self.config.cancel_window)
                     .unwrap_or_else(|_| chrono::Duration::zero()),
             requested_at: now,
-            steering: false,
+            held: None,
             attempts: 0,
             last_error: None,
         };
@@ -531,12 +606,41 @@ impl Front {
         Ok(Some(pending_id))
     }
 
-    /// The latest run on `record`'s adoption chain.
-    fn latest(store: &SessionStore, record: &SessionRecord) -> anyhow::Result<Option<String>> {
-        Ok(Self::chain(store, record)?
+    /// The conversation's current launch on `record`'s adoption chain: a
+    /// reserved launch still unbound, else the latest run.
+    fn target(
+        store: &SessionStore,
+        record: &SessionRecord,
+    ) -> anyhow::Result<Option<CancelTarget>> {
+        let chain = Self::chain(store, record)?;
+        if let Some(intent) = chain.iter().rev().find_map(|member| member.launch.as_ref()) {
+            return Ok(Some(CancelTarget::Launch(intent.label.clone())));
+        }
+        Ok(chain
             .iter()
             .rev()
-            .find_map(|member| member.handles.last().cloned()))
+            .find_map(|member| member.handles.last().cloned())
+            .map(CancelTarget::Run))
+    }
+
+    /// Whether a launch reserved on `record`'s chain under `label` is still
+    /// running.
+    fn launch_is_live(
+        store: &SessionStore,
+        record: &SessionRecord,
+        label: &str,
+    ) -> anyhow::Result<bool> {
+        for member in Self::chain(store, record)? {
+            if member
+                .launch
+                .as_ref()
+                .is_some_and(|intent| intent.label == label)
+                && store.launch_is_live(&member.session)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Carry out the pending cancel of session `id` named `pending` once its
@@ -588,76 +692,99 @@ impl Front {
         });
     }
 
-    /// Re-read session `id`'s record under its lock and carry out its
-    /// pending cancel `pending` if it is still there, not held for a steer,
-    /// and due, or `force`d.
+    /// Carry out session `id`'s pending cancel `pending` if it is still
+    /// there, held by no other front, and due, or `force`d. The cancel is
+    /// marked held under the update lock, the cancel command runs with no
+    /// lock held but the session's cancel lock, and the outcome is written
+    /// under the update lock again: cleared once carried out, or left pending
+    /// with the failure recorded.
     fn fire(&self, id: &str, pending: &str, force: bool) -> anyhow::Result<Fire> {
         let store = self
             .store()
             .map_err(|error| anyhow::anyhow!(error.message))?;
         let thread = Self::record_scope(&store, id)?;
-        let lock = store.lock(Scope::of(thread.as_deref(), id))?;
-        let Some(record) = store.read(id)? else {
-            return Ok(Fire::Settled);
+        let scope = Scope::of(thread.as_deref(), id);
+        let (handle, attempt, claim) = {
+            let lock = store.lock(scope)?;
+            let Some(mut record) = store.read(id)? else {
+                return Ok(Fire::Settled);
+            };
+            let Some(current) = record
+                .pending_cancel
+                .clone()
+                .filter(|current| current.id == pending)
+            else {
+                return Ok(Fire::Settled);
+            };
+            if current.held.is_some() && store.cancel_is_held(id)? {
+                return Ok(Fire::Deferred);
+            }
+            if !force && Utc::now() < current.until {
+                return Ok(Fire::NotDue(current.until));
+            }
+            let handle = match &current.target {
+                CancelTarget::Run(handle) => handle.clone(),
+                CancelTarget::Launch(label) => match store.find_labelled_run(label)? {
+                    Some(handle) => handle,
+                    None if Self::launch_is_live(&store, &record, label)? => {
+                        return Ok(Fire::Deferred)
+                    }
+                    None => {
+                        record.pending_cancel = None;
+                        record.updated_at = Utc::now();
+                        store.write(&lock, &record)?;
+                        return Ok(Fire::Settled);
+                    }
+                },
+            };
+            let Some(claim) = store.claim_cancel(id)? else {
+                return Ok(Fire::Deferred);
+            };
+            let attempt = format!("{}-{}", current.id, current.attempts + 1);
+            record.pending_cancel = Some(PendingCancel {
+                target: CancelTarget::Run(handle.clone()),
+                held: Some(Hold::Carry),
+                ..current
+            });
+            record.updated_at = Utc::now();
+            store.write(&lock, &record)?;
+            (handle, attempt, claim)
         };
-        let Some(current) = record
-            .pending_cancel
-            .as_ref()
-            .filter(|current| current.id == pending)
-        else {
-            return Ok(Fire::Settled);
-        };
-        if current.steering && store.steer_is_live(id)? {
-            return Ok(Fire::Deferred);
+        let cancelled = self.config.runs.cancel(&handle, &attempt);
+        let lock = store.lock(scope)?;
+        if let Some(mut record) = store.read(id)? {
+            if let Some(current) = record
+                .pending_cancel
+                .as_mut()
+                .filter(|current| current.id == pending)
+            {
+                match &cancelled {
+                    Ok(()) => record.pending_cancel = None,
+                    Err(error) => {
+                        current.attempts += 1;
+                        current.last_error = Some(subprocess::redact(&format!("{error:#}")));
+                        current.held = None;
+                    }
+                }
+                record.updated_at = Utc::now();
+                store.write(&lock, &record)?;
+            }
         }
-        if !force && Utc::now() < current.until {
-            return Ok(Fire::NotDue(current.until));
-        }
-        match self.carry_out(&store, &lock, record) {
-            Ok(()) => Ok(Fire::Settled),
-            Err(error) => Ok(Fire::Failed(error)),
-        }
+        drop(lock);
+        drop(claim);
+        Ok(match cancelled {
+            Ok(()) => Fire::Settled,
+            Err(error) => Fire::Failed(error),
+        })
     }
 
-    /// Cancel the run `record`'s pending cancel names, under the record's
-    /// update lock, and clear the cancel; a failure stays pending, recorded
-    /// with the attempt.
-    fn carry_out(
-        &self,
-        store: &SessionStore,
-        lock: &StoreLock,
-        mut record: SessionRecord,
-    ) -> anyhow::Result<()> {
-        let Some(mut pending) = record.pending_cancel.take() else {
-            return Ok(());
-        };
-        let handle = match pending.handle.clone() {
-            Some(handle) => Some(handle),
-            None => Self::latest(store, &record)?,
-        };
-        let attempt = format!("{}-{}", pending.id, pending.attempts + 1);
-        let cancelled = match &handle {
-            Some(handle) => self.config.runs.cancel(handle, &attempt),
-            None => Ok(()),
-        };
-        record.updated_at = Utc::now();
-        if let Err(error) = &cancelled {
-            pending.attempts += 1;
-            pending.last_error = Some(subprocess::redact(&format!("{error:#}")));
-            pending.steering = false;
-            pending.handle = handle;
-            record.pending_cancel = Some(pending);
-        }
-        store.write(lock, &record)?;
-        cancelled
-    }
-
-    /// Settle the pending cancels on `record`'s chain before a prompt read
-    /// at `read_at` is taken. A cancel whose window had ended is carried
-    /// out now. For a prompt that is input to the run (`steer`), the cancel
-    /// whose window it was read inside is held for it, so delivering the
-    /// prompt withdraws it; another front holding one makes the prompt wait.
-    /// Every cancel left pending is watched by this process too.
+    /// Weigh the pending cancels on `record`'s chain before a prompt read at
+    /// `read_at` is taken. One another front holds makes the prompt wait;
+    /// one whose window had ended is due, unless this prompt already tried
+    /// it (`tried`). For a prompt that is input to the run (`steer`), the
+    /// cancel whose window it was read inside is held for it, so delivering
+    /// the prompt withdraws it. Every cancel left pending is watched by this
+    /// process too.
     fn gate(
         &self,
         store: &SessionStore,
@@ -665,34 +792,39 @@ impl Front {
         record: &SessionRecord,
         steer: bool,
         read_at: DateTime<Utc>,
+        tried: &HashSet<String>,
     ) -> anyhow::Result<Gate> {
-        let mut claim = None;
-        for mut member in Self::chain(store, record)? {
-            let Some(pending) = member.pending_cancel.clone() else {
-                continue;
-            };
-            if pending.steering && store.steer_is_live(&member.session)? {
+        let pending: Vec<(SessionRecord, PendingCancel)> = Self::chain(store, record)?
+            .into_iter()
+            .filter_map(|member| {
+                member
+                    .pending_cancel
+                    .clone()
+                    .map(|pending| (member, pending))
+            })
+            .collect();
+        for (member, pending) in &pending {
+            if pending.held.is_some() && store.cancel_is_held(&member.session)? {
                 return Ok(Gate::Wait);
             }
-            if read_at >= pending.until {
-                if let Err(error) = self.carry_out(store, lock, member.clone()) {
-                    subprocess::diagnostic(&format!(
-                        "cancel the run of session {}: {error:#}",
-                        member.session
-                    ));
-                    self.watch_cancel(&member.session, &pending.id);
-                }
-                continue;
+            if read_at >= pending.until && !tried.contains(&pending.id) {
+                return Ok(Gate::Due {
+                    session: member.session.clone(),
+                    pending: pending.id.clone(),
+                });
             }
-            if !steer || claim.is_some() {
+        }
+        let mut claim = None;
+        for (mut member, pending) in pending {
+            if read_at >= pending.until || !steer || claim.is_some() {
                 self.watch_cancel(&member.session, &pending.id);
                 continue;
             }
-            let Some(held) = store.claim_steer(&member.session)? else {
+            let Some(held) = store.claim_cancel(&member.session)? else {
                 return Ok(Gate::Wait);
             };
             member.pending_cancel = Some(PendingCancel {
-                steering: true,
+                held: Some(Hold::Steer),
                 ..pending.clone()
             });
             member.updated_at = Utc::now();
@@ -726,7 +858,7 @@ impl Front {
         if delivered {
             record.pending_cancel = None;
         } else {
-            pending.steering = false;
+            pending.held = None;
         }
         record.updated_at = Utc::now();
         store.write(&lock, &record)?;
@@ -741,6 +873,10 @@ impl Front {
     /// whether or not its window has ended. One that still fails is
     /// reported in its session and stays pending for the next front.
     fn shutdown(&self) {
+        let deadline = Instant::now() + UNRECORDED_WAIT;
+        while self.unrecorded.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            thread::sleep(POLL);
+        }
         let watched: Vec<(String, String)> = self
             .cancels
             .lock()
@@ -1089,21 +1225,43 @@ impl Front {
         let scope = Scope::of(thread.as_deref(), id);
         let wait_until = Instant::now() + LAUNCH_WAIT;
         let mut prepared: Option<Prepared> = None;
+        let mut tried = HashSet::new();
         loop {
+            let lock = store.lock(scope).map_err(fault)?;
+            // Checked under the lock a cancel is recorded under, so a cancel
+            // either stops the turn here or finds what it reserves.
             if cancel.is_cancelled() {
                 return Err(Ended::Cancelled);
             }
-            let lock = store.lock(scope).map_err(fault)?;
             let mut decision = self
                 .decide(&store, &lock, id, cwd, &selection, thread.as_deref())
                 .map_err(fault)?;
             let mut steer = None;
             if let Decision::Run(record) = &decision {
                 match self
-                    .gate(&store, &lock, record, !task.framed, read_at)
+                    .gate(&store, &lock, record, !task.framed, read_at, &tried)
                     .map_err(fault)?
                 {
                     Gate::Wait => decision = Decision::Wait,
+                    Gate::Due { session, pending } => {
+                        drop(lock);
+                        match self.fire(&session, &pending, false) {
+                            Ok(Fire::Settled | Fire::NotDue(_)) => {}
+                            Ok(Fire::Deferred) => {
+                                if cancel.wait(POLL) {
+                                    return Err(Ended::Cancelled);
+                                }
+                            }
+                            Ok(Fire::Failed(error)) | Err(error) => {
+                                subprocess::diagnostic(&format!(
+                                    "cancel the run of session {session}: {error:#}"
+                                ));
+                                tried.insert(pending.clone());
+                                self.watch_cancel(&session, &pending);
+                            }
+                        }
+                        continue;
+                    }
                     Gate::Proceed(claim) => steer = claim,
                 }
             }
@@ -1326,6 +1484,7 @@ impl Front {
     /// Reserve, for session `id`, a launch under `label` continuing its run
     /// `parent`: busy while a reservation on its chain is live, moved when
     /// the chain's latest run is no longer `parent`.
+    #[allow(clippy::too_many_arguments)]
     fn reserve(
         &self,
         id: &str,
@@ -1333,6 +1492,7 @@ impl Front {
         label: &str,
         parent: &str,
         claim: &Mutex<Option<LaunchLock>>,
+        cancel: &Cancel,
     ) -> anyhow::Result<Reservation> {
         claim
             .lock()
@@ -1342,6 +1502,9 @@ impl Front {
             .store()
             .map_err(|error| anyhow::anyhow!(error.message))?;
         let lock = store.lock(scope)?;
+        if cancel.is_cancelled() {
+            return Ok(Reservation::Cancelled);
+        }
         let record = store
             .read(id)?
             .ok_or_else(|| anyhow::anyhow!("session {id} has no record"))?;
@@ -1450,7 +1613,7 @@ impl Front {
             Hooks {
                 bind: Box::new(|handle| self.bind(&session, scope, handle, &claim)),
                 reserve: Box::new(|label, parent| {
-                    self.reserve(&session, scope, label, parent, &claim)
+                    self.reserve(&session, scope, label, parent, &claim, cancel)
                 }),
                 launch_lock: Box::new(|| {
                     claim

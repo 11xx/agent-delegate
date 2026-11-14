@@ -20,6 +20,13 @@
 //! - `double: die-before-bind` (launch): creates the run directory
 //!   `double-<session-id>` with a `meta.json` carrying the plan's label, then
 //!   ends the process before binding, as a launcher that died there would.
+//! - `double: resume-on-cancel` (input): reserves a resume of the session's
+//!   latest run, waits for the turn to be cancelled, then creates the run
+//!   directory `double-resumed-<session-id>` carrying the reservation's label
+//!   and binds it, as a resume that binds after a Stop would.
+//! - `double: reserve-after-cancel` (input): waits for the turn to be
+//!   cancelled, then tries to reserve a resume and logs
+//!   `{"call":"reserved","outcome":...}`.
 
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -28,7 +35,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::seam::{LaunchPlan, Runs, Turn, Updates, Work};
+use super::seam::{LaunchPlan, Reservation, Runs, Turn, Updates, Work};
 use super::store::{SessionRecord, SessionStore};
 use super::wire::{StopReason, Update};
 
@@ -38,6 +45,8 @@ const BIND_MARKER: &str = "double: bind ";
 const PANIC_MARKER: &str = "double: panic";
 const DIE_MARKER: &str = "double: die-before-bind";
 const ENV_MARKER: &str = "double: env";
+const RESUME_ON_CANCEL_MARKER: &str = "double: resume-on-cancel";
+const RESERVE_AFTER_CANCEL_MARKER: &str = "double: reserve-after-cancel";
 const WAIT_LIMIT: Duration = Duration::from_secs(60);
 
 pub struct Double {
@@ -82,15 +91,45 @@ impl Double {
     }
 
     fn die_before_bind(handle: &str, plan: &LaunchPlan) -> ! {
-        if let Ok(store) = crate::RunStore::from_env() {
-            let dir = store.runs_dir().join(handle);
-            let _ = fs::create_dir_all(&dir);
-            let _ = fs::write(
-                dir.join("meta.json"),
-                json!({"label": plan.label}).to_string(),
-            );
-        }
+        let _ = Self::create_run(handle, &plan.label);
         std::process::exit(17)
+    }
+
+    /// Create the run directory `handle` with a `meta.json` carrying `label`.
+    fn create_run(handle: &str, label: &str) -> Result<()> {
+        let store = crate::RunStore::from_env()?;
+        let dir = store.runs_dir().join(handle);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("meta.json"), json!({"label": label}).to_string())?;
+        Ok(())
+    }
+
+    fn reserve(
+        &self,
+        session: &SessionRecord,
+        turn: &Turn,
+        after_cancel: bool,
+    ) -> Result<StopReason> {
+        let parent = session.handles.last().context("no run to resume")?;
+        let label = format!("double-resume-{}", session.session);
+        if after_cancel {
+            turn.wait_cancelled(WAIT_LIMIT);
+        }
+        let outcome = match turn.reserve(&label, parent)? {
+            Reservation::Held => "held",
+            Reservation::Busy => "busy",
+            Reservation::Moved(_) => "moved",
+            Reservation::Cancelled => "cancelled",
+        };
+        if after_cancel {
+            self.append(json!({"call": "reserved", "outcome": outcome}))?;
+            return Ok(StopReason::Cancelled);
+        }
+        turn.wait_cancelled(WAIT_LIMIT);
+        let handle = format!("double-resumed-{}", session.session);
+        Self::create_run(&handle, &label)?;
+        turn.bind(&handle)?;
+        Ok(StopReason::Cancelled)
     }
 }
 
@@ -135,6 +174,12 @@ impl Runs for Double {
             }
             Work::Input { text } => {
                 assert!(!text.contains(PANIC_MARKER), "the double panics");
+                if text.contains(RESUME_ON_CANCEL_MARKER) {
+                    return self.reserve(session, turn, false);
+                }
+                if text.contains(RESERVE_AFTER_CANCEL_MARKER) {
+                    return self.reserve(session, turn, true);
+                }
                 if let Some(handle) = text
                     .lines()
                     .find_map(|line| line.trim().strip_prefix(BIND_MARKER))

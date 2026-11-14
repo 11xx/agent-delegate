@@ -2696,7 +2696,7 @@ fn a_cancel_that_fails_stays_pending_until_it_is_carried_out() {
     });
     let pending = &fixture.session_record(&session).unwrap()["pending_cancel"];
     assert!(pending["last_error"].is_string(), "{pending}");
-    assert_eq!(pending["handle"], handle.as_str());
+    assert_eq!(pending["target"]["run"], handle.as_str());
     set_mode(&meta, 0o644);
     fixture.wait_exit(&handle);
     assert!(was_cancelled(&fixture, &handle));
@@ -2763,4 +2763,190 @@ fn a_stop_drops_the_text_held_for_a_run() {
     thread::sleep(Duration::from_secs(2));
     assert_eq!(fixture.runs(), [first]);
     front.close();
+}
+
+/// Take an exclusive flock on `path`, creating it, as another process
+/// holding that lock would.
+fn hold_lock(path: &Path) -> fs::File {
+    use std::os::fd::AsRawFd;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+    file
+}
+
+impl Fixture {
+    fn acp_lock(&self, name: &str) -> PathBuf {
+        self.state
+            .join("agent-delegate/acp/locks")
+            .join(format!("{name}.lock"))
+    }
+
+    fn session_dir(&self, session: &str) -> PathBuf {
+        self.state.join("agent-delegate/acp/sessions").join(session)
+    }
+}
+
+/// Claim: a cancelled prompt is answered only after its cancel is durably
+/// recorded on the session: while another process holds the session's
+/// update lock, the client hears nothing, and the answer comes once the
+/// pending cancel is written. Rejects a worker that answers the cancelled
+/// prompt before the cancel is persisted, which a client may follow with
+/// SIGTERM and leave the run alive with no cancel anywhere.
+#[test]
+fn a_cancel_is_answered_only_once_it_is_recorded() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start_launching(&[("AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS", "60000")]);
+    let session = launching_session(&mut front, &fixture);
+    let (id, _) = holding(&mut front, &fixture, &session, "scenario: hold\nwait here");
+    let held = hold_lock(&fixture.acp_lock(&format!("session-{session}")));
+    front.cancel(&session);
+    front.quiet_for(Duration::from_millis(1500));
+    assert!(fixture.session_record(&session).unwrap()["pending_cancel"].is_null());
+    drop(held);
+    assert_eq!(front.answer(id)["result"]["stopReason"], "cancelled");
+    assert!(
+        !fixture.session_record(&session).unwrap()["pending_cancel"].is_null(),
+        "answered before the cancel was recorded"
+    );
+    front.close();
+}
+
+/// Claim: a cancel the front cannot record is not acknowledged as recorded:
+/// the front cancels the run itself and answers once that is done, and when
+/// that fails too it says so in the thread before answering. Rejects a
+/// cancel whose persistence failure leaves only a diagnostic and the run
+/// running.
+#[test]
+fn a_cancel_that_cannot_be_recorded_is_carried_out_before_the_answer() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start_launching(&[("AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS", "60000")]);
+    let session = launching_session(&mut front, &fixture);
+    let (id, handle) = holding(&mut front, &fixture, &session, "scenario: hold\nwait here");
+    let dir = fixture.session_dir(&session);
+    set_mode(&dir, 0o500);
+    front.cancel(&session);
+    let answer = front.answer(id);
+    let cancel_seen = was_cancelled(&fixture, &handle)
+        || fixture
+            .events(&handle)
+            .iter()
+            .any(|event| event["kind"] == "cancel-requested");
+    set_mode(&dir, 0o700);
+    assert_eq!(answer["result"]["stopReason"], "cancelled");
+    assert!(cancel_seen, "answered before the run was cancelled");
+    fixture.wait_exit(&handle);
+    assert!(was_cancelled(&fixture, &handle));
+
+    let session = launching_session(&mut front, &fixture);
+    let (id, handle) = holding(&mut front, &fixture, &session, "scenario: hold\nstay");
+    let dir = fixture.session_dir(&session);
+    let meta = fixture.run_file(&handle, "meta.json");
+    set_mode(&meta, 0o000);
+    set_mode(&dir, 0o500);
+    front.cancel(&session);
+    let answer = front.answer(id);
+    set_mode(&dir, 0o700);
+    set_mode(&meta, 0o644);
+    assert_eq!(answer["result"]["stopReason"], "cancelled");
+    let text = front.agent_text(&session);
+    assert!(text.contains("could not cancel"), "{text}");
+    front.close();
+}
+
+/// Claim: a Stop that arrives while a resume is reserved and not yet bound
+/// applies to the run that resume produces: once it binds, the pending
+/// cancel is carried out on it, not on the ended run it continues. A resume
+/// reserved after the Stop is refused instead of launched. Rejects a cancel
+/// naming the handle read at the moment of the Stop, which leaves the
+/// resumed run alive with no Stop pending or done.
+#[test]
+fn a_stop_during_a_reserved_resume_cancels_the_run_it_starts() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start(&[]);
+    let session = front.new_session(&fixture.cwd());
+    front.select(&session, "claude/implement");
+    front.prompt(&session, text_prompt("Fix it."));
+    let id = front.start_prompt(&session, "double: resume-on-cancel");
+    wait_for("the resume to be reserved", || {
+        fixture
+            .session_record(&session)
+            .is_some_and(|record| !record["launch"].is_null())
+    });
+    front.cancel(&session);
+    assert_eq!(front.answer(id)["result"]["stopReason"], "cancelled");
+    let resumed = format!("double-resumed-{session}");
+    wait_for("the cancel to be carried out", || {
+        fixture
+            .double_calls()
+            .iter()
+            .any(|call| call["call"] == "cancel")
+    });
+    let cancelled: Vec<Value> = fixture
+        .double_calls()
+        .into_iter()
+        .filter(|call| call["call"] == "cancel")
+        .map(|call| call["handle"].clone())
+        .collect();
+    assert_eq!(cancelled, [json!(resumed)]);
+    assert_eq!(
+        fixture.handles(&session),
+        [format!("double-{session}"), resumed]
+    );
+
+    let id = front.start_prompt(&session, "double: reserve-after-cancel");
+    thread::sleep(Duration::from_millis(300));
+    front.cancel(&session);
+    assert_eq!(front.answer(id)["result"]["stopReason"], "cancelled");
+    wait_for("the late reservation to be tried", || {
+        fixture
+            .double_calls()
+            .iter()
+            .any(|call| call["call"] == "reserved")
+    });
+    let tried = fixture
+        .double_calls()
+        .into_iter()
+        .find(|call| call["call"] == "reserved")
+        .unwrap();
+    assert_eq!(tried["outcome"], "cancelled", "{tried}");
+    front.close();
+}
+
+/// Claim: no front holds the thread's update lock while it waits on a
+/// cancel subprocess: a second front taking a prompt while the first front's
+/// cancel is stalled waits only for that cancel, then carries the
+/// conversation on, resuming the cancelled run with its prompt. Rejects a
+/// cancel carried out under the update lock, which makes the second front's
+/// prompt fail on its lock timeout.
+#[test]
+fn a_slow_cancel_holds_no_lock_another_front_needs() {
+    let fixture = Fixture::new();
+    let thread = ("T3CODE_THREAD_ID", "thread:fixture-slow-cancel");
+    let mut first = fixture.start_launching(&[thread]);
+    let session = launching_session(&mut first, &fixture);
+    let (id, handle) = holding(&mut first, &fixture, &session, "scenario: hold\nwait here");
+    let stalled = hold_lock(&fixture.run_file(&handle, ".cancel.lock"));
+    first.cancel(&session);
+    assert_eq!(first.answer(id)["result"]["stopReason"], "cancelled");
+    thread::sleep(Duration::from_millis(1500));
+    let mut second = fixture.start_launching(&[thread]);
+    let next = launching_session(&mut second, &fixture);
+    let asked = second.start_prompt(&next, "after the stop");
+    thread::sleep(Duration::from_secs(11));
+    drop(stalled);
+    let answer = second.answer(asked);
+    assert!(answer.get("error").is_none(), "{answer}");
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert!(was_cancelled(&fixture, &handle));
+    let text = second.agent_text(&next);
+    assert!(text.contains("final: after the stop"), "{text}");
+    first.close();
+    second.close();
 }

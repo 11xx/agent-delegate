@@ -97,12 +97,18 @@ ACP FRONT (T3 CODE)
   and shortened text ends with a line giving the bytes omitted and naming
   status HANDLE --json, whose backend_session_file holds it whole; OpenCode
   text is also bounded by its reader. session/cancel answers at once and
-  records a pending cancel on the session, its window ending after
-  AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS (1500): a prompt read inside the window,
-  by any front on the thread, withdraws it once the run takes the prompt;
-  otherwise the run is cancelled when the window ends. A front that ends carries out its pending cancels first; a
-  cancel that fails stays pending and is retried, one still failing at exit
-  is reported in the thread, and the next prompt carries it out. Sessions (agent-delegate-acp-session/1) live under the run
+  records a pending cancel on the session before it answers the prompt
+  cancelled. The cancel names the conversation's current launch, the run a
+  reserved, unbound launch produces, else the latest run, and its window ends
+  after AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS (1500): a prompt read inside the
+  window, by any front on the thread, withdraws it once the run takes the
+  prompt; otherwise the run is cancelled when the window ends. A cancel that
+  cannot be recorded is carried out before the answer, or reported in the
+  thread. A front that ends carries out its pending cancels first; a cancel
+  that fails stays pending and is retried, one still failing at exit is
+  reported in the thread, and the next prompt carries it out. No front holds
+  a thread's update lock while it awaits a cancel, a run or a timer; a prompt
+  reaching another front waits for an in-progress cancel, not the lock. Sessions (agent-delegate-acp-session/1) live under the run
   store's acp/ directory; session/list adds unfronted runs in the cwd as
   run.HANDLE, and session/load replays a session's runs. Structured surfaces
   are agent-delegate-acp-session/1, agent-delegate-acp-routes/1 (the route

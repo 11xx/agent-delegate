@@ -931,16 +931,22 @@ payload field, and text may be cut without a marker (see
 ### Stop and the cancel window
 
 T3 steers a running turn by sending `session/cancel` and then the new
-prompt. The front answers the cancel at once and records it on the session
-as pending, naming the run and when its window ends: 1.5 seconds, or
-`AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS` milliseconds, after the cancel. A
-prompt read inside the window, by this front or by another serving the same
-thread, is a steer: once the run takes it, as live input, text the turn
-holds for the run's end, or a resume, the pending cancel is withdrawn. A prompt that never
-reaches the run leaves the cancel pending.
+prompt. The front stops the turn, records the cancel on the session as
+pending, and only then answers the prompt `cancelled`. The pending cancel
+names the conversation's current launch: while a launch or resume is
+reserved and not yet bound, the run that launch produces; otherwise the
+latest run. A launch the turn had not yet reserved is not started. The
+window ends 1.5 seconds, or `AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS`
+milliseconds, after the cancel. A prompt read inside the window, by this
+front or by another serving the same thread, is a steer: once the run takes
+it, as live input, text the turn holds for the run's end, or a resume, the
+pending cancel is withdrawn. A prompt that never reaches the run leaves the
+cancel pending.
 
 A cancel still pending when its window ends is carried out: the run is
-cancelled. Stop therefore takes effect when the window ends. A front
+cancelled, and when the cancel names a launch, the run is cancelled once
+that launch binds it; a launch that ended without starting a run leaves
+nothing to cancel. Stop therefore takes effect when the window ends. A front
 that ends, by its stdin closing or by SIGTERM, SIGINT or SIGHUP, first
 carries out the pending cancels it holds, whether or not their windows have
 ended. A cancel that fails or is rejected stays pending, with the failure
@@ -948,6 +954,17 @@ recorded, and is retried with backoff while the front lives; one still
 failing when the front ends is reported in the thread, and the next prompt
 in the conversation carries it out before it is taken. A prompt read after
 the window ended waits for the cancel, then resumes the cancelled run.
+
+A cancel the front cannot record, such as on an unwritable session store,
+is carried out at once instead, and the prompt is answered after it; when
+that fails too the thread says so, and nothing records the Stop. A front
+that dies between reading a cancel and answering it leaves the prompt
+unanswered and the cancel possibly unrecorded.
+
+Fronts hold a thread's update lock only to read and write its records,
+never while a cancel command, a run or a timer is awaited. A prompt that
+reaches another front while one front carries out a cancel waits for that
+cancel to finish, for up to a minute, and is then taken.
 
 ### Sessions
 
