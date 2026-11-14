@@ -2950,3 +2950,44 @@ fn a_slow_cancel_holds_no_lock_another_front_needs() {
     first.close();
     second.close();
 }
+
+/// Claim: loading a session whose live run's recording cannot be read
+/// reports that once and records no finished position, so the next prompt,
+/// delivered as a steer, follows the run until it ends. Rejects a replay
+/// that saves the failed subscription's finished cursor, after which the
+/// steered turn ends at once while its run goes on.
+#[test]
+fn a_replayed_unreadable_recording_leaves_the_next_prompt_following_the_run() {
+    let fixture = Fixture::new();
+    let mut first = fixture.start_launching(&[]);
+    let session = launching_session(&mut first, &fixture);
+    first.start_prompt(&session, "scenario: huge\nscenario: hold\nlook around");
+    first.until(&session, "the recording failure", says("cannot be read"));
+    let [handle] = <[String; 1]>::try_from(fixture.handles(&session)).unwrap();
+    first.kill();
+
+    let mut second = fixture.start_launching(&[]);
+    let loaded = second.request(
+        "session/load",
+        json!({"sessionId": session, "cwd": fixture.cwd(), "mcpServers": []}),
+    );
+    assert!(loaded.get("error").is_none(), "{loaded}");
+    let replayed = second.agent_text(&session);
+    assert_eq!(
+        replayed.matches("could not be followed").count(),
+        1,
+        "{replayed}"
+    );
+    if let Some(position) = fixture.position(&session) {
+        let cursor: Value =
+            serde_json::from_str(position["cursor"]["payload"].as_str().unwrap()).unwrap();
+        assert_ne!(cursor["finished"], true, "{cursor}");
+    }
+    let answer = second.prompt(&session, text_prompt("linger, then finish"));
+    assert_eq!(answer["stopReason"], "end_turn", "{answer}");
+    assert!(
+        fixture.exit(&handle).is_some(),
+        "the turn ended while its run went on"
+    );
+    second.close();
+}

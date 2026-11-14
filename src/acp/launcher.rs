@@ -36,7 +36,8 @@
 //! When the recording of a live run cannot be read, the turn says so once,
 //! follows the run's lifecycle to its end and then ends the same way, with
 //! the final report or that message; that turn records no position, so the
-//! next one reads the recording afresh. Otherwise where a
+//! next one reads the recording afresh. A replay that meets an unreadable
+//! recording says so once and records no position either. Otherwise where a
 //! turn stopped is kept as the session's position, so the next turn, in
 //! this process or another, continues from there.
 
@@ -604,6 +605,7 @@ impl Runs for Launcher {
         for handle in &session.handles {
             let paths = self.runs().paths(handle)?;
             let mut follower = Follower::open(&paths, None, true)?;
+            let mut unreadable = false;
             while let Some(item) = follower.subscription.next(Duration::ZERO) {
                 match item {
                     Item::Exchange(row) => {
@@ -613,6 +615,7 @@ impl Runs for Launcher {
                     }
                     Item::Event(_) => {}
                     Item::Terminal(failed @ Outcome::Failed { .. }) => {
+                        unreadable = true;
                         if let Some(text) = outcome_message(handle, &failed) {
                             updates.send(&Update::AgentMessage(subprocess::redact(&text)));
                         }
@@ -624,7 +627,11 @@ impl Runs for Launcher {
                     }
                 }
             }
-            follower.save(&sessions, &session.session);
+            // A failed subscription is finished whether or not its run is;
+            // the next turn reads the recording afresh instead.
+            if !unreadable {
+                follower.save(&sessions, &session.session);
+            }
         }
         Ok(())
     }

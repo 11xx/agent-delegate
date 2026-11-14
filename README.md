@@ -917,7 +917,9 @@ whose recording is absent or unreadable still answers: with its retained
 final report, or else with how it ended and `agent-delegate log HANDLE` to
 read its output. When a live run's recording cannot be read, the turn says
 so once, with the reason, and keeps following the run's lifecycle until it
-ends; the next prompt reads the recording afresh.
+ends; the next prompt reads the recording afresh. `session/load` reports an
+unreadable recording once too, and records no position for it, so the next
+prompt follows the run until it ends.
 
 Following reads the run's exchange with each row capped at 256 KiB of JSON.
 A message, thought or tool result the cap shortened ends with a line giving
