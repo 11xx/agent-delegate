@@ -45,6 +45,11 @@ impl ComputerUseFixture {
         fs::create_dir_all(&bin).unwrap();
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(&task).unwrap();
+        // Host user-manager latency must not consume a fixture round's deadlines.
+        executable::write_executable(
+            &bin.join("systemctl"),
+            "#!/bin/sh\necho 'fixture manager unavailable' >&2\nexit 1\n",
+        );
         executable::write_executable(&bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"pi\",\"effort\":\"low\",\"model\":\"computer-use-fake\",\"profile\":\"computer-use\",\"provider\":\"local\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n");
         executable::write_executable(&bin.join("pi"), "#!/bin/sh\nprintf 'CU_SESSION=%s ARGV=%s\\n' \"${CU_SESSION-<unset>}\" \"$*\" >> \"${P06_WORKER_LOG:?}\"\ncat >> \"${P06_WORKER_LOG:?}\"\ncase \"${FAKE_WORKER_MODE:-loop}\" in\n  fast) printf 'completed fake round\\n'; exit 0 ;;\n  why) cu click --why 'clicking Save' >/dev/null; printf 'clicked with a reason\\n'; exit 0 ;;\n  gate) while [ ! -e \"${FAKE_WORKER_GATE:?}\" ]; do printf 'waiting at the gate\\n'; sleep 0.05; done; printf 'completed after the gate\\n'; exit 0 ;;\n  fail) printf 'partial fake round\\n'; exit 7 ;;\n  silent) sleep 30 ;;\n  *) counter=0; while :; do counter=$((counter + 1)); printf 'active fake output %s\\n' \"$counter\"; sleep 0.05; done ;;\nesac\n");
         executable::write_executable(
