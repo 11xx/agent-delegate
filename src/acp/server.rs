@@ -420,6 +420,13 @@ impl Front {
             .map_err(|error| RpcError::internal(format!("no session store: {error}")))
     }
 
+    /// The route session `id` has selected now.
+    fn selection(&self, id: &str) -> Option<String> {
+        self.sessions()
+            .get(id)
+            .and_then(|session| session.selection.clone())
+    }
+
     fn answer(&self, id: &Value, answer: Result<Value, RpcError>) {
         self.output.send(&match answer {
             Ok(result) => wire::result_response(id, result),
@@ -1011,9 +1018,6 @@ impl Front {
         let Ok(store) = self.store() else {
             return Ok(());
         };
-        if store.read(id)?.is_none() {
-            return Ok(());
-        }
         let lock = store.lock(Scope::of(thread, id))?;
         if let Some(mut record) = store.read(id)? {
             record.route = Some(value.to_owned());
@@ -1205,19 +1209,15 @@ impl Front {
             .get("prompt")
             .and_then(Value::as_array)
             .ok_or_else(|| RpcError::invalid_params("prompt must be an array of content blocks"))?;
-        let (cwd, selection, thread) = {
+        let (cwd, thread) = {
             let sessions = self.sessions();
             let session = sessions
                 .get(id)
                 .ok_or_else(|| RpcError::not_found(format!("unknown session {id}")))?;
-            (
-                session.cwd.clone(),
-                session.selection.clone(),
-                session.thread.clone(),
-            )
+            (session.cwd.clone(), session.thread.clone())
         };
         let ended = match prompt::task_text(blocks) {
-            Ok(task) => self.turn(id, &cwd, selection, thread, &task, cancel, read_at),
+            Ok(task) => self.turn(id, &cwd, thread, &task, cancel, read_at),
             Err(refusal) => Err(Ended::Refused(refusal)),
         };
         let stop = match ended {
@@ -1241,7 +1241,6 @@ impl Front {
         &self,
         id: &str,
         cwd: &Path,
-        selection: Option<String>,
         thread: Option<String>,
         task: &Task,
         cancel: &Cancel,
@@ -1261,7 +1260,7 @@ impl Front {
                 return Err(Ended::Cancelled);
             }
             let mut decision = self
-                .decide(&store, &lock, id, cwd, &selection, thread.as_deref())
+                .decide(&store, &lock, id, cwd, thread.as_deref())
                 .map_err(fault)?;
             let mut steer = None;
             let mut later = None;
@@ -1325,20 +1324,20 @@ impl Front {
                             &store,
                             id,
                             cwd,
-                            selection.clone(),
+                            self.selection(id),
                             thread.as_deref(),
                             task,
                             cancel,
                         )?);
                     }
                     Some(Prepared::Attach(handle)) => {
-                        let stops = store.read(id).map_err(fault)?.map_or(0, |own| own.stops);
                         store.write_task(id, &task.text).map_err(fault)?;
-                        let mut record =
-                            SessionRecord::new(id, cwd, selection.clone(), thread.clone());
-                        record.stops = stops;
+                        let mut record = store.read(id).map_err(fault)?.unwrap_or_else(|| {
+                            SessionRecord::new(id, cwd, self.selection(id), thread.clone())
+                        });
                         record.add_handle(&handle);
                         record.title = Some(format!("run {handle}"));
+                        record.updated_at = Utc::now();
                         store.write(&lock, &record).map_err(fault)?;
                         if let Some(thread) = &thread {
                             store.set_index(&lock, thread, id).map_err(fault)?;
@@ -1366,16 +1365,19 @@ impl Front {
                             }
                             continue;
                         };
-                        let stops = store.read(id).map_err(fault)?.map_or(0, |own| own.stops);
                         store.write_brief(id, &plan.brief).map_err(fault)?;
                         store.write_task(id, &task.text).map_err(fault)?;
-                        let mut record = SessionRecord::new(id, cwd, Some(route), thread.clone());
-                        record.stops = stops;
+                        let mut record = store
+                            .read(id)
+                            .map_err(fault)?
+                            .unwrap_or_else(|| SessionRecord::new(id, cwd, None, thread.clone()));
+                        record.route = Some(route);
                         record.launch = Some(LaunchIntent {
                             label: plan.label.clone(),
                             reserved_at: Utc::now(),
                         });
                         record.title = title;
+                        record.updated_at = Utc::now();
                         store.write(&lock, &record).map_err(fault)?;
                         if let Some(thread) = &thread {
                             store.set_index(&lock, thread, id).map_err(fault)?;
@@ -1402,7 +1404,6 @@ impl Front {
         lock: &StoreLock,
         id: &str,
         cwd: &Path,
-        selection: &Option<String>,
         thread: Option<&str>,
     ) -> anyhow::Result<Decision> {
         if let Some(own) = store.read(id)? {
@@ -1431,15 +1432,15 @@ impl Front {
         let Some(mut prior) = store.read(&indexed)?.filter(SessionRecord::has_run) else {
             return Ok(Decision::Free);
         };
-        let mut record = SessionRecord::new(
-            id,
-            cwd,
-            prior.route.clone().or_else(|| selection.clone()),
-            Some(thread.to_owned()),
-        );
+        let mut record = store
+            .read(id)?
+            .unwrap_or_else(|| SessionRecord::new(id, cwd, self.selection(id), None));
+        record.route = prior.route.clone().or(record.route);
+        record.t3_thread = Some(thread.to_owned());
         record.handles = prior.handles.clone();
         record.adopted_from = Some(prior.session.clone());
         record.title = prior.title.clone();
+        record.updated_at = Utc::now();
         store.write(lock, &record)?;
         store.copy_position(&prior.session, id)?;
         prior.adopted_by = Some(id.to_owned());

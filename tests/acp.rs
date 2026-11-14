@@ -1561,6 +1561,54 @@ fn a_changed_selection_survives_a_reload() {
     front.close();
 }
 
+/// Claim: a selection changed while a first prompt waits on another
+/// front's launch is the one its session records, and a reload offers it.
+/// Rejects a first prompt that records the selection it read when it
+/// started, over the one chosen while it waited.
+#[test]
+fn a_selection_changed_while_a_first_prompt_waits_is_recorded() {
+    let fixture = Fixture::new();
+    let thread = [(
+        "T3CODE_THREAD_ID",
+        "thread:delegated-task:fixture%3Awaiting-selection",
+    )];
+    let cwd = fixture.cwd();
+    let attached = fixture.run_directly("quick task", &[]);
+    fixture.wait_exit(&attached);
+    let mut first = fixture.start(&thread);
+    let died = first.new_session(&cwd);
+    first.select(&died, "claude/implement");
+    first.send(
+        "session/prompt",
+        prompt_params(&died, "double: die-before-bind\nFix it."),
+    );
+    assert_eq!(first.wait_exit().code(), Some(17));
+    let live = hold_lock(&fixture.acp_lock(&format!("launch-{died}")));
+    fs::remove_dir_all(fixture.run_file(&format!("double-{died}"), "")).unwrap();
+
+    let mut second = fixture.start(&thread);
+    let session = second.new_session(&cwd);
+    second.select(&session, "claude/implement");
+    let asked = second.start_prompt(&session, &format!("agent-delegate: handle {attached}"));
+    second.quiet_for(Duration::from_millis(300));
+    second.select(&session, "codex/implement:deep");
+    drop(live);
+    assert_eq!(second.answer(asked)["result"]["stopReason"], "end_turn");
+    second.close();
+    assert_eq!(fixture.handles(&session), [attached]);
+
+    let mut front = fixture.start(&[]);
+    let loaded = front.result(
+        "session/load",
+        json!({"sessionId": session, "cwd": cwd, "mcpServers": []}),
+    );
+    assert_eq!(
+        loaded["configOptions"][0]["currentValue"],
+        "codex/implement:deep"
+    );
+    front.close();
+}
+
 /// Claim: a turn that panics answers its request with a JSON-RPC
 /// internal error and frees its session; the front keeps serving. Rejects a
 /// request left unanswered and a session left busy.
