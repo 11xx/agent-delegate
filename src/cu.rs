@@ -445,6 +445,10 @@ pub(crate) fn with_playground_runtime_context(
 }
 
 #[cfg(test)]
+#[path = "../tests/common/process_state.rs"]
+mod process_state;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -495,41 +499,49 @@ mod tests {
         .is_err());
     }
 
+    /// A timed-out call stops descendants, including ones holding its output
+    /// pipes. Rejects killing only the direct child; unreaped exits are stopped.
     #[test]
     fn a_cu_call_that_outlives_its_bound_is_killed_and_unavailable() {
-        let marker = std::env::temp_dir().join(format!(
-            "agent-delegate-cu-bound-{}-{:?}",
-            std::process::id(),
-            thread::current().id()
-        ));
-        let mut command = Command::new("sh");
-        command
-            .arg("-c")
-            .arg("sleep 30 & echo $! > \"$1\"; wait")
-            .arg("sh")
-            .arg(&marker);
-        let started = Instant::now();
-        let error = run_bounded(command, Duration::from_millis(200)).unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert!(
-            matches!(&error, BoundaryError::Unavailable(detail) if detail.contains("did not answer")),
-            "{error}"
-        );
-        let grandchild: libc::pid_t = std::fs::read_to_string(&marker)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let _ = std::fs::remove_file(&marker);
-        let gone = Instant::now() + Duration::from_secs(2);
-        while unsafe { libc::kill(grandchild, 0) } == 0 && Instant::now() < gone {
-            thread::sleep(Duration::from_millis(10));
+        for (label, redirect) in [("closed", " >/dev/null 2>&1"), ("inherited", "")] {
+            let marker = std::env::temp_dir().join(format!(
+                "agent-delegate-cu-bound-{}-{:?}-{label}",
+                std::process::id(),
+                thread::current().id()
+            ));
+            let mut command = Command::new("sh");
+            command
+                .arg("-c")
+                .arg(format!("sleep 30{redirect} & echo $! > \"$1\"; wait"))
+                .arg("sh")
+                .arg(&marker);
+            let started = Instant::now();
+            let error = run_bounded(command, Duration::from_millis(200)).unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(
+                matches!(&error, BoundaryError::Unavailable(detail) if detail.contains("did not answer")),
+                "{error}"
+            );
+            let grandchild: libc::pid_t = std::fs::read_to_string(&marker)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let _ = std::fs::remove_file(&marker);
+            let gone = Instant::now() + Duration::from_secs(2);
+            while process_state::is_alive(grandchild as u32) && Instant::now() < gone {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let alive = process_state::is_alive(grandchild as u32);
+            let observed = std::fs::read_to_string(format!("/proc/{grandchild}/stat"));
+            if alive {
+                unsafe { libc::kill(grandchild, libc::SIGKILL) };
+            }
+            assert!(
+                !alive,
+                "the whole cu process group is stopped ({label}); stat={observed:?}"
+            );
         }
-        assert_ne!(
-            unsafe { libc::kill(grandchild, 0) },
-            0,
-            "the whole cu process group is stopped"
-        );
 
         let mut quick = Command::new("sh");
         quick.arg("-c").arg("printf ok");
