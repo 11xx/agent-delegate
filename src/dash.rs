@@ -425,7 +425,11 @@ fn row_with_events(paths: &RunPaths, events: Option<Vec<RunEvent>>) -> Row {
             .unwrap_or_else(|| "?".into()),
         model: meta
             .as_ref()
-            .map(|meta| meta.route.model.clone())
+            .map(|meta| {
+                crate::route::named(&meta.route.model)
+                    .unwrap_or("default")
+                    .to_owned()
+            })
             .or_else(|| route_field("model"))
             .unwrap_or_else(|| "?".into()),
         effort: text(

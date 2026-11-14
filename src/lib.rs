@@ -72,7 +72,8 @@ pub use process::{
     spawn_detached_with_supervisor, spawn_helper, spawn_queue_keeper, CancelOutcome,
 };
 pub use route::{
-    resolve_route, resolve_route_from, route_command_args, routing, routing_setting,
+    program_present, resolve_route, resolve_route_from, route_command_args, routing, routing_for,
+    routing_setting,
     unrouted_route, validate_command_args, validate_selection, DirectedRequest, OptIn, Route,
     RouteRequest, Routing, RoutingSetting, SelectionKind, Unrouted, UnroutedCause,
     UnroutedRequest, ROUTING_VARIABLE,

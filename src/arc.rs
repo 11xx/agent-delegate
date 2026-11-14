@@ -44,7 +44,7 @@ pub fn build_arc_dispatch_args(
         "run".to_owned(),
         "dispatch".to_owned(),
         "--route".to_owned(),
-        format!("{}#{} via {}", route.model, route.effort, route.backend),
+        route.dispatch_coordinate(),
         "--worktree".to_owned(),
         repo.to_string_lossy().into_owned(),
     ];

@@ -97,11 +97,17 @@ pub struct AllowancePolicy {
     pub reserve_percent: f64,
 }
 
+/// The route a lane was validated with. An unrouted lane's leaves out each
+/// value the backend's default supplies, and its routing version.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FrozenRoute {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub effort: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub provider: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub route_version: String,
 }
 
@@ -144,7 +150,30 @@ pub fn load_and_validate(path: &Path) -> Result<ValidatedManifest> {
     Ok(ValidatedManifest { manifest, routes })
 }
 
+/// A lane's route: resolved or validated through routing, or, unrouted, the
+/// lane's named values as given, its variant refused.
 pub fn resolve_lane(lane: &Lane) -> Result<crate::Route> {
+    if let crate::Routing::Unrouted(cause) = crate::routing()? {
+        if let Some(variant) = &lane.variant {
+            bail!(
+                "refused: variant {variant:?} names a route agent-routing resolves, and this lane is unrouted ({}); name a directed model instead",
+                cause.describe()
+            );
+        }
+        let directed = lane.directed.as_ref();
+        return crate::unrouted_route(
+            crate::UnroutedRequest {
+                profile: lane.profile.clone(),
+                backend: lane.backend.clone(),
+                model: directed.map(|directed| directed.model.clone()),
+                effort: directed.map(|directed| directed.effort.clone()),
+                provider: directed.map(|directed| directed.provider.clone()),
+                reason: directed.map(|directed| directed.reason.clone()),
+                author: lane.author.clone(),
+            },
+            cause,
+        );
+    }
     if let Some(directed) = &lane.directed {
         crate::validate_selection(
             &crate::DirectedRequest {

@@ -525,12 +525,13 @@ fn follow_one(
         json_output,
         "header",
         handle,
-        json!({"label": meta.label, "model": meta.route.model, "effort": meta.route.effort, "backend": meta.backend, "arc_change": arc, "repo": meta.repo}),
+        json!({"label": meta.label, "model": crate::route::named(&meta.route.model),
+            "effort": crate::route::named(&meta.route.effort), "unrouted": meta.route.unrouted,
+            "backend": meta.backend, "arc_change": arc, "repo": meta.repo}),
         &format!(
-            "{} · {}#{} · {}\nArc change: {} · repo: {}",
+            "{} · {} · {}\nArc change: {} · repo: {}",
             meta.label,
-            meta.route.model,
-            meta.route.effort,
+            route_shown(&meta.route),
             meta.backend,
             arc.unwrap_or("none"),
             meta.repo.display()
@@ -891,6 +892,16 @@ pub fn attach(
             }
         }
     }
+}
+
+/// A route as a header names it: `<model>#<effort>`, and an unrouted run's
+/// as `unrouted` with `default` for each value the backend chose.
+fn route_shown(route: &crate::Route) -> String {
+    if !route.is_unrouted() {
+        return format!("{}#{}", route.model, route.effort);
+    }
+    let shown = |value: &str| crate::route::named(value).unwrap_or("default").to_owned();
+    format!("unrouted {}#{}", shown(&route.model), shown(&route.effort))
 }
 
 #[cfg(test)]

@@ -96,10 +96,16 @@ pub fn routing_setting() -> Result<(RoutingSetting, String)> {
 /// still routing: only its absence makes a run unrouted, and under
 /// `required` its absence refuses.
 pub fn routing() -> Result<Routing> {
+    routing_for(OsStr::new(ROUTING_PROGRAM))
+}
+
+/// [`routing`] for a routing command at `program`: a path, which is present
+/// when anything is there, or a name looked up on `PATH`.
+pub fn routing_for(program: &OsStr) -> Result<Routing> {
     let (setting, source) = routing_setting()?;
     match setting {
         RoutingSetting::Off => Ok(Routing::Unrouted(UnroutedCause::Off)),
-        _ if routing_on_path() => Ok(Routing::Routed),
+        _ if program_present(program) => Ok(Routing::Routed),
         RoutingSetting::Auto => Ok(Routing::Unrouted(UnroutedCause::Absent)),
         RoutingSetting::Required => bail!(
             "refused: routing is required ({source}) and {ROUTING_PROGRAM} is not on PATH"
@@ -107,14 +113,19 @@ pub fn routing() -> Result<Routing> {
     }
 }
 
-/// Whether any `PATH` directory holds an entry named [`ROUTING_PROGRAM`].
-/// Any entry counts, a dangling link or a file that cannot run included, so
-/// a broken install is asked, and refuses, rather than skipped.
-pub fn routing_on_path() -> bool {
+/// Whether `program` is there: the path it names, or an entry of its name in
+/// a `PATH` directory. Any entry counts, a dangling link or a file that
+/// cannot run included, so a broken install is asked, and refuses, rather
+/// than skipped.
+pub fn program_present(program: &OsStr) -> bool {
+    let named = Path::new(program);
+    if named.components().count() > 1 {
+        return std::fs::symlink_metadata(named).is_ok();
+    }
     std::env::var_os("PATH").is_some_and(|path| {
         std::env::split_paths(&path)
             .filter(|dir| !dir.as_os_str().is_empty())
-            .any(|dir| std::fs::symlink_metadata(dir.join(Path::new(ROUTING_PROGRAM))).is_ok())
+            .any(|dir| std::fs::symlink_metadata(dir.join(named)).is_ok())
     })
 }
 
@@ -592,6 +603,27 @@ impl Route {
     /// Whether no routing was asked about this route.
     pub fn is_unrouted(&self) -> bool {
         self.selection_kind == SelectionKind::Unrouted
+    }
+
+    /// The model the backend is handed, `None` when its default runs.
+    pub fn named_model(&self) -> Option<&str> {
+        named(&self.model)
+    }
+
+    /// The route as Arc records a dispatch's: `<model>#<effort> via
+    /// <backend>`, and for an unrouted run, `unrouted` before it with
+    /// `backend-default` for each value the backend chose.
+    pub fn dispatch_coordinate(&self) -> String {
+        if !self.is_unrouted() {
+            return format!("{}#{} via {}", self.model, self.effort, self.backend);
+        }
+        let shown = |value: &str| named(value).unwrap_or("backend-default").to_owned();
+        format!(
+            "unrouted {}#{} via {}",
+            shown(&self.model),
+            shown(&self.effort),
+            self.backend
+        )
     }
 
     /// The unrouted request that keeps this route's own values, for a

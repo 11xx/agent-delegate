@@ -1360,13 +1360,17 @@ fn deliver(session: &SessionRecord, paths: &RunPaths) {
 
 /// Reap `child` once it exits, without waiting for it here.
 /// The route flags a resume takes from the session's selection: none while
-/// the selection resolves to the route the run ran under, else the selected
+/// the selection resolves to the route the run ran under, or while nothing
+/// is routed, where a resume keeps the run's own values; else the selected
 /// profile and variant, so a route chosen after the run ended applies to
 /// the next resume.
 fn selected_route(session: &SessionRecord, meta: &RunMeta) -> Vec<String> {
     let Some(route) = session.route.as_deref().and_then(RouteId::parse) else {
         return Vec::new();
     };
+    if !matches!(crate::routing(), Ok(crate::Routing::Routed)) {
+        return Vec::new();
+    }
     let mut request = crate::RouteRequest::new(&route.profile, &route.backend);
     request.variant = route.variant.clone();
     if crate::resolve_route(&request).is_ok_and(|resolved| {

@@ -33,7 +33,7 @@ use agent_delegate::{
     ComputerUseFollowUp, ComputerUseLifecycle, ComputerUseQueueEntry, DirectedRequest, ExitRecord,
     FirstArtifactObservation, Invocation, NotificationTarget, OpenCodeMode, OptIn, PiContext,
     PiMode, PiOperation, PiOperationOptions, PlaygroundResource, PlaygroundRetention,
-    PlaygroundState, Route, RouteRequest, RunMeta, RunMode, RunPaths, RunStore, StdinSource,
+    PlaygroundState, Route, RouteRequest, Routing, RoutingSetting, RunMeta, UnroutedCause, RunMode, RunPaths, RunStore, StdinSource,
     WatchArmResult, WorkerLifecycleState, WorkerRoundState, WorkerTerminationReason,
     COMPUTER_USE_QUEUE_VERSION, OPENCODE_PROGRAM,
 };
@@ -51,6 +51,13 @@ use cli_stdout::CliStdout;
     after_help = "Harness adapters use attach to discover runs and follow to surface each run as a native background task."
 )]
 struct Cli {
+    /// How a command that selects a route consults agent-routing: auto uses
+    /// it when it is on PATH and runs unrouted when it is not, required
+    /// refuses when it is not on PATH, off never asks it. Takes precedence
+    /// over AGENT_DELEGATE_ROUTING and `routing` in config.json, and every
+    /// agent-delegate process the command starts inherits it.
+    #[arg(long, global = true, value_enum, value_name = "SETTING")]
+    routing: Option<RoutingSetting>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -1457,6 +1464,7 @@ fn validate_run_arguments(arguments: &[String]) -> std::result::Result<(), Strin
     match Cli::try_parse_from(argv) {
         Ok(Cli {
             command: Some(Command::Run(_)),
+            ..
         }) => Ok(()),
         Ok(_) => Err("not a run invocation".to_owned()),
         Err(error) => Err(error.to_string().trim_end().to_owned()),
@@ -1533,7 +1541,13 @@ fn parse_cli() -> Cli {
 }
 
 fn run_cli() -> Result<Option<i32>> {
-    let Some(command) = parse_cli().command else {
+    let cli = parse_cli();
+    if let Some(setting) = cli.routing {
+        // The variable carries the setting to every agent-delegate process
+        // this one starts; no other thread runs yet.
+        std::env::set_var(agent_delegate::ROUTING_VARIABLE, setting.as_str());
+    }
+    let Some(command) = cli.command else {
         out!("{}", agent_delegate::cli_guide());
         return Ok(None);
     };
@@ -2117,7 +2131,22 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     // selection is not a profile to resolve, so a rerun that names no new
     // profile or backend keeps its tuple and revalidates it; either override
     // is the explicit reroute that returns to resolution.
-    let route = if original_meta.route.selection_kind.is_directed()
+    let route = if let Routing::Unrouted(cause) = agent_delegate::routing()? {
+        // Unrouted, a rerun on the same backend keeps the run's own values;
+        // on another backend they name nothing it runs, and its defaults do.
+        let kept = same_backend.then_some(&original_meta.route);
+        unrouted_requested_route(
+            profile,
+            backend,
+            &DirectedArgs::default(),
+            None,
+            (profile == "review")
+                .then_some(original_meta.route.author.as_deref())
+                .flatten(),
+            kept,
+            cause,
+        )?
+    } else if original_meta.route.selection_kind.is_directed()
         && args.profile.is_none()
         && args.backend.is_none()
     {
@@ -2295,7 +2324,7 @@ fn kill_stalled_run(paths: &RunPaths, meta: &RunMeta) -> Result<ExitRecord> {
 
 fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Result<()> {
     let direct_selection =
-        directed_values(&args.options.directed, args.options.variant.as_deref())?.is_some();
+        names_selection(&args.options.directed, args.options.variant.as_deref())?;
     reject_recorded_route_overrides(
         &args.options,
         direct_selection || args.options.variant.is_some() || args.options.profile.is_some(),
@@ -2353,6 +2382,7 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
             args.options.variant.as_deref(),
             SelectionOptIns::from(&args.options),
             args.options.author.as_deref(),
+            Some(&parent.route),
         )?
     } else if let Some(author) = args.options.author.as_deref() {
         if args.options.operator_named {
@@ -2499,6 +2529,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         args.options.variant.as_deref(),
         SelectionOptIns::from(&args.options),
         args.options.author.as_deref(),
+        None,
     )?;
     let round_timeout_secs = selected_round_timeout(&route, args.options.round_timeout, None)?;
     let playground = selected_playground_plan(
@@ -3115,15 +3146,18 @@ fn print_started(
         return Ok(());
     }
     outln!("handle: {}", one_line(&paths.handle));
-    outln!(
-        "route: model={} effort={} provider={} stability={} route_version={} backend={}",
-        one_line(&meta.route.model),
-        one_line(&meta.route.effort),
-        one_line(&meta.route.provider),
-        one_line(&meta.route.stability),
-        one_line(&meta.route.route_version),
-        one_line(&meta.backend)
-    );
+    match meta.route.describe_unrouted() {
+        Some(unrouted) => outln!("route: {}", one_line(&unrouted)),
+        None => outln!(
+            "route: model={} effort={} provider={} stability={} route_version={} backend={}",
+            one_line(&meta.route.model),
+            one_line(&meta.route.effort),
+            one_line(&meta.route.provider),
+            one_line(&meta.route.stability),
+            one_line(&meta.route.route_version),
+            one_line(&meta.backend)
+        ),
+    }
     outln!(
         "steering: {}",
         agent_delegate::control::steering_status(paths, meta).render()
@@ -3597,14 +3631,18 @@ fn handoff_state(paths: &RunPaths) -> &'static str {
 /// The human lines of [`route_status`], when the run's route ever changed.
 fn render_route_status(paths: &RunPaths) -> Option<String> {
     let record = agent_delegate::reroute::read(paths).ok()?;
+    let meta = paths.read_meta().ok()?;
+    let unrouted = meta
+        .route
+        .describe_unrouted()
+        .map(|unrouted| format!("route: {unrouted}"));
     if record.changes.is_empty()
         && record.forwarded_from.is_none()
         && record.reservation.is_none()
         && record.abandoned.is_empty()
     {
-        return None;
+        return unrouted;
     }
-    let meta = paths.read_meta().ok()?;
     let mut lines = vec![format!(
         "route in force: {}",
         agent_delegate::reroute::RouteCoordinate::from(&meta.route)
@@ -4087,7 +4125,7 @@ fn reroute_route(
         .base_profile
         .clone()
         .unwrap_or_else(|| split_profile(&meta.route.profile).0.to_owned());
-    let directed = directed_values(&args.directed, args.variant.as_deref())?.is_some();
+    let directed = names_selection(&args.directed, args.variant.as_deref())?;
     let author = (!directed && base == "review")
         .then_some(meta.route.author.as_deref())
         .flatten();
@@ -4102,6 +4140,7 @@ fn reroute_route(
             allow_cross_pool: args.allow_cross_pool,
         },
         author,
+        Some(&meta.route),
     )?;
     if route.provider != meta.route.provider {
         bail!(
@@ -6595,11 +6634,21 @@ fn list_line(run: &ListedRun) -> String {
             run.paths.handle
         );
     };
+    // An unrouted run's model column says so, and names no model the caller
+    // did not.
+    let model = if meta.route.is_unrouted() {
+        format!(
+            "unrouted:{}",
+            meta.route.named_model().unwrap_or("backend-default")
+        )
+    } else {
+        meta.route.model.clone()
+    };
     let mut line = format!(
         "{} {} {} {} age={} state={}",
         run.paths.handle,
         meta.backend,
-        meta.route.model,
+        model,
         run_mode_name(meta.mode),
         age_since(meta.start_timestamp),
         list_state(run, meta)
@@ -6658,11 +6707,16 @@ fn list_json(run: &ListedRun) -> serde_json::Value {
     object.insert("handle".to_owned(), run.paths.handle.clone().into());
     if let Some(meta) = &run.meta {
         object.insert("backend".to_owned(), meta.backend.clone().into());
-        object.insert("model".to_owned(), meta.route.model.clone().into());
+        if let Some(model) = meta.route.named_model() {
+            object.insert("model".to_owned(), model.into());
+        }
         object.insert(
             "selection_kind".to_owned(),
             meta.route.selection_kind.as_str().into(),
         );
+        if let Some(unrouted) = &meta.route.unrouted {
+            object.insert("unrouted".to_owned(), serde_json::json!(unrouted));
+        }
         if let Some(direction) = &meta.route.direction {
             object.insert("direction".to_owned(), direction.clone().into());
         }
@@ -7132,6 +7186,17 @@ fn resolve_requested_route(
     allow_cross_pool: bool,
     author: Option<&str>,
 ) -> Result<Route> {
+    if let Routing::Unrouted(cause) = agent_delegate::routing()? {
+        return unrouted_requested_route(
+            profile,
+            backend,
+            &DirectedArgs::default(),
+            variant.as_deref(),
+            author,
+            None,
+            cause,
+        );
+    }
     let (profile, qualified_variant) = split_profile(profile);
     let mut request = RouteRequest::new(profile, backend.as_str());
     request.author = author.map(str::to_owned);
@@ -7160,7 +7225,64 @@ fn requested_route(args: &RunArgs) -> Result<Route> {
         args.options.variant.as_deref(),
         SelectionOptIns::from(&args.options),
         args.options.author.as_deref(),
+        None,
     )
+}
+
+/// The route of a launch no routing is asked about: the values the caller
+/// named, over `kept`, the route of the run a follow-up continues. The
+/// routing opt-ins have no policy to opt into and change nothing.
+fn unrouted_requested_route(
+    profile: &str,
+    backend: Backend,
+    directed: &DirectedArgs,
+    variant: Option<&str>,
+    author: Option<&str>,
+    kept: Option<&Route>,
+    cause: UnroutedCause,
+) -> Result<Route> {
+    if variant.is_some() {
+        bail!(
+            "refused: --variant names a route agent-routing resolves, and this run is unrouted ({}); name --model and --effort instead",
+            cause.describe()
+        );
+    }
+    let mut request = kept.map(Route::unrouted_request).unwrap_or_default();
+    request.profile = profile.to_owned();
+    request.backend = backend.as_str().to_owned();
+    if names_directed(directed) {
+        request.reason = directed.reason.clone();
+    }
+    for (slot, value) in [
+        (&mut request.model, &directed.model),
+        (&mut request.effort, &directed.effort),
+        (&mut request.provider, &directed.provider),
+    ] {
+        if value.is_some() {
+            slot.clone_from(value);
+        }
+    }
+    if author.is_some() {
+        request.author = author.map(str::to_owned);
+    }
+    agent_delegate::unrouted_route(request, cause)
+}
+
+/// Whether the command line names any part of a model tuple.
+fn names_directed(directed: &DirectedArgs) -> bool {
+    directed.model.is_some()
+        || directed.effort.is_some()
+        || directed.provider.is_some()
+        || directed.reason.is_some()
+}
+
+/// Whether the command line names a model tuple: under routing, the whole
+/// tuple, which [`directed_values`] refuses in part; unrouted, any part of it.
+fn names_selection(directed: &DirectedArgs, variant: Option<&str>) -> Result<bool> {
+    match agent_delegate::routing()? {
+        Routing::Unrouted(_) => Ok(names_directed(directed)),
+        Routing::Routed => Ok(directed_values(directed, variant)?.is_some()),
+    }
 }
 
 /// The routing opt-ins a launch command passes through to policy.
@@ -7200,7 +7322,11 @@ fn requested_follow_route(
     variant: Option<&str>,
     opt_ins: SelectionOptIns,
     author: Option<&str>,
+    kept: Option<&Route>,
 ) -> Result<Route> {
+    if let Routing::Unrouted(cause) = agent_delegate::routing()? {
+        return unrouted_requested_route(profile, backend, directed, variant, author, kept, cause);
+    }
     let SelectionOptIns {
         allow_experimental,
         operator_named,
@@ -7315,7 +7441,21 @@ fn validate_directed_route(request: &DirectedRequest, backend: Backend) -> Resul
 /// models under the same handle. `operator_named` says the operator named the
 /// recorded tuple, which is the one opt-in a recorded selection can take
 /// without naming its tuple again.
+///
+/// Unrouted, a follow-up keeps the run's own values without asking routing.
+/// A run launched unrouted is refused once routing is on `PATH`: its values
+/// were never validated, and keeping them would run them unvalidated under
+/// routing.
 fn follow_up_route(recorded: &Route, operator_named: bool) -> Result<Route> {
+    match agent_delegate::routing()? {
+        Routing::Unrouted(cause) => {
+            return agent_delegate::unrouted_route(recorded.unrouted_request(), cause)
+        }
+        Routing::Routed if recorded.is_unrouted() => bail!(
+            "refused: this run was launched unrouted and agent-routing is on PATH; a follow-up does not run its unvalidated values under routing: name a route with --profile, --variant or a directed tuple"
+        ),
+        Routing::Routed => {}
+    }
     if !recorded.selection_kind.is_directed() {
         if operator_named {
             bail!("refused: --operator-named names a directed tuple, and this run's route was resolved from its profile");
