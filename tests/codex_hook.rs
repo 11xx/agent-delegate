@@ -40,6 +40,11 @@ impl Fixture {
         fs::create_dir_all(&bin).unwrap();
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(&repo).unwrap();
+        // These fixtures exercise transport and caller state independently of systemd.
+        executable::write_executable(
+            &bin.join("systemctl"),
+            "#!/bin/sh\necho 'fixture manager unavailable' >&2\nexit 1\n",
+        );
         let brief = root.join("brief.md");
         fs::write(&brief, "A bounded fixture run.\n").unwrap();
         let hold = root.join("hold");
@@ -47,7 +52,7 @@ impl Fixture {
         executable::write_executable(
             &bin.join("claude"),
             format!(
-                "#!/bin/sh\nwhile [ -e '{}' ]; do sleep 0.05; done\n",
+                "#!/bin/sh\nIFS= read -r prompt\nwhile [ -e '{}' ]; do sleep 0.05; done\n",
                 hold.display()
             ) + "printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"00000000-0000-4000-8000-000000000001\"}' '{\"type\":\"result\",\"session_id\":\"00000000-0000-4000-8000-000000000001\",\"result\":\"done\"}'\n",
         );

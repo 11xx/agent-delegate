@@ -39,10 +39,15 @@ impl Fixture {
         fs::create_dir_all(&bin).unwrap();
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(&repo).unwrap();
+        // These fixtures exercise transport and caller state independently of systemd.
+        executable::write_executable(
+            &bin.join("systemctl"),
+            "#!/bin/sh\necho 'fixture manager unavailable' >&2\nexit 1\n",
+        );
         let brief = root.join("brief.md");
         fs::write(&brief, "A bounded fixture run.\n").unwrap();
         executable::write_executable(&bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"claude\",\"effort\":\"low\",\"model\":\"fixture-model\",\"profile\":\"implement\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n");
-        executable::write_executable(&bin.join("claude"), "#!/bin/sh\nif [ -n \"${EVENT_GATE:-}\" ]; then while [ ! -e \"$EVENT_GATE\" ]; do sleep 0.02; done; fi\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"00000000-0000-4000-8000-000000000001\"}' '{\"type\":\"result\",\"session_id\":\"00000000-0000-4000-8000-000000000001\",\"result\":\"done\"}'\n");
+        executable::write_executable(&bin.join("claude"), "#!/bin/sh\nIFS= read -r prompt\nif [ -n \"${EVENT_GATE:-}\" ]; then while [ ! -e \"$EVENT_GATE\" ]; do sleep 0.02; done; fi\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"00000000-0000-4000-8000-000000000001\"}' '{\"type\":\"result\",\"session_id\":\"00000000-0000-4000-8000-000000000001\",\"result\":\"done\"}'\n");
         // Room for the several live runs these surfaces list: this host shares
         // one ledger and charges each run its whole request.
         let config = root.join("config/agent-delegate");
