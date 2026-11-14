@@ -274,7 +274,7 @@ fn claude_background_warning_reaches_terminal_events_and_status() {
         let fixture = Fixture::new();
         executable::write_executable(
             &fixture.bin.join("claude"),
-            format!("#!/bin/sh\ncat <<'STREAM'\n{stream}\nSTREAM\n"),
+            format!("#!/bin/sh\nIFS= read -r prompt\ncat <<'STREAM'\n{stream}\nSTREAM\n"),
         );
         let handle = fixture.launch(&[], None);
         fixture.finish(&handle);
@@ -688,7 +688,7 @@ fn native_follow_terminal_json_is_immediate_and_versioned() {
     let background = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"pending-call","name":"Bash","input":{"run_in_background":true,"command":"sleep 10"}}]}});
     executable::write_executable(
         &fixture.bin.join("claude"),
-        format!("#!/bin/sh\ncat <<'STREAM'\n{background}\nSTREAM\n"),
+        format!("#!/bin/sh\nIFS= read -r prompt\ncat <<'STREAM'\n{background}\nSTREAM\n"),
     );
     let handle = fixture.launch(&[], None);
     fixture.finish(&handle);
