@@ -45,7 +45,7 @@ workers. An optional `projectId` binds the CoS project and its workspace:
 
 ```json
 {
-  "ownerId": "d9ad24ae-ae06-45df-b8e1-c818613cdbbf",
+  "ownerId": "00000000-0000-4000-8000-000000000001",
   "context": "Project: /home/me/code/example. Read project instructions; report findings without editing.",
   "workers": [{
     "label": "Review",

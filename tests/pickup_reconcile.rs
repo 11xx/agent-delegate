@@ -64,7 +64,7 @@ fn validate_output(make_output: impl FnOnce(&Path) + Send + 'static) -> Reconcil
     ];
     let machines = [
         machine("arc-change", "demo-abc123"),
-        machine("arc-debt", "01M53C629NHBXKCBZHJR4X4E8E"),
+        machine("arc-debt", "01J0000000000000000000FXTR"),
         machine("journal-artifact", "20261016T000000Z-demo-todo.md"),
         machine("git-commit", COMMIT),
         machine("git-commit", TWIN_A),
@@ -125,7 +125,7 @@ fn valid_joins_of_every_relation_are_kept() {
         join(
             "contradicts",
             Some("s0#7"),
-            Some("01M53C629NHBXKCBZHJR4X4E8E"),
+            Some("01J0000000000000000000FXTR"),
         ),
         join(
             "supersedes",

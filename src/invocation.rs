@@ -1217,10 +1217,10 @@ mod tests {
     #[test]
     fn codex_session_id_extraction_handles_header_and_missing_id() {
         let header =
-            "OpenAI Codex\nversion: 1\nsession id: 01a04aeb-cc16-7be1-a0a6-70579d160267\nworking\n";
+            "OpenAI Codex\nversion: 1\nsession id: 00000000-0000-7000-8000-000000000001\nworking\n";
         assert_eq!(
             extract_codex_session_id(header),
-            Some("01a04aeb-cc16-7be1-a0a6-70579d160267".to_owned())
+            Some("00000000-0000-7000-8000-000000000001".to_owned())
         );
         assert_eq!(extract_codex_session_id("OpenAI Codex\nworking\n"), None);
     }
