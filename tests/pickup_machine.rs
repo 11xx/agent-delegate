@@ -17,6 +17,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+// TEST-NET-1 supplies a synthetic mailbox without a reserved DNS domain.
+const FIXTURE_EMAIL: &str = "user.email=fixture@[192.0.2.1]";
+
 /// Freezes a two-source workset, whose child session is `child-id` when that
 /// file exists, answers `brief --json` from `briefs/<session>.json`, logging
 /// each call to `brief-calls`, and resolves every reference `locate` is given.
@@ -189,12 +192,7 @@ impl Fixture {
         let mut command = self.sealed("git");
         command
             .current_dir(repo)
-            .args([
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-            ])
+            .args(["-c", "user.name=Fixture", "-c", FIXTURE_EMAIL])
             .args(args);
         self.ok(command)
     }
@@ -512,12 +510,7 @@ fn commits_an_open_change_names_are_collected_off_head() {
     command
         .current_dir(&repo)
         .env("GIT_COMMITTER_DATE", &later)
-        .args([
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-        ])
+        .args(["-c", "user.name=Fixture", "-c", FIXTURE_EMAIL])
         .args(["commit", "-q", "-m", "feat: rewritten later"]);
     fixture.ok(command);
     let rewritten = fixture.git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
