@@ -3838,3 +3838,163 @@ fn a_route_missing_from_a_stale_cache_is_looked_up_in_routing() {
     );
     front.close();
 }
+
+/// `PATH` with the fixture's `bin` first and every inherited directory that
+/// holds no `agent-routing`.
+fn path_without_routing(fixture: &Fixture) -> String {
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let kept = std::env::split_paths(&inherited)
+        .filter(|dir| fs::symlink_metadata(dir.join("agent-routing")).is_err());
+    std::env::join_paths(std::iter::once(fixture.bin.clone()).chain(kept))
+        .unwrap()
+        .into_string()
+        .unwrap()
+}
+
+/// Claim: a front with no routing on PATH lists each installed backend as
+/// a model running its own default, and launches one, a task's first line
+/// naming the model and effort its backend receives; no route cache is
+/// written. Rejects a front that refuses every session without routing, or
+/// one that refuses a named model.
+#[test]
+fn without_routing_the_front_lists_backends_and_launches_one() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.bin.join("agent-routing")).unwrap();
+    let path = path_without_routing(&fixture);
+    let mut front = fixture.start_launching(&[("PATH", &path)]);
+    let created = front.result(
+        "session/new",
+        json!({"cwd": fixture.cwd(), "mcpServers": []}),
+    );
+    let values = model_values(&created["configOptions"]);
+    assert!(
+        values.contains(&"claude/implement".to_owned()),
+        "{values:?}"
+    );
+    assert!(
+        values.iter().all(|value| value.ends_with("/implement")),
+        "{values:?}"
+    );
+    let named = created["configOptions"][0]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|option| option["value"] == "claude/implement")
+        .unwrap()["name"]
+        .clone();
+    assert_eq!(named, "claude — backend default (implement)");
+
+    let session = created["sessionId"].as_str().unwrap().to_owned();
+    front.select(&session, "claude/implement");
+    let answer = front.prompt(
+        &session,
+        text_prompt(
+            "agent-delegate: run --model fixture-model-x --effort high\nreport the listing",
+        ),
+    );
+    assert_eq!(
+        answer["stopReason"],
+        "end_turn",
+        "{}",
+        front.agent_text(&session)
+    );
+    let launches = fixture.backend_log();
+    assert_eq!(launches.len(), 1, "{launches:?}");
+    let argv: Vec<&str> = launches[0]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--model", "fixture-model-x"]),
+        "{argv:?}"
+    );
+    assert!(
+        argv.windows(2).any(|pair| pair == ["--effort", "high"]),
+        "{argv:?}"
+    );
+    let handles = fixture.handles(&session);
+    assert_eq!(
+        fixture.meta(&handles[0])["route"]["selection_kind"],
+        "unrouted"
+    );
+    assert!(!fixture
+        .cache
+        .join("agent-delegate/acp/routes.json")
+        .exists());
+    front.close();
+}
+
+/// Claim: a front whose routing is off, or absent, is not served the route
+/// list a routed front cached, and an `off` front never runs the routing
+/// on its PATH. Rejects a cached routing list offered where nothing routes.
+#[test]
+fn a_front_without_routing_is_not_served_a_cached_route_list() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start(&[]);
+    front.new_session(&fixture.cwd());
+    front.close();
+    assert!(fixture
+        .cache
+        .join("agent-delegate/acp/routes.json")
+        .exists());
+    let asked = fs::read_to_string(&fixture.routing_log).unwrap_or_default();
+
+    let mut front = fixture.start(&[("AGENT_DELEGATE_ROUTING", "off")]);
+    let created = front.result(
+        "session/new",
+        json!({"cwd": fixture.cwd(), "mcpServers": []}),
+    );
+    let values = model_values(&created["configOptions"]);
+    assert_ne!(values, LAUNCHABLE, "the cached routing list was served");
+    assert!(
+        values.contains(&"claude/implement".to_owned()),
+        "{values:?}"
+    );
+    let session = created["sessionId"].as_str().unwrap().to_owned();
+    let refused = front.request(
+        "session/set_config_option",
+        json!({"sessionId": session, "configId": "model", "value": "claude/review:quick"}),
+    );
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("unrouted because routing is off")),
+        "{refused}"
+    );
+    front.close();
+    assert_eq!(
+        fs::read_to_string(&fixture.routing_log).unwrap_or_default(),
+        asked,
+        "an off front ran routing"
+    );
+
+    fs::remove_file(fixture.bin.join("agent-routing")).unwrap();
+    let path = path_without_routing(&fixture);
+    let mut front = fixture.start(&[("PATH", &path)]);
+    let created = front.result(
+        "session/new",
+        json!({"cwd": fixture.cwd(), "mcpServers": []}),
+    );
+    assert_ne!(model_values(&created["configOptions"]), LAUNCHABLE);
+    front.close();
+}
+
+/// Claim: routing that is on PATH and does not answer in time is a
+/// failure, not an absence: with no cache, a new session fails naming the
+/// timeout rather than listing backends. Rejects a slow routing read as an
+/// uninstalled one.
+#[test]
+fn routing_that_times_out_is_not_read_as_absent() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start(&[("ROUTES_DELAY", "8")]);
+    let failed = front.request(
+        "session/new",
+        json!({"cwd": fixture.cwd(), "mcpServers": []}),
+    );
+    let message = failed["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("did not answer within"), "{failed}");
+    front.close();
+}
