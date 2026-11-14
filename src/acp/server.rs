@@ -8,21 +8,20 @@ use std::ffi::OsString;
 use std::io::BufRead;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::catalog::{Catalog, CatalogSource, RouteId};
 use super::prompt::{self, Directive, Task};
-use super::seam::{Cancel, LaunchPlan, Runs, Turn, Updates, Work};
+use super::seam::{dispatch_caller, Cancel, LaunchPlan, Runs, Turn, Updates, Work};
 use super::store::{LaunchIntent, LaunchLock, Scope, SessionRecord, SessionStore, StoreLock};
 use super::subprocess::{self, Stopped};
 use super::wire::{
     self, Incoming, Output, RpcError, StopReason, Update, INVALID_REQUEST, METHOD_NOT_FOUND,
     PARSE_ERROR,
 };
-use crate::events::Caller;
 use crate::route::{
     check_resolution_request, interpret_resolution, route_command_args, Route, RouteRequest,
 };
@@ -39,6 +38,13 @@ pub const LAUNCH_WAIT: Duration = Duration::from_secs(60);
 /// How long a prompt waits for routing to resolve its route.
 pub const RESOLVE_DEADLINE: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(50);
+/// How long a cancelled prompt's run waits for a steer before it is
+/// cancelled, unless [`CANCEL_WINDOW_VARIABLE`] says otherwise.
+pub const CANCEL_WINDOW: Duration = Duration::from_millis(1500);
+/// The cancel window in whole milliseconds.
+pub const CANCEL_WINDOW_VARIABLE: &str = "AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS";
+/// The prefix of a listed session that names a run no session fronts.
+pub const RUN_SESSION_PREFIX: &str = "run.";
 
 /// What the front is built from.
 pub struct Config {
@@ -51,8 +57,25 @@ pub struct Config {
     pub routing: OsString,
     /// The client thread this process serves, from `T3CODE_THREAD_ID`.
     pub t3_thread: Option<String>,
-    /// The harness session this process runs in, if any.
-    pub caller: Option<Caller>,
+    /// How long a cancelled prompt's run waits for a steer.
+    pub cancel_window: Duration,
+    /// Whether a termination signal is caught, so pending cancels are
+    /// carried out before the process exits.
+    pub signals: bool,
+}
+
+/// The cancel window [`CANCEL_WINDOW_VARIABLE`] sets, or the default.
+pub fn cancel_window_from_env() -> Duration {
+    match std::env::var(CANCEL_WINDOW_VARIABLE) {
+        Err(_) => CANCEL_WINDOW,
+        Ok(value) => value.trim().parse().map(Duration::from_millis).unwrap_or_else(|_| {
+            subprocess::diagnostic(&format!(
+                "{CANCEL_WINDOW_VARIABLE}={value:?} is not a whole number of milliseconds; using {}ms",
+                CANCEL_WINDOW.as_millis()
+            ));
+            CANCEL_WINDOW
+        }),
+    }
 }
 
 struct Session {
@@ -61,8 +84,66 @@ struct Session {
     catalog: Catalog,
     /// The client thread the session's records belong to.
     thread: Option<String>,
-    /// The running prompt's cancellation, from the moment the prompt is read.
-    active: Option<Arc<Cancel>>,
+}
+
+/// The prompts of one session, in the order they are read, and its cancel
+/// window. It outlives a reload of the session.
+#[derive(Default)]
+struct Lane {
+    state: Mutex<LaneState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct LaneState {
+    /// The prompt the client is waiting on, from the moment it is read.
+    prompt: Option<Running>,
+    /// Prompt workers past their wait and still running, a cancelled
+    /// prompt's included. A prompt waits for none to be running and the
+    /// window to be closed.
+    working: usize,
+    window: Window,
+}
+
+/// A prompt the client is waiting on.
+struct Running {
+    id: Value,
+    cancel: Arc<Cancel>,
+    answered: Arc<AtomicBool>,
+}
+
+/// A cancel window: after `session/cancel`, the run waits for a steer.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Window {
+    #[default]
+    Closed,
+    Open {
+        until: Instant,
+        generation: u64,
+    },
+    /// The window ended unclosed and the run is being cancelled.
+    Firing,
+}
+
+impl Lane {
+    fn state(&self) -> MutexGuard<'_, LaneState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Wait on the lane until `ready` holds, answering the state.
+    fn wait_until(&self, mut ready: impl FnMut(&LaneState) -> bool) -> MutexGuard<'_, LaneState> {
+        let mut state = self.state();
+        while !ready(&state) {
+            state = self
+                .changed
+                .wait_timeout(state, POLL)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+        }
+        state
+    }
 }
 
 /// How a prompt turn ends short of the seam.
@@ -111,6 +192,7 @@ struct Front {
     config: Config,
     output: Output,
     sessions: Mutex<HashMap<String, Session>>,
+    lanes: Mutex<HashMap<String, Arc<Lane>>>,
     next_id: AtomicU64,
 }
 
@@ -160,12 +242,17 @@ fn read_line(input: &mut impl BufRead, limit: usize) -> std::io::Result<Line> {
 /// Serve ACP over `input` and `output` until `input` ends. A prompt runs on
 /// its own thread, so other requests are answered while it lasts.
 pub fn serve(mut input: impl BufRead, output: Output, config: Config) {
+    let signals = config.signals;
     let front = Arc::new(Front {
         config,
         output,
         sessions: Mutex::new(HashMap::new()),
+        lanes: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(1),
     });
+    if signals {
+        catch_termination(Arc::clone(&front));
+    }
     loop {
         let line = match read_line(&mut input, MESSAGE_LIMIT) {
             Ok(Line::Message(line)) => line,
@@ -201,6 +288,31 @@ pub fn serve(mut input: impl BufRead, output: Output, config: Config) {
             Ok(Incoming::Response) => {}
         }
     }
+    front.shutdown();
+}
+
+/// Carry out pending cancels when the process is asked to terminate, then
+/// exit with the signal's conventional status. The signals are blocked in
+/// every thread of the process, which must have no other thread yet, and
+/// taken by one thread of their own.
+fn catch_termination(front: Arc<Front>) {
+    // SAFETY: sigset_t is plain data initialised by sigemptyset before use.
+    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::sigemptyset(&mut set);
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, signal);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+    thread::spawn(move || {
+        let mut signal = 0;
+        // SAFETY: `set` is initialised and outlives the call.
+        if unsafe { libc::sigwait(&set, &mut signal) } == 0 {
+            front.shutdown();
+            std::process::exit(128 + signal);
+        }
+    });
 }
 
 fn string_param<'p>(params: &'p Value, key: &str) -> Result<&'p str, RpcError> {
@@ -240,18 +352,24 @@ impl Front {
             "session/list" => self.list(&params),
             "session/load" => self.load(&params),
             "session/prompt" => {
-                match self.begin_prompt(&params) {
-                    Ok((session, cancel)) => {
+                match self.begin_prompt(&id, &params) {
+                    Ok((session, lane, cancel, answered)) => {
                         let front = Arc::clone(self);
                         thread::spawn(move || {
+                            lane.wait_until(|state| {
+                                state.working == 0 && state.window == Window::Closed
+                            })
+                            .working += 1;
                             let answer = panic::catch_unwind(AssertUnwindSafe(|| {
                                 front.prompt(&session, &params, &cancel)
                             }))
                             .unwrap_or_else(|_| {
                                 Err(RpcError::internal("the prompt's turn failed unexpectedly"))
                             });
-                            front.end_prompt(&session, &cancel);
-                            front.answer(&id, answer);
+                            front.end_prompt(&lane, &cancel);
+                            if !answered.swap(true, Ordering::SeqCst) {
+                                front.answer(&id, answer);
+                            }
                         });
                     }
                     Err(error) => self.answer(&id, Err(error)),
@@ -266,15 +384,94 @@ impl Front {
         self.answer(&id, answer);
     }
 
-    fn notification(&self, method: &str, params: &Value) {
+    /// `session/cancel`: the running prompt is answered `cancelled` at once
+    /// and its run is kept, with a window open for a steer. A window that
+    /// ends with no prompt cancels the run.
+    fn notification(self: &Arc<Self>, method: &str, params: &Value) {
         if method != "session/cancel" {
             return;
         }
         let Some(id) = params.get("sessionId").and_then(Value::as_str) else {
             return;
         };
-        if let Some(active) = self.sessions().get(id).and_then(|s| s.active.as_ref()) {
-            active.cancel();
+        let lane = self.lane(id);
+        let mut state = lane.state();
+        let Some(running) = state.prompt.take() else {
+            return;
+        };
+        running.cancel.cancel();
+        if !running.answered.swap(true, Ordering::SeqCst) {
+            self.answer(
+                &running.id,
+                Ok(json!({"stopReason": StopReason::Cancelled.as_str()})),
+            );
+        }
+        let generation = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let until = Instant::now() + self.config.cancel_window;
+        state.window = Window::Open { until, generation };
+        drop(state);
+        lane.changed.notify_all();
+        let front = Arc::clone(self);
+        let session = id.to_owned();
+        thread::spawn(move || {
+            thread::sleep(until.saturating_duration_since(Instant::now()));
+            front.close_window(&session, Some(generation));
+        });
+    }
+
+    fn lane(&self, id: &str) -> Arc<Lane> {
+        let mut lanes = self.lanes.lock().unwrap_or_else(|p| p.into_inner());
+        Arc::clone(lanes.entry(id.to_owned()).or_default())
+    }
+
+    /// End session `id`'s open window, or only the window `generation` when
+    /// given, by cancelling the session's run once the cancelled prompt's
+    /// worker is done. A prompt that took the window first leaves it closed.
+    fn close_window(&self, id: &str, generation: Option<u64>) {
+        let lane = self.lane(id);
+        let mut state = lane.state();
+        match state.window {
+            Window::Open {
+                generation: open, ..
+            } if generation.is_none_or(|g| g == open) => {
+                state.window = Window::Firing;
+            }
+            Window::Firing => {
+                drop(state);
+                drop(lane.wait_until(|state| state.window != Window::Firing));
+                return;
+            }
+            _ => return,
+        }
+        drop(state);
+        drop(lane.wait_until(|state| state.working == 0));
+        let cancelled = self
+            .store()
+            .map_err(|error| anyhow::anyhow!(error.message))
+            .and_then(|store| store.read(id))
+            .and_then(|record| match record {
+                Some(record) => self.config.runs.cancel(&record),
+                None => Ok(()),
+            });
+        if let Err(error) = cancelled {
+            subprocess::diagnostic(&format!("cancel the run of session {id}: {error:#}"));
+        }
+        lane.state().window = Window::Closed;
+        lane.changed.notify_all();
+    }
+
+    /// Carry out every pending cancel before the process ends.
+    fn shutdown(&self) {
+        let open: Vec<String> = self
+            .lanes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(_, lane)| lane.state().window != Window::Closed)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in open {
+            self.close_window(&id, None);
         }
     }
 
@@ -310,7 +507,6 @@ impl Front {
                 selection: None,
                 catalog,
                 thread: self.config.t3_thread.clone(),
-                active: None,
             },
         );
         Ok(json!({"sessionId": id, "configOptions": options}))
@@ -363,47 +559,124 @@ impl Front {
         Ok(())
     }
 
+    /// The sessions recorded for the cwd, then the retained runs in it that
+    /// no session fronts, each as a session whose id names its handle;
+    /// newest first.
     fn list(&self, params: &Value) -> Result<Value, RpcError> {
         let cwd = params.get("cwd").and_then(Value::as_str).map(Path::new);
         let records = self
             .store()?
             .list()
             .map_err(|error| RpcError::internal(format!("{error:#}")))?;
-        let sessions: Vec<Value> = records
+        let fronted: HashSet<&str> = records
+            .iter()
+            .flat_map(|record| record.handles.iter().map(String::as_str))
+            .collect();
+        let mut sessions: Vec<(chrono::DateTime<Utc>, Value)> = records
             .iter()
             .filter(|record| cwd.is_none_or(|cwd| record.cwd == cwd))
             .map(|record| {
-                json!({"sessionId": record.session, "cwd": record.cwd, "title": record.title,
-                       "updatedAt": record.updated_at.to_rfc3339()})
+                let entry = json!({"sessionId": record.session, "cwd": record.cwd,
+                                   "title": record.title,
+                                   "updatedAt": record.updated_at.to_rfc3339()});
+                (record.updated_at, entry)
             })
             .collect();
-        Ok(json!({"sessions": sessions}))
+        if let Ok(root) = &self.config.state_root {
+            let runs = crate::RunStore::new(root);
+            for paths in runs.list_paths().unwrap_or_default() {
+                if fronted.contains(paths.handle.as_str()) {
+                    continue;
+                }
+                let Ok(meta) = paths.read_meta() else {
+                    continue;
+                };
+                if cwd.is_some_and(|cwd| meta.repo != cwd && meta.cwd != cwd) {
+                    continue;
+                }
+                let updated = paths
+                    .read_exit()
+                    .ok()
+                    .flatten()
+                    .map_or(meta.start_timestamp, |exit| exit.end_timestamp);
+                let title = std::fs::read_to_string(&paths.brief)
+                    .ok()
+                    .and_then(|brief| title(&brief))
+                    .unwrap_or_else(|| paths.handle.clone());
+                sessions.push((
+                    updated,
+                    json!({"sessionId": format!("{RUN_SESSION_PREFIX}{}", paths.handle),
+                           "cwd": meta.repo, "title": title,
+                           "updatedAt": updated.to_rfc3339()}),
+                ));
+            }
+        }
+        sessions.sort_by_key(|(updated, _)| std::cmp::Reverse(*updated));
+        Ok(json!({"sessions": sessions.into_iter().map(|(_, entry)| entry).collect::<Vec<_>>()}))
+    }
+
+    /// The record of `id` when it names a retained run no session fronts,
+    /// created to front that run.
+    fn front_run(
+        &self,
+        store: &SessionStore,
+        id: &str,
+        catalog: &Catalog,
+    ) -> Result<Option<SessionRecord>, RpcError> {
+        let Some(handle) = id.strip_prefix(RUN_SESSION_PREFIX) else {
+            return Ok(None);
+        };
+        let internal = |error: anyhow::Error| RpcError::internal(format!("{error:#}"));
+        let Ok(root) = &self.config.state_root else {
+            return Ok(None);
+        };
+        let runs = crate::RunStore::new(root);
+        if crate::store::validate_handle(handle).is_err() || !runs.has_handle(handle) {
+            return Ok(None);
+        }
+        let paths = runs.paths(handle).map_err(internal)?;
+        let meta = paths.read_meta().map_err(internal)?;
+        let thread = self.config.t3_thread.clone();
+        let lock = store
+            .lock(Scope::of(thread.as_deref(), id))
+            .map_err(internal)?;
+        if let Some(record) = store.read(id).map_err(internal)? {
+            return Ok(Some(record));
+        }
+        let route = format!("{}/{}", meta.backend, meta.route.profile);
+        let route = catalog.contains(&route).then_some(route);
+        let mut record = SessionRecord::new(id, &meta.repo, route, thread.clone());
+        record.add_handle(handle);
+        record.title = std::fs::read_to_string(&paths.brief)
+            .ok()
+            .and_then(|brief| title(&brief));
+        store.write(&lock, &record).map_err(internal)?;
+        if let Some(thread) = &thread {
+            store.set_index(&lock, thread, id).map_err(internal)?;
+        }
+        Ok(Some(record))
     }
 
     fn load(&self, params: &Value) -> Result<Value, RpcError> {
         let id = string_param(params, "sessionId")?;
-        let record = self
-            .store()?
-            .read(id)
-            .ok()
-            .flatten()
-            .ok_or_else(|| RpcError::not_found(format!("unknown session {id}")))?;
+        let store = self.store()?;
         let catalog = self.catalog()?;
+        let record = match store.read(id).ok().flatten() {
+            Some(record) => record,
+            None => self
+                .front_run(&store, id, &catalog)?
+                .ok_or_else(|| RpcError::not_found(format!("unknown session {id}")))?,
+        };
         let options = catalog.config_options(record.route.as_deref());
-        {
-            let mut sessions = self.sessions();
-            let active = sessions.get(id).and_then(|session| session.active.clone());
-            sessions.insert(
-                id.to_owned(),
-                Session {
-                    cwd: record.cwd.clone(),
-                    selection: record.route.clone(),
-                    catalog,
-                    thread: record.t3_thread.clone(),
-                    active,
-                },
-            );
-        }
+        self.sessions().insert(
+            id.to_owned(),
+            Session {
+                cwd: record.cwd.clone(),
+                selection: record.route.clone(),
+                catalog,
+                thread: record.t3_thread.clone(),
+            },
+        );
         self.config
             .runs
             .replay(&record, &Updates::new(self.output.clone(), id))
@@ -412,34 +685,56 @@ impl Front {
     }
 
     /// Register a prompt as its session's running turn, before any of its
-    /// work starts, so a cancel read right after it finds it.
-    fn begin_prompt(&self, params: &Value) -> Result<(String, Arc<Cancel>), RpcError> {
+    /// work starts, so a cancel read right after it finds it. A prompt read
+    /// inside an open cancel window closes it: the run is steered, not
+    /// cancelled.
+    #[allow(clippy::type_complexity)]
+    fn begin_prompt(
+        &self,
+        request: &Value,
+        params: &Value,
+    ) -> Result<(String, Arc<Lane>, Arc<Cancel>, Arc<AtomicBool>), RpcError> {
         let id = string_param(params, "sessionId")?;
-        let mut sessions = self.sessions();
-        let session = sessions
-            .get_mut(id)
-            .ok_or_else(|| RpcError::not_found(format!("unknown session {id}")))?;
-        if session.active.is_some() {
+        if !self.sessions().contains_key(id) {
+            return Err(RpcError::not_found(format!("unknown session {id}")));
+        }
+        let lane = self.lane(id);
+        let mut state = lane.state();
+        if state.prompt.is_some() {
             return Err(RpcError::new(
                 INVALID_REQUEST,
                 "a prompt is already running on this session",
             ));
         }
-        let cancel = Arc::new(Cancel::default());
-        session.active = Some(Arc::clone(&cancel));
-        Ok((id.to_owned(), cancel))
-    }
-
-    fn end_prompt(&self, id: &str, cancel: &Arc<Cancel>) {
-        if let Some(session) = self.sessions().get_mut(id) {
-            if session
-                .active
-                .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(active, cancel))
-            {
-                session.active = None;
+        if let Window::Open { until, .. } = state.window {
+            if Instant::now() < until {
+                state.window = Window::Closed;
             }
         }
+        let cancel = Arc::new(Cancel::default());
+        let answered = Arc::new(AtomicBool::new(false));
+        state.prompt = Some(Running {
+            id: request.clone(),
+            cancel: Arc::clone(&cancel),
+            answered: Arc::clone(&answered),
+        });
+        drop(state);
+        lane.changed.notify_all();
+        Ok((id.to_owned(), lane, cancel, answered))
+    }
+
+    fn end_prompt(&self, lane: &Lane, cancel: &Arc<Cancel>) {
+        let mut state = lane.state();
+        state.working -= 1;
+        if state
+            .prompt
+            .as_ref()
+            .is_some_and(|running| Arc::ptr_eq(&running.cancel, cancel))
+        {
+            state.prompt = None;
+        }
+        drop(state);
+        lane.changed.notify_all();
     }
 
     fn prompt(&self, id: &str, params: &Value, cancel: &Cancel) -> Result<Value, RpcError> {
@@ -502,8 +797,12 @@ impl Front {
             match decision {
                 Decision::Run(record) => {
                     drop(lock);
-                    let work = Work::Input {
-                        text: task.text.clone(),
+                    let work = if task.framed {
+                        Work::Adopt
+                    } else {
+                        Work::Input {
+                            text: task.text.clone(),
+                        }
                     };
                     return self.enter(scope, *record, work, None, cancel);
                 }
@@ -522,8 +821,15 @@ impl Front {
                 Decision::Free => match prepared.take() {
                     None => {
                         drop(lock);
-                        prepared =
-                            Some(self.prepare(&store, id, cwd, selection.clone(), task, cancel)?);
+                        prepared = Some(self.prepare(
+                            &store,
+                            id,
+                            cwd,
+                            selection.clone(),
+                            thread.as_deref(),
+                            task,
+                            cancel,
+                        )?);
                     }
                     Some(Prepared::Attach(handle)) => {
                         let mut record =
@@ -558,7 +864,7 @@ impl Front {
                             store.set_index(&lock, thread, id).map_err(fault)?;
                         }
                         drop(lock);
-                        return self.enter(scope, record, Work::Launch(*plan), Some(claim), cancel);
+                        return self.enter(scope, record, Work::Launch(plan), Some(claim), cancel);
                     }
                 },
             }
@@ -616,6 +922,7 @@ impl Front {
         record.adopted_from = Some(prior.session.clone());
         record.title = prior.title.clone();
         store.write(lock, &record)?;
+        store.copy_position(&prior.session, id)?;
         prior.adopted_by = Some(id.to_owned());
         prior.updated_at = Utc::now();
         store.write(lock, &prior)?;
@@ -721,12 +1028,14 @@ impl Front {
 
     /// Read a first prompt's directive and plan its work, without recording
     /// anything.
+    #[allow(clippy::too_many_arguments)]
     fn prepare(
         &self,
         store: &SessionStore,
         id: &str,
         cwd: &Path,
         selection: Option<String>,
+        thread: Option<&str>,
         task: &Task,
         cancel: &Cancel,
     ) -> Result<Prepared, Ended> {
@@ -777,7 +1086,20 @@ impl Front {
         let resolved = self.resolve(&request, cancel)?;
         self.config.catalog.refresh_unless(&resolved.route_version);
         let brief_path = store.brief_path(id).map_err(fault)?;
-        let args = prompt::run_arguments(&route, &label, &flags, &brief_path);
+        let receipt = store.receipt_path(id, &label).map_err(fault)?;
+        let caller = dispatch_caller(thread, id);
+        let mut args = prompt::run_arguments(&route, &label, &flags, &brief_path);
+        if flag_value(&flags, "--repo").is_none() {
+            args.extend(["--repo".to_owned(), cwd.display().to_string()]);
+        }
+        args.extend([
+            "--caller-harness".to_owned(),
+            caller.harness.clone(),
+            "--caller-session".to_owned(),
+            caller.session.clone(),
+            "--receipt".to_owned(),
+            receipt.display().to_string(),
+        ]);
         (self.config.validate)(&args).map_err(Ended::Refused)?;
         let title = title(&brief);
         let plan = LaunchPlan {
@@ -786,8 +1108,9 @@ impl Front {
             brief_path,
             label,
             cwd: cwd.to_owned(),
-            caller: self.config.caller.clone(),
-            t3_thread: self.config.t3_thread.clone(),
+            caller,
+            t3_thread: thread.map(str::to_owned),
+            receipt,
         };
         Ok(Prepared::Launch {
             route: selected,
@@ -803,7 +1126,13 @@ impl Front {
             |error: anyhow::Error| Ended::Refused(subprocess::redact(&format!("{error:#}")));
         check_resolution_request(request).map_err(refused)?;
         let args = route_command_args(request);
-        match subprocess::run(&self.config.routing, &args, RESOLVE_DEADLINE, Some(cancel)) {
+        match subprocess::run(
+            &self.config.routing,
+            &args,
+            None,
+            RESOLVE_DEADLINE,
+            Some(cancel),
+        ) {
             Ok(finished) => {
                 interpret_resolution(request, finished.status, &finished.stdout, &finished.stderr)
                     .map_err(refused)
@@ -820,7 +1149,7 @@ impl Front {
 
 /// A label unique to one launch: the directive's own label, or `acp`, with a
 /// random suffix.
-fn launch_label(named: Option<&str>) -> Result<String, String> {
+pub(super) fn launch_label(named: Option<&str>) -> Result<String, String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let prefix = match named {
         Some(label) => crate::store::sanitize_label(label).map_err(|error| format!("{error:#}"))?,

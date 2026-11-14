@@ -2157,8 +2157,8 @@ fn kill_stalled_run(paths: &RunPaths, meta: &RunMeta) -> Result<ExitRecord> {
 }
 
 /// The caller of a follow-up of `parent`: the one the options name, else a
-/// T3 thread the parent was dispatched by, whose run its follow-ups stay
-/// in, else the harness session variables.
+/// T3 thread or ACP session the parent was dispatched by, whose run its
+/// follow-ups stay in, else the harness session variables.
 fn follow_up_caller(
     parent: &RunMeta,
     options: &FollowOptions,
@@ -2170,7 +2170,7 @@ fn follow_up_caller(
     if let Some(thread) = parent
         .caller
         .as_ref()
-        .filter(|caller| !named && caller.harness == agent_delegate::events::T3_HARNESS)
+        .filter(|caller| !named && agent_delegate::events::is_front_caller(caller))
     {
         return (Some(thread.clone()), Vec::new());
     }

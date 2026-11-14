@@ -3,6 +3,11 @@
 //! ```text
 //! acp/sessions/<session-id>/session.json   the session record
 //! acp/sessions/<session-id>/brief.md       the brief its launch plan names
+//! acp/sessions/<session-id>/input/         later prompts' text, as briefs for
+//!                                          steer, follow-up and resume, and
+//!                                          the receipts of its launches
+//! acp/sessions/<session-id>/position.json  where its last turn stopped
+//!                                          following its run (mode 0600)
 //! acp/threads/<sha256 of the thread>.json  {"thread": ..., "session": ...}
 //! acp/locks/thread-<sha256>.lock           a thread's update lock
 //! acp/locks/session-<session-id>.lock      the update lock of a session with no thread
@@ -256,6 +261,78 @@ impl SessionStore {
             let _ = fs::remove_file(&temporary);
         }
         written.map(|()| path)
+    }
+
+    /// The receipt path of the launch labelled `label`, in the session's
+    /// `input` directory, which the launcher creates.
+    pub fn receipt_path(&self, session: &str, label: &str) -> Result<PathBuf> {
+        Ok(self
+            .session_dir(session)?
+            .join("input")
+            .join(format!("receipt-{label}.json")))
+    }
+
+    /// A new file path under the session's `input` directory, named from
+    /// `stem` and `extension`, with the directory created (mode 0700).
+    pub fn input_path(&self, session: &str, stem: &str, extension: &str) -> Result<PathBuf> {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = self.session_dir(session)?.join("input");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .with_context(|| format!("create {}", dir.display()))?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        Ok(dir.join(format!("{stem}-{nanos}-{}.{extension}", std::process::id())))
+    }
+
+    fn position_path(&self, session: &str) -> Result<PathBuf> {
+        Ok(self.session_dir(session)?.join("position.json"))
+    }
+
+    /// Where the session last stopped following a run, if it recorded it.
+    /// An unreadable position reads as none.
+    pub fn position<T: serde::de::DeserializeOwned>(&self, session: &str) -> Option<T> {
+        let bytes = crate::state_file::read(&self.position_path(session).ok()?).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Record where the session stopped following a run. It holds text the
+    /// run exchanged, so only the owner can read it.
+    pub fn set_position<T: Serialize>(&self, session: &str, position: &T) -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = self.position_path(session)?;
+        let dir = path.parent().context("position path has no parent")?;
+        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        let temporary = dir.join(format!(".position.json.tmp-{}", std::process::id()));
+        let written = (|| -> Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&temporary)
+                .with_context(|| format!("create {}", temporary.display()))?;
+            file.write_all(&serde_json::to_vec(position)?)?;
+            file.sync_all()?;
+            fs::rename(&temporary, &path).with_context(|| format!("install {}", path.display()))
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        written
+    }
+
+    /// Give session `to` the follow position of session `from`, when it has
+    /// one.
+    pub fn copy_position(&self, from: &str, to: &str) -> Result<()> {
+        if let Some(position) = self.position::<serde_json::Value>(from) {
+            self.set_position(to, &position)?;
+        }
+        Ok(())
     }
 
     /// Every readable session record, newest update first.

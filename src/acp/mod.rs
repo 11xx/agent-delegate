@@ -8,7 +8,12 @@
 //! than 32 MiB is answered with a parse error and skipped. Requests are
 //! answered in any order, and a prompt runs on its own thread while other
 //! requests are served. A request whose `id` is `null` is answered with a
-//! `null` id. Closing stdin ends the process and leaves every run as it is.
+//! `null` id.
+//!
+//! The front is not a supervisor: runs outlive it, and its ending stops
+//! none of them except through the cancel window. Closing stdin, or
+//! SIGTERM, SIGINT or SIGHUP, first carries out every pending cancel, then
+//! ends the process.
 //!
 //! The front speaks ACP v1 whatever version the client offers, and answers
 //! `initialize` without an `info` key, which a client reads as v1. An unknown
@@ -36,14 +41,27 @@
 //!   running turn as soon as it is read, and a session runs one turn at a
 //!   time; a second prompt meanwhile is a JSON-RPC error. A turn that panics
 //!   is answered with an internal error and frees its session.
-//! - `session/cancel` (notification): cancels the session's running turn,
-//!   which then answers `stopReason: "cancelled"`. A cancel reaches the turn
-//!   at every stage: while its route resolves, which is abandoned, while it
-//!   waits for another process's launch, and in the seam.
-//! - `session/list`: the recorded sessions, filtered by `cwd` when given.
+//! - `session/cancel` (notification): answers the session's running prompt
+//!   `stopReason: "cancelled"` at once and stops its turn, without stopping
+//!   its run, and opens the session's cancel window: 1.5 seconds, or the
+//!   whole milliseconds in `AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS`. A prompt
+//!   read inside the window closes it, and is a steer like any prompt on a
+//!   live run. A window that ends with no prompt cancels the session's run
+//!   through the seam ([`seam::Runs::cancel`]). A cancel reaches a turn at
+//!   every stage: while its route resolves, which is abandoned, while it
+//!   waits for another process's launch, and in the seam; a launch already
+//!   started is bound before the turn stops, so the window can cancel it. A
+//!   prompt read while the cancelled turn is still stopping, or after its
+//!   window ended, waits for both.
+//! - `session/list`: the recorded sessions, then the retained runs no
+//!   session fronts, each as a session whose id is `run.` and its handle;
+//!   filtered by `cwd` when given (a run by its repository or working
+//!   directory), newest first.
 //! - `session/load`: restores a recorded session's route selection, replays
-//!   its history through the seam, and answers the config options. A turn
-//!   the session is running in this process keeps running.
+//!   its history through the seam, and answers the config options. A
+//!   `run.<HANDLE>` id names a run no session fronts: loading it records a
+//!   session fronting that run, on the client thread when there is one. A
+//!   turn the session is running in this process keeps running.
 //!
 //! # A session's first prompt
 //!
@@ -54,7 +72,11 @@
 //!   `--variant`, then `--label` with a label unique to the launch (the
 //!   directive's own `--label` with a random suffix, or `acp-` and one), then
 //!   the directive's other flags, then `--brief` naming a file holding the
-//!   brief, all checked by `run`'s own parser. The route is resolved through
+//!   brief, `--repo` naming the session's cwd unless the directive names
+//!   one, the dispatch caller (`--caller-harness t3 --caller-session
+//!   THREAD` on a client thread, else `acp` and the session id) and
+//!   `--receipt` naming the launch receipt, all checked by `run`'s own
+//!   parser. The route is resolved through
 //!   routing first, for at most thirty seconds, so a route routing refuses
 //!   is refused here. A directive naming `--profile`, `--backend`,
 //!   `--variant`, `--model`, `--effort`, `--provider`, `--reason`,
@@ -68,10 +90,12 @@
 //! prompt finds one of three things:
 //!
 //! - The session, or the session the thread index names, already fronts a
-//!   run. The prompt is input to that run; a new session adopting the
-//!   indexed one is recorded with its runs and takes the index. A client
-//!   that cannot load a session starts a new one and resends the
-//!   conversation, and this keeps that from launching the run twice.
+//!   run. A new session adopting the indexed one is recorded with its runs
+//!   and position and takes the index. A client that cannot load a session
+//!   starts a new one and resends the conversation as a first prompt in its
+//!   own framing; that prompt follows the run without giving it the text,
+//!   so a resend neither launches the run twice nor steers the task into
+//!   it. A prompt without that framing is input to the run.
 //! - That session has a launch reserved by a process still holding it. The
 //!   prompt waits for the run to be bound, for up to a minute, and is then
 //!   input to it, or refused.
@@ -82,7 +106,17 @@
 //!   binding is settled by the run carrying its label, or else abandoned and
 //!   reserved afresh.
 //!
-//! A prompt on a session that already fronts a run is input to that run.
+//! A later prompt on a session that already fronts a run is input to that
+//! run.
+//!
+//! # Runs
+//!
+//! [`launcher::Launcher`] starts runs with this executable's own `run` and
+//! `resume`, binds each the moment its launch receipt names it, and follows
+//! it through a run subscription until it ends; [`launcher`] tables the
+//! updates each exchange row becomes. Input to a live run is a steer, or,
+//! when the run cannot take live input, a follow-up queued for when it
+//! ends; input to an ended run resumes its backend session.
 //!
 //! # Refusals and faults
 //!
@@ -106,6 +140,7 @@
 
 pub mod catalog;
 pub mod double;
+pub mod launcher;
 pub mod prompt;
 pub mod seam;
 mod server;
@@ -119,20 +154,24 @@ pub use server::{serve, Config, ValidateRun};
 
 /// Serve ACP on this process's stdin and stdout.
 pub fn serve_stdio(validate: ValidateRun) {
+    let state_root = crate::RunStore::from_env()
+        .map(|store| store.root().to_owned())
+        .map_err(|error| format!("{error:#}"));
     let runs: Arc<dyn seam::Runs> = match double::Double::from_env() {
         Some(double) => Arc::new(double),
-        None => Arc::new(seam::Unlaunched),
+        None => Arc::new(launcher::Launcher::new(
+            state_root.clone().unwrap_or_default(),
+        )),
     };
     let config = Config {
         runs,
         validate,
         catalog: catalog::CatalogSource::from_env(),
-        state_root: crate::RunStore::from_env()
-            .map(|store| store.root().to_owned())
-            .map_err(|error| format!("{error:#}")),
+        state_root,
         routing: "agent-routing".into(),
         t3_thread: crate::events::capture_t3_thread(),
-        caller: crate::events::capture_caller(None, None).0,
+        cancel_window: server::cancel_window_from_env(),
+        signals: true,
     };
     serve(
         std::io::stdin().lock(),

@@ -1084,10 +1084,12 @@ from `T3CODE_THREAD_ID`. It is recorded beside the caller, never in the
 launch-parent marker, and a backend child does not inherit the variable.
 
 A caller whose harness is `t3` is a T3 Code thread, and its session is the
-thread's ID; the ACP front, `agent-delegate acp`, dispatches every run it starts that
-way. Such a run belongs to the thread: no harness adapter selects it, no
-completion watch is armed for it, and the front acknowledges consumer `t3`
-when it shows the run's outcome in the thread. Its `resume` and `fork`, and
+thread's ID; one whose harness is `acp` is an ACP session with no T3 thread,
+named by its session ID. The ACP front, `agent-delegate acp`, dispatches
+every run it starts with one of the two. Such a run belongs to that thread
+or session: no harness adapter selects it, no completion watch is armed for
+it, and the front acknowledges the consumer named by the caller's harness
+(`t3` or `acp`) when it shows the run's outcome. Its `resume` and `fork`, and
 the resume a queued `follow-up` starts, keep that caller unless they name
 their own.
 

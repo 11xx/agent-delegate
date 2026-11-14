@@ -200,6 +200,15 @@ pub fn capture_t3_thread() -> Option<String> {
 /// not a harness session, takes its result.
 pub const T3_HARNESS: &str = "t3";
 
+/// The harness name of a caller that is an ACP session with no T3 thread.
+pub const ACP_HARNESS: &str = "acp";
+
+/// Whether the ACP front dispatched by `caller`: a T3 thread or an ACP
+/// session, whose runs no harness adapter delivers.
+pub fn is_front_caller(caller: &Caller) -> bool {
+    matches!(caller.harness.as_str(), T3_HARNESS | ACP_HARNESS)
+}
+
 /// The T3 thread a run dispatched by `caller` is shown in: the caller itself
 /// when it is a T3 thread, else the thread the dispatching process runs in.
 pub fn t3_thread_of(caller: Option<&Caller>) -> Option<String> {

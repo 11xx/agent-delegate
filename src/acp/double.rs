@@ -3,8 +3,9 @@
 //! The front uses it only when [`crate::memory::TESTING_VARIABLE`] is set and
 //! [`DOUBLE_VARIABLE`] names a log file. Each call appends one JSON line to
 //! that file: `{"call":"turn","session":...,"work":{...},"recorded":...}` or
-//! `{"call":"replay","session":...}`, where `recorded` is the session's
-//! durable record as the call found it on entry.
+//! `{"call":"replay","session":...}` or `{"call":"cancel","session":...}`,
+//! where `recorded` is the session's durable record as the call found it on
+//! entry.
 //!
 //! A launch binds the handle `double-<session-id>`; an attach binds the
 //! handle it names. Markers in a launch's brief or in input script the rest:
@@ -106,6 +107,13 @@ impl Runs for Double {
                 turn.update(Update::AgentMessage(format!("attached {handle}")));
                 Ok(StopReason::EndTurn)
             }
+            Work::Adopt => {
+                turn.update(Update::AgentMessage(format!(
+                    "adopted {}",
+                    session.handles.join(" ")
+                )));
+                Ok(StopReason::EndTurn)
+            }
             Work::Input { text } => {
                 assert!(!text.contains(PANIC_MARKER), "the double panics");
                 if let Some(handle) = text
@@ -118,6 +126,10 @@ impl Runs for Double {
                 Ok(Self::finish(turn, &text))
             }
         }
+    }
+
+    fn cancel(&self, session: &SessionRecord) -> Result<()> {
+        self.append(json!({"call": "cancel", "session": session.session}))
     }
 
     fn replay(&self, session: &SessionRecord, updates: &Updates) -> Result<()> {

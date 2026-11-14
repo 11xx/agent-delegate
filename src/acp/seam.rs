@@ -36,10 +36,32 @@ pub struct LaunchPlan {
     pub label: String,
     /// The directory the run is started in: the session's cwd.
     pub cwd: PathBuf,
-    /// The harness session the front itself runs in, if any.
-    pub caller: Option<Caller>,
+    /// The caller the run is dispatched by, already in `args`: the client
+    /// thread the session belongs to, or the session itself.
+    pub caller: Caller,
     /// The client thread the session belongs to.
     pub t3_thread: Option<String>,
+    /// The launch receipt `args` names.
+    pub receipt: PathBuf,
+}
+
+/// The caller a session's runs are dispatched by: its client thread, or,
+/// without one, the session itself. Either keeps the run's result out of
+/// every harness adapter's delivery; the session acknowledges it as the
+/// consumer named by the caller's harness.
+pub fn dispatch_caller(thread: Option<&str>, session: &str) -> Caller {
+    match thread {
+        Some(thread) => Caller {
+            harness: crate::events::T3_HARNESS.to_owned(),
+            session: thread.to_owned(),
+            inbox: None,
+        },
+        None => Caller {
+            harness: crate::events::ACP_HARNESS.to_owned(),
+            session: session.to_owned(),
+            inbox: None,
+        },
+    }
 }
 
 /// What one prompt asks of the runs behind its session.
@@ -47,12 +69,16 @@ pub struct LaunchPlan {
 #[serde(tag = "work", rename_all = "snake_case")]
 pub enum Work {
     /// A first prompt's launch.
-    Launch(LaunchPlan),
+    Launch(Box<LaunchPlan>),
     /// A first prompt that fronts the existing run `handle`.
     Attach { handle: String },
     /// A prompt on a session that already has a run, including a first
     /// prompt on a session that adopted its thread's recorded session.
     Input { text: String },
+    /// A first prompt in the client's framing on a session that already has
+    /// a run: the client resending its conversation, not new input. The
+    /// turn follows the session's latest run without giving it the text.
+    Adopt,
 }
 
 /// The runs behind the front's sessions.
@@ -64,6 +90,10 @@ pub trait Runs: Send + Sync {
 
     /// Stream `session`'s history through `updates` for `session/load`.
     fn replay(&self, session: &SessionRecord, updates: &Updates) -> Result<()>;
+
+    /// Cancel `session`'s latest run, if it is still running: the end of a
+    /// cancel window no prompt closed.
+    fn cancel(&self, session: &SessionRecord) -> Result<()>;
 }
 
 /// The `session/update` stream of one session.
@@ -163,33 +193,5 @@ impl<'a> Turn<'a> {
     /// Wait up to `timeout` for `session/cancel`; answer whether it came.
     pub fn wait_cancelled(&self, timeout: Duration) -> bool {
         self.cancel.wait(timeout)
-    }
-}
-
-/// The [`Runs`] of a build whose front plans runs without starting them: it
-/// shows each plan and ends the turn.
-pub struct Unlaunched;
-
-impl Runs for Unlaunched {
-    fn turn(&self, _session: &SessionRecord, work: Work, turn: &Turn) -> Result<StopReason> {
-        let text = match work {
-            Work::Launch(plan) => format!(
-                "This agent-delegate build plans runs but does not start them. Planned in {}: agent-delegate {}",
-                plan.cwd.display(),
-                plan.args.join(" ")
-            ),
-            Work::Attach { handle } => format!(
-                "This agent-delegate build does not follow runs; {handle} is recorded for this session."
-            ),
-            Work::Input { .. } => {
-                "This agent-delegate build does not pass input to runs.".to_owned()
-            }
-        };
-        turn.update(Update::AgentMessage(text));
-        Ok(StopReason::EndTurn)
-    }
-
-    fn replay(&self, _session: &SessionRecord, _updates: &Updates) -> Result<()> {
-        Ok(())
     }
 }

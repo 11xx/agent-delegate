@@ -279,7 +279,7 @@ impl CatalogSource {
     fn fetch(&self, deadline: Duration) -> Result<Catalog> {
         let args = ["routes".to_owned(), "--json".to_owned()];
         let command = format!("{} routes --json", Path::new(&self.program).display());
-        let finished = match subprocess::run(&self.program, &args, deadline, None) {
+        let finished = match subprocess::run(&self.program, &args, None, deadline, None) {
             Ok(finished) => finished,
             Err(Stopped::TimedOut(limit)) => {
                 bail!("{command} did not answer within {}s", limit.as_secs())

@@ -1,10 +1,11 @@
 //! `agent-delegate acp` driven over its stdio as an ACP client drives it.
 //!
-//! Each test starts the built binary with `acp`, a fake `agent-routing` on
-//! `PATH`, and the scripted double behind the front's seam, which logs every
-//! piece of work it is handed to a file the test reads. The T3 prompt
-//! fixtures are the two text blocks T3 Code sends for a delegated task's
-//! first prompt and for a later one.
+//! Each test starts the built binary with `acp` and a fake `agent-routing`
+//! on `PATH`. Most put the scripted double behind the front's seam, which
+//! logs every piece of work it is handed to a file the test reads; the
+//! launcher's tests let the front start real runs of a fake Claude that
+//! records a native session. The T3 prompt fixtures are the two text blocks
+//! T3 Code sends for a delegated task's first prompt and for a later one.
 
 #[path = "common/executable.rs"]
 mod executable;
@@ -59,7 +60,8 @@ const LAUNCHABLE: [&str; 4] = [
 /// `RESOLVE_DELAY` slow its answers; `ROUTES_BACKGROUND=1` leaves a
 /// background process holding its stdout; `ROUTES_STDERR_BYTES` writes that
 /// much to stderr; `ROUTING_ECHO` is printed to stderr before `routes`
-/// answers. The profile `slow` takes 30 seconds to resolve.
+/// answers. The profile `slow` takes 30 seconds to resolve. With
+/// `REFUSE_SECOND` naming a file, every resolve after the first refuses.
 const ROUTING: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$ROUTING_LOG"
 [ -n "${CHILD_ENV_DIR:-}" ] && env > "$CHILD_ENV_DIR/routing-$$"
@@ -77,6 +79,14 @@ case "$1" in
     done
     [ -n "${RESOLVE_DELAY:-}" ] && sleep "$RESOLVE_DELAY"
     [ "$profile" = slow ] && sleep 30
+    if [ -n "${REFUSE_SECOND:-}" ]; then
+      if [ -e "$REFUSE_SECOND" ]; then
+        echo 'routing refuses on second thought' >&2
+        printf '%s\n' '{"schema":"agent-routing-refusal/1","kind":"pool","message":"the pool stopped serving this model","model":"invented-alpha","plan":"fixture-plan"}' >&2
+        exit 3
+      fi
+      : > "$REFUSE_SECOND"
+    fi
     if [ "$profile" = refused ]; then
       echo 'routing refuses this route' >&2
       printf '%s\n' '{"schema":"agent-routing-refusal/1","kind":"fixture-refusal","message":"the fixture refuses this profile"}' >&2
@@ -85,6 +95,61 @@ case "$1" in
     printf '{"backend":"%s","effort":"high","model":"invented-alpha","profile":"%s","provider":"lab-a","route_version":"v1","stability":"stable"}\n' "$backend" "$profile" ;;
   *) exit 64 ;;
 esac
+"#;
+
+/// A Claude that records a native session the exchange reads, and logs its
+/// argv, session and every `T3`-prefixed variable it was given to
+/// `$BACKEND_LOG`. Its prompt names scenarios: `scenario: tool` records a
+/// thought and a tool call whose result follows a second later;
+/// `scenario: hold` records `holding for input`, then waits up to a minute
+/// for a steer on its input or for the file `$BACKEND_GATE`;
+/// `scenario: fail` exits 3. Its
+/// final message is `final: ` and its prompt's last line.
+const CLAUDE: &str = r#"#!/usr/bin/env python3
+import datetime, json, os, select, sys, time, uuid
+args = sys.argv[1:]
+sid = args[args.index('--resume') + 1] if '--resume' in args else str(uuid.uuid4())
+with open(os.environ['BACKEND_LOG'], 'a') as log:
+    log.write(json.dumps({'argv': args, 'session': sid, 'pid': os.getpid(),
+                          't3': {k: v for k, v in os.environ.items() if k.startswith('T3')}}) + '\n')
+def read_text():
+    line = sys.stdin.readline()
+    if not line:
+        return None
+    content = json.loads(line)['message']['content']
+    return content if isinstance(content, str) else ''.join(part.get('text', '') for part in content)
+project = os.path.join(os.environ['CLAUDE_CONFIG_DIR'], 'projects', 'fixture')
+os.makedirs(project, exist_ok=True)
+recording = os.path.join(project, sid + '.jsonl')
+def record(kind, content):
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    entry = {'type': kind, 'sessionId': sid, 'uuid': str(uuid.uuid4()), 'timestamp': now,
+             'cwd': os.getcwd(), 'message': {'role': kind, 'content': content}}
+    with open(recording, 'a') as f:
+        f.write(json.dumps(entry) + '\n')
+text = read_text() or ''
+print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid}), flush=True)
+record('user', [{'type': 'text', 'text': text}])
+if 'scenario: tool' in text:
+    record('assistant', [{'type': 'thinking', 'thinking': 'weighing the listing'}])
+    record('assistant', [{'type': 'tool_use', 'id': 'call-1', 'name': 'Bash', 'input': {'command': 'ls'}}])
+    time.sleep(1)
+    record('user', [{'type': 'tool_result', 'tool_use_id': 'call-1', 'content': 'first\nsecond', 'is_error': False}])
+if 'scenario: hold' in text:
+    record('assistant', [{'type': 'text', 'text': 'holding for input'}])
+    gate = os.environ.get('BACKEND_GATE', '')
+    give_up = time.time() + 60
+    while not (gate and os.path.exists(gate)) and time.time() < give_up:
+        if select.select([sys.stdin], [], [], 0.05)[0]:
+            steer = read_text()
+            if steer is not None:
+                record('user', [{'type': 'text', 'text': steer}])
+                record('assistant', [{'type': 'text', 'text': 'steered: ' + steer}])
+            break
+last = text.strip().splitlines()[-1] if text.strip() else ''
+record('assistant', [{'type': 'text', 'text': 'final: ' + last}])
+print(json.dumps({'type': 'result', 'session_id': sid, 'result': 'final: ' + last}), flush=True)
+sys.exit(3 if 'scenario: fail' in text else 0)
 "#;
 
 /// Variables a test host may carry that would change what the front sees.
@@ -126,6 +191,11 @@ impl Fixture {
             fs::create_dir_all(dir).unwrap();
         }
         executable::write_executable(&bin.join("agent-routing"), ROUTING);
+        executable::write_executable(&bin.join("claude"), CLAUDE);
+        executable::write_executable(
+            &bin.join("agent-status"),
+            "#!/bin/sh\nprintf '{\"threads\":[]}\\n'\n",
+        );
         fs::write(root.join("routes.json"), ROUTES).unwrap();
         Self {
             double_log: root.join("double.jsonl"),
@@ -139,6 +209,15 @@ impl Fixture {
     }
 
     fn start(&self, environment: &[(&str, &str)]) -> Front {
+        self.start_with(environment, true)
+    }
+
+    /// A front that starts real runs of the fake Claude.
+    fn start_launching(&self, environment: &[(&str, &str)]) -> Front {
+        self.start_with(environment, false)
+    }
+
+    fn start_with(&self, environment: &[(&str, &str)], double: bool) -> Front {
         let mut path = OsString::from(&self.bin);
         path.push(":");
         path.push(std::env::var_os("PATH").unwrap());
@@ -151,13 +230,20 @@ impl Fixture {
             .env("XDG_CACHE_HOME", &self.cache)
             .env("ROUTES_FILE", self.root.join("routes.json"))
             .env("ROUTING_LOG", &self.routing_log)
-            .env("AGENT_DELEGATE_ACP_DOUBLE", &self.double_log)
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("CLAUDE_CONFIG_DIR", self.state.join("claude"))
+            .env("BACKEND_LOG", self.root.join("backend.jsonl"))
+            .env("AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS", "1000")
+            .env_remove("AGENT_DELEGATE_WORKER_OWNER")
             .current_dir(&self.work)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         for variable in HOST_VARIABLES {
             command.env_remove(variable);
+        }
+        if double {
+            command.env("AGENT_DELEGATE_ACP_DOUBLE", &self.double_log);
         }
         command.envs(environment.iter().copied());
         let mut child = command.spawn().unwrap();
@@ -244,6 +330,124 @@ impl Fixture {
         fs::read_to_string(path)
             .ok()
             .map(|text| serde_json::from_str(&text).unwrap())
+    }
+
+    /// A command of this executable in the fixture's environment, outside
+    /// any harness session or T3 thread.
+    fn command(&self) -> Command {
+        let mut path = OsString::from(&self.bin);
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-delegate"));
+        command
+            .env("PATH", path)
+            .env("HOME", &self.root)
+            .env("XDG_STATE_HOME", &self.state)
+            .env("XDG_CACHE_HOME", &self.cache)
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("CLAUDE_CONFIG_DIR", self.state.join("claude"))
+            .env("ROUTES_FILE", self.root.join("routes.json"))
+            .env("ROUTING_LOG", &self.routing_log)
+            .env("BACKEND_LOG", self.root.join("backend.jsonl"))
+            .env_remove("AGENT_DELEGATE_WORKER_OWNER")
+            .current_dir(&self.work);
+        for variable in HOST_VARIABLES {
+            command.env_remove(variable);
+        }
+        command
+    }
+
+    /// Launch `brief` with `run` directly, as a run no session fronts.
+    fn run_directly(&self, brief: &str, environment: &[(&str, &str)]) -> String {
+        let path = self.root.join(format!(
+            "direct-{}.md",
+            FIXTURE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&path, brief).unwrap();
+        let output = self
+            .command()
+            .args([
+                "run",
+                "--profile",
+                "implement",
+                "--backend",
+                "claude",
+                "--brief",
+            ])
+            .arg(&path)
+            .arg("--repo")
+            .arg(&self.work)
+            .envs(environment.iter().copied())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("handle: "))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    /// Every launch the fake Claude logged, oldest first.
+    fn backend_log(&self) -> Vec<Value> {
+        fs::read_to_string(self.root.join("backend.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn run_file(&self, handle: &str, name: &str) -> PathBuf {
+        self.state
+            .join("agent-delegate/runs")
+            .join(handle)
+            .join(name)
+    }
+
+    fn meta(&self, handle: &str) -> Value {
+        serde_json::from_str(&fs::read_to_string(self.run_file(handle, "meta.json")).unwrap())
+            .unwrap()
+    }
+
+    /// The run's exit record, if it has ended.
+    fn exit(&self, handle: &str) -> Option<Value> {
+        fs::read_to_string(self.run_file(handle, "exit"))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+    }
+
+    fn wait_exit(&self, handle: &str) -> Value {
+        let deadline = Instant::now() + ANSWER_WAIT;
+        loop {
+            if let Some(exit) = self.exit(handle) {
+                return exit;
+            }
+            assert!(Instant::now() < deadline, "{handle} did not end");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn events(&self, handle: &str) -> Vec<Value> {
+        fs::read_to_string(self.run_file(handle, "events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// The handles session `session` fronts.
+    fn handles(&self, session: &str) -> Vec<String> {
+        self.session_record(session)
+            .map(|record| {
+                record["handles"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|handle| handle.as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -364,6 +568,43 @@ impl Front {
             .filter_map(|note| note["params"]["update"]["content"]["text"].as_str())
             .collect::<Vec<_>>()
             .join("")
+    }
+
+    /// Every update sent for `session` so far, oldest first.
+    fn updates(&self, session: &str) -> Vec<Value> {
+        self.notifications
+            .iter()
+            .filter(|note| {
+                note["method"] == "session/update" && note["params"]["sessionId"] == session
+            })
+            .map(|note| note["params"]["update"].clone())
+            .collect()
+    }
+
+    /// Read notifications until an update for `session` satisfies `ready`.
+    fn until(&mut self, session: &str, what: &str, ready: impl Fn(&Value) -> bool) {
+        let deadline = Instant::now() + ANSWER_WAIT;
+        while !self.updates(session).iter().any(&ready) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let message = self
+                .messages
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("no update {what}"));
+            assert!(message.get("id").is_none(), "an answer: {message}");
+            self.notifications.push(message);
+        }
+    }
+
+    /// Start a prompt without waiting for its answer.
+    fn start_prompt(&mut self, session: &str, text: &str) -> u64 {
+        self.send(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_prompt(text)}),
+        )
+    }
+
+    fn cancel(&mut self, session: &str) {
+        self.notify("session/cancel", json!({"sessionId": session}));
     }
 
     /// The next message the front writes.
@@ -556,8 +797,27 @@ fn t3_and_plain_prompts_yield_task_directive_and_brief() {
             "--label",
             plan["label"],
             "--brief",
-            brief_path.display().to_string()
+            brief_path.display().to_string(),
+            "--repo",
+            cwd,
+            "--caller-harness",
+            "acp",
+            "--caller-session",
+            wrapped,
+            "--receipt",
+            plan["receipt"]
         ])
+    );
+    assert_eq!(
+        plan["receipt"],
+        fixture
+            .state
+            .join("agent-delegate/acp/sessions")
+            .join(&wrapped)
+            .join("input")
+            .join(format!("receipt-{}.json", plan["label"].as_str().unwrap()))
+            .display()
+            .to_string()
     );
     assert!(plan["label"].as_str().unwrap().starts_with("t3-fixture-"));
     assert_eq!(plan["cwd"], cwd);
@@ -595,7 +855,7 @@ fn t3_and_plain_prompts_yield_task_directive_and_brief() {
     );
     assert_eq!(plan["args"][7], "--label");
     assert_eq!(plan["args"][8], plan["label"]);
-    assert_eq!(plan["args"].as_array().unwrap().len(), 11);
+    assert_eq!(plan["args"].as_array().unwrap().len(), 19);
 
     let plain = front.new_session(&cwd);
     front.select(&plain, "claude/implement");
@@ -608,7 +868,7 @@ fn t3_and_plain_prompts_yield_task_directive_and_brief() {
     assert_eq!(plan["brief"], "Do the plain thing.");
     assert_eq!(plan["args"][5], "--label");
     assert!(plan["args"][6].as_str().unwrap().starts_with("plain-"));
-    assert_eq!(plan["args"].as_array().unwrap().len(), 9);
+    assert_eq!(plan["args"].as_array().unwrap().len(), 17);
     front.close();
 }
 
@@ -708,7 +968,13 @@ fn the_run_directive_yields_arguments_run_accepts() {
             "4G",
             "--no-steerable",
             "--brief",
-            brief
+            brief,
+            "--caller-harness",
+            "acp",
+            "--caller-session",
+            accepted,
+            "--receipt",
+            plan["receipt"]
         ])
     );
 
@@ -827,8 +1093,9 @@ fn a_cancel_ends_the_running_prompt_as_cancelled() {
 /// before, with its cwd, route, thread and the run it fronts; list finds it
 /// by cwd; load in a new process restores its selection and replays it; and a
 /// new session on the same thread adopts it instead of planning a second
-/// launch. Rejects records written early, sessions lost across processes,
-/// and a resent conversation that launches twice.
+/// launch, following the run without handing it the resent text. Rejects
+/// records written early, sessions lost across processes, and a resent
+/// conversation that launches twice or is steered into the run.
 #[test]
 fn sessions_are_recorded_at_first_prompt_and_found_again() {
     let fixture = Fixture::new();
@@ -898,7 +1165,7 @@ fn sessions_are_recorded_at_first_prompt_and_found_again() {
     let adopted = fixture.session_record(&resent).expect("an adopted record");
     assert_eq!(adopted["adopted_from"], session);
     assert_eq!(adopted["handles"], record["handles"]);
-    assert_eq!(fixture.turns().last().unwrap()["work"]["work"], "input");
+    assert_eq!(fixture.turns().last().unwrap()["work"]["work"], "adopt");
 }
 
 /// Claim: with routing unreachable and no cached catalog, `session/new`
@@ -1515,5 +1782,411 @@ fn a_request_with_a_null_id_is_answered_with_a_null_id() {
     let answer = front.next_message();
     assert!(answer.get("id").is_some_and(Value::is_null), "{answer}");
     assert_eq!(answer["result"]["protocolVersion"], 1);
+    front.close();
+}
+
+/// The text of an agent message chunk, or `None` for another update.
+fn agent_chunk(update: &Value) -> Option<&str> {
+    (update["sessionUpdate"] == "agent_message_chunk")
+        .then(|| update["content"]["text"].as_str())
+        .flatten()
+}
+
+fn says(text: &'static str) -> impl Fn(&Value) -> bool {
+    move |update| agent_chunk(update).is_some_and(|chunk| chunk.contains(text))
+}
+
+/// A session that has selected the fake Claude's route.
+fn launching_session(front: &mut Front, fixture: &Fixture) -> String {
+    let session = front.new_session(&fixture.cwd());
+    front.select(&session, "claude/implement");
+    session
+}
+
+/// Start `text` on `session`, wait until its run holds for input, and
+/// answer the run's handle.
+fn holding(front: &mut Front, fixture: &Fixture, session: &str, text: &str) -> (u64, String) {
+    let id = front.start_prompt(session, text);
+    front.until(session, "holding", says("holding for input"));
+    let handles = fixture.handles(session);
+    assert_eq!(handles.len(), 1, "{handles:?}");
+    (id, handles[0].clone())
+}
+
+/// Claim: a launch streams its run as ACP updates: the title first, then
+/// the thought, the tool call with its input and its result as an update
+/// of that call, and the final message last, ending `end_turn` with the
+/// run bound to the session. Rejects a turn that ends before its run, shows
+/// a tool's result without its call, echoes the brief, or adds anything
+/// after the final message of a run that succeeded.
+#[test]
+fn a_launch_streams_its_run_and_ends_with_the_final_message() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start_launching(&[]);
+    let session = launching_session(&mut front, &fixture);
+    let answer = front.prompt(
+        &session,
+        text_prompt("List the files.\nscenario: tool\nreport the listing"),
+    );
+    assert_eq!(answer["stopReason"], "end_turn");
+    let handles = fixture.handles(&session);
+    assert_eq!(handles.len(), 1, "{}", front.agent_text(&session));
+    let updates = front.updates(&session);
+    let kinds: Vec<&str> = updates
+        .iter()
+        .map(|update| update["sessionUpdate"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "session_info_update",
+            "agent_thought_chunk",
+            "tool_call",
+            "tool_call_update",
+            "agent_message_chunk"
+        ],
+        "{updates:#?}"
+    );
+    assert_eq!(updates[0]["title"], "List the files.");
+    assert_eq!(updates[1]["content"]["text"], "weighing the listing");
+    assert_eq!(updates[2]["title"], "Bash");
+    assert_eq!(updates[2]["kind"], "execute");
+    assert_eq!(updates[2]["rawInput"], json!({"command": "ls"}));
+    assert_eq!(updates[3]["toolCallId"], updates[2]["toolCallId"]);
+    assert_eq!(updates[3]["status"], "completed");
+    assert_eq!(updates[3]["content"][0]["content"]["text"], "first\nsecond");
+    assert_eq!(agent_chunk(&updates[4]), Some("final: report the listing"));
+    assert_eq!(fixture.exit(&handles[0]).unwrap()["status"], 0);
+    front.close();
+}
+
+/// Claim: a launch `run` refuses ends the turn with the refusal's own words
+/// as the agent message: a routing refusal the launch receipt carries, and
+/// a memory-admission refusal. Rejects a refusal answered as a JSON-RPC
+/// error, lost, or bound to the session as a run.
+#[test]
+fn launch_refusals_are_agent_messages() {
+    let fixture = Fixture::new();
+    let marker = fixture.root.join("resolved-once");
+    let marker = marker.display().to_string();
+    let mut front = fixture.start_launching(&[("REFUSE_SECOND", &marker)]);
+    let session = launching_session(&mut front, &fixture);
+    let answer = front.prompt(&session, text_prompt("Do the refused thing."));
+    assert_eq!(answer["stopReason"], "end_turn");
+    let text = front.agent_text(&session);
+    assert!(
+        text.starts_with("refused by routing policy: fixture-plan does not serve invented-alpha"),
+        "{text}"
+    );
+    assert!(fixture.handles(&session).is_empty());
+    front.close();
+
+    let meminfo = fixture.root.join("meminfo");
+    fs::write(
+        &meminfo,
+        "MemTotal:       33554432 kB\nMemFree:        2097152 kB\nMemAvailable:   4194304 kB\n",
+    )
+    .unwrap();
+    let meminfo = meminfo.display().to_string();
+    let mut front = fixture.start_launching(&[("AGENT_DELEGATE_MEMINFO", &meminfo)]);
+    let session = launching_session(&mut front, &fixture);
+    let answer = front.prompt(
+        &session,
+        text_prompt("agent-delegate: run --memory-max 64M\n\nDo the large thing."),
+    );
+    assert_eq!(answer["stopReason"], "end_turn");
+    let text = front.agent_text(&session);
+    assert!(text.starts_with("memory admission refused"), "{text}");
+    assert!(fixture.handles(&session).is_empty());
+    front.close();
+}
+
+/// Claim: a cancel answers the prompt `cancelled` at once and keeps the run
+/// alive for the cancel window; a window that ends with no prompt cancels
+/// the run. Rejects a cancel that kills the run at once, one that never
+/// cancels it, and a prompt left unanswered until the run ends.
+#[test]
+fn a_cancel_with_no_prompt_cancels_the_run_after_the_window() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start_launching(&[]);
+    let session = launching_session(&mut front, &fixture);
+    let (id, handle) = holding(&mut front, &fixture, &session, "scenario: hold\nwait here");
+    let cancelled = Instant::now();
+    front.cancel(&session);
+    assert_eq!(front.answer(id)["result"]["stopReason"], "cancelled");
+    assert!(cancelled.elapsed() < Duration::from_millis(800));
+    thread::sleep(Duration::from_millis(400));
+    assert!(
+        fixture.exit(&handle).is_none(),
+        "the run ended inside the window"
+    );
+    let exit = fixture.wait_exit(&handle);
+    assert_eq!(exit["kind"], "cancelled", "{exit}");
+    assert!(cancelled.elapsed() >= Duration::from_millis(1000));
+    front.close();
+}
+
+/// Claim: a prompt inside the cancel window steers the run: the run gets
+/// the text as live input, is not cancelled, and the second turn continues
+/// from where the cancelled one stopped and ends with the run. Rejects a
+/// steer followed by a cancel, a turn that shows the run's earlier rows
+/// again, and a steer delivered as a new run.
+#[test]
+fn a_prompt_inside_the_window_steers_and_does_not_cancel() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start_launching(&[]);
+    let session = launching_session(&mut front, &fixture);
+    let (id, handle) = holding(&mut front, &fixture, &session, "scenario: hold\nwait here");
+    front.cancel(&session);
+    assert_eq!(front.answer(id)["result"]["stopReason"], "cancelled");
+    let shown = front.updates(&session).len();
+    let answer = front.prompt(&session, text_prompt("go on"));
+    assert_eq!(answer["stopReason"], "end_turn");
+    let later: Vec<Value> = front.updates(&session)[shown..].to_vec();
+    let text: String = later.iter().filter_map(agent_chunk).collect();
+    assert_eq!(text, "steered: go onfinal: wait here", "{later:#?}");
+    let exit = fixture.wait_exit(&handle);
+    assert_eq!(exit["status"], 0, "{exit}");
+    assert!(exit["kind"].is_null() || exit["kind"] == "exited", "{exit}");
+    assert_eq!(fixture.handles(&session), [handle]);
+    assert_eq!(fixture.backend_log().len(), 1);
+    front.close();
+}
+
+/// Claim: a cancel window pending when stdin closes, or when the front is
+/// asked to terminate, still cancels the run before the front exits.
+/// Rejects an exit that drops the pending cancel and leaves the run
+/// running.
+#[test]
+fn a_pending_cancel_is_carried_out_when_the_front_ends() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start_launching(&[("AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS", "60000")]);
+    let session = launching_session(&mut front, &fixture);
+    let (id, handle) = holding(&mut front, &fixture, &session, "scenario: hold\nfirst");
+    front.cancel(&session);
+    assert_eq!(front.answer(id)["result"]["stopReason"], "cancelled");
+    front.close();
+    assert_eq!(
+        fixture.exit(&handle).expect("cancelled before exit")["kind"],
+        "cancelled"
+    );
+
+    let mut front = fixture.start_launching(&[("AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS", "60000")]);
+    let session = launching_session(&mut front, &fixture);
+    let (id, handle) = holding(&mut front, &fixture, &session, "scenario: hold\nsecond");
+    front.cancel(&session);
+    assert_eq!(front.answer(id)["result"]["stopReason"], "cancelled");
+    unsafe { libc::kill(front.child.id() as i32, libc::SIGTERM) };
+    let status = front.wait_exit();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::into_raw(status) >> 8,
+        143
+    );
+    assert_eq!(
+        fixture.exit(&handle).expect("cancelled before exit")["kind"],
+        "cancelled"
+    );
+}
+
+/// Claim: a prompt after the session's run ended resumes the same backend
+/// session with the text as the brief, binds the new run and follows it.
+/// Rejects a fresh session, a steer into an ended run, and a resumed run
+/// left unbound.
+#[test]
+fn a_prompt_after_the_run_ended_resumes_its_session() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start_launching(&[]);
+    let session = launching_session(&mut front, &fixture);
+    front.prompt(&session, text_prompt("first task"));
+    let [first] = <[String; 1]>::try_from(fixture.handles(&session)).unwrap();
+    fixture.wait_exit(&first);
+    let shown = front.updates(&session).len();
+    let answer = front.prompt(&session, text_prompt("second step"));
+    assert_eq!(answer["stopReason"], "end_turn");
+    let text: String = front.updates(&session)[shown..]
+        .iter()
+        .filter_map(agent_chunk)
+        .collect();
+    assert_eq!(text, "final: second step");
+    let handles = fixture.handles(&session);
+    assert_eq!(handles.len(), 2, "{handles:?}");
+    let launches = fixture.backend_log();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[1]["session"], launches[0]["session"]);
+    assert!(launches[1]["argv"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("--resume")));
+    assert_eq!(fixture.meta(&handles[1])["parent_handle"], first);
+    front.close();
+
+    let mut front = fixture.start_launching(&[]);
+    let loaded = front.request(
+        "session/load",
+        json!({"sessionId": session, "cwd": fixture.cwd(), "mcpServers": []}),
+    );
+    assert!(loaded.get("error").is_none(), "{loaded}");
+    let replayed: Vec<(String, String)> = front
+        .updates(&session)
+        .iter()
+        .filter_map(|update| {
+            let kind = update["sessionUpdate"].as_str()?;
+            let text = update["content"]["text"].as_str()?.trim_end();
+            Some((kind.to_owned(), text.to_owned()))
+        })
+        .collect();
+    let expected: Vec<(String, String)> = [
+        ("user_message_chunk", "first task"),
+        ("agent_message_chunk", "final: first task"),
+        ("user_message_chunk", "second step"),
+        ("agent_message_chunk", "final: second step"),
+    ]
+    .iter()
+    .map(|(kind, text)| (kind.to_string(), text.to_string()))
+    .collect();
+    assert_eq!(replayed, expected);
+    front.close();
+}
+
+/// Claim: `agent-delegate: handle H` fronts an existing run: a live one is
+/// followed from its first row until it ends, an ended one is replayed and
+/// the turn ends; either is bound to the session. Rejects a turn that
+/// starts from the run's end, waits on an ended run, or launches another.
+#[test]
+fn the_handle_directive_follows_a_live_and_an_ended_run() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("gate");
+    let gate_text = gate.display().to_string();
+    let live = fixture.run_directly(
+        "scenario: hold\nheld outside",
+        &[("BACKEND_GATE", &gate_text)],
+    );
+    let mut front = fixture.start_launching(&[]);
+    let session = front.new_session(&fixture.cwd());
+    let id = front.start_prompt(&session, &format!("agent-delegate: handle {live}"));
+    front.until(&session, "holding", says("holding for input"));
+    fs::write(&gate, "").unwrap();
+    assert_eq!(front.answer(id)["result"]["stopReason"], "end_turn");
+    assert!(front.agent_text(&session).ends_with("final: held outside"));
+    assert_eq!(fixture.handles(&session), std::slice::from_ref(&live));
+
+    let ended = fixture.run_directly("quick task", &[]);
+    fixture.wait_exit(&ended);
+    let session = front.new_session(&fixture.cwd());
+    let answer = front.prompt(
+        &session,
+        text_prompt(&format!("agent-delegate: handle {ended}")),
+    );
+    assert_eq!(answer["stopReason"], "end_turn");
+    assert_eq!(front.agent_text(&session), "final: quick task");
+    assert_eq!(fixture.handles(&session), [ended]);
+    assert_eq!(fixture.backend_log().len(), 2);
+    front.close();
+}
+
+/// Claim: `session/list` offers a retained run in the cwd that no session
+/// fronts as a session named for its handle, and loading that id records a
+/// session fronting the run and replays it; the run is then listed once.
+/// Rejects runs hidden from the list, and a load that fronts nothing.
+#[test]
+fn list_offers_an_unfronted_run_and_loading_it_binds_it() {
+    let fixture = Fixture::new();
+    let handle = fixture.run_directly("an unfronted task", &[]);
+    fixture.wait_exit(&handle);
+    let mut front = fixture.start_launching(&[]);
+    let id = format!("run.{handle}");
+    let listed = front.result("session/list", json!({"cwd": fixture.cwd()}));
+    let ids: Vec<&str> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["sessionId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [id.as_str()], "{listed}");
+    assert_eq!(listed["sessions"][0]["title"], "an unfronted task");
+    let loaded = front.request(
+        "session/load",
+        json!({"sessionId": id, "cwd": fixture.cwd(), "mcpServers": []}),
+    );
+    assert!(loaded.get("error").is_none(), "{loaded}");
+    assert_eq!(front.agent_text(&id), "final: an unfronted task");
+    assert_eq!(fixture.handles(&id), [handle]);
+    let listed = front.result("session/list", json!({"cwd": fixture.cwd()}));
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["sessions"][0]["sessionId"], id);
+    front.close();
+}
+
+/// Claim: a run the front launches inside a T3 thread records the thread,
+/// and its backend process sees none of T3's variables, the MCP credential
+/// included. Rejects a backend that inherits the thread or the credential.
+#[test]
+fn the_backend_sees_no_t3_variable() {
+    let fixture = Fixture::new();
+    let thread = "thread:fixture-launch";
+    let mut front = fixture.start_launching(&[
+        ("T3CODE_THREAD_ID", thread),
+        ("T3_ACP_MCP_AUTHORIZATION", "Bearer fixture-secret-0123"),
+        ("T3_ACP_MCP_ENDPOINT", "http://127.0.0.1:1/mcp"),
+        ("T3_ACP_MCP_NODE", "/usr/bin/node"),
+        ("T3_ACP_MCP_ENTRYPOINT", "/srv/t3/bridge.js"),
+    ]);
+    let session = launching_session(&mut front, &fixture);
+    front.prompt(&session, text_prompt("look around"));
+    let [handle] = <[String; 1]>::try_from(fixture.handles(&session)).unwrap();
+    let [launch] = <[Value; 1]>::try_from(fixture.backend_log()).unwrap();
+    assert_eq!(launch["t3"], json!({}), "{launch}");
+    assert_eq!(fixture.meta(&handle)["t3_thread"], thread);
+    assert!(!front.written().contains("fixture-secret-0123"));
+    front.close();
+}
+
+/// Claim: a run the front launches is dispatched by the T3 thread, so the
+/// harness session the front runs in gets no completion delivery of it,
+/// and the front records the thread's consumer taking the result when it
+/// shows the outcome. Rejects a run whose caller is the surrounding harness
+/// session, which that session's adapter would deliver a second time.
+#[test]
+fn a_front_launched_run_has_no_second_completion_delivery() {
+    let fixture = Fixture::new();
+    let thread = "thread:fixture-delivery";
+    let lead = "30000000-0000-4000-8000-0000000000aa";
+    let mut front = fixture.start_launching(&[
+        ("T3CODE_THREAD_ID", thread),
+        ("CLAUDE_CODE_SESSION_ID", lead),
+    ]);
+    let session = launching_session(&mut front, &fixture);
+    front.prompt(&session, text_prompt("deliver once"));
+    let [handle] = <[String; 1]>::try_from(fixture.handles(&session)).unwrap();
+    fixture.wait_exit(&handle);
+    let meta = fixture.meta(&handle);
+    assert_eq!(meta["caller"], json!({"harness": "t3", "session": thread}));
+    let attached = fixture
+        .command()
+        .args([
+            "attach",
+            "--caller-session",
+            lead,
+            "--consumer",
+            "native-tasks",
+        ])
+        .output()
+        .unwrap();
+    assert!(attached.status.success(), "{attached:?}");
+    assert_eq!(String::from_utf8_lossy(&attached.stdout), "");
+    let events = fixture.events(&handle);
+    assert!(events
+        .iter()
+        .any(|event| event["kind"] == "acknowledged" && event["data"]["consumer"] == "t3"));
+    let stage = events
+        .iter()
+        .find(|event| event["kind"] == "notified")
+        .expect("a delivery stage");
+    assert_eq!(stage["data"]["stage"], "context-emitted");
+    assert_eq!(stage["data"]["adapter"], "acp");
+    assert_eq!(
+        stage["data"]["caller"],
+        json!({"harness": "t3", "session": thread})
+    );
     front.close();
 }

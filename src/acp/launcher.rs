@@ -1,0 +1,854 @@
+//! The [`Runs`] that starts, steers and follows real runs.
+//!
+//! Every run is started by this executable's own `run` or `resume`, as a
+//! subprocess built by [`super::subprocess::child_command`], with
+//! `--receipt` naming a file in the session's `input` directory. The handle
+//! is bound to the session as soon as the receipt names it; a refusal's
+//! message becomes the turn's agent message. Live input goes through the
+//! `steer` and `follow-up` commands and cancellation through `cancel`, as
+//! subprocesses built the same way.
+//!
+//! A turn follows its run through a [`Subscription`] in full mode and maps
+//! each exchange row to ACP updates:
+//!
+//! | row                              | update                          |
+//! |----------------------------------|---------------------------------|
+//! | assistant message                | `agent_message_chunk`           |
+//! | thought                          | `agent_thought_chunk`           |
+//! | tool, first seen                 | `tool_call` (`rawInput` = input)|
+//! | tool, replaced with its result   | `tool_call_update` with text    |
+//! | operator message (brief, steers) | nothing live; `user_message_chunk` on replay |
+//! | metadata, note, absence          | nothing                         |
+//!
+//! A message row replaced under its id with longer text sends only the text
+//! past what was already shown. The turn ends with the run: after the final
+//! message of a run that exited 0, nothing more is sent; any other end adds
+//! one agent message stating the outcome, its status or reason, and the
+//! handle. Where a turn stopped is kept as the session's position, so the
+//! next turn, in this process or another, continues from there.
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::seam::{dispatch_caller, Runs, Turn, Updates, Work};
+use super::store::{SessionRecord, SessionStore};
+use super::subprocess::{self, Finished, Stopped};
+use super::wire::{StopReason, ToolStatus, Update};
+use crate::delivery::{self, Adapter, Stage, StageRecord, Target};
+use crate::receipt::Receipt;
+use crate::subscription::{Cursor, Item, Options, Outcome, Subscription};
+use crate::{RunMeta, RunPaths, RunStore};
+
+/// How long `run` or `resume` may take to report its launch.
+const LAUNCH_DEADLINE: Duration = Duration::from_secs(300);
+/// How long `steer`, `follow-up` or `cancel` may take; `steer` itself waits
+/// up to 30 seconds for delivery.
+const CONTROL_DEADLINE: Duration = Duration::from_secs(60);
+/// How long one wait for the next row lasts before cancellation is checked.
+const FOLLOW_POLL: Duration = Duration::from_millis(200);
+/// How often a turn records its position while rows arrive.
+const SAVE_EVERY: Duration = Duration::from_secs(1);
+/// How long a queued follow-up may take to start once its run has ended.
+const FOLLOW_UP_WAIT: Duration = Duration::from_secs(120);
+/// The largest exchange row a turn reads whole.
+const ROW_BYTES: usize = 256 * 1024;
+const RECEIPT_POLL: Duration = Duration::from_millis(20);
+
+pub struct Launcher {
+    program: PathBuf,
+    root: PathBuf,
+}
+
+/// Where a session stopped following a run.
+#[derive(Serialize, Deserialize)]
+struct Position {
+    handle: String,
+    cursor: Cursor,
+    shown: BTreeMap<String, Shown>,
+}
+
+/// What a turn already sent for one row.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Shown {
+    Text { bytes: usize },
+    Tool { done: bool },
+}
+
+/// How a launch subprocess ended.
+enum Launched {
+    Bound(String),
+    Refused(String),
+}
+
+impl Launcher {
+    /// The launcher of the run store rooted at `root`, starting runs with
+    /// this process's own executable.
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            program: crate::own_image(),
+            root,
+        }
+    }
+
+    fn runs(&self) -> RunStore {
+        RunStore::new(&self.root)
+    }
+
+    fn sessions(&self) -> SessionStore {
+        SessionStore::new(&self.root)
+    }
+
+    /// Run this executable with `args`, in `cwd` when given.
+    fn command(&self, args: &[String], cwd: Option<&Path>, deadline: Duration) -> Result<Finished> {
+        let program = self.program.as_os_str();
+        match subprocess::run(program, args, cwd, deadline, None) {
+            Ok(finished) => Ok(finished),
+            Err(Stopped::TimedOut(limit)) => {
+                bail!(
+                    "agent-delegate {} did not finish within {}s",
+                    args.first().map_or("", String::as_str),
+                    limit.as_secs()
+                )
+            }
+            Err(Stopped::Cancelled) => bail!("agent-delegate was cancelled"),
+            Err(Stopped::Failed(error)) => Err(error),
+        }
+    }
+
+    /// Run a control command and read its `--json` answer.
+    fn control(&self, args: &[String]) -> Result<Value> {
+        let finished = self.command(args, None, CONTROL_DEADLINE)?;
+        if !finished.status.success() {
+            bail!(
+                "agent-delegate {} failed: {}",
+                args.first().map_or("", String::as_str),
+                stderr_tail(&finished.stderr)
+            );
+        }
+        let stdout = String::from_utf8_lossy(&finished.stdout);
+        let line = stdout
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("");
+        serde_json::from_str(line).with_context(|| {
+            format!(
+                "agent-delegate {} answered no JSON",
+                args.first().map_or("", String::as_str)
+            )
+        })
+    }
+
+    /// Start `args` (`run` or `resume`) and bind the run its receipt names
+    /// the moment it names one.
+    fn launch(
+        &self,
+        args: Vec<String>,
+        cwd: &Path,
+        receipt: &Path,
+        turn: &Turn,
+    ) -> Result<Launched> {
+        if let Some(dir) = receipt.parent() {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .with_context(|| format!("create {}", dir.display()))?;
+        }
+        let program: OsString = self.program.clone().into();
+        let cwd = cwd.to_owned();
+        let worker = thread::spawn(move || {
+            subprocess::run(&program, &args, Some(&cwd), LAUNCH_DEADLINE, None)
+        });
+        loop {
+            let finished = worker.is_finished();
+            match Receipt::read(receipt).context("read the launch receipt")? {
+                Some(Receipt::Launched { handle, .. }) => {
+                    turn.bind(&handle)?;
+                    return Ok(Launched::Bound(handle));
+                }
+                Some(Receipt::Refused { message, .. }) => return Ok(Launched::Refused(message)),
+                None if finished => break,
+                None => thread::sleep(RECEIPT_POLL),
+            }
+        }
+        let ended = worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("the launch thread panicked"))?;
+        Ok(Launched::Refused(match ended {
+            Ok(finished) => format!(
+                "agent-delegate wrote no launch receipt; it exited with {}: {}",
+                finished.status,
+                stderr_tail(&finished.stderr)
+            ),
+            Err(Stopped::TimedOut(limit)) => format!(
+                "agent-delegate did not report its launch within {}s",
+                limit.as_secs()
+            ),
+            Err(Stopped::Cancelled) => "the launch was cancelled".to_owned(),
+            Err(Stopped::Failed(error)) => format!("agent-delegate could not start: {error:#}"),
+        }))
+    }
+
+    fn turn_launch(
+        &self,
+        session: &SessionRecord,
+        plan: super::seam::LaunchPlan,
+        turn: &Turn,
+    ) -> Result<StopReason> {
+        if let Some(title) = &session.title {
+            turn.update(Update::SessionInfo {
+                title: title.clone(),
+            });
+        }
+        match self.launch(plan.args, &plan.cwd, &plan.receipt, turn)? {
+            Launched::Refused(message) => {
+                turn.update(Update::AgentMessage(message));
+                Ok(StopReason::EndTurn)
+            }
+            Launched::Bound(handle) => self.follow(session, &handle, false, turn),
+        }
+    }
+
+    /// Resume the session's ended run with `text` as the brief, inheriting
+    /// its route, repository, memory cap and Arc subject.
+    fn resume(
+        &self,
+        session: &SessionRecord,
+        parent: &RunPaths,
+        text: &str,
+        turn: &Turn,
+    ) -> Result<StopReason> {
+        let meta = parent.read_meta()?;
+        let sessions = self.sessions();
+        let brief = sessions.input_path(&session.session, "resume", "md")?;
+        std::fs::write(&brief, text).with_context(|| format!("write {}", brief.display()))?;
+        let receipt = sessions.input_path(&session.session, "receipt", "json")?;
+        let label = super::server::launch_label(Some(label_prefix(&meta.label)))
+            .map_err(anyhow::Error::msg)?;
+        let caller = dispatch_caller(session.t3_thread.as_deref(), &session.session);
+        let mut args = vec![
+            "resume".to_owned(),
+            parent.handle.clone(),
+            "--brief".to_owned(),
+            brief.display().to_string(),
+            "--label".to_owned(),
+            label,
+            "--caller-harness".to_owned(),
+            caller.harness,
+            "--caller-session".to_owned(),
+            caller.session,
+            "--receipt".to_owned(),
+            receipt.display().to_string(),
+        ];
+        if let Some(memory) = &meta.memory {
+            args.extend([
+                "--memory-max".to_owned(),
+                memory.requested_bytes.to_string(),
+            ]);
+        }
+        match self.launch(args, &meta.repo, &receipt, turn)? {
+            Launched::Refused(message) => {
+                turn.update(Update::AgentMessage(message));
+                Ok(StopReason::EndTurn)
+            }
+            Launched::Bound(handle) => self.follow(session, &handle, false, turn),
+        }
+    }
+
+    /// A later prompt: live input to a running run, or a resume of an
+    /// ended one.
+    fn input(&self, session: &SessionRecord, text: &str, turn: &Turn) -> Result<StopReason> {
+        let handle = session
+            .handles
+            .last()
+            .context("the session fronts no run")?;
+        let paths = self.runs().paths(handle)?;
+        if paths.read_exit()?.is_some() {
+            return self.resume(session, &paths, text, turn);
+        }
+        let unavailable = crate::control::steer_unavailable(&paths)?;
+        if unavailable.is_none() {
+            let brief = self
+                .sessions()
+                .input_path(&session.session, "steer", "md")?;
+            std::fs::write(&brief, text).with_context(|| format!("write {}", brief.display()))?;
+            let answer = self.control(&[
+                "steer".to_owned(),
+                handle.clone(),
+                "--brief".to_owned(),
+                brief.display().to_string(),
+                "--command-id".to_owned(),
+                command_id("steer", &session.session),
+                "--json".to_owned(),
+            ])?;
+            if answer["outcome"] == "accepted" {
+                return self.follow(session, handle, true, turn);
+            }
+            if paths.read_exit()?.is_some() {
+                return self.resume(session, &paths, text, turn);
+            }
+            let reason = answer["detail"].as_str().unwrap_or("the run refused it");
+            return self.queue(session, &paths, text, reason, turn);
+        }
+        let reason = unavailable.unwrap_or_default();
+        self.queue(session, &paths, text, &reason, turn)
+    }
+
+    /// Queue `text` as a follow-up of a run that cannot take live input,
+    /// follow the run to its end, then the run the follow-up starts.
+    fn queue(
+        &self,
+        session: &SessionRecord,
+        paths: &RunPaths,
+        text: &str,
+        reason: &str,
+        turn: &Turn,
+    ) -> Result<StopReason> {
+        let brief = self
+            .sessions()
+            .input_path(&session.session, "follow-up", "md")?;
+        std::fs::write(&brief, text).with_context(|| format!("write {}", brief.display()))?;
+        let id = command_id("follow-up", &session.session);
+        let answer = self.control(&[
+            "follow-up".to_owned(),
+            paths.handle.clone(),
+            "--brief".to_owned(),
+            brief.display().to_string(),
+            "--command-id".to_owned(),
+            id.clone(),
+            "--json".to_owned(),
+        ])?;
+        if answer["outcome"] != "accepted" && answer["outcome"] != "applied" {
+            turn.update(Update::AgentMessage(format!(
+                "The run {} cannot take live input ({reason}), and queueing the message as a follow-up was refused: {}",
+                paths.handle,
+                answer["detail"].as_str().unwrap_or("no reason given")
+            )));
+            return Ok(StopReason::EndTurn);
+        }
+        turn.update(Update::AgentMessage(format!(
+            "The run {} cannot take live input ({reason}), so the message is queued as follow-up {id}; it starts when the run ends.\n\n",
+            paths.handle
+        )));
+        if answer["outcome"] != "applied" {
+            let stop = self.follow(session, &paths.handle, true, turn)?;
+            if stop == StopReason::Cancelled {
+                return Ok(stop);
+            }
+        }
+        let until = Instant::now() + FOLLOW_UP_WAIT;
+        loop {
+            let outcomes = crate::control::follow_up_outcomes_stored(paths)?;
+            let outcome = outcomes.iter().find(|outcome| outcome.command_id == id);
+            match outcome.map(|outcome| (outcome.outcome.as_str(), outcome)) {
+                Some(("applied", applied)) => {
+                    let Some(handle) = applied.new_handle.clone() else {
+                        bail!("follow-up {id} was applied without naming its run");
+                    };
+                    turn.bind(&handle)?;
+                    return self.follow(session, &handle, false, turn);
+                }
+                Some(("rejected" | "superseded", refused)) => {
+                    turn.update(Update::AgentMessage(format!(
+                        "Follow-up {id} did not start: {}",
+                        refused.detail.as_deref().unwrap_or(&refused.outcome)
+                    )));
+                    return Ok(StopReason::EndTurn);
+                }
+                _ => {}
+            }
+            if Instant::now() >= until {
+                turn.update(Update::AgentMessage(format!(
+                    "Follow-up {id} has not started yet; send another message to follow it."
+                )));
+                return Ok(StopReason::EndTurn);
+            }
+            if turn.wait_cancelled(FOLLOW_POLL) {
+                return Ok(StopReason::Cancelled);
+            }
+        }
+    }
+
+    /// Follow `handle` until it ends or the turn is cancelled: from the
+    /// session's recorded position when `resume` is set and the position is
+    /// on this run, else from its first row.
+    fn follow(
+        &self,
+        session: &SessionRecord,
+        handle: &str,
+        resume: bool,
+        turn: &Turn,
+    ) -> Result<StopReason> {
+        let sessions = self.sessions();
+        let position = resume
+            .then(|| sessions.position::<Position>(&session.session))
+            .flatten()
+            .filter(|position| position.handle == handle);
+        let paths = self.runs().paths(handle)?;
+        let mut follower = Follower::open(&paths, position, false)?;
+        let mut saved = Instant::now();
+        loop {
+            if turn.is_cancelled() {
+                follower.save(&sessions, &session.session);
+                return Ok(StopReason::Cancelled);
+            }
+            match follower.subscription.next(FOLLOW_POLL) {
+                Some(Item::Exchange(row)) => {
+                    for update in follower.show(&row) {
+                        turn.update(update);
+                    }
+                }
+                Some(Item::Event(_)) => {}
+                Some(Item::Terminal(outcome)) => {
+                    follower.save(&sessions, &session.session);
+                    if let Some(text) = outcome_message(handle, &outcome) {
+                        turn.update(Update::AgentMessage(text));
+                    }
+                    deliver(session, &paths);
+                    return Ok(StopReason::EndTurn);
+                }
+                None if follower.subscription.is_finished() => {
+                    follower.save(&sessions, &session.session);
+                    return Ok(StopReason::EndTurn);
+                }
+                None => {}
+            }
+            if saved.elapsed() >= SAVE_EVERY {
+                follower.save(&sessions, &session.session);
+                saved = Instant::now();
+            }
+        }
+    }
+}
+
+impl Runs for Launcher {
+    fn turn(&self, session: &SessionRecord, work: Work, turn: &Turn) -> Result<StopReason> {
+        match work {
+            Work::Launch(plan) => self.turn_launch(session, *plan, turn),
+            Work::Attach { handle } => {
+                turn.bind(&handle)?;
+                self.follow(session, &handle, false, turn)
+            }
+            Work::Input { text } => self.input(session, &text, turn),
+            Work::Adopt => {
+                let handle = session
+                    .handles
+                    .last()
+                    .context("the session fronts no run")?;
+                let resume = self
+                    .sessions()
+                    .position::<Position>(&session.session)
+                    .is_some_and(|position| &position.handle == handle);
+                self.follow(session, handle, resume, turn)
+            }
+        }
+    }
+
+    fn replay(&self, session: &SessionRecord, updates: &Updates) -> Result<()> {
+        let sessions = self.sessions();
+        for handle in &session.handles {
+            let paths = self.runs().paths(handle)?;
+            let mut follower = Follower::open(&paths, None, true)?;
+            while let Some(item) = follower.subscription.next(Duration::ZERO) {
+                match item {
+                    Item::Exchange(row) => {
+                        for update in follower.show(&row) {
+                            updates.send(&update);
+                        }
+                    }
+                    Item::Event(_) => {}
+                    Item::Terminal(outcome) => {
+                        if let Some(text) = outcome_message(handle, &outcome) {
+                            updates.send(&Update::AgentMessage(text));
+                        }
+                    }
+                }
+            }
+            follower.save(&sessions, &session.session);
+        }
+        Ok(())
+    }
+
+    fn cancel(&self, session: &SessionRecord) -> Result<()> {
+        let Some(handle) = session.handles.last() else {
+            return Ok(());
+        };
+        let paths = self.runs().paths(handle)?;
+        if paths.read_exit()?.is_some() {
+            return Ok(());
+        }
+        self.control(&[
+            "cancel".to_owned(),
+            handle.clone(),
+            "--command-id".to_owned(),
+            command_id("cancel", &session.session),
+            "--reason".to_owned(),
+            "stopped from the ACP client".to_owned(),
+            "--json".to_owned(),
+        ])
+        .map(|_| ())
+    }
+}
+
+/// One run's subscription and what a turn has sent of it.
+struct Follower {
+    subscription: Subscription,
+    rows: Rows,
+}
+
+impl Follower {
+    fn open(paths: &RunPaths, position: Option<Position>, operator: bool) -> Result<Self> {
+        let (cursor, shown) = match position {
+            Some(position) => (Some(position.cursor), position.shown),
+            None => (None, BTreeMap::new()),
+        };
+        let subscription = Subscription::open(
+            paths.clone(),
+            crate::exchange::Stores::from_env(),
+            Options::full(ROW_BYTES),
+            cursor,
+        )?;
+        Ok(Self {
+            subscription,
+            rows: Rows {
+                handle: paths.handle.clone(),
+                shown,
+                operator,
+            },
+        })
+    }
+
+    fn show(&mut self, row: &Value) -> Vec<Update> {
+        self.rows.show(row)
+    }
+
+    fn save(&self, sessions: &SessionStore, session: &str) {
+        let position = Position {
+            handle: self.rows.handle.clone(),
+            cursor: self.subscription.cursor(),
+            shown: self.rows.shown.clone(),
+        };
+        if let Err(error) = sessions.set_position(session, &position) {
+            subprocess::diagnostic(&format!(
+                "record where session {session} stopped following {}: {error:#}",
+                self.rows.handle
+            ));
+        }
+    }
+}
+
+/// What a turn has sent of one run's rows.
+struct Rows {
+    handle: String,
+    shown: BTreeMap<String, Shown>,
+    /// Whether operator rows are shown, as on replay.
+    operator: bool,
+}
+
+impl Rows {
+    /// The updates `row` adds to what was already sent.
+    fn show(&mut self, row: &Value) -> Vec<Update> {
+        let Some(id) = row["id"].as_str() else {
+            return Vec::new();
+        };
+        let kind = row["kind"].as_str().unwrap_or("");
+        let key = format!("{kind}:{id}");
+        match kind {
+            "message" | "thought" => {
+                let text = row["text"].as_str().unwrap_or("");
+                let operator = kind == "message" && row["role"] == "operator";
+                let shown = match self.shown.get(&key) {
+                    Some(Shown::Text { bytes }) => *bytes,
+                    _ => 0,
+                };
+                if text.len() <= shown || !text.is_char_boundary(shown) {
+                    return Vec::new();
+                }
+                self.shown.insert(key, Shown::Text { bytes: text.len() });
+                let added = text[shown..].to_owned();
+                match (kind, operator) {
+                    ("thought", _) => vec![Update::AgentThought(added)],
+                    (_, false) => vec![Update::AgentMessage(added)],
+                    (_, true) if self.operator => vec![Update::UserMessage(added)],
+                    (_, true) => Vec::new(),
+                }
+            }
+            "tool" => {
+                let call = format!("{}/{id}", self.handle);
+                let result = row["result"].as_object();
+                let mut updates = Vec::new();
+                let done = match self.shown.get(&key) {
+                    Some(Shown::Tool { done }) => *done,
+                    _ => {
+                        let name = row["name"].as_str().unwrap_or("tool");
+                        let input = match &row["arguments"] {
+                            Value::Null => row.get("input").filter(|input| !input.is_null()),
+                            arguments => Some(arguments),
+                        };
+                        updates.push(Update::ToolCall {
+                            id: call.clone(),
+                            title: name.to_owned(),
+                            kind: tool_kind(name).to_owned(),
+                            status: ToolStatus::InProgress,
+                            raw_input: input.cloned(),
+                        });
+                        false
+                    }
+                };
+                if let (false, Some(result)) = (done, result) {
+                    let failed = result.get("error").and_then(Value::as_bool) == Some(true);
+                    updates.push(Update::ToolCallUpdate {
+                        id: call,
+                        status: if failed {
+                            ToolStatus::Failed
+                        } else {
+                            ToolStatus::Completed
+                        },
+                        text: result
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    });
+                }
+                self.shown.insert(
+                    key,
+                    Shown::Tool {
+                        done: done || result.is_some(),
+                    },
+                );
+                updates
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// ACP's kind for a tool, from its name.
+fn tool_kind(name: &str) -> &'static str {
+    let name = name.to_ascii_lowercase();
+    let name = name.rsplit(['.', ':', '/']).next().unwrap_or("");
+    match name {
+        "read" | "read_file" | "view" | "cat" | "notebookread" | "ls" | "list_dir" => "read",
+        "edit"
+        | "multiedit"
+        | "write"
+        | "write_file"
+        | "apply_patch"
+        | "str_replace"
+        | "str_replace_based_edit_tool"
+        | "notebookedit"
+        | "create_file" => "edit",
+        "bash" | "shell" | "exec_command" | "local_shell" | "run" | "execute" | "unified_exec"
+        | "write_stdin" => "execute",
+        "grep" | "glob" | "search" | "find" | "rg" | "codebase_search" | "file_search" => "search",
+        "webfetch" | "fetch" | "web_fetch" | "websearch" | "web_search" => "fetch",
+        "delete" | "rm" | "delete_file" => "delete",
+        "move" | "mv" | "rename" => "move",
+        "think" | "todowrite" | "update_plan" => "think",
+        _ => "other",
+    }
+}
+
+/// The agent message a run's end adds, or none for a run that exited 0.
+fn outcome_message(handle: &str, outcome: &Outcome) -> Option<String> {
+    match outcome {
+        Outcome::Ended { event, data } => {
+            let status = data["status"].as_i64();
+            let reason = data["reason"].as_str().filter(|reason| !reason.is_empty());
+            let mut text = match (event.as_str(), status) {
+                ("exited", Some(0)) => return None,
+                ("exited", Some(status)) => {
+                    format!("The run {handle} failed with exit status {status}")
+                }
+                ("exited", None) => format!("The run {handle} exited"),
+                ("cancelled", _) => format!("The run {handle} was cancelled"),
+                ("launch-failed", _) => format!("The run {handle} failed to start"),
+                ("executor-lost", _) => format!("The run {handle} was lost"),
+                (other, _) => format!("The run {handle} ended: {other}"),
+            };
+            if event != "exited" {
+                if let Some(status) = status {
+                    text.push_str(&format!(" (exit status {status})"));
+                }
+            }
+            if let Some(signal) = data["signal"].as_i64() {
+                text.push_str(&format!(", signal {signal}"));
+            }
+            if let Some(reason) = reason {
+                text.push_str(&format!(": {reason}"));
+            }
+            text.push('.');
+            Some(text)
+        }
+        Outcome::Failed { reason } => {
+            Some(format!("The run {handle} could not be followed: {reason}."))
+        }
+    }
+}
+
+/// Record that the session's thread took the run's result: the consumer
+/// named for the dispatch caller acknowledges it, and the stage says the
+/// result was placed in the thread.
+fn deliver(session: &SessionRecord, paths: &RunPaths) {
+    let caller = dispatch_caller(session.t3_thread.as_deref(), &session.session);
+    match crate::events::acknowledge(paths, &caller.harness) {
+        Ok(Some(_)) => {
+            let stage = StageRecord::new(
+                &caller.harness,
+                Stage::ContextEmitted,
+                Adapter::Acp,
+                Some(Target {
+                    harness: caller.harness.clone(),
+                    session: caller.session.clone(),
+                }),
+                None,
+            );
+            if let Err(error) = delivery::record(paths, &stage) {
+                subprocess::diagnostic(&format!(
+                    "record the delivery of {}: {error:#}",
+                    paths.handle
+                ));
+            }
+        }
+        Ok(None) => {}
+        Err(error) => subprocess::diagnostic(&format!(
+            "acknowledge {} for {}: {error:#}",
+            paths.handle, caller.harness
+        )),
+    }
+}
+
+/// `label` without the random suffix a launch label ends with.
+fn label_prefix(label: &str) -> &str {
+    match label.rsplit_once('-') {
+        Some((prefix, suffix))
+            if !prefix.is_empty()
+                && suffix.len() == 12
+                && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            prefix
+        }
+        _ => label,
+    }
+}
+
+/// A control command id unique to this call.
+fn command_id(kind: &str, session: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    format!("acp-{kind}-{session}-{nanos}")
+}
+
+/// The last lines of a subprocess's stderr, redacted.
+fn stderr_tail(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let tail = lines[lines.len().saturating_sub(8)..].join("\n");
+    subprocess::redact(&tail)
+}
+
+/// The run recorded for `handle` under `root`, for listing.
+pub fn run_meta(root: &Path, handle: &str) -> Option<RunMeta> {
+    RunStore::new(root).paths(handle).ok()?.read_meta().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn follower_rows(rows: &[Value], operator: bool) -> Vec<Value> {
+        let mut state = Rows {
+            handle: "h".into(),
+            shown: BTreeMap::new(),
+            operator,
+        };
+        rows.iter()
+            .flat_map(|row| state.show(row))
+            .map(|update| update.to_json())
+            .collect()
+    }
+
+    #[test]
+    fn rows_map_to_updates_once() {
+        let rows = [
+            json!({"kind":"metadata","handle":"h"}),
+            json!({"kind":"message","id":"u","role":"operator","text":"brief"}),
+            json!({"kind":"thought","id":"t","role":"assistant","text":"hmm"}),
+            json!({"kind":"tool","id":"c","name":"Bash","arguments":{"command":"ls"},"result":null}),
+            json!({"kind":"tool","id":"c","name":"Bash","arguments":{"command":"ls"},"result":{"text":"a\nb","error":false}}),
+            json!({"kind":"tool","id":"c","name":"Bash","arguments":{"command":"ls"},"result":{"text":"a\nb","error":false}}),
+            json!({"kind":"message","id":"m","role":"assistant","text":"done"}),
+            json!({"kind":"message","id":"m","role":"assistant","text":"done, really"}),
+        ];
+        let updates = follower_rows(&rows, false);
+        let kinds: Vec<&str> = updates
+            .iter()
+            .map(|update| update["sessionUpdate"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "agent_thought_chunk",
+                "tool_call",
+                "tool_call_update",
+                "agent_message_chunk",
+                "agent_message_chunk"
+            ]
+        );
+        assert_eq!(updates[1]["kind"], "execute");
+        assert_eq!(updates[1]["rawInput"]["command"], "ls");
+        assert_eq!(updates[1]["toolCallId"], "h/c");
+        assert_eq!(updates[2]["content"][0]["content"]["text"], "a\nb");
+        assert_eq!(updates[4]["content"]["text"], ", really");
+        let replayed = follower_rows(&rows[..2], true);
+        assert_eq!(replayed[0]["sessionUpdate"], "user_message_chunk");
+    }
+
+    #[test]
+    fn outcomes_name_the_handle_and_why() {
+        let ended = |event: &str, data: Value| Outcome::Ended {
+            event: event.into(),
+            data,
+        };
+        assert_eq!(
+            outcome_message("h", &ended("exited", json!({"status": 0}))),
+            None
+        );
+        assert_eq!(
+            outcome_message("h", &ended("exited", json!({"status": 3}))).unwrap(),
+            "The run h failed with exit status 3."
+        );
+        assert_eq!(
+            outcome_message(
+                "h",
+                &ended("cancelled", json!({"status": 143, "reason": "stopped"}))
+            )
+            .unwrap(),
+            "The run h was cancelled (exit status 143): stopped."
+        );
+    }
+
+    #[test]
+    fn a_resume_keeps_the_label_prefix() {
+        assert_eq!(label_prefix("acp-0123456789ab"), "acp");
+        assert_eq!(label_prefix("fix-parser-0123456789ab"), "fix-parser");
+        assert_eq!(label_prefix("plain"), "plain");
+        assert_eq!(tool_kind("mcp__fs.read_file"), "read");
+        assert_eq!(tool_kind("Thread"), "other");
+    }
+}

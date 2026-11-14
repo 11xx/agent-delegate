@@ -190,11 +190,17 @@ pub enum Update {
         /// the rest of its set.
         kind: String,
         status: ToolStatus,
+        /// The structured input the tool was called with.
+        raw_input: Option<Value>,
     },
     ToolCallUpdate {
         id: String,
         status: ToolStatus,
         text: Option<String>,
+    },
+    /// The session's title.
+    SessionInfo {
+        title: String,
     },
 }
 
@@ -212,10 +218,20 @@ impl Update {
                 title,
                 kind,
                 status,
-            } => json!({
-                "sessionUpdate": "tool_call", "toolCallId": id, "title": title,
-                "kind": kind, "status": status.as_str()
-            }),
+                raw_input,
+            } => {
+                let mut update = json!({
+                    "sessionUpdate": "tool_call", "toolCallId": id, "title": title,
+                    "kind": kind, "status": status.as_str()
+                });
+                if let Some(raw_input) = raw_input {
+                    update["rawInput"] = raw_input.clone();
+                }
+                update
+            }
+            Self::SessionInfo { title } => {
+                json!({"sessionUpdate": "session_info_update", "title": title})
+            }
             Self::ToolCallUpdate { id, status, text } => {
                 let mut update = json!({
                     "sessionUpdate": "tool_call_update", "toolCallId": id,

@@ -366,10 +366,12 @@ variables keep candidates and leave caller null. A Claude caller records its
 messaging socket as inbox only when its environment session matches.
 t3_thread is the T3 Code thread the run is shown in: a t3 caller's own
 thread, else T3CODE_THREAD_ID; it is recorded beside the caller and never in
-the launch-parent marker. A caller of harness t3 is a T3 thread: no harness
-adapter or completion watch takes its runs, the ACP front acknowledges
-consumer t3 when it shows their outcome, and resume, fork and queued
-follow-ups keep that caller unless they name their own. Lifecycle kinds are dispatched, started,
+the launch-parent marker. A caller of harness t3 is a T3 thread, and one of
+harness acp an ACP session without one; the ACP front dispatches its runs
+with them. No harness adapter or completion watch takes such a run, the
+front acknowledges the consumer named by the harness when it shows the
+outcome, and resume, fork and queued follow-ups keep that caller unless they
+name their own. Lifecycle kinds are dispatched, started,
 executor-identified, first-output, stalled, cancel-requested, exited,
 cancelled, launch-failed and executor-lost. Exactly one terminal kind (exited,
 cancelled, launch-failed or executor-lost) may occur; only non-lifecycle kinds

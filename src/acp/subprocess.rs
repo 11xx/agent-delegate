@@ -10,6 +10,7 @@
 use std::ffi::OsStr;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::sync::OnceLock;
@@ -113,17 +114,23 @@ fn kill_group(child: &Child) {
 }
 
 /// Run `program args` in its own process group with stdin closed, reading
-/// both output streams as it runs. The run, and the collection of its output,
-/// ends by `deadline` or when `cancel` is set; either kills the process group.
+/// both output streams as it runs, in `cwd` or this process's directory. The
+/// run, and the collection of its output, ends by `deadline` or when
+/// `cancel` is set; either kills the process group.
 pub fn run(
     program: &OsStr,
     args: &[String],
+    cwd: Option<&Path>,
     deadline: Duration,
     cancel: Option<&Cancel>,
 ) -> Result<Finished, Stopped> {
     let started = Instant::now();
     let until = started + deadline;
-    let mut child = child_command(program)
+    let mut command = child_command(program);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    let mut child = command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -133,7 +140,7 @@ pub fn run(
         .map_err(|error| {
             Stopped::Failed(anyhow::Error::new(error).context(format!(
                 "run {} {}",
-                std::path::Path::new(program).display(),
+                Path::new(program).display(),
                 args.join(" ")
             )))
         })?;
@@ -219,6 +226,7 @@ mod tests {
         run(
             OsStr::new("sh"),
             &["-c".to_owned(), script.to_owned()],
+            None,
             deadline,
             None,
         )
@@ -257,6 +265,7 @@ mod tests {
             run(
                 OsStr::new("sleep"),
                 &["30".to_owned()],
+                None,
                 Duration::from_secs(10),
                 Some(&cancel)
             ),
