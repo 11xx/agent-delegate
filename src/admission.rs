@@ -175,7 +175,10 @@ fn reconcile(ledger: &mut Ledger) -> Result<()> {
                 entry.position = None;
             }
         } else if entry.phase == Phase::Admitted {
-            let meta = run.read_meta()?;
+            let Ok(meta) = run.read_meta() else {
+                entry.reason = "run metadata unreadable; admission seat retained".into();
+                continue;
+            };
             let owner_alive = crate::process::recorded_process_alive(
                 entry.waiter_pid,
                 entry.waiter_start_time_ticks,
@@ -543,6 +546,8 @@ pub fn cancel(paths: &RunPaths, command_id: &str, reason: &str) -> Result<bool> 
     if !local(paths)?.is_some_and(|e| matches!(e.phase, Phase::Queued | Phase::Admitted)) {
         return Ok(false);
     }
+    // Startup can need admission while it holds its launch fence.
+    let _fence = paths.launch_fence()?;
     transaction(|ledger| {
         let Some(entry) = ledger
             .entries
@@ -551,7 +556,6 @@ pub fn cancel(paths: &RunPaths, command_id: &str, reason: &str) -> Result<bool> 
         else {
             return Ok(false);
         };
-        let _fence = paths.launch_fence()?;
         let meta = paths.read_meta()?;
         if paths.read_exit_unchecked()?.is_some()
             || (entry.phase == Phase::Admitted

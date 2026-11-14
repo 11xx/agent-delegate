@@ -257,7 +257,9 @@ an earlier resume's recording. Queued exchange metadata includes admission
 (the queue entry), and its rendered line includes the queue reason. wait's overall timeout includes admission;
 its first-artifact deadline begins at admission. cancel concludes a queued
 handle as cancelled, fences an admitted launch before backend registration,
-and retains the accepted cancel command ID. steer rejects live input before admission; follow-up
+and retains the accepted cancel command ID. Waiting for a launch fence holds
+no host admission lock. Unreadable admitted run metadata retains its cap seat
+until the evidence can be read. steer rejects live input before admission; follow-up
 queues its brief for a resume after this run ends, entering admission itself.
 Queued runs cannot be rerouted; cancel and dispatch the desired route.
 

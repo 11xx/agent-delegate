@@ -1599,12 +1599,6 @@ fn parse_cli() -> Cli {
 
 fn run_cli() -> Result<Option<i32>> {
     let cli = parse_cli();
-    if agent_delegate::admission::directory()?
-        .join("host-admission.json")
-        .exists()
-    {
-        agent_delegate::admission::view()?;
-    }
     if let Some(setting) = cli.routing {
         // The variable carries the setting to every agent-delegate process
         // this one starts; no other thread runs yet.
@@ -6088,6 +6082,7 @@ struct ListedRun {
 }
 
 fn command_events(args: EventsArgs) -> Result<Option<i32>> {
+    agent_delegate::admission::view()?;
     use agent_delegate::hosted_watch::{self, Entry, Refusal, Step, UNOBSERVABLE_EXIT};
     let store = RunStore::from_env()?;
     let selector = CallerSelector::of(
@@ -6537,6 +6532,7 @@ fn command_evidence(args: EvidenceArgs) -> Result<()> {
 }
 
 fn command_list(args: ListArgs) -> Result<()> {
+    agent_delegate::admission::view()?;
     let window = parse_window(&args.select.since)?;
     if args.usage {
         agent_delegate::usage::load_prices(args.prices.as_deref())?;

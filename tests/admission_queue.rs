@@ -559,3 +559,60 @@ fn cancel_after_admission_before_backend_start_concludes_the_handle() {
     assert_eq!(exit["kind"], "cancelled");
     assert!(!q.0.root.join("never-start.started").exists());
 }
+
+/// A cancel waiting for one launch fence leaves host admission available.
+/// Rejects holding the host lock while a scoped startup needs it to finish.
+#[test]
+fn cancellation_waits_for_a_launch_fence_without_holding_host_admission() {
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+    let q = Queue::new();
+    q.cap("backend", "pi", "0");
+    let handle = q.run("blocked-fence", "success", &[]);
+    let fence_path = q.dir(&handle).join(".launch.lock");
+    let fence = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&fence_path)
+        .unwrap();
+    assert_eq!(unsafe { libc::flock(fence.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let mut cancel = q
+        .command()
+        .args(["cancel", &handle, "--json"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    q.0.wait("cancel opens the held fence", || {
+        fs::read_dir(format!("/proc/{}/fd", cancel.id()))
+            .unwrap()
+            .flatten()
+            .any(|entry| fs::read_link(entry.path()).ok().as_ref() == Some(&fence_path))
+    });
+    let mut query = q
+        .command()
+        .arg("admission")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let responsive = loop {
+        if let Some(status) = query.try_wait().unwrap() {
+            break status.success();
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(fence);
+    assert!(cancel.wait().unwrap().success());
+    query.wait().unwrap();
+    assert!(
+        responsive,
+        "a cancel held host admission while waiting for another launch fence"
+    );
+    assert!(!q.0.root.join("blocked-fence.started").exists());
+}
