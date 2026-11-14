@@ -1398,8 +1398,10 @@ Publishing the forward moves the cancel the reservation holds at that moment
 onto the old run's record (`cancel`), and the handoff, or the next process
 to read the forward, cancels the continuation from it, whether or not the
 cancel's own command is still running. `cancel` waits for the reroute to
-settle and reaches the run doing the work. A cancel from the ACP front or
-`dash` takes the same path.
+settle and reaches the run doing the work; one whose wait ends first says
+the cancel is recorded on the reroute. A Stop from the ACP front records the
+cancel on the reroute before it waits, and stays pending while the handoff
+has not settled. A cancel from `dash` takes the same path as `cancel`.
 
 #### Forwarding
 

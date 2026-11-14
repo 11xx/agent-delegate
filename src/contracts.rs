@@ -984,7 +984,10 @@ its own command signalled it and launches no continuation after a cancel.
 Publishing the forward moves the cancel the reservation holds onto the old
 run's record (cancel), from which the handoff or the next reader of the
 forward cancels the continuation, whether or not the cancel's command is
-still running. cancel, from any front, reaches the continuation. Refused, each naming what
+still running. cancel, from any front, reaches the continuation; one whose
+wait for the handoff ends first says the cancel is recorded on the reroute,
+and an ACP Stop records it there before waiting and stays pending until the
+reroute settles. Refused, each naming what
 to do instead: an ended run (resume HANDLE --variant VARIANT), a hosted run,
 a computer-use round, a shared-daemon Codex turn and a run with a queued
 follow-up; follow-up in turn refuses a run being rerouted or forwarded.

@@ -184,8 +184,12 @@
 //! to its end, by its recording or, when that cannot be read, by its
 //! lifecycle, reporting and acknowledging that run's result; later input
 //! goes to it. A Stop that reaches a run while a reroute carries it over is
-//! a cancel of the work, which reaches the continuation
-//! ([`seam::Runs::cancel`] runs `cancel`). A resume is reserved like a first launch: while another
+//! a cancel of the work: [`seam::Runs::cancel`] records it on the reroute
+//! before waiting for the reroute's handoff to settle, then cancels the
+//! continuation. A handoff that has not settled within the wait
+//! (`AGENT_DELEGATE_ACP_FORWARD_WAIT_MS`, 60 seconds by default) fails the
+//! cancel, which stays pending and is tried again, while the reroute
+//! carries the recorded cancel to the work. A resume is reserved like a first launch: while another
 //! launch on the thread is reserved the prompt waits, and when that launch
 //! moved the conversation to a newer run, the prompt is input to that run.
 //!

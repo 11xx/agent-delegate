@@ -907,24 +907,47 @@ pub fn resolve(store: &RunStore, handle: &str) -> Result<Resolved> {
     Ok(Resolved { paths, via })
 }
 
+/// Where an ended run's work went, once a forward of it settled or a wait
+/// for it ran out.
+#[derive(Debug, Clone)]
+pub enum Settled {
+    /// The run's end is the work's.
+    Ended,
+    /// The work continues in this run.
+    To(Box<RunPaths>),
+    /// A reroute is still carrying the work over.
+    Pending,
+}
+
+/// For a run that has ended, where its work went: waits while a forward is
+/// pending, polling, until `deadline`.
+pub fn settle(store: &RunStore, paths: &RunPaths, deadline: Option<Instant>) -> Result<Settled> {
+    loop {
+        match forward(paths)? {
+            Forward::None => return Ok(Settled::Ended),
+            Forward::To(handle) => {
+                return Ok(Settled::To(Box::new(resolve(store, &handle)?.paths)))
+            }
+            Forward::Pending if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
+                return Ok(Settled::Pending)
+            }
+            Forward::Pending => std::thread::sleep(POLL),
+        }
+    }
+}
+
 /// For a run that has ended, the run its work continues in, once any
-/// pending forward has settled: `None` when the run's end is the work's.
-/// Waits while a forward is pending, polling, until `deadline`.
+/// pending forward has settled: `None` when the run's end is the work's, or
+/// when the forward is still pending at `deadline`.
 pub fn continuation(
     store: &RunStore,
     paths: &RunPaths,
     deadline: Option<Instant>,
 ) -> Result<Option<RunPaths>> {
-    loop {
-        match forward(paths)? {
-            Forward::None => return Ok(None),
-            Forward::To(handle) => return Ok(Some(resolve(store, &handle)?.paths)),
-            Forward::Pending if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
-                return Ok(None)
-            }
-            Forward::Pending => std::thread::sleep(POLL),
-        }
-    }
+    Ok(match settle(store, paths, deadline)? {
+        Settled::To(next) => Some(*next),
+        Settled::Ended | Settled::Pending => None,
+    })
 }
 
 /// Whether a handoff process holds the route lock of `paths` now.

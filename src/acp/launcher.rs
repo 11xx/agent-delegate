@@ -78,6 +78,20 @@ const ROW_BYTES: usize = 256 * 1024;
 const RECEIPT_POLL: Duration = Duration::from_millis(20);
 /// The reason a cancel from the client records.
 const STOP_REASON: &str = "stopped from the ACP client";
+/// How long a Stop of a run a reroute is carrying over waits for the
+/// reroute's handoff to settle, unless [`FORWARD_WAIT_VARIABLE`] says
+/// otherwise.
+const FORWARD_WAIT: Duration = Duration::from_secs(60);
+/// The wait for a reroute's handoff in whole milliseconds.
+pub const FORWARD_WAIT_VARIABLE: &str = "AGENT_DELEGATE_ACP_FORWARD_WAIT_MS";
+
+/// The wait [`FORWARD_WAIT_VARIABLE`] sets, or the default.
+fn forward_wait() -> Duration {
+    std::env::var(FORWARD_WAIT_VARIABLE)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .map_or(FORWARD_WAIT, Duration::from_millis)
+}
 /// How often a turn retries a reservation another launch holds.
 const RESERVE_POLL: Duration = Duration::from_millis(100);
 /// The line before a message row sent again whole, its earlier text having
@@ -755,17 +769,23 @@ impl Runs for Launcher {
         })
     }
 
+    /// Cancel the work of `handle`. A run that ended into a reroute in
+    /// progress has the cancel recorded on the reroute before anything waits
+    /// on it, and is cancelled through its continuation once the reroute
+    /// settles; one still settling when the wait ends fails the cancel, which
+    /// stays pending and is tried again.
     fn cancel(&self, handle: &str, attempt: &str) -> Result<()> {
         let runs = self.runs();
         let mut paths = crate::reroute::resolve(&runs, handle)?.paths;
         if paths.read_exit()?.is_some() {
-            match crate::reroute::continuation(
-                &runs,
-                &paths,
-                Some(Instant::now() + CONTROL_DEADLINE),
-            )? {
-                Some(next) => paths = next,
-                None => return Ok(()),
+            crate::reroute::record_cancel(&paths, attempt)?;
+            match crate::reroute::settle(&runs, &paths, Some(Instant::now() + forward_wait()))? {
+                crate::reroute::Settled::To(next) => paths = *next,
+                crate::reroute::Settled::Ended => return Ok(()),
+                crate::reroute::Settled::Pending => bail!(
+                    "run {} is being rerouted and its handoff has not settled; the Stop is recorded on the reroute, which carries it to the work",
+                    paths.handle
+                ),
             }
             if paths.read_exit()?.is_some() {
                 return Ok(());

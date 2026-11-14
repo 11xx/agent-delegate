@@ -3578,3 +3578,80 @@ fn an_unreadable_run_rerouted_is_followed_into_its_continuation() {
     );
     front.close();
 }
+
+/// Claim: a Stop of a run whose reroute's handoff has not settled is
+/// recorded on the reroute before the front waits on it, and is not taken
+/// as done when the wait ends: it stays pending on the session, and the
+/// reroute, once released, launches nothing after it. Rejects a Stop that
+/// is acknowledged while the handoff goes on to start the work again.
+#[test]
+fn a_stop_during_an_unsettled_reroute_stays_pending_and_reaches_it() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start_launching(&[("AGENT_DELEGATE_ACP_FORWARD_WAIT_MS", "300")]);
+    let session = launching_session(&mut front, &fixture);
+    let (id, old) = holding(
+        &mut front,
+        &fixture,
+        &session,
+        "agent-delegate: run --no-steerable\n\nscenario: hold\nwait here",
+    );
+    let hold = fixture.root.join("hold-handoff");
+    fs::write(&hold, "").unwrap();
+    let reroute = fixture
+        .command()
+        .args(["reroute", &old, "--variant", "quick", "--json"])
+        .env(
+            "AGENT_DELEGATE_REROUTE_HOLD",
+            format!("interrupted:{}", hold.display()),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    fixture.wait_exit(&old);
+    front.cancel(&session);
+    assert_eq!(front.answer(id)["result"]["stopReason"], "cancelled");
+    wait_for("a Stop that met the unsettled reroute", || {
+        fixture
+            .session_record(&session)
+            .is_some_and(|record| record["pending_cancel"]["attempts"].as_u64() >= Some(1))
+    });
+    let pending = fixture.session_record(&session).unwrap()["pending_cancel"].clone();
+    assert!(
+        pending["last_error"]
+            .as_str()
+            .is_some_and(|error| error.contains("is being rerouted")),
+        "{pending}"
+    );
+    let record: Value =
+        serde_json::from_str(&fs::read_to_string(fixture.run_file(&old, "route.json")).unwrap())
+            .unwrap();
+    assert!(
+        record["reservation"]["cancel"]["command_id"].is_string(),
+        "{record}"
+    );
+    fs::remove_file(&hold).unwrap();
+    let output = reroute.wait_with_output().unwrap();
+    assert!(
+        !output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("stopped the work"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    wait_for("the pending Stop to settle", || {
+        fixture
+            .session_record(&session)
+            .is_some_and(|record| record["pending_cancel"].is_null())
+    });
+    let runs: Vec<_> = fs::read_dir(fixture.state.join("agent-delegate/runs"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().join("meta.json").is_file())
+        .collect();
+    assert_eq!(runs.len(), 1, "a continuation started after the Stop");
+    front.close();
+}

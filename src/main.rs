@@ -3495,14 +3495,21 @@ fn command_cancel(args: CancelArgs) -> Result<()> {
             break;
         }
         let deadline = Instant::now() + CANCEL_FORWARD_WAIT;
-        match agent_delegate::reroute::continuation(&store, &paths, Some(deadline))? {
-            Some(next) if next.handle != paths.handle => {
+        match agent_delegate::reroute::settle(&store, &paths, Some(deadline))? {
+            agent_delegate::reroute::Settled::To(next) if next.handle != paths.handle => {
                 eprintln!(
                     "agent-delegate: {} was rerouted; the cancel acts on {}",
                     paths.handle, next.handle
                 );
-                paths = next;
+                paths = *next;
                 outcome = cancel_through_reroutes(&paths, &command_id, args.reason.as_deref())?;
+            }
+            agent_delegate::reroute::Settled::Pending => {
+                eprintln!(
+                    "agent-delegate: {} is being rerouted and its handoff has not settled; the cancel is recorded on the reroute, which carries it to the work",
+                    paths.handle
+                );
+                break;
             }
             _ => break,
         }
