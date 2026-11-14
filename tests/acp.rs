@@ -102,7 +102,8 @@ esac
 /// `$BACKEND_LOG`. Its prompt names scenarios: `scenario: tool` records a
 /// thought and a tool call whose result follows a second later;
 /// `scenario: hold` records `holding for input`, then waits up to a minute
-/// for a steer on its input or for the file `$BACKEND_GATE`;
+/// for a steer on its input, when its input is a stream, or for the file
+/// `$BACKEND_GATE`;
 /// `scenario: fail` exits 3. Its
 /// final message is `final: ` and its prompt's last line.
 const CLAUDE: &str = r#"#!/usr/bin/env python3
@@ -127,7 +128,8 @@ def record(kind, content):
              'cwd': os.getcwd(), 'message': {'role': kind, 'content': content}}
     with open(recording, 'a') as f:
         f.write(json.dumps(entry) + '\n')
-text = read_text() or ''
+streamed = '--input-format' in args
+text = (read_text() or '') if streamed else sys.stdin.read()
 print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid}), flush=True)
 record('user', [{'type': 'text', 'text': text}])
 if 'scenario: tool' in text:
@@ -140,7 +142,9 @@ if 'scenario: hold' in text:
     gate = os.environ.get('BACKEND_GATE', '')
     give_up = time.time() + 60
     while not (gate and os.path.exists(gate)) and time.time() < give_up:
-        if select.select([sys.stdin], [], [], 0.05)[0]:
+        if not streamed:
+            time.sleep(0.05)
+        elif select.select([sys.stdin], [], [], 0.05)[0]:
             steer = read_text()
             if steer is not None:
                 record('user', [{'type': 'text', 'text': steer}])
@@ -2217,4 +2221,46 @@ fn the_provider_entry_names_this_executable_and_writes_nothing() {
     let guide = String::from_utf8_lossy(&guide.stdout);
     assert!(guide.contains("ACP FRONT (T3 CODE)"), "{guide}");
     assert!(guide.contains("agent-delegate acp t3-provider"), "{guide}");
+}
+
+/// Claim: a prompt on a live run that takes no live input is queued as a
+/// follow-up, the message says so, and the turn follows the run to its end
+/// and then the resumed run the follow-up starts, which keeps the session
+/// as its caller. Rejects a prompt lost, steered into a run that cannot take
+/// it, or launched as a second fresh run.
+#[test]
+fn a_prompt_on_a_run_without_live_input_is_queued_as_a_follow_up() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("gate");
+    let gate_text = gate.display().to_string();
+    let mut front = fixture.start_launching(&[("BACKEND_GATE", &gate_text)]);
+    let session = launching_session(&mut front, &fixture);
+    let (id, first) = holding(
+        &mut front,
+        &fixture,
+        &session,
+        "agent-delegate: run --no-steerable\n\nscenario: hold\nplain hold",
+    );
+    front.cancel(&session);
+    assert_eq!(front.answer(id)["result"]["stopReason"], "cancelled");
+    let id = front.start_prompt(&session, "next brief");
+    front.until(&session, "queued", says("queued as follow-up"));
+    fs::write(&gate, "").unwrap();
+    assert_eq!(front.answer(id)["result"]["stopReason"], "end_turn");
+    let text = front.agent_text(&session);
+    assert!(
+        text.ends_with("final: plain holdfinal: next brief"),
+        "{text}"
+    );
+    let handles = fixture.handles(&session);
+    assert_eq!(handles.len(), 2, "{handles:?}");
+    assert_eq!(handles[0], first);
+    let resumed = fixture.meta(&handles[1]);
+    assert_eq!(resumed["parent_handle"], first);
+    assert_eq!(
+        resumed["caller"],
+        json!({"harness": "acp", "session": session})
+    );
+    assert_eq!(fixture.exit(&first).unwrap()["status"], 0);
+    front.close();
 }
