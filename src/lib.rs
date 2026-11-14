@@ -34,6 +34,7 @@ pub mod pickup_run;
 pub mod pickup_select;
 mod process;
 pub mod receipt;
+pub mod reroute;
 mod route;
 mod state_file;
 mod status;
@@ -65,7 +66,7 @@ pub use invocation::{
 };
 pub use process::{
     cancel_computer_use_run, cancel_run, close_computer_use_playground, hand_off_playground,
-    host_cleanup_pending, kill_child, own_image, reconcile_lost_executor,
+    host_cleanup_pending, kill_child, logged_session_id, own_image, reconcile_lost_executor,
     reconcile_orphaned_computer_use_run, record_supervisor_failure, run_queued_follow_up,
     run_scope_exec, run_supervisor, spawn_completion_watcher, spawn_detached,
     spawn_detached_with_supervisor, spawn_helper, spawn_queue_keeper, CancelOutcome,

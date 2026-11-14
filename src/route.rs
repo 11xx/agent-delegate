@@ -151,6 +151,18 @@ pub(crate) struct RouteJson {
     operator_named: bool,
 }
 
+#[cfg(test)]
+impl RouteJson {
+    /// A resolved route of an invented model, for unit tests.
+    pub(crate) fn fixture(model: &str, effort: &str) -> Self {
+        serde_json::from_value(serde_json::json!({
+            "backend": "claude", "effort": effort, "model": model, "profile": "implement",
+            "provider": "fixture", "route_version": "fixture", "stability": "stable"
+        }))
+        .expect("fixture route")
+    }
+}
+
 impl From<RouteJson> for Route {
     fn from(route: RouteJson) -> Self {
         Self {

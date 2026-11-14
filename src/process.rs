@@ -3874,6 +3874,16 @@ pub fn kill_child(pid: u32) -> Result<()> {
     }
 }
 
+/// The backend session a live run's log names so far, for a run whose
+/// record has not identified one yet.
+pub fn logged_session_id(paths: &RunPaths) -> Option<String> {
+    let meta = paths.read_meta().ok()?;
+    if crate::codex::is_app_server(&meta) {
+        return None;
+    }
+    extract_backend_session_id(&meta.backend, &read_log(&paths.log).ok()?)
+}
+
 fn extract_backend_session_id(backend: &str, output: &str) -> Option<String> {
     match backend {
         "claude" => extract_claude_session_id(output),

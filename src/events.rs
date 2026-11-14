@@ -689,7 +689,7 @@ fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     atomic_write(path, value, true)
 }
 
@@ -1436,6 +1436,9 @@ pub enum Delivery {
     Pending(RunEvent),
     /// The consumer's earliest `acknowledged` event reaching the terminal.
     Acknowledged(RunEvent),
+    /// The run was rerouted and its work continues in this run, whose
+    /// result is the one to take.
+    Forwarded(String),
 }
 
 pub const DELIVERY_SCHEMA: &str = "agent-delegate-pending/1";
@@ -1447,6 +1450,7 @@ impl Delivery {
             Self::NoTerminal => "no-terminal",
             Self::Pending(_) => "pending",
             Self::Acknowledged(_) => "acknowledged",
+            Self::Forwarded(_) => "forwarded",
         }
     }
 
@@ -1463,6 +1467,7 @@ impl Delivery {
             Self::Acknowledged(event) => {
                 answer["acknowledged"] = json!({"seq": event.seq, "ts": event.ts});
             }
+            Self::Forwarded(handle) => answer["forwarded_to"] = json!(handle),
             Self::NoLog | Self::NoTerminal => {}
         }
         answer
@@ -1479,12 +1484,35 @@ pub fn delivery(paths: &RunPaths, consumer: &str) -> Result<Delivery> {
     if !logged {
         return Ok(Delivery::NoLog);
     }
+    // Settles a pending forward whose process is gone, so the log says so.
+    let _ = crate::reroute::forward(paths);
     Ok(delivery_in(&read(paths)?, consumer))
 }
 
 /// [`delivery`] among a logged run's events.
 pub fn delivery_in(events: &[RunEvent], consumer: &str) -> Delivery {
-    let Some(terminal) = events.iter().find(|event| is_terminal(&event.kind)) else {
+    if let Some(handle) = events
+        .iter()
+        .find(|event| event.kind == "forwarded")
+        .and_then(|event| event.data.get("to").and_then(Value::as_str))
+    {
+        return Delivery::Forwarded(handle.to_owned());
+    }
+    // A run being rerouted ends into the run that continues it, not into a
+    // result of its own.
+    let forwarding = events
+        .iter()
+        .rev()
+        .find_map(|event| match event.kind.as_str() {
+            "forward-pending" => Some(true),
+            "forward-abandoned" => Some(false),
+            _ => None,
+        });
+    let Some(terminal) = events
+        .iter()
+        .find(|event| is_terminal(&event.kind))
+        .filter(|_| forwarding != Some(true))
+    else {
         return Delivery::NoTerminal;
     };
     events
