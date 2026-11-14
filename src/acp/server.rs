@@ -915,9 +915,14 @@ impl Front {
                     .wait_until(|state| state.working == 0 || Instant::now() >= deadline),
             );
             let mut failure = None;
-            for attempt in 1..=SHUTDOWN_ATTEMPTS {
+            let mut attempt = 0;
+            while attempt < SHUTDOWN_ATTEMPTS {
                 match self.fire(&session, &pending, true) {
+                    // Held by a front mid-attempt, this one's watcher
+                    // included: wait for that attempt to end, within bound.
+                    Ok(Fire::Deferred) if Instant::now() < deadline => thread::sleep(POLL),
                     Ok(Fire::Failed(error)) | Err(error) => {
+                        attempt += 1;
                         failure = Some(error);
                         thread::sleep(CANCEL_RETRY * attempt);
                     }
