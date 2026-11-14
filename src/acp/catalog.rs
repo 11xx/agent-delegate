@@ -17,13 +17,14 @@
 //! differs from what a prompt's route resolution reports, is refreshed from
 //! routing in the background, bounded by a minute, and the refreshed list
 //! serves the next session. A refresh still running when the process ends is
-//! abandoned, and the cache is only ever replaced whole. With no usable
-//! cache, a session waits for routing up to five seconds and fails with the
-//! cause after that, or when routing fails. A route a client selects, or a
-//! loaded session records, that the cached list lacks is looked up in
-//! routing's list first, within the same five seconds, and is refused only
-//! when routing does not list it either, naming the `route_version` the list
-//! came from.
+//! abandoned, and the cache is only ever replaced whole. Identifying the
+//! routing source, once per front, and fetching the list each wait up to
+//! five seconds, so with no usable cache a session waits for routing up to
+//! ten seconds and fails with the cause after that, or when routing fails.
+//! A route a client selects, or a loaded session records, that the cached
+//! list lacks is looked up in routing's list first, within the same bound,
+//! and is refused only when routing does not list it either, naming the
+//! `route_version` the list came from.
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
