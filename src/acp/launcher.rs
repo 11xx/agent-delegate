@@ -22,6 +22,9 @@
 //! | operator message (brief, steers) | nothing live; `user_message_chunk` on replay |
 //! | metadata, note, absence          | nothing                         |
 //!
+//! A `tool_call`'s title is what the call does: a shell command's first
+//! line, a file tool's verb and path, otherwise the tool's name.
+//!
 //! A message row replaced under its id with text that extends what was sent
 //! sends only the addition; replaced with any other text, it is sent whole
 //! after a [`REVISED`] line. Rows are read capped at [`ROW_BYTES`]; text the
@@ -779,7 +782,7 @@ impl Rows {
                         };
                         updates.push(Update::ToolCall {
                             id: call.clone(),
-                            title: name.to_owned(),
+                            title: tool_title(name, input),
                             kind: tool_kind(name).to_owned(),
                             status: ToolStatus::InProgress,
                             raw_input: input.cloned(),
@@ -845,6 +848,57 @@ fn omission(row: &Value, handle: &str, what: &str) -> Option<String> {
 fn text_digest(text: &str) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+/// The longest tool title sent, in characters.
+const TITLE_CHARS: usize = 160;
+
+/// What a tool call does, as a title: a shell command's first line, a file
+/// tool's verb and path, otherwise the tool's name.
+fn tool_title(name: &str, input: Option<&Value>) -> String {
+    let argument = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| input.and_then(|input| input.get(*key)))
+            .cloned()
+    };
+    let title = match tool_kind(name) {
+        "execute" => match argument(&["command", "cmd"]) {
+            Some(Value::String(command)) => Some(command),
+            Some(Value::Array(words)) => {
+                let words: Vec<&str> = words.iter().filter_map(Value::as_str).collect();
+                Some(match words.as_slice() {
+                    [_, "-c" | "-lc", script] => (*script).to_owned(),
+                    words => words.join(" "),
+                })
+            }
+            _ => None,
+        },
+        kind @ ("read" | "edit" | "delete" | "move") => argument(&[
+            "file_path",
+            "path",
+            "filePath",
+            "notebook_path",
+            "target_file",
+            "file",
+        ])
+        .and_then(|path| path.as_str().map(str::to_owned))
+        .map(|path| {
+            let verb = match (kind, name.to_ascii_lowercase().as_str()) {
+                (_, "write" | "write_file" | "create_file") => "Write",
+                ("read", _) => "Read",
+                ("edit", _) => "Edit",
+                ("delete", _) => "Delete",
+                _ => "Move",
+            };
+            format!("{verb} {path}")
+        }),
+        _ => None,
+    };
+    let title = title
+        .as_deref()
+        .and_then(|title| title.lines().map(str::trim).find(|line| !line.is_empty()))
+        .unwrap_or(name);
+    title.chars().take(TITLE_CHARS).collect()
 }
 
 /// ACP's kind for a tool, from its name.
@@ -1151,6 +1205,45 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(note.contains("arguments shown are clipped"), "{note}");
+    }
+
+    /// Claim: a tool call's title says what the call does: a shell
+    /// command's first line, a file tool's verb and path, otherwise the
+    /// tool's name; its kind is unchanged. Rejects titling every call with
+    /// its tool's bare name, which T3 shows as a generic row.
+    #[test]
+    fn tool_titles_say_what_the_call_does() {
+        let titles: Vec<(String, String)> = [
+            json!({"kind":"tool","id":"a","name":"Bash","arguments":{"command":"cargo test\n--quiet"}}),
+            json!({"kind":"tool","id":"b","name":"exec_command","arguments":{"command":["bash","-lc","ls -la\npwd"]}}),
+            json!({"kind":"tool","id":"c","name":"Read","arguments":{"file_path":"src/main.rs"}}),
+            json!({"kind":"tool","id":"d","name":"Write","arguments":{"file_path":"notes.md","content":"x"}}),
+            json!({"kind":"tool","id":"e","name":"Edit","arguments":{"path":"lib.rs"}}),
+            json!({"kind":"tool","id":"f","name":"Grep","arguments":{"pattern":"todo"}}),
+            json!({"kind":"tool","id":"g","name":"Read","arguments":{}}),
+        ]
+        .iter()
+        .flat_map(|row| follower_rows(std::slice::from_ref(row), false))
+        .map(|update| {
+            (
+                update["title"].as_str().unwrap().to_owned(),
+                update["kind"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+        let expected: Vec<(String, String)> = [
+            ("cargo test", "execute"),
+            ("ls -la", "execute"),
+            ("Read src/main.rs", "read"),
+            ("Write notes.md", "edit"),
+            ("Edit lib.rs", "edit"),
+            ("Grep", "search"),
+            ("Read", "read"),
+        ]
+        .iter()
+        .map(|(title, kind)| (title.to_string(), kind.to_string()))
+        .collect();
+        assert_eq!(titles, expected);
     }
 
     #[test]

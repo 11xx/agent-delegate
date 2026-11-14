@@ -1942,7 +1942,7 @@ fn a_launch_streams_its_run_and_ends_with_the_final_message() {
     );
     assert_eq!(updates[0]["title"], "List the files.");
     assert_eq!(updates[1]["content"]["text"], "weighing the listing");
-    assert_eq!(updates[2]["title"], "Bash");
+    assert_eq!(updates[2]["title"], "ls");
     assert_eq!(updates[2]["kind"], "execute");
     assert_eq!(updates[2]["rawInput"], json!({"command": "ls"}));
     assert_eq!(updates[3]["toolCallId"], updates[2]["toolCallId"]);
