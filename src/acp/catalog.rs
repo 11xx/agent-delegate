@@ -7,12 +7,15 @@
 //!
 //! The parsed list is cached in
 //! `${XDG_CACHE_HOME:-$HOME/.cache}/agent-delegate/acp/routes.json` under the
-//! `route_version` it came from. A session reads the cache without calling
-//! routing; the cache is refreshed from routing when it is missing,
-//! unreadable or a day old, and when a prompt's route resolution reports a
-//! `route_version` other than the cached one. A cache that cannot be
-//! refreshed still serves; with no cache and no routing, the catalog fails
-//! with the cause.
+//! `route_version` it came from. A session is answered from the cache
+//! whenever one exists, however old, without waiting on routing. A cache an
+//! hour old or older, or one whose `route_version` differs from what a
+//! prompt's route resolution reports, is refreshed from routing in the
+//! background, bounded by a minute, and the refreshed list serves the next
+//! session. A refresh still running when the process ends is abandoned, and
+//! the cache is only ever replaced whole. With no cache, a session waits for
+//! routing up to five seconds and fails with the cause after that, or when
+//! routing fails.
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -20,17 +23,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use super::subprocess::{self, Stopped};
 
 pub const ROUTES_SCHEMA: &str = "agent-routing-routes/1";
 const CACHE_SCHEMA: &str = "agent-delegate-acp-routes/1";
-/// The age at which a cached catalog is read from routing again.
-const CACHE_MAX_AGE_HOURS: i64 = 24;
-/// How long a `routes` call may take before the catalog gives up on it.
-const ROUTING_TIMEOUT: Duration = Duration::from_secs(10);
+/// The age at which a cached catalog is refreshed in the background.
+const CACHE_REFRESH_AGE_MINUTES: i64 = 60;
+/// How long a session with no cache waits for routing.
+const UNCACHED_DEADLINE: Duration = Duration::from_secs(5);
+/// How long a background refresh waits for routing.
+const REFRESH_DEADLINE: Duration = Duration::from_secs(60);
 
 /// One route as `agent-routing routes --json` lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +213,7 @@ struct CacheFile {
 pub struct CatalogSource {
     program: OsString,
     cache: Option<PathBuf>,
+    refreshing: Arc<AtomicBool>,
 }
 
 impl CatalogSource {
@@ -212,6 +221,7 @@ impl CatalogSource {
         Self {
             program: program.into(),
             cache,
+            refreshing: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -220,37 +230,43 @@ impl CatalogSource {
         Self::new("agent-routing", default_cache_path())
     }
 
-    /// The catalog a new or loaded session offers.
+    /// The catalog a new or loaded session offers: the cache when there is
+    /// one, refreshed behind it when it is old; otherwise routing's answer.
     pub fn load(&self) -> Result<Catalog> {
-        let cached = self.read_cache();
-        if let Some(cache) = &cached {
+        if let Some(cache) = self.read_cache() {
             let age = Utc::now() - cache.fetched_at;
-            if age >= ChronoDuration::zero() && age < ChronoDuration::hours(CACHE_MAX_AGE_HOURS) {
-                return Ok(cache.catalog.clone());
+            if age < ChronoDuration::zero()
+                || age >= ChronoDuration::minutes(CACHE_REFRESH_AGE_MINUTES)
+            {
+                self.refresh_in_background();
             }
+            return Ok(cache.catalog);
         }
-        match self.fetch() {
-            Ok(catalog) => Ok(catalog),
-            Err(error) => match cached {
-                Some(cache) => {
-                    eprintln!("agent-delegate acp: serving the cached route catalog: {error:#}");
-                    Ok(cache.catalog)
-                }
-                None => Err(error),
-            },
-        }
+        self.fetch(UNCACHED_DEADLINE)
     }
 
-    /// Read the catalog from routing again when the cache holds another
+    /// Refresh the cache in the background when it holds another
     /// `route_version` than `current`.
-    pub fn refresh_unless(&self, current: &str) -> Result<()> {
-        if self
+    pub fn refresh_unless(&self, current: &str) {
+        if !self
             .read_cache()
             .is_some_and(|cache| cache.catalog.route_version == current)
         {
-            return Ok(());
+            self.refresh_in_background();
         }
-        self.fetch().map(|_| ())
+    }
+
+    fn refresh_in_background(&self) {
+        if self.refreshing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let source = self.clone();
+        thread::spawn(move || {
+            if let Err(error) = source.fetch(REFRESH_DEADLINE) {
+                subprocess::diagnostic(&format!("route catalog not refreshed: {error:#}"));
+            }
+            source.refreshing.store(false, Ordering::Release);
+        });
     }
 
     fn read_cache(&self) -> Option<CacheFile> {
@@ -260,8 +276,27 @@ impl CatalogSource {
             .filter(|cache| cache.schema == CACHE_SCHEMA)
     }
 
-    fn fetch(&self) -> Result<Catalog> {
-        let stdout = run_bounded(&self.program, &["routes", "--json"])?;
+    fn fetch(&self, deadline: Duration) -> Result<Catalog> {
+        let args = ["routes".to_owned(), "--json".to_owned()];
+        let command = format!("{} routes --json", Path::new(&self.program).display());
+        let finished = match subprocess::run(&self.program, &args, deadline, None) {
+            Ok(finished) => finished,
+            Err(Stopped::TimedOut(limit)) => {
+                bail!("{command} did not answer within {}s", limit.as_secs())
+            }
+            Err(Stopped::Cancelled) => bail!("{command} was cancelled"),
+            Err(Stopped::Failed(error)) => return Err(error),
+        };
+        if !finished.status.success() {
+            let stderr = String::from_utf8_lossy(&finished.stderr);
+            let detail = subprocess::redact(stderr.trim());
+            if detail.is_empty() {
+                bail!("{command} failed with {}", finished.status);
+            }
+            bail!("{command} failed with {}: {detail}", finished.status);
+        }
+        let stdout = String::from_utf8(finished.stdout)
+            .with_context(|| format!("{command} answered non-UTF-8"))?;
         let catalog = Catalog::from_routes_json(&stdout)?;
         if let Some(path) = &self.cache {
             let cache = CacheFile {
@@ -270,7 +305,7 @@ impl CatalogSource {
                 catalog: catalog.clone(),
             };
             if let Err(error) = write_cache(path, &cache) {
-                eprintln!("agent-delegate acp: route catalog cache not written: {error:#}");
+                subprocess::diagnostic(&format!("route catalog cache not written: {error:#}"));
             }
         }
         Ok(catalog)
@@ -291,45 +326,6 @@ fn default_cache_path() -> Option<PathBuf> {
         _ => PathBuf::from(std::env::var_os("HOME")?).join(".cache"),
     };
     Some(cache.join("agent-delegate/acp/routes.json"))
-}
-
-/// Run `program args`, answering its stdout, or the cause it failed.
-fn run_bounded(program: &OsString, args: &[&str]) -> Result<String> {
-    let name = Path::new(program).display().to_string();
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("run {name} {}", args.join(" ")))?;
-    let deadline = Instant::now() + ROUTING_TIMEOUT;
-    while child.try_wait()?.is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!(
-                "{name} {} did not answer within {}s",
-                args.join(" "),
-                ROUTING_TIMEOUT.as_secs()
-            );
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        if detail.is_empty() {
-            bail!("{name} {} failed with {}", args.join(" "), output.status);
-        }
-        bail!(
-            "{name} {} failed with {}: {detail}",
-            args.join(" "),
-            output.status
-        );
-    }
-    String::from_utf8(output.stdout).with_context(|| format!("{name} answered non-UTF-8"))
 }
 
 #[cfg(test)]

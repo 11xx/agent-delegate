@@ -5,6 +5,11 @@
 //! [`Work`] item and a [`Turn`], through which the implementation streams
 //! updates, records each run it fronts and observes cancellation; the call
 //! returns when the turn ends.
+//!
+//! An implementation starts every subprocess through
+//! [`super::subprocess::child_command`], so no run inherits the client's
+//! credential, and passes any text from them through
+//! [`super::subprocess::redact`] before it becomes an update or an error.
 
 use anyhow::Result;
 use serde::Serialize;
@@ -25,6 +30,10 @@ pub struct LaunchPlan {
     /// The brief, as written to the file `--brief` names.
     pub brief: String,
     pub brief_path: PathBuf,
+    /// The label the run is launched under, unique to this launch and
+    /// already in `args` as `--label`. The session's reservation names it,
+    /// so a run whose launcher ended before binding is found by it.
+    pub label: String,
     /// The directory the run is started in: the session's cwd.
     pub cwd: PathBuf,
     /// The harness session the front itself runs in, if any.
@@ -139,7 +148,9 @@ impl<'a> Turn<'a> {
         &self.updates
     }
 
-    /// Record durably that the session fronts the run `handle`.
+    /// Record durably that the session fronts the run `handle`. Binding a
+    /// launched run also ends the session's launch reservation, so a launcher
+    /// binds as soon as the run's handle exists.
     pub fn bind(&self, handle: &str) -> Result<()> {
         (self.bind)(handle)
     }

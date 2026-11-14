@@ -1,29 +1,44 @@
 //! The server loop and the session model.
 
+use chrono::Utc;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::BufRead;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-
-use chrono::Utc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::catalog::{Catalog, CatalogSource, RouteId};
-use super::prompt::{self, Directive};
+use super::prompt::{self, Directive, Task};
 use super::seam::{Cancel, LaunchPlan, Runs, Turn, Updates, Work};
-use super::store::{SessionRecord, SessionStore};
+use super::store::{LaunchIntent, LaunchLock, Scope, SessionRecord, SessionStore, StoreLock};
+use super::subprocess::{self, Stopped};
 use super::wire::{
     self, Incoming, Output, RpcError, StopReason, Update, INVALID_REQUEST, METHOD_NOT_FOUND,
+    PARSE_ERROR,
 };
 use crate::events::Caller;
-use crate::route::{resolve_route_from, RouteRequest};
+use crate::route::{
+    check_resolution_request, interpret_resolution, route_command_args, Route, RouteRequest,
+};
 
 /// Check a `run` argument list, from `run` on, with `run`'s own parser,
 /// answering the parser's error.
 pub type ValidateRun = fn(&[String]) -> Result<(), String>;
+
+/// The longest message line the front reads; a longer one is answered with
+/// a parse error and skipped.
+pub const MESSAGE_LIMIT: usize = 32 << 20;
+/// How long a prompt waits for another process's reserved launch to bind.
+pub const LAUNCH_WAIT: Duration = Duration::from_secs(60);
+/// How long a prompt waits for routing to resolve its route.
+pub const RESOLVE_DEADLINE: Duration = Duration::from_secs(30);
+const POLL: Duration = Duration::from_millis(50);
 
 /// What the front is built from.
 pub struct Config {
@@ -44,7 +59,9 @@ struct Session {
     cwd: PathBuf,
     selection: Option<String>,
     catalog: Catalog,
-    record: Option<SessionRecord>,
+    /// The client thread the session's records belong to.
+    thread: Option<String>,
+    /// The running prompt's cancellation, from the moment the prompt is read.
     active: Option<Arc<Cancel>>,
 }
 
@@ -52,12 +69,42 @@ struct Session {
 enum Ended {
     /// Shown to the user as an agent message; the turn ends normally.
     Refused(String),
+    Cancelled,
     /// Answered as a JSON-RPC error.
     Fault(RpcError),
 }
 
 fn fault(error: anyhow::Error) -> Ended {
-    Ended::Fault(RpcError::internal(format!("{error:#}")))
+    Ended::Fault(RpcError::internal(subprocess::redact(&format!(
+        "{error:#}"
+    ))))
+}
+
+/// Who owns a session's run, as read under its update lock.
+enum Decision {
+    /// The session has a run, its own or one it just adopted.
+    Run(Box<SessionRecord>),
+    /// Another process has reserved the run and not yet bound it.
+    Wait,
+    /// No run and no live reservation: this prompt may start one.
+    Free,
+}
+
+/// What a reservation found.
+enum Settled {
+    Live,
+    Bound(Box<SessionRecord>),
+    Abandoned,
+}
+
+/// A first prompt's work, ready to be reserved.
+enum Prepared {
+    Launch {
+        route: String,
+        plan: Box<LaunchPlan>,
+        title: Option<String>,
+    },
+    Attach(String),
 }
 
 struct Front {
@@ -67,22 +114,82 @@ struct Front {
     next_id: AtomicU64,
 }
 
+enum Line {
+    Message(Vec<u8>),
+    Oversized,
+    End,
+}
+
+/// The next line of `input`, at most `limit` bytes; a longer line is read
+/// through and reported as oversized.
+fn read_line(input: &mut impl BufRead, limit: usize) -> std::io::Result<Line> {
+    let mut bytes = Vec::new();
+    let mut oversized = false;
+    loop {
+        let buffer = input.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok(match (oversized, bytes.is_empty()) {
+                (true, _) => Line::Oversized,
+                (false, true) => Line::End,
+                (false, false) => Line::Message(bytes),
+            });
+        }
+        let (take, ended) = match buffer.iter().position(|byte| *byte == b'\n') {
+            Some(at) => (at, true),
+            None => (buffer.len(), false),
+        };
+        if !oversized {
+            if bytes.len() + take > limit {
+                oversized = true;
+                bytes = Vec::new();
+            } else {
+                bytes.extend_from_slice(&buffer[..take]);
+            }
+        }
+        input.consume(take + usize::from(ended));
+        if ended {
+            return Ok(if oversized {
+                Line::Oversized
+            } else {
+                Line::Message(bytes)
+            });
+        }
+    }
+}
+
 /// Serve ACP over `input` and `output` until `input` ends. A prompt runs on
 /// its own thread, so other requests are answered while it lasts.
-pub fn serve(input: impl BufRead, output: Output, config: Config) {
+pub fn serve(mut input: impl BufRead, output: Output, config: Config) {
     let front = Arc::new(Front {
         config,
         output,
         sessions: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(1),
     });
-    for line in input.lines() {
-        let line = match line {
-            Ok(line) => line,
+    loop {
+        let line = match read_line(&mut input, MESSAGE_LIMIT) {
+            Ok(Line::Message(line)) => line,
+            Ok(Line::Oversized) => {
+                front.output.send(&wire::error_response(
+                    &Value::Null,
+                    PARSE_ERROR,
+                    &format!("a message exceeds {MESSAGE_LIMIT} bytes"),
+                ));
+                continue;
+            }
+            Ok(Line::End) => break,
             Err(error) => {
-                eprintln!("agent-delegate acp: read from client failed: {error}");
+                subprocess::diagnostic(&format!("read from client failed: {error}"));
                 break;
             }
+        };
+        let Ok(line) = String::from_utf8(line) else {
+            front.output.send(&wire::error_response(
+                &Value::Null,
+                PARSE_ERROR,
+                "a message is not UTF-8",
+            ));
+            continue;
         };
         if line.trim().is_empty() {
             continue;
@@ -133,11 +240,22 @@ impl Front {
             "session/list" => self.list(&params),
             "session/load" => self.load(&params),
             "session/prompt" => {
-                let front = Arc::clone(self);
-                thread::spawn(move || {
-                    let answer = front.prompt(&params);
-                    front.answer(&id, answer);
-                });
+                match self.begin_prompt(&params) {
+                    Ok((session, cancel)) => {
+                        let front = Arc::clone(self);
+                        thread::spawn(move || {
+                            let answer = panic::catch_unwind(AssertUnwindSafe(|| {
+                                front.prompt(&session, &params, &cancel)
+                            }))
+                            .unwrap_or_else(|_| {
+                                Err(RpcError::internal("the prompt's turn failed unexpectedly"))
+                            });
+                            front.end_prompt(&session, &cancel);
+                            front.answer(&id, answer);
+                        });
+                    }
+                    Err(error) => self.answer(&id, Err(error)),
+                }
                 return;
             }
             _ => Err(RpcError::new(
@@ -171,7 +289,9 @@ impl Front {
 
     fn catalog(&self) -> Result<Catalog, RpcError> {
         self.config.catalog.load().map_err(|error| {
-            RpcError::internal(format!("the route catalog is unavailable: {error:#}"))
+            RpcError::internal(subprocess::redact(&format!(
+                "the route catalog is unavailable: {error:#}"
+            )))
         })
     }
 
@@ -189,7 +309,7 @@ impl Front {
                 cwd: PathBuf::from(cwd),
                 selection: None,
                 catalog,
-                record: None,
+                thread: self.config.t3_thread.clone(),
                 active: None,
             },
         );
@@ -200,22 +320,47 @@ impl Front {
         let id = string_param(params, "sessionId")?;
         let option = string_param(params, "configId")?;
         let value = string_param(params, "value")?;
-        let mut sessions = self.sessions();
-        let session = sessions
-            .get_mut(id)
-            .ok_or_else(|| RpcError::not_found(format!("unknown session {id}")))?;
-        if option != "model" {
-            return Err(RpcError::invalid_params(format!(
-                "unknown config option {option}"
-            )));
+        let (options, thread) = {
+            let mut sessions = self.sessions();
+            let session = sessions
+                .get_mut(id)
+                .ok_or_else(|| RpcError::not_found(format!("unknown session {id}")))?;
+            if option != "model" {
+                return Err(RpcError::invalid_params(format!(
+                    "unknown config option {option}"
+                )));
+            }
+            if !session.catalog.contains(value) {
+                return Err(RpcError::invalid_params(format!(
+                    "{value} is not a route this session offers"
+                )));
+            }
+            session.selection = Some(value.to_owned());
+            (
+                session.catalog.config_options(Some(value)),
+                session.thread.clone(),
+            )
+        };
+        self.persist_selection(id, thread.as_deref(), value)
+            .map_err(|error| RpcError::internal(format!("{error:#}")))?;
+        Ok(json!({"configOptions": options}))
+    }
+
+    /// Record `value` as the route of session `id` when it is recorded.
+    fn persist_selection(&self, id: &str, thread: Option<&str>, value: &str) -> anyhow::Result<()> {
+        let Ok(store) = self.store() else {
+            return Ok(());
+        };
+        if store.read(id)?.is_none() {
+            return Ok(());
         }
-        if !session.catalog.contains(value) {
-            return Err(RpcError::invalid_params(format!(
-                "{value} is not a route this session offers"
-            )));
+        let lock = store.lock(Scope::of(thread, id))?;
+        if let Some(mut record) = store.read(id)? {
+            record.route = Some(value.to_owned());
+            record.updated_at = Utc::now();
+            store.write(&lock, &record)?;
         }
-        session.selection = Some(value.to_owned());
-        Ok(json!({"configOptions": session.catalog.config_options(Some(value))}))
+        Ok(())
     }
 
     fn list(&self, params: &Value) -> Result<Value, RpcError> {
@@ -245,125 +390,353 @@ impl Front {
             .ok_or_else(|| RpcError::not_found(format!("unknown session {id}")))?;
         let catalog = self.catalog()?;
         let options = catalog.config_options(record.route.as_deref());
-        self.sessions().insert(
-            id.to_owned(),
-            Session {
-                cwd: record.cwd.clone(),
-                selection: record.route.clone(),
-                catalog,
-                record: Some(record.clone()),
-                active: None,
-            },
-        );
+        {
+            let mut sessions = self.sessions();
+            let active = sessions.get(id).and_then(|session| session.active.clone());
+            sessions.insert(
+                id.to_owned(),
+                Session {
+                    cwd: record.cwd.clone(),
+                    selection: record.route.clone(),
+                    catalog,
+                    thread: record.t3_thread.clone(),
+                    active,
+                },
+            );
+        }
         self.config
             .runs
             .replay(&record, &Updates::new(self.output.clone(), id))
-            .map_err(|error| RpcError::internal(format!("{error:#}")))?;
+            .map_err(|error| RpcError::internal(subprocess::redact(&format!("{error:#}"))))?;
         Ok(json!({"configOptions": options}))
     }
 
-    fn prompt(&self, params: &Value) -> Result<Value, RpcError> {
+    /// Register a prompt as its session's running turn, before any of its
+    /// work starts, so a cancel read right after it finds it.
+    fn begin_prompt(&self, params: &Value) -> Result<(String, Arc<Cancel>), RpcError> {
         let id = string_param(params, "sessionId")?;
+        let mut sessions = self.sessions();
+        let session = sessions
+            .get_mut(id)
+            .ok_or_else(|| RpcError::not_found(format!("unknown session {id}")))?;
+        if session.active.is_some() {
+            return Err(RpcError::new(
+                INVALID_REQUEST,
+                "a prompt is already running on this session",
+            ));
+        }
+        let cancel = Arc::new(Cancel::default());
+        session.active = Some(Arc::clone(&cancel));
+        Ok((id.to_owned(), cancel))
+    }
+
+    fn end_prompt(&self, id: &str, cancel: &Arc<Cancel>) {
+        if let Some(session) = self.sessions().get_mut(id) {
+            if session
+                .active
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, cancel))
+            {
+                session.active = None;
+            }
+        }
+    }
+
+    fn prompt(&self, id: &str, params: &Value, cancel: &Cancel) -> Result<Value, RpcError> {
         let blocks = params
             .get("prompt")
             .and_then(Value::as_array)
             .ok_or_else(|| RpcError::invalid_params("prompt must be an array of content blocks"))?;
-        let cancel = Arc::new(Cancel::default());
-        let (cwd, selection, record) = {
-            let mut sessions = self.sessions();
+        let (cwd, selection, thread) = {
+            let sessions = self.sessions();
             let session = sessions
-                .get_mut(id)
+                .get(id)
                 .ok_or_else(|| RpcError::not_found(format!("unknown session {id}")))?;
-            if session.active.is_some() {
-                return Err(RpcError::new(
-                    INVALID_REQUEST,
-                    "a prompt is already running on this session",
-                ));
-            }
-            session.active = Some(Arc::clone(&cancel));
             (
                 session.cwd.clone(),
                 session.selection.clone(),
-                session.record.clone(),
+                session.thread.clone(),
             )
         };
-        let ended = self.turn(id, &cwd, selection, record, blocks, &cancel);
-        if let Some(session) = self.sessions().get_mut(id) {
-            session.active = None;
-        }
+        let ended = match prompt::task_text(blocks) {
+            Ok(task) => self.turn(id, &cwd, selection, thread, &task, cancel),
+            Err(refusal) => Err(Ended::Refused(refusal)),
+        };
         let stop = match ended {
             Ok(stop) => stop,
             Err(Ended::Refused(text)) => {
                 Updates::new(self.output.clone(), id).send(&Update::AgentMessage(text));
                 StopReason::EndTurn
             }
+            Err(Ended::Cancelled) => StopReason::Cancelled,
             Err(Ended::Fault(error)) => return Err(error),
         };
         Ok(json!({"stopReason": stop.as_str()}))
     }
 
+    /// Decide, under the session's update lock, whether the prompt is input
+    /// to a run the session has or adopts, must wait for another process's
+    /// reserved launch, or may start its own; prepare and reserve the last
+    /// before the seam is entered.
     fn turn(
         &self,
         id: &str,
         cwd: &Path,
         selection: Option<String>,
-        record: Option<SessionRecord>,
-        blocks: &[Value],
+        thread: Option<String>,
+        task: &Task,
         cancel: &Cancel,
     ) -> Result<StopReason, Ended> {
-        let task = prompt::task_text(blocks);
-        let (record, work) = match record.filter(SessionRecord::has_run) {
-            Some(record) => (record, Work::Input { text: task }),
-            None => self.first_prompt(id, cwd, selection, &task)?,
-        };
-        if let Some(session) = self.sessions().get_mut(id) {
-            session.record = Some(record.clone());
+        let store = self.store().map_err(Ended::Fault)?;
+        let scope = Scope::of(thread.as_deref(), id);
+        let wait_until = Instant::now() + LAUNCH_WAIT;
+        let mut prepared: Option<Prepared> = None;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(Ended::Cancelled);
+            }
+            let lock = store.lock(scope).map_err(fault)?;
+            let decision = self
+                .decide(&store, &lock, id, cwd, &selection, thread.as_deref())
+                .map_err(fault)?;
+            match decision {
+                Decision::Run(record) => {
+                    drop(lock);
+                    let work = Work::Input {
+                        text: task.text.clone(),
+                    };
+                    return self.enter(scope, *record, work, None, cancel);
+                }
+                Decision::Wait => {
+                    drop(lock);
+                    if Instant::now() >= wait_until {
+                        return Err(Ended::Refused(
+                            "Another agent-delegate process is still starting this conversation's run; send the message again shortly."
+                                .to_owned(),
+                        ));
+                    }
+                    if cancel.wait(POLL) {
+                        return Err(Ended::Cancelled);
+                    }
+                }
+                Decision::Free => match prepared.take() {
+                    None => {
+                        drop(lock);
+                        prepared =
+                            Some(self.prepare(&store, id, cwd, selection.clone(), task, cancel)?);
+                    }
+                    Some(Prepared::Attach(handle)) => {
+                        let mut record =
+                            SessionRecord::new(id, cwd, selection.clone(), thread.clone());
+                        record.add_handle(&handle);
+                        record.title = Some(format!("run {handle}"));
+                        store.write(&lock, &record).map_err(fault)?;
+                        if let Some(thread) = &thread {
+                            store.set_index(&lock, thread, id).map_err(fault)?;
+                        }
+                        drop(lock);
+                        return self.enter(scope, record, Work::Attach { handle }, None, cancel);
+                    }
+                    Some(Prepared::Launch { route, plan, title }) => {
+                        let Some(claim) = store.claim_launch(id).map_err(fault)? else {
+                            drop(lock);
+                            prepared = Some(Prepared::Launch { route, plan, title });
+                            if cancel.wait(POLL) {
+                                return Err(Ended::Cancelled);
+                            }
+                            continue;
+                        };
+                        store.write_brief(id, &plan.brief).map_err(fault)?;
+                        let mut record = SessionRecord::new(id, cwd, Some(route), thread.clone());
+                        record.launch = Some(LaunchIntent {
+                            label: plan.label.clone(),
+                            reserved_at: Utc::now(),
+                        });
+                        record.title = title;
+                        store.write(&lock, &record).map_err(fault)?;
+                        if let Some(thread) = &thread {
+                            store.set_index(&lock, thread, id).map_err(fault)?;
+                        }
+                        drop(lock);
+                        return self.enter(scope, record, Work::Launch(*plan), Some(claim), cancel);
+                    }
+                },
+            }
         }
+    }
+
+    fn decide(
+        &self,
+        store: &SessionStore,
+        lock: &StoreLock,
+        id: &str,
+        cwd: &Path,
+        selection: &Option<String>,
+        thread: Option<&str>,
+    ) -> anyhow::Result<Decision> {
+        if let Some(own) = store.read(id)? {
+            if own.has_run() {
+                return Ok(Decision::Run(Box::new(own)));
+            }
+            if own.launch.is_some() {
+                match Self::settle(store, lock, own)? {
+                    Settled::Live => return Ok(Decision::Wait),
+                    Settled::Bound(record) => return Ok(Decision::Run(record)),
+                    Settled::Abandoned => {}
+                }
+            }
+        }
+        let Some(thread) = thread else {
+            return Ok(Decision::Free);
+        };
+        let Some(indexed) = store.indexed(thread)?.filter(|indexed| indexed != id) else {
+            return Ok(Decision::Free);
+        };
+        let Some(prior) = store.read(&indexed)? else {
+            return Ok(Decision::Free);
+        };
+        let mut prior = if prior.has_run() {
+            prior
+        } else if prior.launch.is_some() {
+            match Self::settle(store, lock, prior)? {
+                Settled::Live => return Ok(Decision::Wait),
+                Settled::Bound(record) => *record,
+                Settled::Abandoned => return Ok(Decision::Free),
+            }
+        } else {
+            return Ok(Decision::Free);
+        };
+        let mut record = SessionRecord::new(
+            id,
+            cwd,
+            prior.route.clone().or_else(|| selection.clone()),
+            Some(thread.to_owned()),
+        );
+        record.handles = prior.handles.clone();
+        record.adopted_from = Some(prior.session.clone());
+        record.title = prior.title.clone();
+        store.write(lock, &record)?;
+        prior.adopted_by = Some(id.to_owned());
+        prior.updated_at = Utc::now();
+        store.write(lock, &prior)?;
+        store.set_index(lock, thread, id)?;
+        Ok(Decision::Run(Box::new(record)))
+    }
+
+    /// Settle `record`'s reservation: live while its launch lock is held;
+    /// otherwise bound to the run carrying its label, or abandoned.
+    fn settle(
+        store: &SessionStore,
+        lock: &StoreLock,
+        mut record: SessionRecord,
+    ) -> anyhow::Result<Settled> {
+        let Some(intent) = record.launch.clone() else {
+            return Ok(Settled::Abandoned);
+        };
+        if store.launch_is_live(&record.session)? {
+            return Ok(Settled::Live);
+        }
+        let Some(handle) = store.find_labelled_run(&intent.label)? else {
+            return Ok(Settled::Abandoned);
+        };
+        record.add_handle(&handle);
+        record.launch = None;
+        store.write(lock, &record)?;
+        Self::forward(store, lock, &record, &handle)?;
+        Ok(Settled::Bound(Box::new(record)))
+    }
+
+    /// Bind `handle` to every session that adopted `record`, in turn.
+    fn forward(
+        store: &SessionStore,
+        lock: &StoreLock,
+        record: &SessionRecord,
+        handle: &str,
+    ) -> anyhow::Result<()> {
+        let mut seen = HashSet::from([record.session.clone()]);
+        let mut next = record.adopted_by.clone();
+        while let Some(session) = next.take() {
+            if !seen.insert(session.clone()) {
+                break;
+            }
+            let Some(mut adopter) = store.read(&session)? else {
+                break;
+            };
+            if adopter.add_handle(handle) {
+                store.write(lock, &adopter)?;
+            }
+            next = adopter.adopted_by.clone();
+        }
+        Ok(())
+    }
+
+    /// Record that session `id` fronts the run `handle`, ending its launch
+    /// reservation.
+    fn bind(
+        &self,
+        id: &str,
+        scope: Scope,
+        handle: &str,
+        claim: &Mutex<Option<LaunchLock>>,
+    ) -> anyhow::Result<()> {
+        let store = self
+            .store()
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        let lock = store.lock(scope)?;
+        let mut record = store
+            .read(id)?
+            .ok_or_else(|| anyhow::anyhow!("session {id} has no record"))?;
+        record.add_handle(handle);
+        record.launch = None;
+        store.write(&lock, &record)?;
+        Self::forward(&store, &lock, &record, handle)?;
+        drop(lock);
+        claim
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        Ok(())
+    }
+
+    fn enter(
+        &self,
+        scope: Scope,
+        record: SessionRecord,
+        work: Work,
+        claim: Option<LaunchLock>,
+        cancel: &Cancel,
+    ) -> Result<StopReason, Ended> {
+        let claim = Mutex::new(claim);
+        let session = record.session.clone();
         let turn = Turn::new(
-            Updates::new(self.output.clone(), id),
+            Updates::new(self.output.clone(), &session),
             cancel,
-            Box::new(move |handle| self.bind(id, handle)),
+            Box::new(|handle| self.bind(&session, scope, handle, &claim)),
         );
         self.config
             .runs
             .turn(&record, work, &turn)
-            .map_err(|error| Ended::Refused(format!("{error:#}")))
+            .map_err(|error| Ended::Refused(subprocess::redact(&format!("{error:#}"))))
     }
 
-    /// Accept a session's first prompt: record the session and answer the
-    /// work it asks for, or the refusal it earns.
-    fn first_prompt(
+    /// Read a first prompt's directive and plan its work, without recording
+    /// anything.
+    fn prepare(
         &self,
+        store: &SessionStore,
         id: &str,
         cwd: &Path,
         selection: Option<String>,
-        task: &str,
-    ) -> Result<(SessionRecord, Work), Ended> {
-        let store = self.store().map_err(Ended::Fault)?;
-        let thread = self.config.t3_thread.clone();
-        if let Some(prior) = match &thread {
-            Some(thread) => store.by_thread(thread).map_err(fault)?,
-            None => None,
-        }
-        .filter(|prior| prior.session != id && prior.has_run())
-        {
-            let mut record = SessionRecord::new(id, cwd, prior.route.clone().or(selection), thread);
-            record.handles = prior.handles.clone();
-            record.adopted_from = Some(prior.session.clone());
-            record.title = prior.title.clone();
-            store.write(&record).map_err(fault)?;
-            return Ok((
-                record,
-                Work::Input {
-                    text: task.to_owned(),
-                },
-            ));
-        }
+        task: &Task,
+        cancel: &Cancel,
+    ) -> Result<Prepared, Ended> {
         let parsed = prompt::parse_task(task).map_err(Ended::Refused)?;
-        match parsed.directive {
-            Some(Directive::Swarm(swarm)) => Err(Ended::Refused(format!(
-                "agent-delegate: swarm {swarm}: fronting a swarm is not available in this build"
-            ))),
+        let flags = match parsed.directive {
+            Some(Directive::Swarm(swarm)) => {
+                return Err(Ended::Refused(format!(
+                    "agent-delegate: swarm {swarm}: fronting a swarm is not available in this build"
+                )))
+            }
             Some(Directive::Handle(handle)) => {
                 let root = self.config.state_root.as_ref().map_err(|error| {
                     Ended::Fault(RpcError::internal(format!("no run store: {error}")))
@@ -371,90 +744,103 @@ impl Front {
                 if !crate::RunStore::new(root).has_handle(&handle) {
                     return Err(Ended::Refused(format!("no run has the handle {handle}")));
                 }
-                let mut record = SessionRecord::new(id, cwd, selection, thread);
-                record.handles.push(handle.clone());
-                record.title = Some(format!("run {handle}"));
-                store.write(&record).map_err(fault)?;
-                Ok((record, Work::Attach { handle }))
+                return Ok(Prepared::Attach(handle));
             }
-            Some(Directive::Run(flags)) => {
-                self.plan_launch(&store, id, cwd, selection, &flags, parsed.brief)
-            }
-            None => self.plan_launch(&store, id, cwd, selection, &[], parsed.brief),
-        }
-    }
-
-    fn plan_launch(
-        &self,
-        store: &SessionStore,
-        id: &str,
-        cwd: &Path,
-        selection: Option<String>,
-        flags: &[String],
-        brief: String,
-    ) -> Result<(SessionRecord, Work), Ended> {
+            Some(Directive::Run(flags)) => flags,
+            None => Vec::new(),
+        };
         let Some(selected) = selection else {
             return Err(Ended::Refused(
                 "No route is selected for this session: choose a model before sending the task."
                     .to_owned(),
             ));
         };
-        if let Some(flag) = prompt::refused_flag(flags) {
+        if let Some(flag) = prompt::refused_flag(&flags) {
             return Err(Ended::Refused(format!(
                 "agent-delegate: run does not take {flag}: the route is chosen in the client's model selector, and the brief is the task text."
             )));
         }
+        let brief = parsed.brief;
         if brief.is_empty() {
             return Err(Ended::Refused("The task has no brief to run.".to_owned()));
         }
         let route = RouteId::parse(&selected).ok_or_else(|| {
             Ended::Fault(RpcError::internal(format!("unreadable route {selected}")))
         })?;
+        let (flags, named) = prompt::take_label(&flags);
+        let label = launch_label(named.as_deref()).map_err(Ended::Refused)?;
         let mut request = RouteRequest::new(&route.profile, &route.backend);
         request.variant = route.variant.clone();
-        request.author = flag_value(flags, "--author");
+        request.author = flag_value(&flags, "--author");
         request.allow_experimental = flags.iter().any(|flag| flag == "--allow-experimental");
         request.allow_cross_pool = flags.iter().any(|flag| flag == "--allow-cross-pool");
-        let resolved = resolve_route_from(&self.config.routing, &request)
-            .map_err(|error| Ended::Refused(format!("{error:#}")))?;
-        if let Err(error) = self.config.catalog.refresh_unless(&resolved.route_version) {
-            eprintln!("agent-delegate acp: route catalog not refreshed: {error:#}");
-        }
+        let resolved = self.resolve(&request, cancel)?;
+        self.config.catalog.refresh_unless(&resolved.route_version);
         let brief_path = store.brief_path(id).map_err(fault)?;
-        let args = prompt::run_arguments(&route, flags, &brief_path);
+        let args = prompt::run_arguments(&route, &label, &flags, &brief_path);
         (self.config.validate)(&args).map_err(Ended::Refused)?;
-        store.write_brief(id, &brief).map_err(fault)?;
-        let mut record = SessionRecord::new(id, cwd, Some(selected), self.config.t3_thread.clone());
-        record.title = title(&brief);
-        store.write(&record).map_err(fault)?;
+        let title = title(&brief);
         let plan = LaunchPlan {
             args,
             brief,
             brief_path,
+            label,
             cwd: cwd.to_owned(),
             caller: self.config.caller.clone(),
             t3_thread: self.config.t3_thread.clone(),
         };
-        Ok((record, Work::Launch(plan)))
+        Ok(Prepared::Launch {
+            route: selected,
+            plan: Box::new(plan),
+            title,
+        })
     }
 
-    /// Record that session `id` fronts the run `handle`.
-    fn bind(&self, id: &str, handle: &str) -> anyhow::Result<()> {
-        let store = self
-            .store()
-            .map_err(|error| anyhow::anyhow!(error.message))?;
-        let mut sessions = self.sessions();
-        let record = sessions
-            .get_mut(id)
-            .and_then(|session| session.record.as_mut())
-            .ok_or_else(|| anyhow::anyhow!("session {id} has no record"))?;
-        if !record.handles.iter().any(|known| known == handle) {
-            record.handles.push(handle.to_owned());
-            record.updated_at = Utc::now();
-            store.write(record)?;
+    /// Resolve `request` through routing, bounded by [`RESOLVE_DEADLINE`] and
+    /// abandoned on cancel.
+    fn resolve(&self, request: &RouteRequest, cancel: &Cancel) -> Result<Route, Ended> {
+        let refused =
+            |error: anyhow::Error| Ended::Refused(subprocess::redact(&format!("{error:#}")));
+        check_resolution_request(request).map_err(refused)?;
+        let args = route_command_args(request);
+        match subprocess::run(&self.config.routing, &args, RESOLVE_DEADLINE, Some(cancel)) {
+            Ok(finished) => {
+                interpret_resolution(request, finished.status, &finished.stdout, &finished.stderr)
+                    .map_err(refused)
+            }
+            Err(Stopped::Cancelled) => Err(Ended::Cancelled),
+            Err(Stopped::TimedOut(limit)) => Err(Ended::Refused(format!(
+                "agent-routing resolve did not answer within {}s",
+                limit.as_secs()
+            ))),
+            Err(Stopped::Failed(error)) => Err(refused(error)),
         }
-        Ok(())
     }
+}
+
+/// A label unique to one launch: the directive's own label, or `acp`, with a
+/// random suffix.
+fn launch_label(named: Option<&str>) -> Result<String, String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let prefix = match named {
+        Some(label) => crate::store::sanitize_label(label).map_err(|error| format!("{error:#}"))?,
+        None => "acp".to_owned(),
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let seed = format!(
+        "{}:{nanos}:{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let suffix: String = Sha256::digest(seed.as_bytes())
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(format!("{prefix}-{suffix}"))
 }
 
 fn initialize() -> Value {
@@ -484,19 +870,20 @@ fn flag_value(flags: &[String], name: &str) -> Option<String> {
     })
 }
 
-/// A session title: the brief's first line that is neither blank nor the
-/// client's `Act as ...` preamble, at most 80 characters.
+/// A session title: the brief's first line that is neither blank nor T3's
+/// preamble, at most 80 characters.
 fn title(brief: &str) -> Option<String> {
     let line = brief
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty() && !prompt::is_act_as(line))?;
+        .find(|line| !line.is_empty() && !prompt::is_preamble(line))?;
     Some(line.chars().take(80).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn flag_values_read_both_spellings() {
@@ -513,5 +900,26 @@ mod tests {
             Some("Fix the parser.")
         );
         assert_eq!(title("  \n"), None);
+    }
+
+    #[test]
+    fn launch_labels_are_unique_and_keep_a_named_prefix() {
+        let first = launch_label(None).unwrap();
+        let second = launch_label(None).unwrap();
+        assert_ne!(first, second);
+        assert!(first.starts_with("acp-"));
+        assert!(launch_label(Some("my label"))
+            .unwrap()
+            .starts_with("my-label-"));
+        assert!(launch_label(Some("///")).is_err());
+    }
+
+    #[test]
+    fn an_oversized_line_is_skipped_and_the_next_is_read() {
+        let mut input = Cursor::new(b"0123456789\nabc\nlast".to_vec());
+        assert!(matches!(read_line(&mut input, 5), Ok(Line::Oversized)));
+        assert!(matches!(read_line(&mut input, 5), Ok(Line::Message(line)) if line == b"abc"));
+        assert!(matches!(read_line(&mut input, 5), Ok(Line::Message(line)) if line == b"last"));
+        assert!(matches!(read_line(&mut input, 5), Ok(Line::End)));
     }
 }

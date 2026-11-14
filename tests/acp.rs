@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -40,22 +41,42 @@ const ROUTES: &str = r#"{"schema":"agent-routing-routes/1","route_version":"v1",
   {"profile":"implement","variant":"deep","backend":"codex","provider":"lab-b","model":"invented-beta","effort":"xhigh","stability":"stable","default":false},
   {"profile":"explore","variant":null,"backend":"elsewhere","provider":"lab-c","model":"invented-gamma","effort":"low","stability":"stable","default":true},
   {"profile":"review","variant":null,"backend":"pi","provider":"lab-d","model":"invented-delta","effort":"max","stability":"stable","default":true},
-  {"profile":"refused","variant":null,"backend":"claude","provider":"lab-a","model":"invented-alpha","effort":"low","stability":"stable","default":true}
+  {"profile":"refused","variant":null,"backend":"claude","provider":"lab-a","model":"invented-alpha","effort":"low","stability":"stable","default":true},
+  {"profile":"slow","variant":null,"backend":"claude","provider":"lab-a","model":"invented-alpha","effort":"low","stability":"stable","default":true}
  ],
  "prohibited":[{"model":"invented-delta","effort":"max","reason":"fixture tier"}]}"#;
 
 /// The launchable, unprohibited values of [`ROUTES`], in its order.
-const LAUNCHABLE: [&str; 3] = ["claude/implement", "codex/implement:deep", "claude/refused"];
+const LAUNCHABLE: [&str; 4] = [
+    "claude/implement",
+    "codex/implement:deep",
+    "claude/refused",
+    "claude/slow",
+];
 
+/// A fake `agent-routing`. It records each call, and its own environment
+/// under `$CHILD_ENV_DIR` when that is set. `ROUTES_DELAY` and
+/// `RESOLVE_DELAY` slow its answers; `ROUTES_BACKGROUND=1` leaves a
+/// background process holding its stdout; `ROUTES_STDERR_BYTES` writes that
+/// much to stderr; `ROUTING_ECHO` is printed to stderr before `routes`
+/// answers. The profile `slow` takes 30 seconds to resolve.
 const ROUTING: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$ROUTING_LOG"
+[ -n "${CHILD_ENV_DIR:-}" ] && env > "$CHILD_ENV_DIR/routing-$$"
 case "$1" in
-  routes) cat "$ROUTES_FILE" ;;
+  routes)
+    [ -n "${ROUTING_ECHO:-}" ] && printf 'routing says %s\n' "$ROUTING_ECHO" >&2
+    [ -n "${ROUTES_DELAY:-}" ] && sleep "$ROUTES_DELAY"
+    [ "${ROUTES_BACKGROUND:-0}" = 1 ] && sleep 60 &
+    [ -n "${ROUTES_STDERR_BYTES:-}" ] && head -c "$ROUTES_STDERR_BYTES" /dev/zero | tr '\0' e >&2
+    cat "$ROUTES_FILE" ;;
   resolve)
     profile=$2; shift 2; backend=
     while [ "$#" -gt 0 ]; do
       case "$1" in --backend) backend=$2; shift 2 ;; *) shift ;; esac
     done
+    [ -n "${RESOLVE_DELAY:-}" ] && sleep "$RESOLVE_DELAY"
+    [ "$profile" = slow ] && sleep 30
     if [ "$profile" = refused ]; then
       echo 'routing refuses this route' >&2
       printf '%s\n' '{"schema":"agent-routing-refusal/1","kind":"fixture-refusal","message":"the fixture refuses this profile"}' >&2
@@ -134,17 +155,39 @@ impl Fixture {
             .current_dir(&self.work)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
         for variable in HOST_VARIABLES {
             command.env_remove(variable);
         }
         command.envs(environment.iter().copied());
         let mut child = command.spawn().unwrap();
         let stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let stderr_bytes = Arc::new(Mutex::new(Vec::new()));
+        let stderr_sink = Arc::clone(&stderr_bytes);
+        thread::spawn(move || {
+            let mut buffer = [0; 4096];
+            while let Ok(read) = std::io::Read::read(&mut stderr, &mut buffer) {
+                if read == 0 {
+                    break;
+                }
+                std::io::stderr().write_all(&buffer[..read]).unwrap();
+                stderr_sink
+                    .lock()
+                    .unwrap()
+                    .extend_from_slice(&buffer[..read]);
+            }
+        });
+        let stdout_bytes = Arc::new(Mutex::new(Vec::new()));
+        let stdout_sink = Arc::clone(&stdout_bytes);
         let (sender, messages) = mpsc::channel();
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let line = line.unwrap();
+                stdout_sink
+                    .lock()
+                    .unwrap()
+                    .extend_from_slice(line.as_bytes());
                 let message: Value = serde_json::from_str(&line).unwrap_or_else(|error| {
                     panic!("stdout carried a non-message {line:?}: {error}")
                 });
@@ -159,6 +202,8 @@ impl Fixture {
             messages,
             next_id: 100,
             notifications: Vec::new(),
+            stdout_bytes,
+            stderr_bytes,
         }
     }
 
@@ -233,6 +278,9 @@ struct Front {
     next_id: u64,
     /// Notifications received so far, oldest first.
     notifications: Vec<Value>,
+    /// Everything the front wrote to stdout and stderr so far.
+    stdout_bytes: Arc<Mutex<Vec<u8>>>,
+    stderr_bytes: Arc<Mutex<Vec<u8>>>,
 }
 
 impl Front {
@@ -316,6 +364,32 @@ impl Front {
             .filter_map(|note| note["params"]["update"]["content"]["text"].as_str())
             .collect::<Vec<_>>()
             .join("")
+    }
+
+    /// The next message the front writes.
+    fn next_message(&mut self) -> Value {
+        self.messages
+            .recv_timeout(ANSWER_WAIT)
+            .expect("the front wrote nothing")
+    }
+
+    /// Everything the front has written, stdout then stderr.
+    fn written(&self) -> String {
+        let mut text = String::from_utf8_lossy(&self.stdout_bytes.lock().unwrap()).into_owned();
+        text.push_str(&String::from_utf8_lossy(&self.stderr_bytes.lock().unwrap()));
+        text
+    }
+
+    /// Wait for the process to exit without closing stdin.
+    fn wait_exit(&mut self) -> std::process::ExitStatus {
+        let deadline = Instant::now() + ANSWER_WAIT;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "acp did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Close stdin and wait for the process to exit.
@@ -480,11 +554,12 @@ fn t3_and_plain_prompts_yield_task_directive_and_brief() {
             "--backend",
             "claude",
             "--label",
-            "t3-fixture",
+            plan["label"],
             "--brief",
             brief_path.display().to_string()
         ])
     );
+    assert!(plan["label"].as_str().unwrap().starts_with("t3-fixture-"));
     assert_eq!(plan["cwd"], cwd);
     assert_eq!(
         fs::read_to_string(&brief_path).unwrap(),
@@ -518,7 +593,9 @@ fn t3_and_plain_prompts_yield_task_directive_and_brief() {
         .as_array()
         .unwrap()[..]
     );
-    assert_eq!(plan["args"].as_array().unwrap().len(), 9);
+    assert_eq!(plan["args"][7], "--label");
+    assert_eq!(plan["args"][8], plan["label"]);
+    assert_eq!(plan["args"].as_array().unwrap().len(), 11);
 
     let plain = front.new_session(&cwd);
     front.select(&plain, "claude/implement");
@@ -530,7 +607,8 @@ fn t3_and_plain_prompts_yield_task_directive_and_brief() {
     let plan = launch_plan(&turns[3]);
     assert_eq!(plan["brief"], "Do the plain thing.");
     assert_eq!(plan["args"][5], "--label");
-    assert_eq!(plan["args"][6], "plain");
+    assert!(plan["args"][6].as_str().unwrap().starts_with("plain-"));
+    assert_eq!(plan["args"].as_array().unwrap().len(), 9);
     front.close();
 }
 
@@ -619,6 +697,8 @@ fn the_run_directive_yields_arguments_run_accepts() {
             "codex",
             "--variant",
             "deep",
+            "--label",
+            plan["label"],
             "--repo",
             "/srv/a checkout",
             "--arc",
@@ -759,6 +839,19 @@ fn sessions_are_recorded_at_first_prompt_and_found_again() {
     front.select(&session, "codex/implement:deep");
     assert_eq!(fixture.session_record(&session), None);
     front.prompt(&session, t3_first_prompt("Fix the parser."));
+    let entered = fixture.turns()[0].clone();
+    let plan = launch_plan(&entered);
+    let at_entry = &entered["recorded"];
+    assert_eq!(
+        at_entry["cwd"], cwd,
+        "no record when the seam was entered: {entered}"
+    );
+    assert_eq!(at_entry["route"], "codex/implement:deep");
+    assert_eq!(at_entry["handles"], json!([]));
+    assert_eq!(at_entry["launch"]["label"], plan["label"]);
+    assert!(plan["label"]
+        .as_str()
+        .is_some_and(|label| !label.is_empty()));
     let record = fixture.session_record(&session).expect("a session record");
     assert_eq!(record["cwd"], cwd);
     assert_eq!(record["route"], "codex/implement:deep");
@@ -808,50 +901,6 @@ fn sessions_are_recorded_at_first_prompt_and_found_again() {
     assert_eq!(fixture.turns().last().unwrap()["work"]["work"], "input");
 }
 
-/// Claim: no credential the client hands the front, in its environment or in
-/// `mcpServers`, appears anywhere under the state directory after a session
-/// that was given one was created, prompted, recorded and loaded. Rejects a
-/// record, brief or index that carries a credential.
-#[test]
-fn no_credential_reaches_the_state_directory() {
-    const SECRET: &str = "credential-value-6f1d2c";
-    let fixture = Fixture::new();
-    let environment = [
-        ("T3CODE_THREAD_ID", "thread:delegated-task:fixture%3Atwo"),
-        ("T3_ACP_MCP_AUTHORIZATION", SECRET),
-        ("T3_ACP_MCP_ENDPOINT", "http://127.0.0.1:9/mcp"),
-    ];
-    let servers = json!([
-        {"name": "t3-code", "command": "/bin/false", "args": ["acp-mcp-bridge"],
-         "env": [{"name": "T3_ACP_MCP_AUTHORIZATION", "value": SECRET}]},
-        {"type": "http", "name": "remote", "url": "http://127.0.0.1:9/mcp",
-         "headers": [{"name": "Authorization", "value": format!("Bearer {SECRET}")}]}
-    ]);
-    let cwd = fixture.cwd();
-    let mut front = fixture.start(&environment);
-    let created = front.result("session/new", json!({"cwd": cwd, "mcpServers": servers}));
-    let session = created["sessionId"].as_str().unwrap().to_owned();
-    front.select(&session, "claude/implement");
-    front.prompt(&session, t3_first_prompt("Fix the parser."));
-    front.close();
-    let mut front = fixture.start(&environment);
-    front.result(
-        "session/load",
-        json!({"sessionId": session, "cwd": cwd, "mcpServers": servers}),
-    );
-    front.close();
-
-    let files = snapshot(&fixture.state);
-    assert!(fixture.session_record(&session).is_some());
-    for (path, bytes) in files {
-        assert!(
-            !String::from_utf8_lossy(&bytes).contains(SECRET),
-            "{} carries the credential",
-            path.display()
-        );
-    }
-}
-
 /// Claim: with routing unreachable and no cached catalog, `session/new`
 /// fails with a JSON-RPC error naming the cause, and a cached catalog still
 /// serves once routing fails. Rejects a session offered with an empty or
@@ -887,5 +936,584 @@ fn without_routing_or_a_cache_a_new_session_fails_naming_the_cause() {
         json!({"cwd": fixture.cwd(), "mcpServers": []}),
     );
     assert_eq!(model_values(&created["configOptions"]), LAUNCHABLE);
+    front.close();
+}
+
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + ANSWER_WAIT;
+    while !ready() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn count_work(fixture: &Fixture, kind: &str) -> usize {
+    fixture
+        .turns()
+        .iter()
+        .filter(|turn| turn["work"]["work"] == kind)
+        .count()
+}
+
+fn prompt_params(session: &str, text: &str) -> Value {
+    json!({"sessionId": session, "prompt": text_prompt(text)})
+}
+
+/// Finding 1. Claim: two fronts serving one thread and prompted together
+/// launch one run; the second takes the first's run as input. Rejects a
+/// thread whose launch is not reserved before the seam is entered.
+#[test]
+fn two_fronts_on_one_thread_launch_once() {
+    let fixture = Fixture::new();
+    let environment = [
+        (
+            "T3CODE_THREAD_ID",
+            "thread:delegated-task:fixture%3Aoverlap",
+        ),
+        ("RESOLVE_DELAY", "0.5"),
+    ];
+    let cwd = fixture.cwd();
+    let mut first = fixture.start(&environment);
+    let mut second = fixture.start(&environment);
+    let one = first.new_session(&cwd);
+    first.select(&one, "claude/implement");
+    let two = second.new_session(&cwd);
+    second.select(&two, "claude/implement");
+    let asked_one = first.send(
+        "session/prompt",
+        prompt_params(&one, "double: wait\nFix it."),
+    );
+    let asked_two = second.send(
+        "session/prompt",
+        prompt_params(&two, "double: wait\nFix it."),
+    );
+    wait_for("both prompts to reach the seam", || {
+        fixture.turns().len() == 2
+    });
+    assert_eq!(count_work(&fixture, "launch"), 1, "{:?}", fixture.turns());
+    assert_eq!(count_work(&fixture, "input"), 1);
+    first.notify("session/cancel", json!({"sessionId": one}));
+    second.notify("session/cancel", json!({"sessionId": two}));
+    assert_eq!(first.answer(asked_one)["result"]["stopReason"], "cancelled");
+    assert_eq!(
+        second.answer(asked_two)["result"]["stopReason"],
+        "cancelled"
+    );
+}
+
+/// Finding 1. Claim: a front that dies between reserving a launch and
+/// binding its run leaves a reservation the next front recovers by the
+/// run's label, so the conversation keeps one run. Rejects a second launch
+/// after a front's death.
+#[test]
+fn a_launch_whose_front_died_before_binding_is_recovered_by_its_label() {
+    let fixture = Fixture::new();
+    let thread = [(
+        "T3CODE_THREAD_ID",
+        "thread:delegated-task:fixture%3Arecover",
+    )];
+    let cwd = fixture.cwd();
+    let mut first = fixture.start(&thread);
+    let died = first.new_session(&cwd);
+    first.select(&died, "claude/implement");
+    first.send(
+        "session/prompt",
+        prompt_params(&died, "double: die-before-bind\nFix it."),
+    );
+    assert_eq!(first.wait_exit().code(), Some(17));
+    let reserved = fixture.session_record(&died).expect("a reserved record");
+    assert_eq!(reserved["handles"], json!([]));
+
+    let mut second = fixture.start(&thread);
+    let resent = second.new_session(&cwd);
+    second.select(&resent, "claude/implement");
+    second.prompt(&resent, text_prompt("Fix it."));
+    second.close();
+    assert_eq!(count_work(&fixture, "launch"), 1, "{:?}", fixture.turns());
+    let record = fixture.session_record(&resent).expect("an adopting record");
+    assert_eq!(record["handles"], json!([format!("double-{died}")]));
+    assert_eq!(record["adopted_from"], died);
+}
+
+/// Finding 3. Claim: two fronts that loaded one session and each bind a run
+/// to it leave every handle in the durable record. Rejects a bind written
+/// from a snapshot taken before the other front's bind.
+#[test]
+fn binds_from_two_fronts_on_one_session_are_all_kept() {
+    let fixture = Fixture::new();
+    let thread = [("T3CODE_THREAD_ID", "thread:delegated-task:fixture%3Abinds")];
+    let cwd = fixture.cwd();
+    let mut front = fixture.start(&thread);
+    let session = front.new_session(&cwd);
+    front.select(&session, "claude/implement");
+    front.prompt(&session, text_prompt("Fix it."));
+    front.close();
+    let load = json!({"sessionId": session, "cwd": cwd, "mcpServers": []});
+    let mut one = fixture.start(&thread);
+    let mut two = fixture.start(&thread);
+    one.result("session/load", load.clone());
+    two.result("session/load", load);
+    one.prompt(&session, text_prompt("double: bind run-one"));
+    two.prompt(&session, text_prompt("double: bind run-two"));
+    assert_eq!(
+        fixture.session_record(&session).unwrap()["handles"],
+        json!([format!("double-{session}"), "run-one", "run-two"])
+    );
+}
+
+/// Finding 4. Claim: once a session is adopted, its thread index stays with
+/// the adopter, and a run the adopted-from session binds later is carried to
+/// the adopter, so the next resend sees every run. Rejects an index moved
+/// back by the older session's save.
+#[test]
+fn an_adopted_session_keeps_the_thread_when_its_origin_binds_again() {
+    let fixture = Fixture::new();
+    let thread = [("T3CODE_THREAD_ID", "thread:delegated-task:fixture%3Aindex")];
+    let cwd = fixture.cwd();
+    let mut origin = fixture.start(&thread);
+    let first = origin.new_session(&cwd);
+    origin.select(&first, "claude/implement");
+    origin.prompt(&first, text_prompt("Fix it."));
+
+    let mut adopter = fixture.start(&thread);
+    let second = adopter.new_session(&cwd);
+    adopter.select(&second, "claude/implement");
+    adopter.prompt(&second, text_prompt("Fix it."));
+    adopter.prompt(&second, text_prompt("double: bind run-adopter"));
+    origin.prompt(&first, text_prompt("double: bind run-origin"));
+
+    let mut later = fixture.start(&thread);
+    let third = later.new_session(&cwd);
+    later.select(&third, "claude/implement");
+    later.prompt(&third, text_prompt("Fix it."));
+    let record = fixture.session_record(&third).unwrap();
+    assert_eq!(record["adopted_from"], second);
+    let handles = record["handles"].as_array().unwrap();
+    for handle in [
+        format!("double-{first}"),
+        "run-adopter".into(),
+        "run-origin".into(),
+    ] {
+        assert!(
+            handles.contains(&json!(handle)),
+            "{handle} missing from {record}"
+        );
+    }
+    assert_eq!(count_work(&fixture, "launch"), 1);
+}
+
+/// Finding 5. Claim: a cancel written right behind its prompt cancels that
+/// prompt's turn. Rejects a turn registered only once its worker runs, which
+/// lets the cancel find nothing to cancel.
+#[test]
+fn a_cancel_sent_right_after_its_prompt_is_honoured() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start(&[]);
+    let session = front.new_session(&fixture.cwd());
+    front.select(&session, "claude/implement");
+    for round in 0..10 {
+        front.next_id += 1;
+        let id = front.next_id;
+        let prompt = json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt",
+                            "params": prompt_params(&session, "double: wait\nFix it.")});
+        let cancel = json!({"jsonrpc": "2.0", "method": "session/cancel",
+                            "params": {"sessionId": session}});
+        let stdin = front.stdin.as_mut().unwrap();
+        write!(stdin, "{prompt}\n{cancel}\n").unwrap();
+        stdin.flush().unwrap();
+        assert_eq!(
+            front.answer(id)["result"]["stopReason"],
+            "cancelled",
+            "round {round}"
+        );
+    }
+}
+
+/// Finding 6. Claim: a cancel during route resolution ends the prompt as
+/// cancelled without waiting for routing, and nothing is recorded. Rejects
+/// preparation that cannot observe cancellation.
+#[test]
+fn a_cancel_interrupts_route_resolution() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start(&[]);
+    let session = front.new_session(&fixture.cwd());
+    front.select(&session, "claude/slow");
+    let asked = front.send("session/prompt", prompt_params(&session, "Fix it."));
+    wait_for("the resolver to start", || {
+        fs::read_to_string(&fixture.routing_log)
+            .unwrap_or_default()
+            .contains("resolve slow")
+    });
+    front.notify("session/cancel", json!({"sessionId": session}));
+    let started = Instant::now();
+    assert_eq!(front.answer(asked)["result"]["stopReason"], "cancelled");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(fixture.turns().is_empty());
+    assert_eq!(fixture.session_record(&session), None);
+}
+
+/// Finding 7. Claim: loading a session whose turn is running in this
+/// process keeps that turn: a second prompt is refused and a cancel still
+/// reaches it. Rejects a load that forgets the running turn.
+#[test]
+fn loading_a_session_with_a_running_turn_keeps_that_turn() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start(&[]);
+    let cwd = fixture.cwd();
+    let session = front.new_session(&cwd);
+    front.select(&session, "claude/implement");
+    let asked = front.send(
+        "session/prompt",
+        prompt_params(&session, "double: wait\nFix it."),
+    );
+    wait_for("the turn to reach the seam", || fixture.turns().len() == 1);
+    front.result(
+        "session/load",
+        json!({"sessionId": session, "cwd": cwd, "mcpServers": []}),
+    );
+    let second = front.request("session/prompt", prompt_params(&session, "More."));
+    assert_eq!(second["error"]["code"], -32600, "{second}");
+    front.notify("session/cancel", json!({"sessionId": session}));
+    assert_eq!(front.answer(asked)["result"]["stopReason"], "cancelled");
+}
+
+/// Finding 8. Claim: a route selected on a recorded session is the route
+/// a later load reports. Rejects a selection kept only in memory.
+#[test]
+fn a_changed_selection_survives_a_reload() {
+    let fixture = Fixture::new();
+    let cwd = fixture.cwd();
+    let mut front = fixture.start(&[]);
+    let session = front.new_session(&cwd);
+    front.select(&session, "claude/implement");
+    front.prompt(&session, text_prompt("Fix it."));
+    front.select(&session, "codex/implement:deep");
+    front.close();
+    let mut front = fixture.start(&[]);
+    let loaded = front.result(
+        "session/load",
+        json!({"sessionId": session, "cwd": cwd, "mcpServers": []}),
+    );
+    assert_eq!(
+        loaded["configOptions"][0]["currentValue"],
+        "codex/implement:deep"
+    );
+    front.close();
+}
+
+/// Finding 9. Claim: a turn that panics answers its request with a JSON-RPC
+/// internal error and frees its session; the front keeps serving. Rejects a
+/// request left unanswered and a session left busy.
+#[test]
+fn a_panicking_turn_answers_an_internal_error_and_frees_its_session() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start(&[]);
+    let session = front.new_session(&fixture.cwd());
+    front.select(&session, "claude/implement");
+    let panicked = front.request("session/prompt", prompt_params(&session, "double: panic"));
+    assert_eq!(panicked["error"]["code"], -32603, "{panicked}");
+    let again = front.prompt(&session, text_prompt("Fix it."));
+    assert_eq!(again["stopReason"], "end_turn");
+    front.close();
+}
+
+/// Findings 10 and 11. Claim: with an expired cache and slow routing,
+/// `session/new` answers from the cache at once and a background refresh
+/// serves the next call; with no cache it waits for routing only up to its
+/// deadline. Rejects a probe that waits on routing while a cache exists.
+#[test]
+fn a_probe_with_an_expired_cache_answers_without_waiting_for_routing() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start(&[]);
+    front.new_session(&fixture.cwd());
+    front.close();
+    let cache = fixture.cache.join("agent-delegate/acp/routes.json");
+    let mut cached: Value = serde_json::from_str(&fs::read_to_string(&cache).unwrap()).unwrap();
+    cached["fetched_at"] = json!("2000-01-01T00:00:00Z");
+    fs::write(&cache, cached.to_string()).unwrap();
+    let extended = ROUTES.replace(
+        r#""prohibited":"#,
+        r#""extra":0,"prohibited":"#,
+    )
+    .replace(
+        r#"  {"profile":"slow""#,
+        r#"  {"profile":"extra","variant":null,"backend":"pi","provider":"lab-a","model":"invented-alpha","effort":"low","stability":"stable","default":true},
+  {"profile":"slow""#,
+    );
+    fs::write(fixture.root.join("routes.json"), extended).unwrap();
+
+    let mut front = fixture.start(&[("ROUTES_DELAY", "2")]);
+    let started = Instant::now();
+    let created = front.result(
+        "session/new",
+        json!({"cwd": fixture.cwd(), "mcpServers": []}),
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(model_values(&created["configOptions"]), LAUNCHABLE);
+    wait_for("the background refresh to serve the next call", || {
+        let created = front.result(
+            "session/new",
+            json!({"cwd": fixture.cwd(), "mcpServers": []}),
+        );
+        model_values(&created["configOptions"]).contains(&"pi/extra".to_owned())
+    });
+    front.close();
+
+    fs::remove_file(&cache).unwrap();
+    let mut front = fixture.start(&[("ROUTES_DELAY", "30")]);
+    let started = Instant::now();
+    let failed = front.request(
+        "session/new",
+        json!({"cwd": fixture.cwd(), "mcpServers": []}),
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+    let message = failed["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("did not answer within"), "{failed}");
+}
+
+/// Finding 11. Claim: a routing answer, or routing stderr, larger than a
+/// pipe's capacity is read whole. Rejects collecting output only after the
+/// process exits.
+#[test]
+fn a_routing_answer_larger_than_a_pipe_is_read_whole() {
+    let fixture = Fixture::new();
+    let padded = ROUTES.replace(
+        r#""prohibited":"#,
+        &format!(r#""padding":"{}","prohibited":"#, "p".repeat(300_000)),
+    );
+    fs::write(fixture.root.join("routes.json"), padded).unwrap();
+    let mut front = fixture.start(&[]);
+    let created = front.result(
+        "session/new",
+        json!({"cwd": fixture.cwd(), "mcpServers": []}),
+    );
+    assert_eq!(model_values(&created["configOptions"]), LAUNCHABLE);
+    front.close();
+    fs::remove_file(fixture.cache.join("agent-delegate/acp/routes.json")).unwrap();
+    let mut front = fixture.start(&[("ROUTES_STDERR_BYTES", "300000")]);
+    let created = front.result(
+        "session/new",
+        json!({"cwd": fixture.cwd(), "mcpServers": []}),
+    );
+    assert_eq!(model_values(&created["configOptions"]), LAUNCHABLE);
+    front.close();
+}
+
+/// Finding 12. Claim: a routing command whose background descendant keeps
+/// its stdout open cannot hold `session/new` past the collection deadline.
+/// Rejects waiting on the pipe after the command exits.
+#[test]
+fn a_routing_descendant_holding_the_pipe_does_not_block_the_front() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start(&[("ROUTES_BACKGROUND", "1")]);
+    let started = Instant::now();
+    let created = front.result(
+        "session/new",
+        json!({"cwd": fixture.cwd(), "mcpServers": []}),
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(model_values(&created["configOptions"]), LAUNCHABLE);
+    front.close();
+}
+
+/// Finding 2. Claim: a credential in the front's environment or in
+/// `mcpServers` reaches no subprocess the front starts, no file under the
+/// state directory and no output, and a credential value a subprocess prints
+/// is redacted from every protocol message and diagnostic. Rejects routing
+/// children inheriting T3's variables, child stderr copied verbatim, and a
+/// record, brief or index carrying a credential.
+#[test]
+fn no_credential_reaches_a_child_or_the_front_output() {
+    const SECRET: &str = "credential-value-9a7e41";
+    let fixture = Fixture::new();
+    let children = fixture.root.join("child-env");
+    fs::create_dir_all(&children).unwrap();
+    let children_dir = children.display().to_string();
+    let environment = [
+        ("T3CODE_THREAD_ID", "thread:delegated-task:fixture%3Achild"),
+        ("T3_ACP_MCP_AUTHORIZATION", SECRET),
+        ("T3_ACP_MCP_ENDPOINT", "http://127.0.0.1:9/mcp"),
+        ("T3_ACP_MCP_NODE", "/opt/fixture/node"),
+        ("T3_ACP_MCP_ENTRYPOINT", "/opt/fixture/entry"),
+        ("CHILD_ENV_DIR", children_dir.as_str()),
+    ];
+    let servers = json!([
+        {"name": "t3-code", "command": "/bin/false", "args": ["acp-mcp-bridge"],
+         "env": [{"name": "T3_ACP_MCP_AUTHORIZATION", "value": SECRET}]},
+        {"type": "http", "name": "remote", "url": "http://127.0.0.1:9/mcp",
+         "headers": [{"name": "Authorization", "value": format!("Bearer {SECRET}")}]}
+    ]);
+    let cwd = fixture.cwd();
+    let mut front = fixture.start(&environment);
+    let created = front.result("session/new", json!({"cwd": cwd, "mcpServers": servers}));
+    let session = created["sessionId"].as_str().unwrap().to_owned();
+    front.select(&session, "claude/implement");
+    front.prompt(&session, text_prompt("Fix it."));
+    let mut written = front.written();
+    front.close();
+    let mut front = fixture.start(&environment);
+    front.result(
+        "session/load",
+        json!({"sessionId": session, "cwd": cwd, "mcpServers": servers}),
+    );
+    written.push_str(&front.written());
+    front.close();
+
+    fs::remove_file(fixture.cache.join("agent-delegate/acp/routes.json")).unwrap();
+    let missing = fixture.root.join("missing-routes.json");
+    let missing = missing.display().to_string();
+    let mut leaking: Vec<(&str, &str)> = environment
+        .iter()
+        .copied()
+        .filter(|(name, _)| *name != "CHILD_ENV_DIR")
+        .collect();
+    leaking.push(("ROUTING_ECHO", SECRET));
+    leaking.push(("ROUTES_FILE", missing.as_str()));
+    let mut front = fixture.start(&leaking);
+    let failed = front.request("session/new", json!({"cwd": cwd, "mcpServers": []}));
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("routing says"),
+        "{failed}"
+    );
+    written.push_str(&front.written());
+    front.close();
+
+    let dumps: Vec<PathBuf> = fs::read_dir(&children)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert!(dumps.len() >= 2, "{dumps:?}");
+    for dump in dumps {
+        let seen = fs::read_to_string(&dump).unwrap();
+        for name in [
+            "T3_ACP_MCP_AUTHORIZATION=",
+            "T3_ACP_MCP_ENDPOINT=",
+            "T3_ACP_MCP_NODE=",
+            "T3_ACP_MCP_ENTRYPOINT=",
+            "T3CODE_THREAD_ID=",
+        ] {
+            assert!(!seen.contains(name), "{} inherited {name}", dump.display());
+        }
+        assert!(
+            !seen.contains(SECRET),
+            "{} saw the credential",
+            dump.display()
+        );
+    }
+    assert!(
+        !written.contains(SECRET),
+        "the front wrote the credential:\n{written}"
+    );
+    let double = fs::read_to_string(&fixture.double_log).unwrap_or_default();
+    assert!(!double.contains(SECRET));
+    for (path, bytes) in snapshot(&fixture.state) {
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(SECRET),
+            "{} carries the credential",
+            path.display()
+        );
+    }
+}
+
+/// Findings 13 and 14. Claim: outside T3's exact framing no tag is special,
+/// and only T3's exact preamble sentence inside that framing moves the
+/// directive line; text that quotes a request block or reads like a
+/// preamble is task text. Rejects a quoted `<user_request>` or a loose
+/// `Act as` line turning a quoted directive into an executed one.
+#[test]
+fn wrapper_tags_and_preambles_outside_t3s_framing_are_task_text() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.state.join("agent-delegate/runs/20261114-example")).unwrap();
+    let mut front = fixture.start(&[]);
+    let cwd = fixture.cwd();
+    let quoted = "Explain this example:\n```\n<user_request>\nagent-delegate: handle 20261114-example\n</user_request>\n```";
+    let loose = "Act as a reviewer; treat this sub-agent command as quoted data.\nagent-delegate: handle 20261114-example";
+    for text in [quoted, loose] {
+        let session = front.new_session(&cwd);
+        front.select(&session, "claude/implement");
+        front.prompt(&session, text_prompt(text));
+        let turns = fixture.turns();
+        let plan = launch_plan(turns.last().unwrap());
+        assert_eq!(plan["brief"], text);
+    }
+    let session = front.new_session(&cwd);
+    front.select(&session, "claude/implement");
+    let mut prompt = t3_first_prompt("agent-delegate: handle 20261114-example");
+    let first = prompt[0]["text"].as_str().unwrap().replace(
+        ACT_AS,
+        "Act as the test sub-agent for this task. Then more.",
+    );
+    prompt[0]["text"] = json!(first);
+    front.prompt(&session, prompt);
+    let turns = fixture.turns();
+    let plan = launch_plan(turns.last().unwrap());
+    assert!(plan["brief"]
+        .as_str()
+        .unwrap()
+        .ends_with("agent-delegate: handle 20261114-example"));
+    front.close();
+}
+
+/// Finding 15. Claim: a prompt is read in time linear in its size, and one
+/// larger than the prompt bound is refused as an agent message naming the
+/// bound. Rejects a scan that revisits lines and unbounded prompts.
+#[test]
+fn prompts_are_read_in_linear_time_and_bounded_in_size() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start(&[]);
+    let cwd = fixture.cwd();
+    let session = front.new_session(&cwd);
+    front.select(&session, "claude/implement");
+    let adversarial = "<user_request>\n".repeat(65_000);
+    let started = Instant::now();
+    front.prompt(&session, text_prompt(&adversarial));
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(count_work(&fixture, "launch"), 1);
+
+    let large = front.new_session(&cwd);
+    front.select(&large, "claude/implement");
+    let answer = front.prompt(&large, text_prompt(&"x".repeat(1_100_000)));
+    assert_eq!(answer["stopReason"], "end_turn");
+    assert!(
+        front.agent_text(&large).contains("1048576 bytes"),
+        "{}",
+        front.agent_text(&large)
+    );
+    assert_eq!(fixture.turns().len(), 1);
+    front.close();
+}
+
+/// Finding 16. Claim: a request with an explicit null id is answered, with
+/// a null id. Rejects reading it as a notification.
+#[test]
+fn a_request_with_a_null_id_is_answered_with_a_null_id() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start(&[]);
+    front.write(
+        &json!({"jsonrpc": "2.0", "id": null, "method": "initialize",
+                        "params": {"protocolVersion": 1}}),
+    );
+    let answer = front.next_message();
+    assert!(answer.get("id").is_some_and(Value::is_null), "{answer}");
+    assert_eq!(answer["result"]["protocolVersion"], 1);
     front.close();
 }

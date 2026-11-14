@@ -1,8 +1,10 @@
 //! JSON-RPC 2.0 framing and the ACP v1 shapes the front sends.
 //!
-//! Messages are single lines of JSON. Requests carry an `id` and a `method`,
-//! notifications a `method` alone; a line with an `id` and no `method` is a
-//! response to a request this side sent, and the front sends none.
+//! Messages are single lines of JSON. Requests carry an `id`, which may be
+//! `null`, and a `method`; notifications a `method` and no `id` key; a line
+//! with an `id` and no `method` is a response to a request this side sent,
+//! and the front sends none. Every line the front writes passes
+//! [`super::subprocess::redact`].
 
 use serde_json::{json, Value};
 use std::io::Write;
@@ -71,7 +73,7 @@ pub fn parse(line: &str) -> Result<Incoming, Value> {
             "a message must be a JSON object",
         ));
     };
-    let id = object.get("id").cloned().filter(|id| !id.is_null());
+    let id = object.get("id").cloned();
     let params = object.get("params").cloned().unwrap_or(Value::Null);
     match (object.get("method"), id) {
         (Some(Value::String(method)), Some(id)) => Ok(Incoming::Request {
@@ -122,7 +124,7 @@ impl Output {
     /// Write `message` as one line. A client that has gone away cannot be
     /// told anything, so a failed write is reported on stderr only.
     pub fn send(&self, message: &Value) {
-        let mut line = message.to_string();
+        let mut line = super::subprocess::redact(&message.to_string());
         line.push('\n');
         let mut writer = self
             .writer
@@ -132,7 +134,7 @@ impl Output {
             .write_all(line.as_bytes())
             .and_then(|()| writer.flush())
         {
-            eprintln!("agent-delegate acp: write to client failed: {error}");
+            super::subprocess::diagnostic(&format!("write to client failed: {error}"));
         }
     }
 }
@@ -263,6 +265,14 @@ mod tests {
         assert_eq!(
             parse(r#"{"jsonrpc":"2.0","id":"x","result":{}}"#),
             Ok(Incoming::Response)
+        );
+        assert_eq!(
+            parse(r#"{"jsonrpc":"2.0","id":null,"method":"initialize"}"#),
+            Ok(Incoming::Request {
+                id: Value::Null,
+                method: "initialize".into(),
+                params: Value::Null,
+            })
         );
     }
 

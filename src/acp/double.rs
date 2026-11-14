@@ -2,24 +2,36 @@
 //!
 //! The front uses it only when [`crate::memory::TESTING_VARIABLE`] is set and
 //! [`DOUBLE_VARIABLE`] names a log file. Each call appends one JSON line to
-//! that file: `{"call":"turn","session":...,"work":{...}}` or
-//! `{"call":"replay","session":...}`. A launch binds the handle
-//! `double-<session-id>`; an attach binds the handle it names. A turn whose
-//! brief or input contains `double: wait` lasts until it is cancelled.
+//! that file: `{"call":"turn","session":...,"work":{...},"recorded":...}` or
+//! `{"call":"replay","session":...}`, where `recorded` is the session's
+//! durable record as the call found it on entry.
+//!
+//! A launch binds the handle `double-<session-id>`; an attach binds the
+//! handle it names. Markers in a launch's brief or in input script the rest:
+//!
+//! - `double: wait`: the turn lasts until it is cancelled.
+//! - `double: bind <HANDLE>` (input): binds `HANDLE`.
+//! - `double: panic`: the call panics.
+//! - `double: die-before-bind` (launch): creates the run directory
+//!   `double-<session-id>` with a `meta.json` carrying the plan's label, then
+//!   ends the process before binding, as a launcher that died there would.
 
 use anyhow::{Context, Result};
 use serde_json::json;
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::seam::{Runs, Turn, Updates, Work};
-use super::store::SessionRecord;
+use super::seam::{LaunchPlan, Runs, Turn, Updates, Work};
+use super::store::{SessionRecord, SessionStore};
 use super::wire::{StopReason, Update};
 
 pub const DOUBLE_VARIABLE: &str = "AGENT_DELEGATE_ACP_DOUBLE";
 const WAIT_MARKER: &str = "double: wait";
+const BIND_MARKER: &str = "double: bind ";
+const PANIC_MARKER: &str = "double: panic";
+const DIE_MARKER: &str = "double: die-before-bind";
 const WAIT_LIMIT: Duration = Duration::from_secs(60);
 
 pub struct Double {
@@ -51,14 +63,40 @@ impl Double {
             StopReason::EndTurn
         }
     }
+
+    fn die_before_bind(handle: &str, plan: &LaunchPlan) -> ! {
+        if let Ok(store) = crate::RunStore::from_env() {
+            let dir = store.runs_dir().join(handle);
+            let _ = fs::create_dir_all(&dir);
+            let _ = fs::write(
+                dir.join("meta.json"),
+                json!({"label": plan.label}).to_string(),
+            );
+        }
+        std::process::exit(17)
+    }
+}
+
+fn recorded(session: &str) -> serde_json::Value {
+    crate::RunStore::from_env()
+        .ok()
+        .and_then(|store| SessionStore::new(store.root()).read(session).ok().flatten())
+        .map_or(serde_json::Value::Null, |record| json!(record))
 }
 
 impl Runs for Double {
     fn turn(&self, session: &SessionRecord, work: Work, turn: &Turn) -> Result<StopReason> {
-        self.append(json!({"call": "turn", "session": session.session, "work": work}))?;
+        self.append(
+            json!({"call": "turn", "session": session.session, "work": work,
+                           "recorded": recorded(&session.session)}),
+        )?;
         match work {
             Work::Launch(plan) => {
+                assert!(!plan.brief.contains(PANIC_MARKER), "the double panics");
                 let handle = format!("double-{}", session.session);
+                if plan.brief.contains(DIE_MARKER) {
+                    Self::die_before_bind(&handle, &plan);
+                }
                 turn.bind(&handle)?;
                 turn.update(Update::AgentMessage(format!("launched {handle}")));
                 Ok(Self::finish(turn, &plan.brief))
@@ -69,6 +107,13 @@ impl Runs for Double {
                 Ok(StopReason::EndTurn)
             }
             Work::Input { text } => {
+                assert!(!text.contains(PANIC_MARKER), "the double panics");
+                if let Some(handle) = text
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix(BIND_MARKER))
+                {
+                    turn.bind(handle.trim())?;
+                }
                 turn.update(Update::AgentMessage(format!("input: {text}")));
                 Ok(Self::finish(turn, &text))
             }

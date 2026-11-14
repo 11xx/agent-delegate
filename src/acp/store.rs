@@ -4,22 +4,49 @@
 //! acp/sessions/<session-id>/session.json   the session record
 //! acp/sessions/<session-id>/brief.md       the brief its launch plan names
 //! acp/threads/<sha256 of the thread>.json  {"thread": ..., "session": ...}
+//! acp/locks/thread-<sha256>.lock           a thread's update lock
+//! acp/locks/session-<session-id>.lock      the update lock of a session with no thread
+//! acp/locks/launch-<session-id>.lock       held while a reserved launch is unbound
 //! ```
 //!
-//! A session is recorded when its first prompt is accepted, never at
-//! `session/new`. The thread index names the newest session recorded for a
-//! client thread, so a thread's next process finds the session, and its run,
-//! that thread already has.
+//! Several front processes can serve one thread at once. Every change to a
+//! record or to the thread index is a read-modify-write under the update lock
+//! of the record's thread, or of the session when it has no thread
+//! ([`SessionStore::lock`]); [`SessionStore::write`] and
+//! [`SessionStore::set_index`] take that lock as proof.
+//!
+//! A launch is reserved before it starts: the record gains a [`LaunchIntent`]
+//! naming the label the run is launched under, and the reserving process
+//! holds the session's launch lock until the run is bound to the record. A
+//! reservation whose launch lock is free belongs to a process that ended
+//! first; its run, if it started, is the one carrying the label
+//! ([`SessionStore::find_labelled_run`]).
+//!
+//! The thread index names one session for a thread: the first session
+//! recorded on it, then each session that adopts the indexed one. Saving a
+//! record never moves it.
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const SESSION_SCHEMA: &str = "agent-delegate-acp-session/1";
+
+/// How long an update waits for its lock.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// A launch reserved for a session and not yet bound to a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchIntent {
+    /// The label the run is launched under, unique to this launch.
+    pub label: String,
+    pub reserved_at: DateTime<Utc>,
+}
 
 /// One session the front has accepted a prompt on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,9 +64,16 @@ pub struct SessionRecord {
     /// The runs this session has fronted, oldest first.
     #[serde(default)]
     pub handles: Vec<String>,
+    /// A launch reserved and not yet bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<LaunchIntent>,
     /// The session whose runs this one took over on the same thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopted_from: Option<String>,
+    /// The session that took this one's runs over; a run bound here later is
+    /// bound there too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -61,7 +95,9 @@ impl SessionRecord {
             route,
             t3_thread,
             handles: Vec::new(),
+            launch: None,
             adopted_from: None,
+            adopted_by: None,
             title: None,
             created_at: now,
             updated_at: now,
@@ -72,6 +108,16 @@ impl SessionRecord {
     pub fn has_run(&self) -> bool {
         !self.handles.is_empty()
     }
+
+    /// Add `handle` unless it is already listed; answer whether it was added.
+    pub fn add_handle(&mut self, handle: &str) -> bool {
+        if self.handles.iter().any(|known| known == handle) {
+            return false;
+        }
+        self.handles.push(handle.to_owned());
+        self.updated_at = Utc::now();
+        true
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -80,9 +126,41 @@ struct ThreadEntry {
     session: String,
 }
 
+/// What an update lock covers.
+#[derive(Debug, Clone, Copy)]
+pub enum Scope<'a> {
+    Thread(&'a str),
+    Session(&'a str),
+}
+
+impl<'a> Scope<'a> {
+    /// The scope of a session on `thread`, or of the session alone.
+    pub fn of(thread: Option<&'a str>, session: &'a str) -> Self {
+        thread.map_or(Self::Session(session), Self::Thread)
+    }
+}
+
+/// A held update lock.
+pub struct StoreLock {
+    _file: File,
+}
+
+/// A held launch lock: the reservation it guards is live while it is held.
+pub struct LaunchLock {
+    _file: File,
+}
+
+fn digest(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     root: PathBuf,
+    runs: PathBuf,
 }
 
 impl SessionStore {
@@ -90,6 +168,7 @@ impl SessionStore {
     pub fn new(run_store_root: &Path) -> Self {
         Self {
             root: run_store_root.join("acp"),
+            runs: run_store_root.join("runs"),
         }
     }
 
@@ -97,6 +176,42 @@ impl SessionStore {
         crate::store::validate_handle(session)
             .with_context(|| format!("invalid session id {session:?}"))?;
         Ok(self.root.join("sessions").join(session))
+    }
+
+    fn lock_path(&self, name: &str) -> Result<PathBuf> {
+        let dir = self.root.join("locks");
+        fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        Ok(dir.join(format!("{name}.lock")))
+    }
+
+    /// Wait for the update lock of `scope`.
+    pub fn lock(&self, scope: Scope) -> Result<StoreLock> {
+        let name = match scope {
+            Scope::Thread(thread) => format!("thread-{}", digest(thread)),
+            Scope::Session(session) => {
+                crate::store::validate_handle(session)?;
+                format!("session-{session}")
+            }
+        };
+        let path = self.lock_path(&name)?;
+        Ok(StoreLock {
+            _file: crate::events::lock(&path, Some(Instant::now() + LOCK_WAIT))?,
+        })
+    }
+
+    /// Take the launch lock of `session`, or `None` when another holder has
+    /// it.
+    pub fn claim_launch(&self, session: &str) -> Result<Option<LaunchLock>> {
+        crate::store::validate_handle(session)?;
+        let path = self.lock_path(&format!("launch-{session}"))?;
+        Ok(crate::events::lock(&path, Some(Instant::now()))
+            .ok()
+            .map(|file| LaunchLock { _file: file }))
+    }
+
+    /// Whether some holder has the launch lock of `session`.
+    pub fn launch_is_live(&self, session: &str) -> Result<bool> {
+        Ok(self.claim_launch(session)?.is_none())
     }
 
     pub fn brief_path(&self, session: &str) -> Result<PathBuf> {
@@ -114,14 +229,11 @@ impl SessionStore {
         }
     }
 
-    pub fn write(&self, record: &SessionRecord) -> Result<()> {
+    /// Install `record`, under the update lock of its scope.
+    pub fn write(&self, _lock: &StoreLock, record: &SessionRecord) -> Result<()> {
         let dir = self.session_dir(&record.session)?;
         fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-        crate::store::write_json_atomic(&dir.join("session.json"), record)?;
-        if let Some(thread) = &record.t3_thread {
-            self.index_thread(thread, &record.session)?;
-        }
-        Ok(())
+        crate::store::write_json_atomic(&dir.join("session.json"), record)
     }
 
     /// Write `brief` as the session's brief file and answer its path.
@@ -166,12 +278,13 @@ impl SessionStore {
     }
 
     fn thread_path(&self, thread: &str) -> PathBuf {
-        let digest = Sha256::digest(thread.as_bytes());
-        let name: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-        self.root.join("threads").join(format!("{name}.json"))
+        self.root
+            .join("threads")
+            .join(format!("{}.json", digest(thread)))
     }
 
-    fn index_thread(&self, thread: &str, session: &str) -> Result<()> {
+    /// Name `session` as `thread`'s session, under the thread's update lock.
+    pub fn set_index(&self, _lock: &StoreLock, thread: &str, session: &str) -> Result<()> {
         let path = self.thread_path(thread);
         let dir = path.parent().context("thread index has no parent")?;
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -185,7 +298,7 @@ impl SessionStore {
     }
 
     /// The session the thread index names for `thread`.
-    pub fn by_thread(&self, thread: &str) -> Result<Option<SessionRecord>> {
+    pub fn indexed(&self, thread: &str) -> Result<Option<String>> {
         let path = self.thread_path(thread);
         let bytes = match crate::state_file::read(&path) {
             Ok(bytes) => bytes,
@@ -194,10 +307,35 @@ impl SessionStore {
         };
         let entry: ThreadEntry =
             serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
-        if entry.thread != thread {
-            return Ok(None);
+        Ok((entry.thread == thread).then_some(entry.session))
+    }
+
+    /// The handle of the retained run launched under `label`.
+    pub fn find_labelled_run(&self, label: &str) -> Result<Option<String>> {
+        let entries = match fs::read_dir(&self.runs) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("read {}", self.runs.display()))
+            }
+        };
+        for entry in entries {
+            let entry = entry?;
+            let handle = entry.file_name().to_string_lossy().into_owned();
+            if crate::store::validate_handle(&handle).is_err() {
+                continue;
+            }
+            let Ok(bytes) = crate::state_file::read(&entry.path().join("meta.json")) else {
+                continue;
+            };
+            let labelled = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .is_some_and(|meta| meta["label"] == label);
+            if labelled {
+                return Ok(Some(handle));
+            }
         }
-        self.read(&entry.session)
+        Ok(None)
     }
 }
 
@@ -213,23 +351,49 @@ mod tests {
     }
 
     #[test]
-    fn a_record_round_trips_and_the_thread_finds_it() {
+    fn a_record_round_trips_and_the_index_names_it() {
         let (store, root) = store("round-trip");
+        let thread = "thread:a%3Ab";
         let mut record = SessionRecord::new(
             "acp-1",
             Path::new("/work"),
             Some("claude/implement".into()),
-            Some("thread:a%3Ab".into()),
+            Some(thread.into()),
         );
-        record.handles.push("run-1".into());
-        store.write(&record).unwrap();
+        record.add_handle("run-1");
+        let lock = store.lock(Scope::Thread(thread)).unwrap();
+        store.write(&lock, &record).unwrap();
+        assert_eq!(store.indexed(thread).unwrap(), None);
+        store.set_index(&lock, thread, "acp-1").unwrap();
+        drop(lock);
         assert_eq!(store.read("acp-1").unwrap(), Some(record.clone()));
-        assert_eq!(
-            store.by_thread("thread:a%3Ab").unwrap(),
-            Some(record.clone())
-        );
-        assert_eq!(store.by_thread("thread:other").unwrap(), None);
+        assert_eq!(store.indexed(thread).unwrap().as_deref(), Some("acp-1"));
+        assert_eq!(store.indexed("thread:other").unwrap(), None);
         assert_eq!(store.list().unwrap(), vec![record]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_launch_lock_is_live_while_held() {
+        let (store, root) = store("launch");
+        let held = store.claim_launch("acp-2").unwrap().expect("a free lock");
+        assert!(store.launch_is_live("acp-2").unwrap());
+        drop(held);
+        assert!(!store.launch_is_live("acp-2").unwrap());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_run_is_found_by_its_label() {
+        let (store, root) = store("label");
+        let run = root.join("runs/acp-label-1");
+        fs::create_dir_all(&run).unwrap();
+        fs::write(run.join("meta.json"), r#"{"label":"acp-9f"}"#).unwrap();
+        assert_eq!(
+            store.find_labelled_run("acp-9f").unwrap().as_deref(),
+            Some("acp-label-1")
+        );
+        assert_eq!(store.find_labelled_run("acp-other").unwrap(), None);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -238,6 +402,7 @@ mod tests {
         let (store, _) = store("unsafe");
         assert!(store.read("../escape").is_err());
         assert!(store.brief_path("a/b").is_err());
+        assert!(store.lock(Scope::Session("a/b")).is_err());
     }
 
     #[test]
