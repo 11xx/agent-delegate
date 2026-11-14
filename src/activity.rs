@@ -375,6 +375,8 @@ pub struct Tailer {
     codex_boundary: Option<CodexActivityBoundary>,
     codex_in_turn: bool,
     finishing: bool,
+    /// Whether a Claude run's session is recorded.
+    claude_identified: bool,
 }
 
 impl Tailer {
@@ -396,6 +398,7 @@ impl Tailer {
             codex_boundary: None,
             codex_in_turn: false,
             finishing: false,
+            claude_identified: false,
         }
     }
 
@@ -471,6 +474,9 @@ impl Tailer {
     pub fn poll(&mut self, paths: &RunPaths) {
         if self.backend == "opencode" {
             return;
+        }
+        if self.backend == "claude" && !self.claude_identified {
+            self.identify_claude(paths);
         }
         let Some(path) = self.source(paths) else {
             self.check_stall(paths);
@@ -653,13 +659,42 @@ impl Tailer {
 }
 
 fn codex_header_session_id(paths: &RunPaths) -> Option<String> {
+    header_session_id(paths, extract_codex_session_id)
+}
+
+/// The session `extract` finds in the head of the run's log.
+fn header_session_id(paths: &RunPaths, extract: fn(&str) -> Option<String>) -> Option<String> {
     let mut head = Vec::new();
     File::open(&paths.log)
         .ok()?
         .take(CODEX_HEADER_BYTES)
         .read_to_end(&mut head)
         .ok()?;
-    extract_codex_session_id(&String::from_utf8_lossy(&head))
+    extract(&String::from_utf8_lossy(&head))
+}
+
+impl Tailer {
+    /// Record a Claude run's session once its stream's `init` line names it,
+    /// so its exchange can be read while it runs rather than from its exit.
+    /// Recording it emits `executor-identified` and binds an Arc dispatch.
+    fn identify_claude(&mut self, paths: &RunPaths) {
+        let Ok(meta) = paths.read_meta() else {
+            return;
+        };
+        if meta.session_id.is_some() {
+            self.claude_identified = true;
+            return;
+        }
+        let Some(id) = header_session_id(paths, crate::extract_claude_session_id) else {
+            return;
+        };
+        let recorded = paths.modify_meta(|meta| {
+            if meta.session_id.is_none() {
+                meta.session_id = Some(id);
+            }
+        });
+        self.claude_identified = recorded.is_ok();
+    }
 }
 
 /// Return live unanswered-tool-call evidence from the folded event state.

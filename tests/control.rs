@@ -474,6 +474,39 @@ fn claude_default_accepts_live_input_and_reports_availability() {
         .contains("terminal"));
 }
 
+/// Claim: a fresh Claude run records its session, with an
+/// `executor-identified` event, as soon as its stream's `init` line names
+/// it, while the run is still live, so its exchange can be read as it runs.
+/// Rejects a session recorded only when the run exits.
+#[test]
+fn a_claude_run_is_identified_while_it_runs() {
+    let fixture = Fixture::new("claude");
+    let handle = fixture.run_with("claude", &[]);
+    let paths = fixture.paths(&handle);
+    fixture.wait_for(|| paths.read_meta().unwrap().session_id.is_some());
+    assert!(
+        paths.read_exit().unwrap().is_none(),
+        "identified only at exit"
+    );
+    assert_eq!(
+        paths.read_meta().unwrap().session_id.as_deref(),
+        Some("00000000-0000-4000-8000-000000000001")
+    );
+    assert!(events::read(&paths)
+        .unwrap()
+        .iter()
+        .any(|event| event.kind == "executor-identified"));
+    fixture.control(&[
+        "steer",
+        &handle,
+        "--message",
+        "finish",
+        "--command-id",
+        "end",
+    ]);
+    run_wait::until(&paths, "exit", || paths.read_exit().unwrap().is_some());
+}
+
 fn assert_default_backend_steering(backend: &str) {
     let fixture = Fixture::new(backend);
     if backend == "pi" {
