@@ -60,7 +60,8 @@ const LAUNCHABLE: [&str; 4] = [
 /// `RESOLVE_DELAY` slow its answers; `ROUTES_BACKGROUND=1` leaves a
 /// background process holding its stdout; `ROUTES_STDERR_BYTES` writes that
 /// much to stderr; `ROUTING_ECHO` is printed to stderr before `routes`
-/// answers. The profile `slow` takes 30 seconds to resolve. With
+/// answers. The profile `slow` takes 30 seconds to resolve, in a `sleep`
+/// whose pid it logs as `resolver-sleep PID`. With
 /// `REFUSE_SECOND` naming a file, every resolve after the first refuses.
 const ROUTING: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$ROUTING_LOG"
@@ -78,7 +79,11 @@ case "$1" in
       case "$1" in --backend) backend=$2; shift 2 ;; *) shift ;; esac
     done
     [ -n "${RESOLVE_DELAY:-}" ] && sleep "$RESOLVE_DELAY"
-    [ "$profile" = slow ] && sleep 30
+    if [ "$profile" = slow ]; then
+      sleep 30 &
+      printf 'resolver-sleep %s\n' "$!" >> "$ROUTING_LOG"
+      wait
+    fi
     if [ -n "${REFUSE_SECOND:-}" ]; then
       if [ -e "$REFUSE_SECOND" ]; then
         echo 'routing refuses on second thought' >&2
@@ -1400,9 +1405,10 @@ fn a_cancel_sent_right_after_its_prompt_is_honoured() {
     }
 }
 
-/// Claim: a cancel during route resolution ends the prompt as
-/// cancelled without waiting for routing, and nothing is recorded. Rejects
-/// preparation that cannot observe cancellation.
+/// Claim: a cancel during route resolution ends the prompt as cancelled,
+/// stops the resolver and its descendants, records nothing, and leaves the
+/// session free for the next prompt. Rejects preparation that only answers
+/// the cancel while the resolver keeps running and the worker stays blocked.
 #[test]
 fn a_cancel_interrupts_route_resolution() {
     let fixture = Fixture::new();
@@ -1410,17 +1416,36 @@ fn a_cancel_interrupts_route_resolution() {
     let session = front.new_session(&fixture.cwd());
     front.select(&session, "claude/slow");
     let asked = front.send("session/prompt", prompt_params(&session, "Fix it."));
+    let mut resolver = None;
     wait_for("the resolver to start", || {
-        fs::read_to_string(&fixture.routing_log)
+        resolver = fs::read_to_string(&fixture.routing_log)
             .unwrap_or_default()
-            .contains("resolve slow")
+            .lines()
+            .find_map(|line| line.strip_prefix("resolver-sleep "))
+            .and_then(|pid| pid.trim().parse::<u32>().ok());
+        resolver.is_some()
     });
+    let resolver = resolver.unwrap();
     front.notify("session/cancel", json!({"sessionId": session}));
     let started = Instant::now();
     assert_eq!(front.answer(asked)["result"]["stopReason"], "cancelled");
     assert!(started.elapsed() < Duration::from_secs(5));
+    wait_for("the resolver to be stopped", || !process_runs(resolver));
     assert!(fixture.turns().is_empty());
     assert_eq!(fixture.session_record(&session), None);
+
+    front.select(&session, "claude/implement");
+    let answer = front.prompt(&session, text_prompt("Fix it."));
+    assert_eq!(answer["stopReason"], "end_turn", "{answer}");
+    assert_eq!(fixture.turns().len(), 1);
+}
+
+/// Whether `pid` names a process that has not exited.
+fn process_runs(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(") ")
+            .is_some_and(|(_, rest)| !rest.starts_with('Z'))
+    })
 }
 
 /// Claim: loading a session whose turn is running in this
