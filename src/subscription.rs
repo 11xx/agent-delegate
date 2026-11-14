@@ -209,6 +209,10 @@ pub struct Subscription {
     stores: Stores,
     cursor: Cursor,
     monitor: Option<EventMonitor>,
+    /// The runs this subscription followed through forwards, so a chain
+    /// that comes back to one of them, or outgrows
+    /// [`crate::reroute::MAX_HOPS`], ends instead of looping.
+    visited: Vec<String>,
 }
 
 impl Subscription {
@@ -250,6 +254,7 @@ impl Subscription {
         };
         let monitor = EventMonitor::new(&paths.dir).ok();
         Ok(Self {
+            visited: vec![paths.handle.clone()],
             paths,
             stores,
             cursor,
@@ -405,6 +410,20 @@ impl Subscription {
     /// first record.
     fn forward_to(&mut self, handle: &str) -> Result<()> {
         let from = self.paths.handle.clone();
+        if self.visited.iter().any(|seen| seen == handle)
+            || self.visited.len() > crate::reroute::MAX_HOPS
+        {
+            self.cursor
+                .pending
+                .push_back(Item::Terminal(Outcome::Failed {
+                    reason: format!(
+                        "run {from} forwards to {handle}, in a cycle or past {} hops",
+                        crate::reroute::MAX_HOPS
+                    ),
+                }));
+            return Ok(());
+        }
+        self.visited.push(handle.to_owned());
         let paths = RunPaths::from_dir(handle.to_owned(), self.paths.dir.with_file_name(handle));
         let mut options = self.cursor.options.clone();
         options.after = 0;

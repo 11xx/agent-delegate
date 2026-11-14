@@ -763,7 +763,8 @@ notes describe each observation without ids. Observations emit lifecycle log
 order followed by source-row order, with no shared causal clock. The terminal
 item follows the final source drain and includes retained exit annotations.
 A run a reroute interrupted has no terminal item: the subscription yields
-Forwarded {from, to} and continues on the run doing the work.
+Forwarded {from, to} and continues on the run doing the work; a chain that
+returns to a run it passed, or passes 64 hops, ends with a Failed terminal.
 cursor() returns a private serde checkpoint
 including queued rows and pending tools, using the structured surface
 agent-delegate-subscription-cursor/1. Unlimited bounds use absent options and

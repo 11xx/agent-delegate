@@ -3065,7 +3065,9 @@ starts at the beginning or resumes a serde `Cursor`; `next(timeout)` returns an
 `Item::Event`, `Item::Exchange`, `Item::Forwarded { from, to }` or
 `Item::Terminal`. A run a reroute interrupted yields no terminal item: the
 subscription yields `Item::Forwarded` and continues on the run doing the
-work, from its first record, and `handle()` names the run it follows. `cursor()` checkpoints the
+work, from its first record, and `handle()` names the run it follows. A
+chain that comes back to a run it passed, or passes 64 hops, ends with a
+`Failed` terminal outcome. `cursor()` checkpoints the
 position after the last consumed item, including unread queued rows and pending
 tool calls. The cursor uses `agent-delegate-subscription-cursor/1`; retain it
 privately because it contains source text. Unlimited text and tail bounds use

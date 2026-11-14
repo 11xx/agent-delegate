@@ -29,7 +29,7 @@ pub const RECORD_SCHEMA: &str = "agent-delegate-route-record/1";
 const RECORD_FILE: &str = "route.json";
 const LOCK_FILE: &str = ".route.lock";
 /// A forwarding chain longer than this is refused as a cycle.
-const MAX_HOPS: usize = 64;
+pub const MAX_HOPS: usize = 64;
 const POLL: Duration = Duration::from_millis(50);
 
 /// How a route change reached the backend.
