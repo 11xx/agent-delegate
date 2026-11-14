@@ -607,6 +607,7 @@ impl Launcher {
         paths: &RunPaths,
         turn: &Turn,
     ) -> Result<StopReason> {
+        let mut paths = paths.clone();
         let mut lifecycle = Subscription::open(
             paths.clone(),
             crate::exchange::Stores::from_env(),
@@ -618,6 +619,15 @@ impl Launcher {
                 return Ok(StopReason::Cancelled);
             }
             match lifecycle.next(FOLLOW_POLL) {
+                // The run's work continues in another run, which this turn
+                // binds and follows to its end as it followed this one.
+                Some(Item::Forwarded { from, to }) => {
+                    turn.bind(&to)?;
+                    turn.update(Update::AgentMessage(format!(
+                        "The run {from} was rerouted: its turn was interrupted and its session resumed as run {to}, which this conversation follows from here.\n\n"
+                    )));
+                    paths = self.runs().paths(&to)?;
+                }
                 Some(Item::Terminal(Outcome::Failed { reason })) => {
                     turn.update(Update::AgentMessage(subprocess::redact(&format!(
                         "The run {} cannot be followed either: {reason}. `agent-delegate status {}` shows it.",
@@ -626,10 +636,10 @@ impl Launcher {
                     return Ok(StopReason::EndTurn);
                 }
                 Some(Item::Terminal(outcome)) => {
-                    for text in ending(paths, &outcome, false) {
+                    for text in ending(&paths, &outcome, false) {
                         turn.update(Update::AgentMessage(text));
                     }
-                    deliver(session, paths);
+                    deliver(session, &paths);
                     return Ok(StopReason::EndTurn);
                 }
                 None if lifecycle.is_finished() => return Ok(StopReason::EndTurn),

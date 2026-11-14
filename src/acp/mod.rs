@@ -181,7 +181,9 @@
 //! `--profile` and `--variant` of the run's own profile.
 //! A followed run that a reroute interrupted forwards: the turn binds the
 //! run that continues its work, says so in the thread and follows that run
-//! to its end, and later input goes to it. A resume is reserved like a first launch: while another
+//! to its end, by its recording or, when that cannot be read, by its
+//! lifecycle, reporting and acknowledging that run's result; later input
+//! goes to it. A resume is reserved like a first launch: while another
 //! launch on the thread is reserved the prompt waits, and when that launch
 //! moved the conversation to a newer run, the prompt is input to that run.
 //!

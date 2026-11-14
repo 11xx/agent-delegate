@@ -3513,3 +3513,56 @@ fn a_rerouted_run_is_bound_and_followed_by_the_front() {
     assert!(text.contains("final: "), "{text}");
     front.close();
 }
+
+/// Claim: a turn following a run by its lifecycle, because its recording
+/// cannot be read, follows a reroute too: it binds the run that continues
+/// the work, reports that run's ending and acknowledges that run for its
+/// consumer. Rejects a turn that reports and acknowledges the interrupted
+/// run while the continuation goes unbound.
+#[test]
+fn an_unreadable_run_rerouted_is_followed_into_its_continuation() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("gate");
+    let mut front = fixture.start_launching(&[("BACKEND_GATE", gate.to_str().unwrap())]);
+    let session = launching_session(&mut front, &fixture);
+    let id = front.start_prompt(
+        &session,
+        "agent-delegate: run --no-steerable\n\nscenario: huge\nscenario: hold\nlook around",
+    );
+    front.until(&session, "the recording failure", |update| {
+        agent_chunk(update).is_some_and(|chunk| {
+            chunk.contains("cannot be read") || chunk.contains("could not be followed")
+        })
+    });
+    let [old] = <[String; 1]>::try_from(fixture.handles(&session)).unwrap();
+    let output = fixture
+        .command()
+        .args(["reroute", &old, "--variant", "quick", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["applied"], "resumed", "{answer}");
+    let new = answer["run"].as_str().unwrap().to_owned();
+    let answered = front.answer(id);
+    assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+    assert_eq!(fixture.handles(&session), vec![old.clone(), new.clone()]);
+    let text = front.agent_text(&session);
+    assert!(
+        text.contains(&format!("The run {old} was rerouted")),
+        "{text}"
+    );
+    assert!(text.contains("do not start it over"), "{text}");
+    assert!(
+        fixture
+            .events(&new)
+            .iter()
+            .any(|event| event["kind"] == "acknowledged"),
+        "the continuation was not acknowledged"
+    );
+    front.close();
+}
