@@ -96,7 +96,7 @@ quota and review-tier evidence required by the ordinary backend resolver.
 Treat a CoS report as auxiliary evidence until the lead verifies it.
 
 For request shapes, follow-up commands and local agent setup, see
-[`skills/cos-bridge/SKILL.md`](skills/cos-bridge/SKILL.md).
+[`skills/cos-bridge/SKILL.md`](../skills/cos-bridge/SKILL.md).
 
 ## Managed swarms
 
