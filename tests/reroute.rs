@@ -1364,6 +1364,142 @@ fn a_continuation_that_never_finished_launching_is_failed_not_forwarded_to() {
     assert_eq!(fixture.lines("launches.jsonl").len(), 1);
 }
 
+/// Claim: on a run whose reroute was abandoned after its interrupt ended
+/// it, every terminal view keeps the run's own outcome and adds the
+/// abandonment from the run's record, with its reason and the exact command
+/// that continues the session, and that command does: `wait --json`,
+/// `follow --json`'s summary, `exchange` (snapshot and `--follow`, the run
+/// subscription's terminal item) and `status --json`. Rejects views that
+/// show the reroute's own interrupt as a plain cancellation with no way on.
+#[test]
+fn terminal_views_of_an_abandoned_reroute_say_how_to_continue() {
+    let fixture = Fixture::new();
+    let old = fixture.run(
+        "codex",
+        &[
+            "--no-steerable",
+            "--no-watch",
+            "--arc",
+            "--change",
+            "change-1",
+        ],
+    );
+    fixture.open("block-dispatch");
+    let mut reroute = fixture.spawn(&["reroute", &old, "--variant", "high", "--json"]);
+    fixture.wait_for("the continuation's dispatch", || {
+        fixture.root.join("at-dispatch").exists()
+    });
+    let handoff = fixture.handoff_pid(&old).expect("no handoff process");
+    kill(handoff);
+    reroute.kill().unwrap();
+    reroute.wait().unwrap();
+    fixture.wait_for("the handoff's end", || !is_alive(handoff as u64));
+    let resume = format!("agent-delegate resume {old} --variant high --brief ");
+    let carries = |notice: &Value, view: &str| {
+        assert!(
+            notice["resume"]
+                .as_str()
+                .is_some_and(|command| command.starts_with(&resume)),
+            "{view}: {notice}"
+        );
+        let message = notice["message"].as_str().unwrap_or_default();
+        assert!(message.contains("which was abandoned"), "{view}: {notice}");
+        assert!(message.contains(&resume), "{view}: {notice}");
+    };
+
+    let waited = finish_all(
+        vec![fixture.spawn_wait(&old)],
+        Duration::from_secs(30),
+        "wait",
+    )
+    .remove(0);
+    let answer: Value = serde_json::from_slice(&waited.stdout).unwrap();
+    carries(&answer["abandoned_reroute"], "wait");
+    assert!(
+        text(&waited.stderr).contains(&resume),
+        "{}",
+        text(&waited.stderr)
+    );
+
+    let followed = fixture.invoke(&["follow", &old, "--json"]);
+    let summary: Value = text(&followed.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|row| row["kind"] == "summary")
+        .unwrap_or_else(|| panic!("no summary: {}", text(&followed.stdout)));
+    assert_eq!(summary["terminal"], "cancelled", "{summary}");
+    carries(&summary["abandoned_reroute"], "follow");
+
+    for args in [
+        vec!["exchange", &old, "--json"],
+        vec!["exchange", &old, "--follow", "--json"],
+    ] {
+        let shown = fixture.invoke(&args);
+        let row: Value = text(&shown.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|row| row["kind"] == "abandoned-reroute")
+            .unwrap_or_else(|| panic!("{args:?}: {}", text(&shown.stdout)));
+        carries(&row, &format!("{args:?}"));
+    }
+
+    let status = fixture.status(&old);
+    carries(&status["route"]["abandoned_reroute"], "status");
+    let shown = fixture.invoke(&["status", &old]);
+    assert!(
+        text(&shown.stdout).contains(&resume),
+        "{}",
+        text(&shown.stdout)
+    );
+
+    // The command as printed, run by a shell that finds agent-delegate on
+    // PATH.
+    let command = answer["abandoned_reroute"]["resume"].as_str().unwrap();
+    let binary = Path::new(env!("CARGO_BIN_EXE_agent-delegate"));
+    let mut path = OsString::from(binary.parent().unwrap());
+    path.push(":");
+    path.push(&fixture.bin);
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap());
+    fs::remove_file(fixture.root.join("block-dispatch")).unwrap();
+    let resumed = Command::new("sh")
+        .arg("-c")
+        .arg(format!("{command} --no-steerable --no-watch"))
+        .envs(
+            fixture
+                .command()
+                .get_envs()
+                .filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned()))),
+        )
+        .env("PATH", path)
+        .current_dir(&fixture.repo)
+        .output()
+        .unwrap();
+    assert!(resumed.status.success(), "{}", text(&resumed.stderr));
+    fixture.wait_for("the resumed launch", || {
+        fixture.lines("launches.jsonl").len() == 2
+    });
+    let launch = &fixture.lines("launches.jsonl")[1];
+    let argv: Vec<&str> = launch["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    assert!(argv.contains(&"resume"), "{argv:?}");
+    assert!(
+        argv.contains(&"model_reasoning_effort=\"high\""),
+        "{argv:?}"
+    );
+    assert!(
+        launch["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("do not start it over"),
+        "{launch}"
+    );
+}
+
 /// Claim: a continuation's supervisor that is still starting when its
 /// handoff dies, held after its first check that the run has not ended and
 /// before its launch fence, starts no backend once recovery has abandoned

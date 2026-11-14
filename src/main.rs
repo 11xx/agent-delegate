@@ -3574,6 +3574,7 @@ fn route_status(paths: &RunPaths, meta: &RunMeta) -> serde_json::Value {
         "forwarded_to": record.forwarded_to,
         "reservation": reservation,
         "abandoned": record.abandoned,
+        "abandoned_reroute": agent_delegate::reroute::abandoned_reroute(paths).map(|notice| notice.json()),
     })
 }
 
@@ -3631,6 +3632,9 @@ fn render_route_status(paths: &RunPaths) -> Option<String> {
             abandoned.command_id,
             abandoned.reason
         ));
+    }
+    if let Some(notice) = agent_delegate::reroute::abandoned_reroute(paths) {
+        lines.push(notice.text);
     }
     if let Some(reservation) = &record.reservation {
         let state = handoff_state(paths);
@@ -3856,12 +3860,15 @@ fn reroute_once(
                 agent_delegate::reroute::Forward::To(_) => {
                     settled_reroute(store, paths, command_id)
                 }
-                _ => bail!(
-                    "run {} was not rerouted: {}",
-                    paths.handle,
-                    abandoned_reason(paths, command_id)
-                        .unwrap_or_else(|| "its reservation was withdrawn".to_owned())
-                ),
+                _ => match agent_delegate::reroute::abandoned_reroute(paths) {
+                    Some(notice) => bail!("{}", notice.text),
+                    None => bail!(
+                        "run {} was not rerouted: {}",
+                        paths.handle,
+                        abandoned_reason(paths, command_id)
+                            .unwrap_or_else(|| "its reservation was withdrawn".to_owned())
+                    ),
+                },
             };
         }
         match agent_delegate::reroute::recover(paths, &lock)? {
@@ -3904,6 +3911,7 @@ fn reroute_once(
         label: agent_delegate::reroute::continuation_label(&meta.label, &paths.handle, command_id),
         interrupt: format!("{command_id}-interrupt"),
         route: serde_json::to_value(&route)?,
+        selection: reroute_selection(args),
         requester: requester.clone(),
         reason: String::new(),
         on_behalf_of: coordinate.clone(),
@@ -3941,6 +3949,35 @@ fn reroute_once(
     hand_off(store, paths, command_id, lock)
 }
 
+/// The route-selection arguments of `args`, as `resume` takes them.
+fn reroute_selection(args: &RerouteArgs) -> Vec<String> {
+    let mut words = Vec::new();
+    if let Some(variant) = &args.variant {
+        words.extend(["--variant".to_owned(), variant.clone()]);
+    }
+    let directed = &args.directed;
+    for (flag, value) in [
+        ("--model", &directed.model),
+        ("--effort", &directed.effort),
+        ("--provider", &directed.provider),
+        ("--reason", &directed.reason),
+    ] {
+        if let Some(value) = value {
+            words.extend([flag.to_owned(), value.clone()]);
+        }
+    }
+    for (flag, set) in [
+        ("--allow-experimental", args.allow_experimental),
+        ("--operator-named", args.operator_named),
+        ("--allow-cross-pool", args.allow_cross_pool),
+    ] {
+        if set {
+            words.push(flag.to_owned());
+        }
+    }
+    words
+}
+
 /// Start the handoff of `command_id`'s reservation of `paths` and answer how
 /// it settled: forwarded to its continuation, or withdrawn with its reason.
 fn hand_off(
@@ -3959,6 +3996,9 @@ fn hand_off(
                 return settled_reroute(store, paths, command_id);
             }
             agent_delegate::reroute::Forward::None => {
+                if let Some(notice) = agent_delegate::reroute::abandoned_reroute(paths) {
+                    bail!("{}", notice.text);
+                }
                 let why = abandoned_reason(paths, command_id)
                     .unwrap_or_else(|| format!("its handoff process ended with {status}"));
                 bail!("run {} was not rerouted: {why}", paths.handle);
@@ -4483,8 +4523,8 @@ fn reroute_handoff(run_dir: &Path, command_id: &str) -> Result<()> {
                 &paths,
                 command_id,
                 &format!(
-                    "the run was interrupted, and its session could not be resumed under {}#{} ({error:#}) nor under its own route ({fallback:#}); the session is kept, and resuming it continues the work: agent-delegate resume {} --variant VARIANT --brief FILE",
-                    requested.model, requested.effort, paths.handle
+                    "the run was interrupted, and its session could not be resumed under {}#{} ({error:#}) nor under its own route ({fallback:#})",
+                    requested.model, requested.effort
                 ),
             );
             return Ok(());
@@ -4873,13 +4913,8 @@ fn command_wait(args: WaitArgs) -> Result<Option<i32>> {
                     continue;
                 }
                 agent_delegate::reroute::Forward::None => {
-                    if let Some(abandoned) =
-                        agent_delegate::reroute::abandoned_after_interrupt(&paths)
-                    {
-                        eprintln!(
-                            "agent-delegate: {} was interrupted by reroute {}, which was abandoned: {}",
-                            paths.handle, abandoned.command_id, abandoned.reason
-                        );
+                    if let Some(notice) = agent_delegate::reroute::abandoned_reroute(&paths) {
+                        eprintln!("agent-delegate: {}", notice.text);
                     }
                 }
             }
@@ -5250,6 +5285,7 @@ fn wait_json(paths: &RunPaths, exit: &ExitRecord) -> Result<serde_json::Value> {
         "log_excerpt": if report.is_none() { agent_delegate::log_excerpt(&paths.log).unwrap_or_default() } else { String::new() },
         "report": report,
         "usage": agent_delegate::usage::run_usage(paths),
+        "abandoned_reroute": agent_delegate::reroute::abandoned_reroute(paths).map(|notice| notice.json()),
     }))
 }
 

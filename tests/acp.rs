@@ -3655,3 +3655,73 @@ fn a_stop_during_an_unsettled_reroute_stays_pending_and_reaches_it() {
     assert_eq!(runs.len(), 1, "a continuation started after the Stop");
     front.close();
 }
+
+/// Claim: a turn following a run whose reroute was abandoned after its
+/// interrupt ended it shows the run's own outcome, then the abandonment with
+/// its reason and the command that continues the session, and ends
+/// `refusal`, since the work stopped short of what was asked. Rejects a
+/// turn that reports the reroute's interrupt as a cancellation and ends
+/// `end_turn` with no way on.
+#[test]
+fn a_turn_on_an_abandoned_reroute_says_how_to_continue() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start_launching(&[]);
+    let session = launching_session(&mut front, &fixture);
+    let (id, old) = holding(
+        &mut front,
+        &fixture,
+        &session,
+        "agent-delegate: run --no-steerable\n\nscenario: hold\nwait here",
+    );
+    let hold = fixture.root.join("hold-supervisor");
+    fs::write(&hold, "").unwrap();
+    let mut reroute = fixture
+        .command()
+        .args(["reroute", &old, "--variant", "quick", "--json"])
+        .env(
+            "AGENT_DELEGATE_SUPERVISOR_HOLD",
+            format!("before-fence:{}", hold.display()),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for("the continuation's supervisor", || {
+        fixture.root.join("hold-supervisor.reached").exists()
+    });
+    let run_dir = fixture.run_file(&old, "");
+    let handoff = fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .find_map(|entry| {
+            let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+            let cmdline = fs::read(entry.path().join("cmdline")).ok()?;
+            let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
+            let dir = run_dir.to_str()?.trim_end_matches('/');
+            (args.contains(&b"__reroute".as_slice()) && args.contains(&dir.as_bytes()))
+                .then_some(pid)
+        })
+        .expect("no handoff process");
+    // SAFETY: kill(2) on the handoff process this test found running.
+    unsafe {
+        libc::kill(handoff, libc::SIGKILL);
+    }
+    reroute.kill().unwrap();
+    reroute.wait().unwrap();
+    let answered = front.answer(id);
+    assert_eq!(answered["result"]["stopReason"], "refusal", "{answered}");
+    let text = front.agent_text(&session);
+    assert!(
+        text.contains(&format!("The run {old} was cancelled")),
+        "{text}"
+    );
+    assert!(text.contains("which was abandoned"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "agent-delegate resume {old} --variant quick --brief "
+        )),
+        "{text}"
+    );
+    fs::remove_file(&hold).unwrap();
+    front.close();
+}

@@ -145,6 +145,9 @@ impl Output {
 pub enum StopReason {
     EndTurn,
     Cancelled,
+    /// The agent will not carry the work further as it was asked: the run's
+    /// work stopped short, and its last message says how to continue it.
+    Refusal,
 }
 
 impl StopReason {
@@ -152,6 +155,7 @@ impl StopReason {
         match self {
             Self::EndTurn => "end_turn",
             Self::Cancelled => "cancelled",
+            Self::Refusal => "refusal",
         }
     }
 }

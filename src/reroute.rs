@@ -40,6 +40,9 @@ const ROUTE_LOCK_FILE: &str = ".reroute.lock";
 /// Where the processes carrying out a run's reservations write their
 /// diagnostics.
 const HANDOFF_LOG: &str = "reroute.log";
+/// The brief an abandoned reroute's continuation would have had, which its
+/// resume command passes.
+const RESUME_BRIEF: &str = "reroute-resume-brief.md";
 /// A forwarding chain longer than this is refused as a cycle.
 pub const MAX_HOPS: usize = 64;
 const POLL: Duration = Duration::from_millis(50);
@@ -158,6 +161,10 @@ pub struct Reservation {
     pub interrupt: String,
     /// The route asked for, as a run record stores it.
     pub route: serde_json::Value,
+    /// The route-selection arguments the reroute was given, which the
+    /// command resuming the session after an abandoned reroute repeats.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selection: Vec<String>,
     pub requester: Option<Caller>,
     /// Why the change could not be applied on the live session.
     pub reason: String,
@@ -193,9 +200,123 @@ pub struct Abandoned {
     pub command_id: String,
     pub at: DateTime<Utc>,
     pub reason: String,
-    /// Whether the reroute's own interrupt had ended the run: its work then
-    /// stopped there, and resuming its session continues it.
+    /// Whether the reroute's own interrupt had ended the run when it was
+    /// withdrawn.
     pub interrupted: bool,
+    /// The command id of the reroute's interrupt, by which a later end of
+    /// the run is known as the reroute's.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub interrupt: String,
+    /// The command that resumes the run's session under the route the
+    /// reroute asked for, with the brief its continuation would have had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
+}
+
+/// What every terminal view of a run says when the run's end was the
+/// interrupt of a reroute that was then abandoned: the run's own outcome is
+/// unchanged, and this says why the work stopped and how it continues.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbandonedReroute {
+    pub record: Abandoned,
+    /// One paragraph naming the reroute, its reason and the resume command.
+    pub text: String,
+}
+
+impl AbandonedReroute {
+    /// The notice as JSON: `command_id`, `at`, `reason`, `resume` and
+    /// `message`, the text.
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "command_id": self.record.command_id,
+            "at": self.record.at,
+            "reason": self.record.reason,
+            "resume": self.record.resume,
+            "message": self.text,
+        })
+    }
+}
+
+/// The notice for run `paths` when its end was the interrupt of a reroute
+/// that was abandoned, and none otherwise.
+pub fn abandoned_reroute(paths: &RunPaths) -> Option<AbandonedReroute> {
+    let record = read(paths).ok()?.abandoned.pop()?;
+    let meta = paths.read_meta().ok()?;
+    let exit = paths.read_exit().ok()??;
+    let ours = record.interrupted
+        || (!record.interrupt.is_empty()
+            && meta.cancel_signal_command_id.as_deref() == Some(record.interrupt.as_str())
+            && exit.kind.as_deref() == Some("cancelled"));
+    if !ours {
+        return None;
+    }
+    let mut text = format!(
+        "Run {} was interrupted by reroute {}, which was abandoned: {}.",
+        paths.handle,
+        record.command_id,
+        record.reason.trim_end_matches('.')
+    );
+    if let Some(resume) = &record.resume {
+        text.push_str(&format!(
+            " Its session is kept; this continues the work: {resume}"
+        ));
+    }
+    Some(AbandonedReroute { record, text })
+}
+
+/// The command that resumes `paths`'s session with the brief at `brief`,
+/// selecting its route with `selection`, the reroute's own arguments, or,
+/// when it gave none, with what `route` records.
+fn resume_command(paths: &RunPaths, selection: &[String], route: &Route, brief: &Path) -> String {
+    let mut words = vec![
+        "agent-delegate".to_owned(),
+        "resume".to_owned(),
+        paths.handle.clone(),
+    ];
+    match route.selection_kind {
+        _ if !selection.is_empty() => words.extend(selection.iter().cloned()),
+        SelectionKind::Resolved => {
+            if let Some((_, variant)) = route.profile.split_once(':') {
+                if variant != "default" {
+                    words.extend(["--variant".to_owned(), variant.to_owned()]);
+                }
+            }
+        }
+        SelectionKind::OperatorDirected | SelectionKind::OperatorEscalation => {
+            words.extend([
+                "--model".to_owned(),
+                route
+                    .canonical_model
+                    .clone()
+                    .unwrap_or_else(|| route.model.clone()),
+                "--effort".to_owned(),
+                route.effort.clone(),
+                "--provider".to_owned(),
+                route.provider.clone(),
+                "--reason".to_owned(),
+                "continue the work an abandoned reroute interrupted".to_owned(),
+            ]);
+        }
+    }
+    words.extend(["--brief".to_owned(), brief.display().to_string()]);
+    words
+        .iter()
+        .map(|word| shell_word(word))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `word` quoted for a POSIX shell when it needs it.
+fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./:#=@%+,".contains(c));
+    if plain {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
 }
 
 /// A run's `route.json`.
@@ -457,12 +578,9 @@ pub fn conclude(paths: &RunPaths, _lock: &RouteLock, withdraw_in_flight: bool) -
     });
     let candidates = labelled_continuations(paths, &reservation.label)?;
     if !candidates.is_empty() {
-        let lost = format!(
-            "the reroute's handoff ended before the launch of its continuation completed{}",
-            resume_hint(paths)
-        );
+        let lost = "the reroute's handoff ended before the launch of its continuation completed";
         return Ok(
-            match settle_launches(paths, candidates, &reservation, &lost)? {
+            match settle_launches(paths, candidates, &reservation, lost)? {
                 Launches::InProgress => Forward::Pending,
                 Launches::Continuation(next) => {
                     complete(paths, &next, &reservation)?;
@@ -472,7 +590,7 @@ pub fn conclude(paths: &RunPaths, _lock: &RouteLock, withdraw_in_flight: bool) -
                     abandon(
                         paths,
                         &reservation.command_id,
-                        cancelled.as_deref().unwrap_or(&lost),
+                        cancelled.as_deref().unwrap_or(lost),
                     );
                     Forward::None
                 }
@@ -481,32 +599,17 @@ pub fn conclude(paths: &RunPaths, _lock: &RouteLock, withdraw_in_flight: bool) -
     }
     let why = match interruption(paths, &reservation)? {
         Interruption::InFlight if !withdraw_in_flight => return Ok(Forward::Pending),
-        Interruption::InFlight => format!(
-            "the run had not ended since the reroute interrupted it; the reroute is withdrawn and the run keeps its route, and if the interrupt still ends it, resuming its session continues the work: agent-delegate resume {} --variant VARIANT --brief FILE",
-            paths.handle
-        ),
+        Interruption::InFlight => "the run had not ended since the reroute interrupted it; the reroute is withdrawn and the run keeps its route unless the interrupt still ends it".to_owned(),
         Interruption::NotStarted => {
             "the reroute ended before it interrupted the run, which keeps its route".to_owned()
         }
         Interruption::Overtaken(why) => why,
         Interruption::Ours => cancelled.unwrap_or_else(|| {
-            format!(
-                "the reroute's handoff ended after it interrupted the run and before it launched the continuation{}",
-                resume_hint(paths)
-            )
+            "the reroute's handoff ended after it interrupted the run and before it launched the continuation".to_owned()
         }),
     };
     abandon(paths, &reservation.command_id, &why);
     Ok(Forward::None)
-}
-
-/// How a person continues the work of an interrupted run whose reroute was
-/// abandoned.
-fn resume_hint(paths: &RunPaths) -> String {
-    format!(
-        "; the session is kept, and resuming it continues the work: agent-delegate resume {} --variant VARIANT --brief FILE",
-        paths.handle
-    )
 }
 
 /// The runs launched under a reservation's label, settled.
@@ -724,11 +827,20 @@ pub fn record_cancel(paths: &RunPaths, command_id: &str) -> Result<bool> {
 /// Withdraw `command_id`'s reservation of `paths`, recording why on the
 /// run: the run's end, if it ended, is the work's end.
 pub fn abandon(paths: &RunPaths, command_id: &str, reason: &str) {
-    let interrupted = read(paths)
+    let reservation = read(paths)
         .ok()
         .and_then(|record| record.reservation)
-        .filter(|reservation| reservation.command_id == command_id)
-        .is_some_and(|reservation| interrupted_by_reroute(paths, &reservation).unwrap_or(false));
+        .filter(|reservation| reservation.command_id == command_id);
+    let interrupted = reservation
+        .as_ref()
+        .is_some_and(|reservation| interrupted_by_reroute(paths, reservation).unwrap_or(false));
+    let interrupt = reservation
+        .as_ref()
+        .map(|reservation| reservation.interrupt.clone())
+        .unwrap_or_default();
+    let resume = reservation
+        .as_ref()
+        .and_then(|reservation| resume_brief(paths, reservation).ok());
     let withdrawn = update(paths, |record| {
         let ours = record
             .reservation
@@ -741,6 +853,8 @@ pub fn abandon(paths: &RunPaths, command_id: &str, reason: &str) {
                 at: Utc::now(),
                 reason: reason.to_owned(),
                 interrupted,
+                interrupt: interrupt.clone(),
+                resume: resume.clone(),
             });
         }
         Ok(ours)
@@ -754,14 +868,30 @@ pub fn abandon(paths: &RunPaths, command_id: &str, reason: &str) {
     }
 }
 
-/// The abandoned reroute whose own interrupt ended the run, if one did.
-pub fn abandoned_after_interrupt(paths: &RunPaths) -> Option<Abandoned> {
-    read(paths)
-        .ok()?
-        .abandoned
-        .into_iter()
-        .rev()
-        .find(|abandoned| abandoned.interrupted)
+/// Write the brief `reservation`'s continuation would have had beside the
+/// run, answering the command that resumes the session with it under the
+/// route the reroute asked for.
+fn resume_brief(paths: &RunPaths, reservation: &Reservation) -> Result<String> {
+    let requested = reservation.route()?;
+    let from = paths.read_meta()?.route;
+    let text = continuation_brief(
+        &from,
+        &requested,
+        true,
+        reservation
+            .trailer
+            .as_ref()
+            .map(|(old, new)| (old.as_str(), new.as_str())),
+        reservation.message.as_deref(),
+    );
+    let brief = paths.dir.join(RESUME_BRIEF);
+    std::fs::write(&brief, text).with_context(|| format!("write {}", brief.display()))?;
+    Ok(resume_command(
+        paths,
+        &reservation.selection,
+        &requested,
+        &brief,
+    ))
 }
 
 /// Bind `to`, the continuation of `from`'s reservation: hand the completion

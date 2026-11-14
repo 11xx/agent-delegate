@@ -189,7 +189,13 @@
 //! continuation. A handoff that has not settled within the wait
 //! (`AGENT_DELEGATE_ACP_FORWARD_WAIT_MS`, 60 seconds by default) fails the
 //! cancel, which stays pending and is tried again, while the reroute
-//! carries the recorded cancel to the work. A resume is reserved like a first launch: while another
+//! carries the recorded cancel to the work. A followed run whose end was the
+//! interrupt of a reroute that was then abandoned reports its own outcome,
+//! then the abandonment with its reason and the command that resumes the
+//! session ([`crate::reroute::abandoned_reroute`]), and the turn ends
+//! `refusal`: the work stopped short of what was asked, which `end_turn`
+//! would report as done and `cancelled` as a Stop the client did not send.
+//! A resume is reserved like a first launch: while another
 //! launch on the thread is reserved the prompt waits, and when that launch
 //! moved the conversation to a newer run, the prompt is input to that run.
 //!

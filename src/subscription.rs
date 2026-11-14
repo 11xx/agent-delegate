@@ -123,6 +123,22 @@ pub enum Outcome {
     Failed { reason: String },
 }
 
+/// `outcome`, with the notice of the abandoned reroute whose interrupt ended
+/// the run at `paths` added to its data as `abandoned_reroute`; the outcome
+/// the run recorded is otherwise unchanged.
+fn with_abandoned_reroute(paths: &RunPaths, outcome: Outcome) -> Outcome {
+    match (outcome, crate::reroute::abandoned_reroute(paths)) {
+        (Outcome::Ended { event, mut data }, Some(notice)) => {
+            if !data.is_object() {
+                data = serde_json::json!({});
+            }
+            data["abandoned_reroute"] = notice.json();
+            Outcome::Ended { event, data }
+        }
+        (outcome, _) => outcome,
+    }
+}
+
 /// Opaque, versioned serde checkpoint returned after the last consumed item.
 #[derive(Clone, Debug)]
 pub struct Cursor {
@@ -397,10 +413,10 @@ impl Subscription {
                 // The run is being rerouted: its end is not the work's.
                 crate::reroute::Forward::Pending => {}
                 crate::reroute::Forward::To(handle) => self.forward_to(&handle)?,
-                crate::reroute::Forward::None => self
-                    .cursor
-                    .pending
-                    .push_back(Item::Terminal(outcome.clone())),
+                crate::reroute::Forward::None => {
+                    let outcome = with_abandoned_reroute(&self.paths, outcome.clone());
+                    self.cursor.pending.push_back(Item::Terminal(outcome));
+                }
             }
         }
         Ok(())

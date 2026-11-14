@@ -971,10 +971,19 @@ follow-up, the completion watch and the ACP front conclude it, never
 starting a continuation: a run under the label whose launch completed is
 bound (forwarded); otherwise every run under the label whose launch did not
 complete ends launch-failed and the reservation is withdrawn (abandoned),
-recorded in route.json's abandoned list with its reason and whether the
-reroute's interrupt had ended the run, whose kept session resume HANDLE
---variant VARIANT --brief FILE continues; wait then says the reroute was
-abandoned. A run the reroute signalled that has not ended keeps the
+recorded in route.json's abandoned list with its reason, whether the
+reroute's interrupt had ended the run, and the resume command that continues
+the kept session under the route asked for, with the brief its continuation
+would have had (reroute-resume-brief.md in the run directory). A run whose
+end was the interrupt of an abandoned reroute keeps its cancelled outcome,
+and every terminal view adds the abandonment: a paragraph naming the
+reroute, its reason and the resume command, and the JSON abandoned_reroute
+{command_id, at, reason, resume, message}, on wait (stderr and --json),
+follow --json's summary, status (route.abandoned_reroute), a run
+subscription's terminal item (data), exchange (an abandoned-reroute row) and
+the ACP front, which shows the paragraph and ends the turn refusal: the work
+stopped short of what was asked, which end_turn would hide and cancelled
+would blame on the client. A run the reroute signalled that has not ended keeps the
 reservation pending; status shows it (route.reservation with stage
 not-interrupted, interrupting, interrupted or overtaken, and handoff running
 or gone), cancel stops the work, and repeating the reroute with the same
@@ -1012,7 +1021,8 @@ applied (live, resumed or partial), run, continued_by, on_behalf_of, reason,
 requested} with from, to and requested {profile, backend, provider, model,
 effort, selection_kind}; reservation {command_id, since, label, interrupt,
 route, requester, reason, on_behalf_of, trailer, message, cancel {command_id,
-at}}; abandoned [{command_id, at, reason, interrupted}]. A continuation's
+at}, selection (the route arguments, repeated by the resume command)};
+abandoned [{command_id, at, reason, interrupted, interrupt, resume}]. A continuation's
 history is written before the old run links to it, so status on either
 handle shows the route in force and every change (JSON: route {in_force,
 changes, forwarded_from, forwarded_to, reservation, abandoned}). Events mark

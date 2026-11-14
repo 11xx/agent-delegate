@@ -555,7 +555,7 @@ impl Launcher {
                         turn.update(Update::AgentMessage(text));
                     }
                     deliver(session, &paths);
-                    return Ok(StopReason::EndTurn);
+                    return Ok(stop_reason(&outcome));
                 }
                 None if follower.subscription.is_finished() => {
                     follower.save(&sessions, &session.session);
@@ -654,7 +654,7 @@ impl Launcher {
                         turn.update(Update::AgentMessage(text));
                     }
                     deliver(session, &paths);
-                    return Ok(StopReason::EndTurn);
+                    return Ok(stop_reason(&outcome));
                 }
                 None if lifecycle.is_finished() => return Ok(StopReason::EndTurn),
                 _ => {}
@@ -1098,7 +1098,22 @@ fn ending(paths: &RunPaths, outcome: &Outcome, answered: bool) -> Vec<String> {
         }));
     }
     texts.extend(outcome_message(handle, outcome));
+    if let Outcome::Ended { data, .. } = outcome {
+        if let Some(message) = data["abandoned_reroute"]["message"].as_str() {
+            texts.push(format!("\n\n{message}"));
+        }
+    }
     texts
+}
+
+/// How a turn that followed a run to `outcome` ends: `refusal` when the
+/// run's end was the interrupt of an abandoned reroute, so the work stopped
+/// short of what was asked, and `end_turn` otherwise.
+fn stop_reason(outcome: &Outcome) -> StopReason {
+    match outcome {
+        Outcome::Ended { data, .. } if data["abandoned_reroute"].is_object() => StopReason::Refusal,
+        _ => StopReason::EndTurn,
+    }
 }
 
 /// The final report the run at `paths` retained, when it has one.

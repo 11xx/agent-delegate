@@ -407,6 +407,11 @@ fn summary(
         text.push('\n');
         text.push_str(&crate::usage::render_run_usage(usage));
     }
+    let abandoned = crate::reroute::abandoned_reroute(paths);
+    if let Some(notice) = &abandoned {
+        text.push('\n');
+        text.push_str(&notice.text);
+    }
     emit(
         out,
         json_output,
@@ -414,7 +419,7 @@ fn summary(
         &paths.handle,
         json!({"terminal": terminal.kind, "status": exit.status, "signal": exit.signal, "reason": exit.reason, "duration_secs": duration,
             "report_path": report, "arc_change": arc, "warnings": warnings, "pending_background_work": pending, "remaining_tool_calls": progress.calls, "follow_up": follow_up,
-            "usage": usage}),
+            "usage": usage, "abandoned_reroute": abandoned.as_ref().map(|notice| notice.json())}),
         &text,
     )?;
     Ok(exit.caller_status())

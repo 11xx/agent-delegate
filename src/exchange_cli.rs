@@ -59,6 +59,15 @@ fn source_id(entry: &Entry) -> String {
     format!("source:{hash:016x}")
 }
 
+/// The row saying the run's end was the interrupt of an abandoned reroute,
+/// from its notice.
+fn abandoned_row(notice: Value) -> Value {
+    let mut row = notice;
+    row["rendered"] = row["message"].clone();
+    row["kind"] = json!("abandoned-reroute");
+    row
+}
+
 fn emit(out: &mut impl Write, json_output: bool, handle: &str, mut row: Value) -> Result<()> {
     row["schema"] = json!(SCHEMA);
     row["handle"] = json!(label(handle));
@@ -172,6 +181,16 @@ fn run_inner(
         for row in rows {
             emit(out, options.json_output, handle, row)?;
         }
+        if ended {
+            if let Some(notice) = crate::reroute::abandoned_reroute(&paths) {
+                emit(
+                    out,
+                    options.json_output,
+                    handle,
+                    abandoned_row(notice.json()),
+                )?;
+            }
+        }
         return Ok(status);
     }
     use crate::subscription::{Item, Outcome, Subscription};
@@ -190,7 +209,13 @@ fn run_inner(
                 }
                 emit(out, options.json_output, handle, row)?;
             }
-            Some(Item::Terminal(Outcome::Ended { .. })) => return Ok(0),
+            Some(Item::Terminal(Outcome::Ended { data, .. })) => {
+                if data["abandoned_reroute"].is_object() {
+                    let row = abandoned_row(data["abandoned_reroute"].clone());
+                    emit(out, options.json_output, handle, row)?;
+                }
+                return Ok(0);
+            }
             Some(Item::Terminal(Outcome::Failed { reason })) => {
                 if exchange_failed {
                     return Ok(1);

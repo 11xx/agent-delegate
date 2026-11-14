@@ -1366,7 +1366,6 @@ either records its child, and the reroute is forwarded to that run, or finds
 the run ended and starts no backend. While a supervisor holds the fence the
 reservation stays pending.
 
-
 The reservation outlives the command that made it. Once its handoff is gone,
 the commands that read a run's forwarding conclude it: `wait`,
 `events --follow`, `log --follow`, `follow`, `events --pending`, `cancel`,
@@ -1378,11 +1377,24 @@ never starts a continuation. It ends in one of two states:
 - **abandoned**: anything else. Every run carrying the label whose launch did
   not complete ends `launch-failed`, so nothing waits on it, and the
   reservation is withdrawn. The old run's `abandoned` list records the
-  command, the reason and whether the reroute's own interrupt had ended the
-  run. When it had, the session is kept, and
-  `agent-delegate resume HANDLE --variant VARIANT --brief FILE` continues
-  the work; `wait` on the old handle returns the run's end and says the
-  reroute was abandoned.
+  command, the reason, whether the reroute's own interrupt had ended the
+  run, and the command that resumes the session under the route the reroute
+  asked for, with the brief its continuation would have had
+  (`reroute-resume-brief.md` in the run directory), for example
+  `agent-delegate resume HANDLE --variant high --brief RUN_DIR/reroute-resume-brief.md`.
+
+When a run's end was the interrupt of a reroute that was then abandoned,
+every terminal view of the run keeps the run's own outcome, a cancellation,
+and adds the abandonment: one paragraph naming the reroute, its reason and
+that command, and as JSON an `abandoned_reroute` object (`command_id`, `at`,
+`reason`, `resume`, `message`). `wait` prints the paragraph on stderr and
+the object in `--json`; `follow --json`'s summary, `status` (and
+`route.abandoned_reroute` in `status --json`) and a run subscription's
+terminal item (in its `data`) carry it; `exchange` adds an
+`abandoned-reroute` row; and the ACP front shows the paragraph and ends the
+turn `refusal`, the stop reason ACP offers for work the agent will not
+carry further as asked, since `end_turn` would report the work done and
+`cancelled` a Stop the client did not send.
 
 | The handoff ended | The reservation concludes |
 | --- | --- |
@@ -1455,10 +1467,12 @@ change, `requested` appears when the continuation runs another route than
 the one asked for. While a handoff is under way the record holds
 `reservation`: `command_id`, `since`, `label`, `interrupt` (the interrupt's
 cancel command id), the requested `route`, `requester`, `reason`,
-`on_behalf_of`, `trailer`, `message`, and `cancel` (`command_id`, `at`) once
-a cancel of the work arrived. A published forward keeps that cancel as the
-record's `cancel`. `abandoned` lists the reroutes withdrawn without
-forwarding the run: `command_id`, `at`, `reason` and `interrupted`. The
+`on_behalf_of`, `trailer`, `message`, `selection` (the route arguments the
+reroute was given), and `cancel` (`command_id`, `at`) once a cancel of the
+work arrived. A published forward keeps that cancel as the record's
+`cancel`. `abandoned` lists the reroutes withdrawn without forwarding the
+run: `command_id`, `at`, `reason`, `interrupted`, `interrupt` and `resume`,
+the command that continues the session. The
 continuation's history is written before the old run links to it, so
 `status` on either handle shows the route in force and every change (`route`
 in `status --json`: `in_force`, `changes`, `forwarded_from`, `forwarded_to`,
@@ -3538,6 +3552,7 @@ route.json             # route changes, forwarding links and a handoff's reserva
 .route.lock            # route-record write lock
 .reroute.lock          # route lock: one route change, follow-up queueing or handoff at a time
 reroute.log            # diagnostics of the process carrying out a handoff
+reroute-resume-brief.md  # brief an abandoned reroute's resume command passes
 .launch.lock           # launch fence: supervisor's last exit check to recording its child
 exit                   # written after the child exits
 .arc-bind-claimed      # Arc-enabled runs only, while a bind is in flight or done
