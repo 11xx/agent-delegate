@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::io::BufRead;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -292,27 +292,54 @@ pub fn serve(mut input: impl BufRead, output: Output, config: Config) {
 }
 
 /// Carry out pending cancels when the process is asked to terminate, then
-/// exit with the signal's conventional status. The signals are blocked in
-/// every thread of the process, which must have no other thread yet, and
-/// taken by one thread of their own.
+/// exit with the signal's conventional status. The signals are caught by a
+/// handler that only wakes a thread of their own, so the signal mask stays
+/// empty and every process the front starts gets default dispositions.
 fn catch_termination(front: Arc<Front>) {
-    // SAFETY: sigset_t is plain data initialised by sigemptyset before use.
-    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::sigemptyset(&mut set);
-        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            libc::sigaddset(&mut set, signal);
-        }
-        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    let mut ends = [0; 2];
+    // SAFETY: `ends` has room for the two descriptors pipe2 writes.
+    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return;
     }
-    thread::spawn(move || {
-        let mut signal = 0;
-        // SAFETY: `set` is initialised and outlives the call.
-        if unsafe { libc::sigwait(&set, &mut signal) } == 0 {
-            front.shutdown();
-            std::process::exit(128 + signal);
+    TERMINATION_PIPE.store(ends[1], Ordering::SeqCst);
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: the handler only calls write(2), which is async-signal-safe.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_termination as *const () as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(signal, &action, std::ptr::null_mut());
         }
+    }
+    thread::spawn(move || loop {
+        let mut signal = 0u8;
+        // SAFETY: reads one byte into `signal` from the pipe this thread owns.
+        let read = unsafe { libc::read(ends[0], (&mut signal as *mut u8).cast(), 1) };
+        if read == 1 {
+            front.shutdown();
+            std::process::exit(128 + i32::from(signal));
+        }
+        if read < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return;
     });
+}
+
+/// The write end of the pipe [`on_termination`] wakes its thread through.
+static TERMINATION_PIPE: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_termination(signal: libc::c_int) {
+    let byte = signal as u8;
+    // SAFETY: write(2) is async-signal-safe and `byte` outlives the call.
+    unsafe {
+        libc::write(
+            TERMINATION_PIPE.load(Ordering::SeqCst),
+            (&byte as *const u8).cast(),
+            1,
+        );
+    }
 }
 
 fn string_param<'p>(params: &'p Value, key: &str) -> Result<&'p str, RpcError> {

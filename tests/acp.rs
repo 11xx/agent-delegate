@@ -103,7 +103,8 @@ esac
 "#;
 
 /// A Claude that records a native session the exchange reads, and logs its
-/// argv, session and every `T3`-prefixed variable it was given to
+/// argv, session, blocked and ignored signal masks, and every
+/// `T3`-prefixed variable it was given to
 /// `$BACKEND_LOG`. Its prompt names scenarios: `scenario: tool` records a
 /// thought and a tool call whose result follows a second later;
 /// `scenario: hold` records `holding for input`, then waits up to a minute
@@ -115,8 +116,10 @@ const CLAUDE: &str = r#"#!/usr/bin/env python3
 import datetime, json, os, select, sys, time, uuid
 args = sys.argv[1:]
 sid = args[args.index('--resume') + 1] if '--resume' in args else str(uuid.uuid4())
+status = dict(line.split(':\t', 1) for line in open('/proc/self/status').read().splitlines() if ':\t' in line)
 with open(os.environ['BACKEND_LOG'], 'a') as log:
     log.write(json.dumps({'argv': args, 'session': sid, 'pid': os.getpid(),
+                          'blocked': status['SigBlk'].strip(), 'ignored': status['SigIgn'].strip(),
                           't3': {k: v for k, v in os.environ.items() if k.startswith('T3')}}) + '\n')
 def read_text():
     line = sys.stdin.readline()
@@ -2168,6 +2171,34 @@ fn the_backend_sees_no_t3_variable() {
     assert_eq!(fixture.meta(&handle)["t3_thread"], thread);
     assert!(!front.written().contains("fixture-secret-0123"));
     front.close();
+}
+
+/// Claim: the backend of a run the front launches starts with termination
+/// signals neither blocked nor ignored, so a cancel's SIGTERM ends it
+/// gracefully. Rejects a front whose own signal handling leaks into the
+/// processes it starts.
+#[test]
+fn the_backend_starts_with_default_signal_handling() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start_launching(&[]);
+    let session = launching_session(&mut front, &fixture);
+    front.prompt(&session, text_prompt("look around"));
+    let [launch] = <[Value; 1]>::try_from(fixture.backend_log()).unwrap();
+    let termination = (1u64 << (libc_signal::HUP - 1))
+        | (1 << (libc_signal::INT - 1))
+        | (1 << (libc_signal::TERM - 1));
+    for mask in ["blocked", "ignored"] {
+        let bits = u64::from_str_radix(launch[mask].as_str().unwrap(), 16).unwrap();
+        assert_eq!(bits & termination, 0, "{mask}: {launch}");
+    }
+    front.close();
+}
+
+/// Linux signal numbers.
+mod libc_signal {
+    pub const HUP: u32 = 1;
+    pub const INT: u32 = 2;
+    pub const TERM: u32 = 15;
 }
 
 /// Claim: a run the front launches is dispatched by the T3 thread, so the
