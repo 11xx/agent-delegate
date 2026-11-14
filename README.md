@@ -2778,7 +2778,10 @@ read, including unavailable recordings; read failures exit 1 independently of
 the backend's exit status. Invalid arguments or unreadable run metadata fail
 on stderr. A follow subscribes before observing terminal state, advances
 through complete recording lines and drains the available terminal span before
-exiting. Stores without a file cursor use bounded snapshots, emitting new or
+exiting. A retained exit is authoritative for CLI exchange completion;
+lifecycle-log errors do not hide that terminal exchange. Full subscriptions
+observe lifecycle-log failures as source failures. Stores without a file cursor
+use bounded snapshots, emitting new or
 changed entries. Viewers can use this interface without parsing native files.
 
 Captured source boundaries isolate resumed and forked runs before applying the

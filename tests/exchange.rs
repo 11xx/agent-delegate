@@ -2132,3 +2132,34 @@ fn subscription_caps_thought_and_argument_rows() {
     assert_eq!(tool["byte_limit"], true);
     assert!(tool["arguments"].is_object());
 }
+
+/// Claim: the CLI uses a retained exit without depending on a damaged event
+/// log, while a full subscription reports that source failure. Rejects changing
+/// a successful terminal exchange into a CLI error before its rows are emitted.
+#[test]
+fn terminal_exchange_cli_keeps_exit_precedence_over_event_log_errors() {
+    use agent_delegate::subscription::{Item, Outcome};
+    let fixture = Fixture::new("claude");
+    fixture.append(&fixture.message("message", "assistant", "terminal exchange"));
+    fixture.add_run("run", 0, None, true);
+    fixture.end("run");
+    fs::write(&fixture.paths("run").events, "{broken event}\n").unwrap();
+    let snapshot = fixture.output("run", &["--json"]);
+    assert!(snapshot.status.success());
+    let mut expected = output_rows(&snapshot);
+    expected[0]["reader"] = json!("incremental");
+    let expected = expected.into_iter().map(line).collect::<String>();
+    let followed = fixture.output("run", &["--follow", "--json"]);
+    assert!(
+        followed.status.success(),
+        "retained exit must keep the CLI successful: {}",
+        String::from_utf8_lossy(&followed.stderr)
+    );
+    assert_eq!(followed.stdout, expected.as_bytes());
+    assert!(followed.stderr.is_empty());
+    let mut reader = subscription(&fixture, None);
+    assert!(
+        matches!(reader.next(Duration::ZERO), Some(Item::Terminal(Outcome::Failed { reason })) if reason.contains("parse"))
+    );
+    assert!(reader.next(Duration::ZERO).is_none());
+}

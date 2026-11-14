@@ -324,7 +324,12 @@ impl Subscription {
 
     fn observe(&mut self) -> Result<()> {
         let options = &self.cursor.options;
-        let records = self.cursor.events.read(&self.paths, options.reconcile)?;
+        let exit = self.paths.read_exit_unchecked()?;
+        let records = if options.cli.is_some() && options.exchange && exit.is_some() {
+            Vec::new()
+        } else {
+            self.cursor.events.read(&self.paths, options.reconcile)?
+        };
         for event in records {
             if events::is_terminal(&event.kind) && self.cursor.outcome.is_none() {
                 self.cursor.outcome = Some(Outcome::Ended {
@@ -337,7 +342,7 @@ impl Subscription {
             }
         }
         if self.cursor.outcome.is_none() {
-            if let Some(exit) = self.paths.read_exit_unchecked()? {
+            if let Some(exit) = exit {
                 self.cursor.outcome = Some(Outcome::Ended {
                     event: exit.kind.clone().unwrap_or_else(|| "exited".into()),
                     data: serde_json::to_value(exit)?,

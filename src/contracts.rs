@@ -609,7 +609,10 @@ operator/assistant messages and compact paired tools for adapter viewers.
 It never acknowledges a consumer, holds a follow claim, repairs lifecycle
 artifacts or changes run state. --follow advances through complete records,
 skips an unchanged recording, drains available terminal exchange and exits 0,
-including normal absence; read failures exit 1 independently of the backend's status. Unsupported file
+including normal absence; read failures exit 1 independently of the backend's status.
+A retained exit is authoritative for CLI exchange completion even when the
+lifecycle log is unreadable; full subscriptions report lifecycle source failures.
+Unsupported file
 cursors fall back to bounded snapshots and emit new or changed entries.
 --tail retains the last N normalized backend turns before pairing and omission,
 default 200, range 1-2000, separately per snapshot and incremental follow batch.
