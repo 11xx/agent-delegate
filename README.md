@@ -7,8 +7,8 @@ the session that started it, and nobody else can tell whether it is still
 running or what it found. `agent-delegate` launches a coding-agent CLI
 (Claude Code, Codex, Pi or OpenCode) as a detached run and prints a handle.
 Another session on the same machine can use that handle to wait for the run,
-read its conversation, resume it or cancel it, and to steer it while it runs
-on Claude Code, Codex or Pi.
+read its conversation, resume it or cancel it, change its model or effort
+while it works, and steer it while it runs on Claude Code, Codex or Pi.
 
 The model and effort come from a routing profile the caller names, resolved
 by `agent-routing`, so a prohibited model tier is refused before anything
@@ -45,6 +45,7 @@ agent-delegate run --profile implement --backend codex \
 
 agent-delegate exchange HANDLE         # the conversation so far
 agent-delegate steer HANDLE --message "Cover the empty input too."
+agent-delegate reroute HANDLE --variant VARIANT   # another model or effort, same work
 agent-delegate wait HANDLE             # block until it ends
 agent-delegate resume --brief next.md HANDLE   # continue the same backend session
 ```
@@ -62,8 +63,8 @@ agent-delegate acp t3-provider         # prints a provider entry for T3 Code's s
 
 With that entry in place T3 Code lists the routes as models. A task
 delegated to the provider starts a run and appears as a child thread: live
-output, a Stop that cancels the run, and later messages that steer or resume
-it. The [manual](docs/manual.md#acp-front) covers what a task can say about
+output, a Stop that cancels the run, later messages that steer or resume
+it, and a model change on the thread that reroutes the run. The [manual](docs/manual.md#acp-front) covers what a task can say about
 its checkout, memory limit and arc change.
 
 ## Where the rest is
