@@ -31,14 +31,19 @@ const CLAUDE_CHILD: &str = "40000000-0000-4000-8000-000000000001";
 const CODEX_CHILD: &str = "019f0000-0000-7000-8000-0000000000c1";
 const CODEX_DAEMON_THREAD: &str = "019f0000-0000-7000-8000-0000000000d1";
 
-/// The variables each harness exports for the session a command runs in.
-const CALLER_VARIABLES: [&str; 5] = [
+/// The variables each harness exports for the session a command runs in,
+/// and the one T3 Code exports for the thread it runs in.
+const CALLER_VARIABLES: [&str; 6] = [
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_CODE_MESSAGING_SOCKET",
     "CODEX_THREAD_ID",
     "PI_SESSION_ID",
     "OPENCODE_SESSION",
+    "T3CODE_THREAD_ID",
 ];
+
+/// A T3 thread id in the shape T3 gives a delegated task's thread.
+const T3_THREAD: &str = "thread:delegated-task:command%3Amcp%3Afixture%3Adelegate-task%3Aone";
 
 const ROUTING: &str = r#"#!/bin/sh
 set -eu
@@ -430,6 +435,49 @@ fn a_run_with_no_known_caller_writes_no_marker() {
             assert_eq!(received.stdin, BRIEF, "{backend}");
         }
     }
+}
+
+/// Claim: a run dispatched inside a T3 thread records that thread in its
+/// metadata and its dispatch event, beside a harness caller or without one,
+/// and its prompt's marker still names only the harness session. Rejects a
+/// T3 thread that is dropped, folded into the harness caller, or written into
+/// the launch-parent marker.
+#[test]
+fn a_run_inside_a_t3_thread_records_the_thread_beside_its_caller() {
+    let fixture = Fixture::new();
+    let with_caller = fixture.launch(
+        fixture
+            .run("claude")
+            .env("CLAUDE_CODE_SESSION_ID", CLAUDE_CALLER)
+            .env("T3CODE_THREAD_ID", T3_THREAD),
+    );
+    let [received] = <[Received; 1]>::try_from(fixture.received("claude", 1)).unwrap();
+    assert_eq!(received.stdin, marked("claude", CLAUDE_CALLER, BRIEF));
+    let meta = fixture.meta(&with_caller);
+    assert_eq!(meta["t3_thread"], T3_THREAD);
+    assert_eq!(meta["caller"]["harness"], "claude");
+    assert_eq!(meta["caller"]["session"], CLAUDE_CALLER);
+
+    let alone = fixture.launch(fixture.run("pi").env("T3CODE_THREAD_ID", T3_THREAD));
+    let [received] = <[Received; 1]>::try_from(fixture.received("pi", 1)).unwrap();
+    assert_eq!(received.stdin, BRIEF);
+    let meta = fixture.meta(&alone);
+    assert_eq!(meta["t3_thread"], T3_THREAD);
+    assert!(meta["caller"].is_null(), "{meta}");
+    let events = fs::read_to_string(
+        fixture
+            .state
+            .join("agent-delegate/runs")
+            .join(&alone)
+            .join("events.jsonl"),
+    )
+    .unwrap();
+    let dispatched: serde_json::Value = events
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|event| event["kind"] == "dispatched")
+        .expect("a dispatched event");
+    assert_eq!(dispatched["data"]["t3_thread"], T3_THREAD);
 }
 
 /// Claim: a resume's prompt opens with the marker naming the session that

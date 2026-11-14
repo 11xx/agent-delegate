@@ -932,6 +932,10 @@ pub struct RunMeta {
     pub caller: Option<crate::events::Caller>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caller_candidates: Vec<crate::events::Caller>,
+    /// The T3 Code thread the run was dispatched from, when its dispatching
+    /// process ran in one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_thread: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
@@ -1015,6 +1019,8 @@ struct RunMetaJson {
     #[serde(default)]
     caller_candidates: Vec<crate::events::Caller>,
     #[serde(default)]
+    t3_thread: Option<String>,
+    #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
     child_pid: Option<u32>,
@@ -1080,6 +1086,7 @@ impl From<RunMetaJson> for RunMeta {
             label: meta.label,
             caller: meta.caller,
             caller_candidates: meta.caller_candidates,
+            t3_thread: meta.t3_thread,
             session_id: meta.session_id,
             child_pid: meta.child_pid,
             child_start_time_ticks: meta.child_start_time_ticks,
@@ -2310,6 +2317,7 @@ mod tests {
             label: "round-trip".to_owned(),
             caller: None,
             caller_candidates: Vec::new(),
+            t3_thread: None,
             session_id: Some("session".to_owned()),
             child_pid: Some(42),
             child_start_time_ticks: None,
@@ -2364,6 +2372,7 @@ mod tests {
             label: "original".to_owned(),
             caller: None,
             caller_candidates: Vec::new(),
+            t3_thread: None,
             session_id: None,
             child_pid: None,
             child_start_time_ticks: None,

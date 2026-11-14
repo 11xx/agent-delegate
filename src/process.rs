@@ -320,7 +320,7 @@ fn read_oom_kill(events: &mut fs::File) -> Option<u64> {
 /// delegated backend child is its own harness session, so it receives none of
 /// them. Only the backend child is scrubbed; the supervisor keeps the caller's
 /// full environment.
-const CALLER_PRIVATE_ENV: [&str; 22] = [
+const CALLER_PRIVATE_ENV: [&str; 23] = [
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_SESSION_ID",
     "CLAUDE_CODE_MESSAGING_SOCKET",
@@ -335,6 +335,7 @@ const CALLER_PRIVATE_ENV: [&str; 22] = [
     "CODEX_THREAD_ID",
     "OPENCODE_SESSION",
     "PI_SESSION_ID",
+    crate::events::T3_THREAD_VARIABLE,
     "ARC_HARNESS",
     "ARC_SESSION",
     "ARC_MODEL",
@@ -4163,6 +4164,7 @@ mod tests {
             label: "orphan".to_owned(),
             caller: None,
             caller_candidates: Vec::new(),
+            t3_thread: None,
             session_id: None,
             child_pid: None,
             child_start_time_ticks: None,
@@ -4364,6 +4366,7 @@ mod tests {
                 label: "parent".to_owned(),
                 caller: None,
                 caller_candidates: Vec::new(),
+                t3_thread: None,
                 session_id: Some("backend-session".to_owned()),
                 child_pid: None,
                 child_start_time_ticks: None,
@@ -4457,6 +4460,7 @@ mod tests {
                 label: "child".to_owned(),
                 caller: None,
                 caller_candidates: Vec::new(),
+                t3_thread: None,
                 session_id: Some("backend-session".to_owned()),
                 child_pid: None,
                 child_start_time_ticks: None,

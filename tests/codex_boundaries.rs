@@ -272,6 +272,7 @@ impl Fixture {
                 label: label.to_owned(),
                 caller: None,
                 caller_candidates: Vec::new(),
+                t3_thread: None,
                 session_id: Some(session.to_owned()),
                 child_pid: None,
                 child_start_time_ticks: None,

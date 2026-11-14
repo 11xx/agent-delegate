@@ -178,6 +178,23 @@ pub fn capture_caller(
     }
 }
 
+/// The variable T3 Code sets, in every agent process it starts, to the T3
+/// thread that process serves.
+pub const T3_THREAD_VARIABLE: &str = "T3CODE_THREAD_ID";
+
+/// The T3 Code thread the dispatching process runs in, from
+/// [`T3_THREAD_VARIABLE`].
+///
+/// It is half of the caller capture beside [`capture_caller`], kept out of
+/// [`Caller`] because it names a T3 thread rather than a harness session: a
+/// process T3 starts may have one without the other, and the launch-parent
+/// marker names only the harness session.
+pub fn capture_t3_thread() -> Option<String> {
+    std::env::var(T3_THREAD_VARIABLE)
+        .ok()
+        .filter(|thread| !thread.is_empty())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RunEvent {
     pub schema: String,
@@ -902,7 +919,7 @@ fn transition(
 }
 
 pub fn dispatch(paths: &RunPaths, meta: &RunMeta) -> Result<()> {
-    let mut data = json!({"route": meta.route, "backend": meta.backend, "mode": meta.mode, "parent_handle": meta.parent_handle, "rerouted_from": meta.rerouted_from, "label": meta.label, "repo": meta.repo, "caller": meta.caller, "caller_candidates": meta.caller_candidates, "arc_change": meta.arc.as_ref().and_then(|arc| arc.change.clone()), "memory": meta.memory});
+    let mut data = json!({"route": meta.route, "backend": meta.backend, "mode": meta.mode, "parent_handle": meta.parent_handle, "rerouted_from": meta.rerouted_from, "label": meta.label, "repo": meta.repo, "caller": meta.caller, "caller_candidates": meta.caller_candidates, "t3_thread": meta.t3_thread, "arc_change": meta.arc.as_ref().and_then(|arc| arc.change.clone()), "memory": meta.memory});
     if meta.codex_daemon.is_some() {
         data["execution"] = json!("codex-daemon");
         data["process_ownership"] = json!("transport-only");
@@ -1255,7 +1272,7 @@ fn legacy(paths: &RunPaths) -> Result<Vec<RunEvent>> {
         attempt,
         kind: "dispatched".into(),
         caller: meta.caller.clone(),
-        data: json!({"route": meta.route, "backend": meta.backend, "mode": meta.mode, "parent_handle": meta.parent_handle, "label": meta.label, "repo": meta.repo, "caller": meta.caller, "arc_change": meta.arc.as_ref().and_then(|arc| arc.change.clone())}),
+        data: json!({"route": meta.route, "backend": meta.backend, "mode": meta.mode, "parent_handle": meta.parent_handle, "label": meta.label, "repo": meta.repo, "caller": meta.caller, "t3_thread": meta.t3_thread, "arc_change": meta.arc.as_ref().and_then(|arc| arc.change.clone())}),
         synthesized: true,
     }];
     if let Some(exit) = paths.read_exit_unchecked()? {

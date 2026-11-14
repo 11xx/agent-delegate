@@ -853,6 +853,7 @@ fn reserve(
         label: request.label.clone(),
         caller: request.caller.clone(),
         caller_candidates: request.caller_candidates.clone(),
+        t3_thread: crate::events::capture_t3_thread(),
         session_id: None,
         child_pid: None,
         child_start_time_ticks: None,

@@ -925,6 +925,7 @@ fn stored_codex_metadata_preserves_the_linked_worktree_root_for_followups() {
             label: "codex".to_owned(),
             caller: None,
             caller_candidates: Vec::new(),
+            t3_thread: None,
             session_id: Some("stored-session".to_owned()),
             child_pid: None,
             child_start_time_ticks: None,
@@ -1035,6 +1036,7 @@ fn detached_supervisor_runs_a_local_command_and_records_exit() {
             label: "local".to_owned(),
             caller: None,
             caller_candidates: Vec::new(),
+            t3_thread: None,
             session_id: None,
             child_pid: None,
             child_start_time_ticks: None,
@@ -1127,6 +1129,7 @@ impl StoreFixture {
                 label: label.to_owned(),
                 caller: None,
                 caller_candidates: Vec::new(),
+                t3_thread: None,
                 session_id: None,
                 child_pid: None,
                 child_start_time_ticks: None,
@@ -5640,7 +5643,7 @@ fn watch_refuses_a_codex_cli_without_queue_capability() {
 }
 
 /// Caller-private variables a launch must not pass to a delegated child.
-const CALLER_PRIVATE_ENV: [&str; 22] = [
+const CALLER_PRIVATE_ENV: [&str; 23] = [
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_SESSION_ID",
     "CLAUDE_CODE_MESSAGING_SOCKET",
@@ -5655,6 +5658,7 @@ const CALLER_PRIVATE_ENV: [&str; 22] = [
     "CODEX_THREAD_ID",
     "OPENCODE_SESSION",
     "PI_SESSION_ID",
+    "T3CODE_THREAD_ID",
     "ARC_HARNESS",
     "ARC_SESSION",
     "ARC_MODEL",
@@ -5794,6 +5798,7 @@ fn a_backend_child_does_not_inherit_the_callers_private_environment() {
         .env("CODEX_THREAD_ID", "sentinel-codex-thread-id")
         .env("OPENCODE_SESSION", "sentinel-opencode-session")
         .env("PI_SESSION_ID", "sentinel-pi-session-id")
+        .env("T3CODE_THREAD_ID", "sentinel-t3code-thread-id")
         .env("ARC_HARNESS", "sentinel-arc-harness")
         .env("ARC_SESSION", "sentinel-arc-session")
         .env("ARC_MODEL", "sentinel-arc-model")

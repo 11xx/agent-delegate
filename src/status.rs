@@ -1221,6 +1221,7 @@ mod tests {
                 label: "status".to_owned(),
                 caller: None,
                 caller_candidates: Vec::new(),
+                t3_thread: None,
                 session_id: None,
                 child_pid: Some(0),
                 child_start_time_ticks: None,
