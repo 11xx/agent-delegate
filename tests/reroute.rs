@@ -252,6 +252,9 @@ struct Fixture {
     state: PathBuf,
     repo: PathBuf,
     brief: PathBuf,
+    /// The slice of the host's user manager runs start their memory scopes
+    /// under, when the fixture uses it in place of one that never answers.
+    slice: Option<String>,
 }
 
 impl Fixture {
@@ -285,7 +288,37 @@ impl Fixture {
             state,
             repo,
             brief,
+            slice: None,
         }
+    }
+
+    /// A fixture whose runs start their backends in memory scopes of the
+    /// host's user manager, under a slice of their own; `None` where the
+    /// host has no manager that starts one.
+    fn with_user_manager() -> Option<Self> {
+        let started = Command::new("systemd-run")
+            .args([
+                "--user",
+                "--scope",
+                "--quiet",
+                "-p",
+                "MemoryMax=32M",
+                "--",
+                "true",
+            ])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !started {
+            return None;
+        }
+        let mut fixture = Self::new();
+        fs::remove_file(fixture.bin.join("systemctl")).unwrap();
+        fixture.slice = Some(format!(
+            "agent-delegate-test-reroute-{}_{}.slice",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        Some(fixture)
     }
 
     fn command(&self) -> Command {
@@ -302,6 +335,9 @@ impl Fixture {
             .env("CLAUDE_CONFIG_DIR", self.root.join(".claude"))
             .env("FAKE_DIR", &self.root)
             .current_dir(&self.repo);
+        if let Some(slice) = &self.slice {
+            command.env("AGENT_DELEGATE_SLICE", slice);
+        }
         for name in [
             "CLAUDE_CODE_SESSION_ID",
             "CODEX_THREAD_ID",
@@ -502,6 +538,13 @@ impl Drop for Fixture {
         }
         for gate in ["gate", "gate-resume"] {
             let _ = fs::write(self.root.join(gate), "");
+        }
+        if let Some(slice) = &self.slice {
+            for verb in ["stop", "revert"] {
+                let _ = Command::new("systemctl")
+                    .args(["--user", verb, slice])
+                    .output();
+            }
         }
     }
 }
@@ -1658,6 +1701,100 @@ fn a_launch_inside_its_fence_is_waited_for_and_bound() {
             );
         }
     }
+}
+
+/// Claim: a continuation's supervisor that dies after starting its backend
+/// and before recording it leaves no backend running once recovery has
+/// failed the launch and abandoned the reroute: a direct backend dies with
+/// its supervisor, and a scoped one with the scope recovery stops. Rejects
+/// a backend no recoverer can find that keeps working after the run doing
+/// its work was failed.
+#[test]
+fn a_backend_started_but_unrecorded_ends_with_its_supervisor() {
+    abandoned_after_an_unrecorded_backend(Fixture::new(), false);
+}
+
+/// The scoped form of
+/// [`a_backend_started_but_unrecorded_ends_with_its_supervisor`].
+#[test]
+fn a_scoped_backend_started_but_unrecorded_ends_with_its_scope() {
+    let Some(fixture) = Fixture::with_user_manager() else {
+        eprintln!("skipping scoped launch test: no user manager starts a memory scope here");
+        return;
+    };
+    abandoned_after_an_unrecorded_backend(fixture, true);
+}
+
+fn abandoned_after_an_unrecorded_backend(fixture: Fixture, scoped: bool) {
+    let old = fixture.run(
+        "codex",
+        &["--no-steerable", "--no-watch", "--memory-overcommit"],
+    );
+    let hold = fixture.root.join("hold-supervisor");
+    fs::write(&hold, "").unwrap();
+    let mut reroute = fixture
+        .command()
+        .args(["reroute", &old, "--variant", "high", "--json"])
+        .env(
+            "AGENT_DELEGATE_SUPERVISOR_HOLD",
+            format!("spawned:{}", hold.display()),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    fixture.wait_for("the supervisor with its backend started", || {
+        fixture.root.join("hold-supervisor.reached").exists()
+    });
+    let new = fixture
+        .runs()
+        .into_iter()
+        .find(|handle| *handle != old)
+        .unwrap();
+    let meta = fixture.meta(&new);
+    assert!(meta["child_pid"].is_null(), "{meta}");
+    assert_eq!(meta["memory"]["unit"].is_string(), scoped, "{meta}");
+    let supervisor = meta["supervisor_pid"].as_u64().unwrap() as u32;
+    let started = descendants(supervisor);
+    assert!(!started.is_empty(), "the supervisor started no backend");
+    kill(supervisor as i32);
+    let handoff = fixture.handoff_pid(&old).expect("no handoff process");
+    kill(handoff);
+    reroute.kill().unwrap();
+    reroute.wait().unwrap();
+    fixture.wait_for("the handoff's end", || !is_alive(handoff as u64));
+    finish_all(
+        vec![fixture.spawn_wait(&old)],
+        Duration::from_secs(60),
+        "wait",
+    );
+    assert_eq!(fixture.exit(&new).unwrap()["kind"], "launch-failed");
+    assert!(fixture.record(&old)["abandoned"][0].is_object());
+    fixture.wait_for("the backend's end", || {
+        started.iter().all(|pid| !is_alive(u64::from(*pid)))
+    });
+}
+
+/// Every process descending from `pid`.
+fn descendants(pid: u32) -> Vec<u32> {
+    let mut found = Vec::new();
+    let mut pending = vec![pid];
+    while let Some(parent) = pending.pop() {
+        let Ok(tasks) = fs::read_dir(format!("/proc/{parent}/task")) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            let children = fs::read_to_string(task.path().join("children")).unwrap_or_default();
+            for child in children
+                .split_whitespace()
+                .filter_map(|pid| pid.parse().ok())
+            {
+                found.push(child);
+                pending.push(child);
+            }
+        }
+    }
+    found
 }
 
 /// Claim: a cancel recorded on the reservation while the handoff is binding

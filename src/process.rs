@@ -1034,7 +1034,17 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
     }
     supervisor_hold("fenced");
     crate::exchange::prepare_run(paths)?;
-    install_new_session(&mut command, computer_use)?;
+    // Until the child is recorded only the supervisor can find it: a direct
+    // backend dies with the supervisor, and a scoped one is reached through
+    // the scope recorded here, which a recoverer that fails the launch stops.
+    if let Some(scope) = scope.as_ref() {
+        paths.modify_meta(|meta| {
+            if let Some(memory) = meta.memory.as_mut() {
+                memory.unit = Some(scope.unit.clone());
+            }
+        })?;
+    }
+    install_new_session(&mut command, true)?;
     let mut child = match command.spawn().with_context(|| {
         format!(
             "spawn backend {} in {}",
@@ -1106,6 +1116,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
             paths.modify_meta(|meta| {
                 if let Some(memory) = meta.memory.as_mut() {
                     memory.applied = false;
+                    memory.unit = None;
                     memory.cgroup = None;
                     memory.effective_bytes = None;
                     memory.oom_kill = 0;
@@ -1136,7 +1147,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
                 return Err(error);
             }
             let mut direct = backend_command(paths, &initial_meta, prompt.is_some(), None)?;
-            install_new_session(&mut direct, computer_use)?;
+            install_new_session(&mut direct, true)?;
             child = direct
                 .spawn()
                 .context("spawn backend without a verified per-run limit after scope failure")?;
@@ -1145,6 +1156,7 @@ fn run_supervisor_round(paths: &RunPaths) -> Result<()> {
     } else {
         child.id()
     };
+    supervisor_hold("spawned");
     let child_start_time_ticks = process_start_time_ticks(child_pid);
     paths.modify_meta(|meta| {
         meta.child_pid = Some(child_pid);
@@ -3086,7 +3098,8 @@ pub enum LaunchConclusion {
 
 /// Conclude the launch of `paths`, whose launcher is gone, under its launch
 /// fence: completed when its supervisor and child are recorded, otherwise
-/// ended launch-failed with `reason`.
+/// ended launch-failed with `reason`, after stopping the memory scope a
+/// backend may have started in.
 pub fn conclude_launch(paths: &RunPaths, reason: &str) -> Result<LaunchConclusion> {
     let Some(_fence) = paths.try_launch_fence()? else {
         return Ok(LaunchConclusion::InProgress);
@@ -3094,6 +3107,13 @@ pub fn conclude_launch(paths: &RunPaths, reason: &str) -> Result<LaunchConclusio
     let meta = paths.read_meta()?;
     if meta.supervisor_pid.is_some() && meta.child_pid.is_some() {
         return Ok(LaunchConclusion::Completed);
+    }
+    if let Some(unit) = meta
+        .memory
+        .as_ref()
+        .and_then(|memory| memory.unit.as_deref())
+    {
+        memory::stop(unit);
     }
     paths.write_terminal_once(
         &ExitRecord {

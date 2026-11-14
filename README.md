@@ -1373,6 +1373,12 @@ either records its child, and the reroute is forwarded to that run, or finds
 the run ended and starts no backend. While a supervisor holds the fence the
 reservation stays pending.
 
+A backend its supervisor has started but not yet recorded is known only to
+that supervisor, so it does not outlive it. A direct backend starts with a
+parent-death signal and dies with its supervisor. A backend in a memory
+scope is reached through the scope, which the supervisor records before
+starting it and which a process ending the run `launch-failed` stops first.
+
 The reservation outlives the command that made it. Once its handoff is gone,
 the commands that read a run's forwarding conclude it: `wait`,
 `events --follow`, `log --follow`, `follow`, `events --pending`, `cancel`,
@@ -1410,6 +1416,7 @@ carry further as asked, since `end_turn` would report the work done and
 | after the interrupt ended the run, before a launch | abandoned; `resume` continues the session |
 | during a launch, before its supervisor took the launch fence | abandoned; that run ends `launch-failed`, and its supervisor starts no backend |
 | while its supervisor held the launch fence | stays pending until the child is recorded, then as the next row |
+| while its supervisor held the launch fence, and the supervisor then died | abandoned; that run ends `launch-failed`, and the backend its supervisor started ends with it |
 | after a launch completed | forwarded to that run |
 
 A reservation stands while the run its reroute signalled has not ended.
