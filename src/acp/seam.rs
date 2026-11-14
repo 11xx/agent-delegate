@@ -68,14 +68,15 @@ pub fn dispatch_consumer(thread: Option<&str>, session: &str) -> Consumer {
 pub enum Work {
     /// A first prompt's launch.
     Launch(Box<LaunchPlan>),
-    /// A first prompt that fronts the existing run `handle`.
+    /// A prompt whose `handle` directive fronts the existing run `handle`.
     Attach { handle: String },
     /// A prompt on a session that already has a run, including a first
     /// prompt on a session that adopted its thread's recorded session.
     Input { text: String },
-    /// A first prompt in the client's framing on a session that already has
-    /// a run: the client resending its conversation, not new input. The
-    /// turn follows the session's latest run without giving it the text.
+    /// A prompt in the client's first-prompt framing, on a session that
+    /// already has a run, whose task is the session's first brief: the
+    /// client resending its conversation, not new input. The turn follows
+    /// the session's latest run without giving it the text.
     Adopt,
 }
 

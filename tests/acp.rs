@@ -2991,3 +2991,78 @@ fn a_replayed_unreadable_recording_leaves_the_next_prompt_following_the_run() {
     );
     second.close();
 }
+
+/// Claim: a prompt in T3's first-prompt framing, sent to a loaded session
+/// whose run has ended, is new input when its task differs from the
+/// session's first brief: the run's session is resumed with it and the
+/// resume is followed, all in that turn. Rejects treating every wrapped
+/// prompt on a session with a run as a resend, which follows the ended run
+/// and ends the turn with no message.
+#[test]
+fn a_wrapped_follow_up_after_load_resumes_the_finished_run() {
+    let fixture = Fixture::new();
+    let thread = ("T3CODE_THREAD_ID", "thread:fixture-wrapped-follow-up");
+    let mut front = fixture.start_launching(&[thread]);
+    let session = launching_session(&mut front, &fixture);
+    front.prompt(&session, t3_first_prompt("first task"));
+    let [first] = <[String; 1]>::try_from(fixture.handles(&session)).unwrap();
+    fixture.wait_exit(&first);
+    front.close();
+
+    let mut front = fixture.start_launching(&[thread]);
+    let loaded = front.request(
+        "session/load",
+        json!({"sessionId": session, "cwd": fixture.cwd(), "mcpServers": []}),
+    );
+    assert!(loaded.get("error").is_none(), "{loaded}");
+    let shown = front.updates(&session).len();
+    let answer = front.prompt(&session, t3_first_prompt("second task"));
+    assert_eq!(answer["stopReason"], "end_turn", "{answer}");
+    let text: String = front.updates(&session)[shown..]
+        .iter()
+        .filter_map(agent_chunk)
+        .collect();
+    assert_eq!(text, "final: second task");
+    let handles = fixture.handles(&session);
+    assert_eq!(handles.len(), 2, "{handles:?}");
+    assert_eq!(fixture.meta(&handles[1])["parent_handle"], first);
+    front.close();
+}
+
+/// Claim: a wrapped prompt on a session that already has a run is a resend
+/// only when its task, read the same way, equals the session's first
+/// brief; any other is input to the run, its preamble kept. A `handle`
+/// directive on it fronts that run, and a `run` directive is refused with a
+/// message that a new thread starts another run. Rejects a wrapped prompt
+/// adopted unread, and a second launch on one conversation.
+#[test]
+fn a_wrapped_prompt_is_new_input_unless_it_resends_the_first_brief() {
+    let fixture = Fixture::new();
+    let other = fixture.run_directly("another run", &[]);
+    let mut front = fixture.start(&[("T3CODE_THREAD_ID", "thread:fixture-wrapped")]);
+    let session = front.new_session(&fixture.cwd());
+    front.select(&session, "claude/implement");
+    front.prompt(&session, t3_first_prompt("Fix the parser."));
+    front.prompt(&session, t3_first_prompt("Fix the parser."));
+    assert_eq!(fixture.turns().last().unwrap()["work"]["work"], "adopt");
+    front.prompt(&session, t3_first_prompt("Also add tests."));
+    let input = fixture.turns().last().unwrap()["work"].clone();
+    assert_eq!(input["work"], "input", "{input}");
+    assert_eq!(input["text"], format!("{ACT_AS}\n\nAlso add tests."));
+    let turns = fixture.turns().len();
+    front.prompt(
+        &session,
+        t3_first_prompt("agent-delegate: run --label again\n\nAnother task."),
+    );
+    assert_eq!(fixture.turns().len(), turns, "a run directive was entered");
+    let text = front.agent_text(&session);
+    assert!(text.contains("new thread"), "{text}");
+    front.prompt(
+        &session,
+        t3_first_prompt(&format!("agent-delegate: handle {other}")),
+    );
+    let attach = fixture.turns().last().unwrap()["work"].clone();
+    assert_eq!(attach, json!({"work": "attach", "handle": other}));
+    assert_eq!(count_work(&fixture, "launch"), 1);
+    front.close();
+}

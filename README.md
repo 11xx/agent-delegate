@@ -895,6 +895,16 @@ the turn's agent message in its own words, and the turn ends normally.
 follows the thread's workspace, not a directive's `--repo`: changes a run
 makes in another repository do not show there.
 
+T3 wraps a message sent to a finished child thread exactly as it wraps a
+first prompt, and resends a conversation's first prompt in that framing when
+it opens a new session for an existing thread. A wrapped prompt on a
+conversation that has a run is that resend only when its task, read as a
+first prompt's is, equals the conversation's first brief: it follows the
+latest run without giving it the text. Any other wrapped prompt is a later
+prompt like a plain one, its `Act as ...` line kept, except that an
+`agent-delegate: handle <HANDLE>` directive fronts that run instead, and an
+`agent-delegate: run` directive is refused: a new thread starts another run.
+
 A later prompt goes to the conversation's latest run: as live input through
 [`steer`](#steer) while the run is live and accepts it, and as a resume once
 the run has ended, of the same backend session, inheriting its route,

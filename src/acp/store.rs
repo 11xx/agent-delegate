@@ -2,7 +2,9 @@
 //!
 //! ```text
 //! acp/sessions/<session-id>/session.json   the session record
-//! acp/sessions/<session-id>/brief.md       the brief its launch plan names
+//! acp/sessions/<session-id>/brief.md       its first prompt's brief: the one its
+//!                                          launch plan names, or the text beside
+//!                                          a handle directive
 //! acp/sessions/<session-id>/input/         later prompts' text, as briefs for
 //!                                          steer and resume, and
 //!                                          the receipt of each launch with
@@ -342,6 +344,16 @@ impl SessionStore {
 
     pub fn brief_path(&self, session: &str) -> Result<PathBuf> {
         Ok(self.session_dir(session)?.join("brief.md"))
+    }
+
+    /// The session's first brief, if it recorded one.
+    pub fn read_brief(&self, session: &str) -> Result<Option<String>> {
+        let path = self.brief_path(session)?;
+        match fs::read_to_string(&path) {
+            Ok(brief) => Ok(Some(brief)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+        }
     }
 
     pub fn read(&self, session: &str) -> Result<Option<SessionRecord>> {

@@ -225,7 +225,11 @@ enum Prepared {
         plan: Box<LaunchPlan>,
         title: Option<String>,
     },
-    Attach(String),
+    Attach {
+        handle: String,
+        /// The prompt's brief, recorded so a resend of it is recognised.
+        brief: String,
+    },
 }
 
 struct Front {
@@ -1237,9 +1241,13 @@ impl Front {
                 .decide(&store, &lock, id, cwd, &selection, thread.as_deref())
                 .map_err(fault)?;
             let mut steer = None;
+            let mut later = None;
             if let Decision::Run(record) = &decision {
+                let work = self.later_work(&store, record, task)?;
+                let input = matches!(work, Work::Input { .. });
+                later = Some(work);
                 match self
-                    .gate(&store, &lock, record, !task.framed, read_at, &tried)
+                    .gate(&store, &lock, record, input, read_at, &tried)
                     .map_err(fault)?
                 {
                     Gate::Wait => decision = Decision::Wait,
@@ -1268,13 +1276,9 @@ impl Front {
             match decision {
                 Decision::Run(record) => {
                     drop(lock);
-                    let work = if task.framed {
-                        Work::Adopt
-                    } else {
-                        Work::Input {
-                            text: task.text.clone(),
-                        }
-                    };
+                    let work = later.ok_or_else(|| {
+                        Ended::Fault(RpcError::internal("a run's prompt has no work"))
+                    })?;
                     return self.enter(scope, *record, work, None, steer, cancel);
                 }
                 Decision::Wait => {
@@ -1302,7 +1306,8 @@ impl Front {
                             cancel,
                         )?);
                     }
-                    Some(Prepared::Attach(handle)) => {
+                    Some(Prepared::Attach { handle, brief }) => {
+                        store.write_brief(id, &brief).map_err(fault)?;
                         let mut record =
                             SessionRecord::new(id, cwd, selection.clone(), thread.clone());
                         record.add_handle(&handle);
@@ -1639,6 +1644,59 @@ impl Front {
         stop.map_err(|error| Ended::Refused(subprocess::redact(&format!("{error:#}"))))
     }
 
+    /// Refuse `handle` unless a run in the store has it.
+    fn known_run(&self, handle: &str) -> Result<(), Ended> {
+        let root =
+            self.config.state_root.as_ref().map_err(|error| {
+                Ended::Fault(RpcError::internal(format!("no run store: {error}")))
+            })?;
+        if !crate::RunStore::new(root).has_handle(handle) {
+            return Err(Ended::Refused(format!("no run has the handle {handle}")));
+        }
+        Ok(())
+    }
+
+    /// The work of a prompt on a session that already has a run. A plain
+    /// prompt is input to the run. A prompt in the client's first-prompt
+    /// framing is the client resending the conversation when its task, read
+    /// as a first prompt's is, equals the brief of the chain's first launch;
+    /// otherwise it is input too, its preamble kept, unless it carries a
+    /// directive: `handle` fronts that run, and `run` or `swarm` is refused.
+    fn later_work(
+        &self,
+        store: &SessionStore,
+        record: &SessionRecord,
+        task: &Task,
+    ) -> Result<Work, Ended> {
+        if !task.framed {
+            return Ok(Work::Input {
+                text: task.text.clone(),
+            });
+        }
+        let parsed = prompt::parse_task(task).map_err(Ended::Refused)?;
+        let first = Self::chain(store, record)
+            .map_err(fault)?
+            .iter()
+            .find_map(|member| store.read_brief(&member.session).ok().flatten());
+        if first.is_some_and(|first| first.trim() == parsed.brief.trim()) {
+            return Ok(Work::Adopt);
+        }
+        match parsed.directive {
+            None => Ok(Work::Input { text: parsed.brief }),
+            Some(Directive::Handle(handle)) => {
+                self.known_run(&handle)?;
+                Ok(Work::Attach { handle })
+            }
+            Some(Directive::Run(_)) => Err(Ended::Refused(
+                "agent-delegate: run starts a run only in a conversation's first prompt, and this conversation already has one; start a new thread to start another run."
+                    .to_owned(),
+            )),
+            Some(Directive::Swarm(swarm)) => Err(Ended::Refused(format!(
+                "agent-delegate: swarm {swarm}: fronting a swarm is not available in this build"
+            ))),
+        }
+    }
+
     /// Read a first prompt's directive and plan its work, without recording
     /// anything.
     #[allow(clippy::too_many_arguments)]
@@ -1660,13 +1718,11 @@ impl Front {
                 )))
             }
             Some(Directive::Handle(handle)) => {
-                let root = self.config.state_root.as_ref().map_err(|error| {
-                    Ended::Fault(RpcError::internal(format!("no run store: {error}")))
-                })?;
-                if !crate::RunStore::new(root).has_handle(&handle) {
-                    return Err(Ended::Refused(format!("no run has the handle {handle}")));
-                }
-                return Ok(Prepared::Attach(handle));
+                self.known_run(&handle)?;
+                return Ok(Prepared::Attach {
+                    handle,
+                    brief: parsed.brief,
+                });
             }
             Some(Directive::Run(flags)) => flags,
             None => Vec::new(),

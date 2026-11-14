@@ -119,9 +119,15 @@
 //!   run. A new session adopting the indexed one is recorded with its runs
 //!   and position and takes the index. A client that cannot load a session
 //!   starts a new one and resends the conversation as a first prompt in its
-//!   own framing; that prompt follows the run without giving it the text,
-//!   so a resend neither launches the run twice nor steers the task into
-//!   it. A prompt without that framing is input to the run.
+//!   own framing. Such a prompt is a resend only when its task, read as a
+//!   first prompt's is, equals the brief of the chain's first launch (or of
+//!   the first prompt's `handle` directive): it follows the run without
+//!   giving it the text, so a resend neither launches the run twice nor
+//!   steers the task into it. T3 also frames a message sent to a finished
+//!   child thread that way; any framed prompt with another task is input to
+//!   the run like a plain one, preamble kept, except that a `handle`
+//!   directive fronts that run and a `run` directive is refused, naming a
+//!   new thread as the way to start another run.
 //! - That session, or another on its adoption chain, has a launch reserved
 //!   whose launch lock is still held. The prompt waits for the launch to
 //!   settle, for up to a minute, and is then input to its run, or refused.
@@ -138,7 +144,7 @@
 //! neither a second launch nor a lost run.
 //!
 //! A later prompt on a session that already fronts a run is input to that
-//! run.
+//! run, read as above when it comes in the client's first-prompt framing.
 //!
 //! # Runs
 //!
