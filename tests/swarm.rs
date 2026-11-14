@@ -113,3 +113,49 @@ fn allowance_threshold_preserves_queued_handoffs_and_reports_them() {
     assert_eq!(report["lanes"][0]["handoff_required"], true);
     assert_eq!(report["lanes"][0]["subject"]["change"], "fixture-a");
 }
+
+/// Claim: with routing off, a swarm lane freezes the directed values it
+/// names as given, with no routing version, a lane naming nothing freezes
+/// none, and a lane naming a variant is refused. Rejects lanes resolved
+/// through the routing on PATH, or a variant silently dropped.
+#[test]
+fn unrouted_lanes_freeze_their_named_values_and_refuse_a_variant() {
+    let f = Fixture::new();
+    let mut directed = f.lane("a", "success");
+    directed["directed"] = json!({"model":"fixture-named","effort":"high",
+        "provider":"fixture-provider","reason":"operator named"});
+    f.write(vec![directed, f.lane("b", "success")]);
+    let output = f
+        .command()
+        .args(["swarm", "validate", "--routing", "off"])
+        .arg(&f.manifest)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        value["routes"]["a"],
+        json!({"model":"fixture-named","effort":"high","provider":"fixture-provider"})
+    );
+    assert_eq!(value["routes"]["b"], json!({}));
+
+    let mut variant = f.lane("c", "success");
+    variant["variant"] = json!("fixture-variant");
+    f.write(vec![variant]);
+    let output = f
+        .command()
+        .args(["swarm", "validate", "--routing", "off"])
+        .arg(&f.manifest)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("variant") && stderr.contains("routing is off"),
+        "{stderr}"
+    );
+}
