@@ -895,10 +895,13 @@ the turn's agent message in its own words, and the turn ends normally.
 follows the thread's workspace, not a directive's `--repo`: changes a run
 makes in another repository do not show there.
 
-A later prompt steers the live run. A run that cannot take live input gets
-it as a queued [`follow-up`](#follow-up), and the turn follows the run the
-follow-up starts. A prompt after the run ended resumes the same backend
-session, inheriting its route, repository, memory cap and Arc subject.
+A later prompt goes to the conversation's latest run: as live input through
+[`steer`](#steer) while the run is live and accepts it; queued as a
+[`follow-up`](#follow-up) when the run cannot take live input or refuses the
+steer, the turn then following the run the follow-up starts; and as a
+resume once the run has ended, of the same backend session, inheriting its
+route, repository, memory cap and Arc subject. An accepted steer is input
+the run received, not a sign the backend acted on it.
 
 Each turn follows one run to its end. Assistant text, thoughts, tool calls
 with their input, and their results arrive as ACP updates; the brief and

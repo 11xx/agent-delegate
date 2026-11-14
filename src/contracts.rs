@@ -81,8 +81,9 @@ ACP FRONT (T3 CODE)
   workspace, not --repo); a first line `agent-delegate: run <flags>` adds
   run's flags, refusing route and brief flags, and `agent-delegate: handle
   HANDLE` fronts an existing run. Refusals are agent messages. Later prompts
-  steer a live run, queue a follow-up when it takes no live input, or resume
-  an ended one. Every launch, run or resume, is reserved under a label unique
+  go to the latest run: a steer while it is live and accepts it, a queued
+  follow-up when it takes no live input or refuses the steer, or a resume
+  once it ended. Every launch, run or resume, is reserved under a label unique
   to it, and the run or resume command holds the reservation until it exits,
   so after a front dies mid-launch the next prompt on the thread waits, then
   binds the run carrying the label instead of launching another. A turn follows one run to its end as message, thought and

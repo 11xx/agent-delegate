@@ -137,9 +137,9 @@
 //! it through a run subscription until it ends; [`launcher`] tables the
 //! updates each exchange row becomes. A subprocess that ends without a
 //! receipt is settled by its label before the launch is called failed.
-//! Input to a live run is a steer, or, when the run cannot take live input,
-//! a follow-up queued for when it ends; input to an ended run resumes its
-//! backend session. A resume is reserved like a first launch: while another
+//! Input to a live run is a steer, or, when the run cannot take live input
+//! or refuses the steer, a follow-up queued for when it ends; input to an
+//! ended run resumes its backend session. A resume is reserved like a first launch: while another
 //! launch on the thread is reserved the prompt waits, and when that launch
 //! moved the conversation to a newer run, the prompt is input to that run.
 //!
