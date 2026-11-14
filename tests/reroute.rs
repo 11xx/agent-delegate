@@ -98,23 +98,43 @@ print(json.dumps({'type': 'result', 'session_id': sid, 'result': 'done'}), flush
 "#;
 
 /// A Codex `exec`: it logs its launch and prompt, names its session, and
-/// ends when `gate` exists, or `gate-resume` for a resume.
+/// ends when `gate` exists, or `gate-resume` for a resume, which exits with
+/// the status `resume-status` holds when it exists. While `slow-term` exists
+/// it ends two seconds after SIGTERM rather than at once. As `codex queue` it
+/// logs the call to `queue.jsonl` and accepts it.
 const CODEX: &str = r#"#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, signal, sys, time
 d = os.environ['FAKE_DIR']
 args = sys.argv[1:]
+if args and args[0] == 'queue':
+    with open(os.path.join(d, 'queue.jsonl'), 'a') as f:
+        f.write(json.dumps(args) + '\n')
+    if '--help' in args:
+        print('Usage: codex queue [OPTIONS] --thread <THREAD> --message <TEXT>')
+    else:
+        print('queued message id=fixture')
+    sys.exit(0)
 resumed = 'resume' in args
 prompt = sys.stdin.read()
 with open(os.path.join(d, 'launches.jsonl'), 'a') as f:
     f.write(json.dumps({'backend': 'codex', 'argv': args, 'pid': os.getpid(), 'prompt': prompt}) + '\n')
 sid = args[args.index('resume') + 1] if resumed else '00000000-0000-4000-8000-0000000000c2'
 print('session id: ' + sid, flush=True)
+print('resumed run' if resumed else 'first run', flush=True)
+terminated = []
+if os.path.exists(os.path.join(d, 'slow-term')):
+    signal.signal(signal.SIGTERM, lambda *_: terminated.append(time.time()))
 gate = os.path.join(d, 'gate-resume' if resumed else 'gate')
 while not os.path.exists(gate):
+    if terminated and time.time() - terminated[0] > 2:
+        sys.exit(143)
     time.sleep(0.02)
 if '-o' in args:
     with open(args[args.index('-o') + 1], 'w') as f:
         f.write('report')
+status = os.path.join(d, 'resume-status')
+if resumed and os.path.exists(status):
+    sys.exit(int(open(status).read()))
 "#;
 
 /// An `arc` that logs each call and names a dispatch event.
@@ -312,6 +332,16 @@ impl Fixture {
         let output = self.invoke(&["status", handle, "--json"]);
         assert!(output.status.success(), "{}", text(&output.stderr));
         serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    /// Start `args` in the background, capturing its output.
+    fn spawn(&self, args: &[&str]) -> Child {
+        self.command()
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
     }
 
     /// Start `wait HANDLE --json` in the background.
@@ -806,4 +836,51 @@ fn ended_runs_and_queued_follow_ups_are_refused_with_what_to_do() {
         .unwrap()
         .iter()
         .any(|arg| arg == "model_reasoning_effort=\"high\""));
+}
+
+/// Claim: `events --follow`, `log --follow` and `follow` started on a run
+/// before it is rerouted carry on into the continuation, say so, and end
+/// when the work ends. Rejects followers that stop at the interruption.
+#[test]
+fn followers_started_before_a_reroute_follow_the_continuation() {
+    let fixture = Fixture::new();
+    let old = fixture.run("codex", &["--no-steerable", "--no-watch"]);
+    let events = fixture.spawn(&["events", "--run", &old, "--follow"]);
+    let log = fixture.spawn(&["log", &old, "--follow"]);
+    let follow = fixture.spawn(&["follow", &old, "--json"]);
+    thread::sleep(Duration::from_millis(500));
+    let new = fixture.reroute_json(&old, &["--variant", "high"])["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut followers = [events, log, follow];
+    thread::sleep(Duration::from_millis(1000));
+    for follower in followers.iter_mut() {
+        assert!(
+            still_running(follower),
+            "a follower ended at the interruption"
+        );
+    }
+    fixture.open("gate-resume");
+    let [events, log, follow] = followers;
+    let events = finish(events, Duration::from_secs(30)).expect("events never ended");
+    assert!(
+        text(&events.stdout).contains(&format!("\"handle\":\"{new}\"")),
+        "{}",
+        text(&events.stdout)
+    );
+    assert!(text(&events.stderr).contains("was rerouted"));
+    let log = finish(log, Duration::from_secs(30)).expect("log never ended");
+    assert!(
+        text(&log.stdout).contains("resumed run"),
+        "{}",
+        text(&log.stdout)
+    );
+    assert!(text(&log.stderr).contains("was rerouted"));
+    let follow = finish(follow, Duration::from_secs(30)).expect("follow never ended");
+    assert!(
+        text(&follow.stdout).contains("\"kind\":\"forwarded\""),
+        "{}",
+        text(&follow.stdout)
+    );
 }

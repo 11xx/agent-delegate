@@ -943,9 +943,10 @@ computer-use round, a shared-daemon Codex turn and a run with a queued
 follow-up.
 A resumed reroute's old handle forwards: wait, wait-any, status, log,
 exchange, events, follow, steer and cancel given it act on the run doing the
-work, through any number of reroutes, saying so once on stderr. A wait or
-follow already blocked on the old run keeps waiting through the interrupt and
-returns when the work ends, with the continuation's outcome; follow emits a
+work, through any number of reroutes, saying so once on stderr. wait,
+follow, events --follow and log --follow already running on the old run keep
+going through the interrupt and end when the work ends, with the
+continuation's outcome; follow emits a
 forwarded item, and the old run's completion watch yields to the
 continuation's. events --pending reports the old run as forwarded.
 Every run keeps its route history in route.json,

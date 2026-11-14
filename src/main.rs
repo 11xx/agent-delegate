@@ -5506,6 +5506,7 @@ fn command_events(args: EventsArgs) -> Result<Option<i32>> {
             bail!("{flag} applies to hosted runs only; no named run is hosted");
         }
     }
+    let mut fixed = fixed;
     let mut pending = match &fixed {
         Some(paths) => paths.clone(),
         None => matching_event_runs(&store, selector)?,
@@ -5513,6 +5514,7 @@ fn command_events(args: EventsArgs) -> Result<Option<i32>> {
     let mut terminal_runs = std::collections::BTreeSet::new();
     let mut subscriptions = BTreeMap::new();
     loop {
+        let mut forwarded = Vec::new();
         for path in &pending {
             if !args.follow || path.read_exit_stored()?.is_none() {
                 let _ = agent_delegate::reconcile_lost_executor(path);
@@ -5540,8 +5542,38 @@ fn command_events(args: EventsArgs) -> Result<Option<i32>> {
                     .any(|event| agent_delegate::events::is_terminal(&event.kind));
                 (events, terminal)
             };
-            if terminal {
-                terminal_runs.insert(path.handle.clone());
+            let named = fixed
+                .as_ref()
+                .and_then(|paths| paths.iter().position(|fixed| fixed.handle == path.handle));
+            match (terminal, named) {
+                (false, _) => {}
+                // A named run a reroute interrupted ends into the run that
+                // continues its work, which the follow takes its place with.
+                (true, Some(index)) if args.follow => {
+                    match agent_delegate::reroute::forward(path)? {
+                        agent_delegate::reroute::Forward::None => {
+                            terminal_runs.insert(path.handle.clone());
+                        }
+                        agent_delegate::reroute::Forward::Pending => {}
+                        agent_delegate::reroute::Forward::To(next) => {
+                            let next = agent_delegate::reroute::resolve(&store, &next)?.paths;
+                            eprintln!(
+                                "agent-delegate: {} was rerouted; following {}",
+                                path.handle, next.handle
+                            );
+                            if let Some(monitor) = &monitor {
+                                monitor.watch(&next.dir)?;
+                            }
+                            if let Some(paths) = fixed.as_mut() {
+                                paths[index] = next.clone();
+                            }
+                            forwarded.push(next);
+                        }
+                    }
+                }
+                (true, _) => {
+                    terminal_runs.insert(path.handle.clone());
+                }
             }
             for event in events {
                 if event.seq <= cursor.get(&event.handle).copied().unwrap_or(0) {
@@ -5554,6 +5586,10 @@ fn command_events(args: EventsArgs) -> Result<Option<i32>> {
                     agent_delegate::events::write_cursor(path, &cursor)?;
                 }
             }
+        }
+        if !forwarded.is_empty() {
+            pending = forwarded;
+            continue;
         }
         if !args.follow
             || fixed.as_ref().is_some_and(|paths| {
@@ -6351,10 +6387,14 @@ fn command_log(args: LogArgs) -> Result<()> {
         return Ok(());
     }
 
-    follow_log(&paths, args.tail)
+    follow_log(&store, &paths, args.tail)
 }
 
-fn follow_log(paths: &RunPaths, tail: Option<usize>) -> Result<()> {
+/// Print the run's log as it grows until the run ends; a run a reroute
+/// interrupted is followed into the run that continues its work, which is
+/// said once on stderr.
+fn follow_log(store: &RunStore, paths: &RunPaths, tail: Option<usize>) -> Result<()> {
+    let mut paths = paths.clone();
     let mut followed = FollowedLog::default();
     let initial = followed.read_appended(&paths.log)?;
     let initial = match tail {
@@ -6367,9 +6407,22 @@ fn follow_log(paths: &RunPaths, tail: Option<usize>) -> Result<()> {
     drop(stdout);
 
     loop {
-        stream_log_delta(paths, &mut followed)?;
+        stream_log_delta(&paths, &mut followed)?;
         if paths.read_exit()?.is_some() {
-            break;
+            match agent_delegate::reroute::forward(&paths)? {
+                agent_delegate::reroute::Forward::None => break,
+                agent_delegate::reroute::Forward::Pending => {}
+                agent_delegate::reroute::Forward::To(next) => {
+                    let next = agent_delegate::reroute::resolve(store, &next)?.paths;
+                    eprintln!(
+                        "agent-delegate: {} was rerouted; the log continues with {}",
+                        paths.handle, next.handle
+                    );
+                    paths = next;
+                    followed = FollowedLog::default();
+                    continue;
+                }
+            }
         }
         thread::sleep(Duration::from_millis(200));
     }
