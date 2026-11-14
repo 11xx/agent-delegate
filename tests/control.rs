@@ -537,6 +537,77 @@ fn a_claude_run_with_a_long_preamble_is_identified_while_it_runs() {
     run_wait::until(&paths, "exit", || paths.read_exit().unwrap().is_some());
 }
 
+/// Claim: a queued follow-up and a resume run under the memory cap of the
+/// run they continue unless given their own. Rejects a continuation that
+/// falls back to the default cap.
+#[test]
+fn continuations_keep_the_parent_memory_cap() {
+    let fixture = Fixture::new("claude");
+    let parent = fixture.run_with("claude", &["--no-steerable", "--memory-max", "512M"]);
+    let cap = |handle: &str| {
+        fixture
+            .paths(handle)
+            .read_meta()
+            .unwrap()
+            .memory
+            .unwrap()
+            .requested_bytes
+    };
+    assert_eq!(cap(&parent), 512 << 20);
+    let brief = fixture.root.join("follow-up.md");
+    fs::write(&brief, "continue").unwrap();
+    assert_eq!(
+        fixture.follow_up(&parent, &brief, "next", None)["outcome"],
+        "accepted"
+    );
+    fs::write(&fixture.gate, "ready").unwrap();
+    let queued = fixture.applied(&parent, "next")["new_handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(cap(&queued), 512 << 20, "the queued follow-up");
+    let paths = fixture.paths(&queued);
+    run_wait::until(&paths, "follow-up exit", || {
+        paths.read_exit().unwrap().is_some()
+    });
+
+    let output = fixture
+        .command()
+        .args(["resume", &queued, "--brief"])
+        .arg(&brief)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let resumed = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: ").map(str::to_owned))
+        .unwrap();
+    assert_eq!(cap(&resumed), 512 << 20, "the resume");
+    let paths = fixture.paths(&resumed);
+    run_wait::until(&paths, "resume exit", || {
+        paths.read_exit().unwrap().is_some()
+    });
+
+    let output = fixture
+        .command()
+        .args(["resume", &resumed, "--memory-max", "256M", "--brief"])
+        .arg(&brief)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let own = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: ").map(str::to_owned))
+        .unwrap();
+    assert_eq!(cap(&own), 256 << 20, "a resume given its own cap");
+    let paths = fixture.paths(&own);
+    run_wait::until(&paths, "resume exit", || {
+        paths.read_exit().unwrap().is_some()
+    });
+}
+
 fn assert_default_backend_steering(backend: &str) {
     let fixture = Fixture::new(backend);
     if backend == "pi" {

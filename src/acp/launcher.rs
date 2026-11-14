@@ -250,7 +250,7 @@ impl Launcher {
         let label = super::server::launch_label(Some(label_prefix(&meta.label)))
             .map_err(anyhow::Error::msg)?;
         let caller = dispatch_caller(session.t3_thread.as_deref(), &session.session);
-        let mut args = vec![
+        let args = vec![
             "resume".to_owned(),
             parent.handle.clone(),
             "--brief".to_owned(),
@@ -264,12 +264,6 @@ impl Launcher {
             "--receipt".to_owned(),
             receipt.display().to_string(),
         ];
-        if let Some(memory) = &meta.memory {
-            args.extend([
-                "--memory-max".to_owned(),
-                memory.requested_bytes.to_string(),
-            ]);
-        }
         match self.launch(args, &meta.repo, &receipt, turn)? {
             Launched::Refused(message) => {
                 turn.update(Update::AgentMessage(message));

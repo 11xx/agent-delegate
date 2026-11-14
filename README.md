@@ -219,8 +219,9 @@ the run ends with exit status 137, a `memory-limit` terminal reason and the
 descendant that outlived the kill.
 The per-run `MemoryMax` defaults to 6 GiB, or to the pool's budget when that
 is smaller. `run`, `resume`, `fork`, and `rerun` accept `--memory-max SIZE`
-(bytes, `K`, `M`, or `G`). The selected per-run limit cannot exceed the
-shared capacity.
+(bytes, `K`, `M`, or `G`). Without it, `resume` and `fork`, and so a queued
+follow-up, keep the limit their parent requested. The selected per-run limit
+cannot exceed the shared capacity.
 
 Under `systemd`, the shared `agent-delegate.slice` bounds every run in it
 together, and its `MemoryMax`

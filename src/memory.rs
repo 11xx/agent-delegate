@@ -478,12 +478,23 @@ pub fn budget() -> Result<Budget> {
 /// The run's limit and the configured budget it was resolved from. A launch
 /// carries both, so admission reads the configuration once.
 pub fn selected(run: Option<&str>) -> Result<(MemoryLimit, Budget)> {
+    selected_continuing(run, None)
+}
+
+/// The memory limit of a run continuing `parent`: its own `--memory-max`
+/// when given, else the parent's requested cap, else the default.
+pub fn selected_continuing(
+    run: Option<&str>,
+    parent: Option<&MemoryLimit>,
+) -> Result<(MemoryLimit, Budget)> {
     let config = crate::config::load()?;
     let budget = budget_from(&config)?;
-    let requested = run
-        .or(config.memory_max.as_deref())
-        .map(parse_size)
-        .transpose()?;
+    let configured = config.memory_max.as_deref().map(parse_size).transpose()?;
+    let requested = match (run, parent) {
+        (Some(run), _) => Some(parse_size(run)?),
+        (None, Some(parent)) => Some(parent.requested_bytes.min(budget.total_bytes)),
+        (None, None) => configured,
+    };
     if requested.is_some_and(|bytes| bytes > budget.total_bytes) {
         bail!(
             "per-run memory limit exceeds the shared slice budget of {}",

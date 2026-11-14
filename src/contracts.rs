@@ -113,7 +113,9 @@ with these budgets. meta.json and status expose claude_bash_timeouts
 {default_ms, max_ms}; older records omit it. Claude's stall threshold is at
 least the maximum Bash timeout, including for follow-ups.
 
-run, resume, fork and rerun accept --memory-max SIZE (bytes, K, M or G).
+run, resume, fork and rerun accept --memory-max SIZE (bytes, K, M or G);
+without it, resume and fork, and so a queued follow-up, keep the parent's
+requested limit.
 Under the systemd mechanism, each backend runs in a user scope with MemoryMax
 (default 6G, or the pool's budget when that is smaller), MemorySwapMax=0 and
 OOMPolicy=continue. agent-delegate.slice bounds all runs in it together, and

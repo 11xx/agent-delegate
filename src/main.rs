@@ -467,7 +467,8 @@ struct LaunchOptions {
     #[arg(long, value_name = "MODEL#EFFORT")]
     author: Option<String>,
 
-    /// Limit this run's memory (bytes, K, M, or G; default 6G).
+    /// Limit this run's memory (bytes, K, M, or G; default the parent's
+    /// requested limit).
     #[arg(long, value_name = "SIZE")]
     memory_max: Option<String>,
     /// Start the run even when memory admission, by slice budget or host
@@ -2313,7 +2314,8 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         args.options.on_behalf_of.clone(),
     );
     let (caller, caller_candidates) = follow_up_caller(&parent, &args.options);
-    let (memory, budget) = memory::selected(args.options.memory_max.as_deref())?;
+    let (memory, budget) =
+        memory::selected_continuing(args.options.memory_max.as_deref(), parent.memory.as_ref())?;
     let plan = LaunchPlan {
         attachments: args.options.attachments.clone(),
         codex_daemon: false,
