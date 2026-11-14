@@ -40,6 +40,11 @@ impl Fixture {
         fs::create_dir_all(&bin).unwrap();
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(&repo).unwrap();
+        // Protocol fixtures do not depend on host user-manager state or latency.
+        executable::write_executable(
+            &bin.join("systemctl"),
+            "#!/bin/sh\necho 'fixture manager unavailable' >&2\nexit 1\n",
+        );
         let brief = root.join("brief.md");
         fs::write(&brief, "initial brief").unwrap();
         let gate = root.join("gate");
@@ -571,9 +576,13 @@ sys.stdin.read()
     );
     let handle = fixture.run_with("pi", &[]);
     let paths = fixture.paths(&handle);
+    let timeout = run_wait::QUIET
+        .mul_f64(run_wait::load_scale())
+        .as_secs()
+        .to_string();
     let _ = fixture
         .command()
-        .args(["wait", &handle, "--timeout", "1", "--json"])
+        .args(["wait", &handle, "--timeout", &timeout, "--json"])
         .output()
         .unwrap();
     let exit = paths.read_exit().unwrap();
