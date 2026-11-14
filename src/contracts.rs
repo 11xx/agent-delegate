@@ -364,8 +364,12 @@ mode, parent, label, repo, caller, t3_thread and Arc change. Dispatch flags
 --caller-harness and --caller-session override harness variables; ambiguous
 variables keep candidates and leave caller null. A Claude caller records its
 messaging socket as inbox only when its environment session matches.
-t3_thread is the T3 Code thread from T3CODE_THREAD_ID, recorded beside the
-caller and never in the launch-parent marker. Lifecycle kinds are dispatched, started,
+t3_thread is the T3 Code thread the run is shown in: a t3 caller's own
+thread, else T3CODE_THREAD_ID; it is recorded beside the caller and never in
+the launch-parent marker. A caller of harness t3 is a T3 thread: no harness
+adapter or completion watch takes its runs, the ACP front acknowledges
+consumer t3 when it shows their outcome, and resume, fork and queued
+follow-ups keep that caller unless they name their own. Lifecycle kinds are dispatched, started,
 executor-identified, first-output, stalled, cancel-requested, exited,
 cancelled, launch-failed and executor-lost. Exactly one terminal kind (exited,
 cancelled, launch-failed or executor-lost) may occur; only non-lifecycle kinds
@@ -416,7 +420,7 @@ transport took the wake), context-emitted (the result was placed in the
 caller's context), suppressed (a wake was withheld or could not be sent) or
 collected (a command printed the result for the consumer and acknowledged
 it). No stage says a model read or understood a result. adapter is
-codex-watch, codex-hook, claude-plugin, pi-extension or wait; detail is a
+codex-watch, codex-hook, claude-plugin, pi-extension, wait or acp; detail is a
 reason of at most 200 characters, or null; at is when the adapter observed
 the stage. notified is not a lifecycle kind: it may follow the terminal event
 and is never rewritten. Recording a stage is best effort and never fails or

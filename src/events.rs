@@ -195,6 +195,20 @@ pub fn capture_t3_thread() -> Option<String> {
         .filter(|thread| !thread.is_empty())
 }
 
+/// The harness name of a caller that is a T3 Code thread: a run the ACP
+/// front starts is dispatched by the thread it is shown in, so the thread,
+/// not a harness session, takes its result.
+pub const T3_HARNESS: &str = "t3";
+
+/// The T3 thread a run dispatched by `caller` is shown in: the caller itself
+/// when it is a T3 thread, else the thread the dispatching process runs in.
+pub fn t3_thread_of(caller: Option<&Caller>) -> Option<String> {
+    caller
+        .filter(|caller| caller.harness == T3_HARNESS)
+        .map(|caller| caller.session.clone())
+        .or_else(capture_t3_thread)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RunEvent {
     pub schema: String,

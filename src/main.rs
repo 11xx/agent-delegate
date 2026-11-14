@@ -2156,6 +2156,30 @@ fn kill_stalled_run(paths: &RunPaths, meta: &RunMeta) -> Result<ExitRecord> {
     Ok(exit)
 }
 
+/// The caller of a follow-up of `parent`: the one the options name, else a
+/// T3 thread the parent was dispatched by, whose run its follow-ups stay
+/// in, else the harness session variables.
+fn follow_up_caller(
+    parent: &RunMeta,
+    options: &FollowOptions,
+) -> (
+    Option<agent_delegate::events::Caller>,
+    Vec<agent_delegate::events::Caller>,
+) {
+    let named = options.caller_harness.is_some() || options.caller_session.is_some();
+    if let Some(thread) = parent
+        .caller
+        .as_ref()
+        .filter(|caller| !named && caller.harness == agent_delegate::events::T3_HARNESS)
+    {
+        return (Some(thread.clone()), Vec::new());
+    }
+    agent_delegate::events::capture_caller(
+        options.caller_harness.as_deref(),
+        options.caller_session.as_deref(),
+    )
+}
+
 fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Result<()> {
     let direct_selection =
         directed_values(&args.options.directed, args.options.variant.as_deref())?.is_some();
@@ -2260,10 +2284,7 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         args.options.journal.clone(),
         args.options.on_behalf_of.clone(),
     );
-    let (caller, caller_candidates) = agent_delegate::events::capture_caller(
-        args.options.caller_harness.as_deref(),
-        args.options.caller_session.as_deref(),
-    );
+    let (caller, caller_candidates) = follow_up_caller(&parent, &args.options);
     let (memory, budget) = memory::selected(args.options.memory_max.as_deref())?;
     let plan = LaunchPlan {
         attachments: args.options.attachments.clone(),
@@ -2555,7 +2576,7 @@ fn start_plan(
         label: plan.label.clone(),
         caller: plan.caller.clone(),
         caller_candidates: plan.caller_candidates.clone(),
-        t3_thread: agent_delegate::events::capture_t3_thread(),
+        t3_thread: agent_delegate::events::t3_thread_of(plan.caller.as_ref()),
         session_id,
         child_pid: None,
         child_start_time_ticks: None,

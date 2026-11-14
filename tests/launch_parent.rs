@@ -480,6 +480,50 @@ fn a_run_inside_a_t3_thread_records_the_thread_beside_its_caller() {
     assert_eq!(dispatched["data"]["t3_thread"], T3_THREAD);
 }
 
+/// Claim: a run dispatched by a T3 thread is shown in that thread: it
+/// records the thread as where it is shown, hands the backend the brief with
+/// no launch-parent marker, and its resume keeps the thread as its caller
+/// even when the resuming process runs in a Codex thread, arming no watch
+/// there. Rejects a resume that takes the Codex thread as its caller, which
+/// would deliver the result to that thread as well as to T3.
+#[test]
+fn a_run_dispatched_by_a_t3_thread_keeps_it_as_caller_across_a_resume() {
+    let fixture = Fixture::new();
+    let parent = fixture.launch(fixture.run("claude").args([
+        "--caller-harness",
+        "t3",
+        "--caller-session",
+        T3_THREAD,
+    ]));
+    let [received] = <[Received; 1]>::try_from(fixture.received("claude", 1)).unwrap();
+    assert_eq!(received.stdin, BRIEF);
+    let meta = fixture.meta(&parent);
+    assert_eq!(meta["caller"]["harness"], "t3");
+    assert_eq!(meta["caller"]["session"], T3_THREAD);
+    assert_eq!(meta["t3_thread"], T3_THREAD);
+    fixture.wait_for_session(&parent);
+    fixture.wait(&parent);
+
+    let output = fixture
+        .command()
+        .env("CODEX_THREAD_ID", CODEX_CALLER)
+        .arg("resume")
+        .arg(&parent)
+        .arg("--brief")
+        .arg(&fixture.brief)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("watch:"), "{stdout}");
+    let resumed = handle(&output);
+    let meta = fixture.meta(&resumed);
+    assert_eq!(meta["caller"]["harness"], "t3", "{meta}");
+    assert_eq!(meta["caller"]["session"], T3_THREAD);
+    assert_eq!(meta["t3_thread"], T3_THREAD);
+    fixture.wait(&resumed);
+}
+
 /// Claim: a resume's prompt opens with the marker naming the session that
 /// dispatched the resume, not the parent run's caller. Rejects a resumed turn
 /// without a marker or one naming the earlier launcher.

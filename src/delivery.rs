@@ -63,6 +63,8 @@ pub enum Adapter {
     PiExtension,
     /// wait, wait-any, follow and events --pending --ack.
     Wait,
+    /// The ACP front, showing a run in the T3 thread that dispatched it.
+    Acp,
 }
 
 impl Adapter {
@@ -73,6 +75,7 @@ impl Adapter {
             Self::ClaudePlugin => "claude-plugin",
             Self::PiExtension => "pi-extension",
             Self::Wait => "wait",
+            Self::Acp => "acp",
         }
     }
 }

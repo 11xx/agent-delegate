@@ -1078,9 +1078,18 @@ Arc change. `--caller-harness` and `--caller-session` on dispatch override
 harness session variables; an ambiguous environment records candidates and
 leaves `caller` null. A Claude caller's messaging socket is retained as
 `inbox` only when the environment session matches the recorded caller
-session. `t3_thread` is the T3 Code thread the dispatch ran in, from
-`T3CODE_THREAD_ID`; it is recorded beside the caller, never in the
+session. `t3_thread` is the T3 Code thread the run is shown in: the caller
+itself when the caller is a T3 thread, else the thread the dispatch ran in,
+from `T3CODE_THREAD_ID`. It is recorded beside the caller, never in the
 launch-parent marker, and a backend child does not inherit the variable.
+
+A caller whose harness is `t3` is a T3 Code thread, and its session is the
+thread's ID; the ACP front, `agent-delegate acp`, dispatches every run it starts that
+way. Such a run belongs to the thread: no harness adapter selects it, no
+completion watch is armed for it, and the front acknowledges consumer `t3`
+when it shows the run's outcome in the thread. Its `resume` and `fork`, and
+the resume a queued `follow-up` starts, keep that caller unless they name
+their own.
 
 A run whose dispatch records a caller hands its backend a prompt whose first
 line is tapes' launch-parent marker naming that caller, with the brief after
@@ -1144,7 +1153,7 @@ took the wake), `context-emitted` (the result was placed in the caller's
 context), `suppressed` (a wake was withheld or could not be sent) or
 `collected` (a command printed the result for the consumer and acknowledged
 it). No stage says that a model read or understood a result. `adapter` is
-`codex-watch`, `codex-hook`, `claude-plugin`, `pi-extension` or `wait`, and
+`codex-watch`, `codex-hook`, `claude-plugin`, `pi-extension`, `wait` or `acp`, and
 `detail` is a reason of at most 200 characters, or `null`, and `at` is when
 the adapter observed the stage. `notified` is not a lifecycle kind: it may
 follow the terminal event, and recorded stages are never rewritten.
