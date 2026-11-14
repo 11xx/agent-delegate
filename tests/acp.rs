@@ -1230,7 +1230,7 @@ fn prompt_params(session: &str, text: &str) -> Value {
     json!({"sessionId": session, "prompt": text_prompt(text)})
 }
 
-/// Finding 1. Claim: two fronts serving one thread and prompted together
+/// Claim: two fronts serving one thread and prompted together
 /// launch one run; the second takes the first's run as input. Rejects a
 /// thread whose launch is not reserved before the seam is entered.
 #[test]
@@ -1272,7 +1272,7 @@ fn two_fronts_on_one_thread_launch_once() {
     );
 }
 
-/// Finding 1. Claim: a front that dies between reserving a launch and
+/// Claim: a front that dies between reserving a launch and
 /// binding its run leaves a reservation the next front recovers by the
 /// run's label, so the conversation keeps one run. Rejects a second launch
 /// after a front's death.
@@ -1306,7 +1306,7 @@ fn a_launch_whose_front_died_before_binding_is_recovered_by_its_label() {
     assert_eq!(record["adopted_from"], died);
 }
 
-/// Finding 3. Claim: two fronts that loaded one session and each bind a run
+/// Claim: two fronts that loaded one session and each bind a run
 /// to it leave every handle in the durable record. Rejects a bind written
 /// from a snapshot taken before the other front's bind.
 #[test]
@@ -1332,7 +1332,7 @@ fn binds_from_two_fronts_on_one_session_are_all_kept() {
     );
 }
 
-/// Finding 4. Claim: once a session is adopted, its thread index stays with
+/// Claim: once a session is adopted, its thread index stays with
 /// the adopter, and a run the adopted-from session binds later is carried to
 /// the adopter, so the next resend sees every run. Rejects an index moved
 /// back by the older session's save.
@@ -1373,7 +1373,7 @@ fn an_adopted_session_keeps_the_thread_when_its_origin_binds_again() {
     assert_eq!(count_work(&fixture, "launch"), 1);
 }
 
-/// Finding 5. Claim: a cancel written right behind its prompt cancels that
+/// Claim: a cancel written right behind its prompt cancels that
 /// prompt's turn. Rejects a turn registered only once its worker runs, which
 /// lets the cancel find nothing to cancel.
 #[test]
@@ -1400,7 +1400,7 @@ fn a_cancel_sent_right_after_its_prompt_is_honoured() {
     }
 }
 
-/// Finding 6. Claim: a cancel during route resolution ends the prompt as
+/// Claim: a cancel during route resolution ends the prompt as
 /// cancelled without waiting for routing, and nothing is recorded. Rejects
 /// preparation that cannot observe cancellation.
 #[test]
@@ -1423,7 +1423,7 @@ fn a_cancel_interrupts_route_resolution() {
     assert_eq!(fixture.session_record(&session), None);
 }
 
-/// Finding 7. Claim: loading a session whose turn is running in this
+/// Claim: loading a session whose turn is running in this
 /// process keeps that turn: a second prompt is refused and a cancel still
 /// reaches it. Rejects a load that forgets the running turn.
 #[test]
@@ -1448,7 +1448,7 @@ fn loading_a_session_with_a_running_turn_keeps_that_turn() {
     assert_eq!(front.answer(asked)["result"]["stopReason"], "cancelled");
 }
 
-/// Finding 8. Claim: a route selected on a recorded session is the route
+/// Claim: a route selected on a recorded session is the route
 /// a later load reports. Rejects a selection kept only in memory.
 #[test]
 fn a_changed_selection_survives_a_reload() {
@@ -1472,7 +1472,7 @@ fn a_changed_selection_survives_a_reload() {
     front.close();
 }
 
-/// Finding 9. Claim: a turn that panics answers its request with a JSON-RPC
+/// Claim: a turn that panics answers its request with a JSON-RPC
 /// internal error and frees its session; the front keeps serving. Rejects a
 /// request left unanswered and a session left busy.
 #[test]
@@ -1488,7 +1488,7 @@ fn a_panicking_turn_answers_an_internal_error_and_frees_its_session() {
     front.close();
 }
 
-/// Findings 10 and 11. Claim: with an expired cache and slow routing,
+/// Claim: with an expired cache and slow routing,
 /// `session/new` answers from the cache at once and a background refresh
 /// serves the next call; with no cache it waits for routing only up to its
 /// deadline. Rejects a probe that waits on routing while a cache exists.
@@ -1550,7 +1550,7 @@ fn a_probe_with_an_expired_cache_answers_without_waiting_for_routing() {
     assert!(message.contains("did not answer within"), "{failed}");
 }
 
-/// Finding 11. Claim: a routing answer, or routing stderr, larger than a
+/// Claim: a routing answer, or routing stderr, larger than a
 /// pipe's capacity is read whole. Rejects collecting output only after the
 /// process exits.
 #[test]
@@ -1578,7 +1578,7 @@ fn a_routing_answer_larger_than_a_pipe_is_read_whole() {
     front.close();
 }
 
-/// Finding 12. Claim: a routing command whose background descendant keeps
+/// Claim: a routing command whose background descendant keeps
 /// its stdout open cannot hold `session/new` past the collection deadline.
 /// Rejects waiting on the pipe after the command exits.
 #[test]
@@ -1599,7 +1599,7 @@ fn a_routing_descendant_holding_the_pipe_does_not_block_the_front() {
     front.close();
 }
 
-/// Finding 2. Claim: a credential in the front's environment or in
+/// Claim: a credential in the front's environment or in
 /// `mcpServers` reaches no subprocess the front starts, no file under the
 /// state directory and no output, and a credential value a subprocess prints
 /// is redacted from every protocol message and diagnostic. Rejects routing
@@ -1701,7 +1701,7 @@ fn no_credential_reaches_a_child_or_the_front_output() {
     }
 }
 
-/// Findings 13 and 14. Claim: outside T3's exact framing no tag is special,
+/// Claim: outside T3's exact framing no tag is special,
 /// and only T3's exact preamble sentence inside that framing moves the
 /// directive line; text that quotes a request block or reads like a
 /// preamble is task text. Rejects a quoted `<user_request>` or a loose
@@ -1740,7 +1740,7 @@ fn wrapper_tags_and_preambles_outside_t3s_framing_are_task_text() {
     front.close();
 }
 
-/// Finding 15. Claim: a prompt is read in time linear in its size, and one
+/// Claim: a prompt is read in time linear in its size, and one
 /// larger than the prompt bound is refused as an agent message naming the
 /// bound. Rejects a scan that revisits lines and unbounded prompts.
 #[test]
@@ -1773,7 +1773,7 @@ fn prompts_are_read_in_linear_time_and_bounded_in_size() {
     front.close();
 }
 
-/// Finding 16. Claim: a request with an explicit null id is answered, with
+/// Claim: a request with an explicit null id is answered, with
 /// a null id. Rejects reading it as a notification.
 #[test]
 fn a_request_with_a_null_id_is_answered_with_a_null_id() {
