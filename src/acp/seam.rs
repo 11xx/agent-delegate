@@ -1,0 +1,184 @@
+//! The seam between the front and the runs behind it.
+//!
+//! The front reads prompts, keeps sessions and plans launches; [`Runs`]
+//! starts, attaches to and follows runs. A turn hands [`Runs::turn`] one
+//! [`Work`] item and a [`Turn`], through which the implementation streams
+//! updates, records each run it fronts and observes cancellation; the call
+//! returns when the turn ends.
+
+use anyhow::Result;
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use super::store::SessionRecord;
+use super::wire::{Output, StopReason, Update};
+use crate::events::Caller;
+
+/// What a first prompt asks to start: a `run` invocation the front has
+/// already validated with `run`'s own parser.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LaunchPlan {
+    /// The arguments after the executable, from `run` on.
+    pub args: Vec<String>,
+    /// The brief, as written to the file `--brief` names.
+    pub brief: String,
+    pub brief_path: PathBuf,
+    /// The directory the run is started in: the session's cwd.
+    pub cwd: PathBuf,
+    /// The harness session the front itself runs in, if any.
+    pub caller: Option<Caller>,
+    /// The client thread the session belongs to.
+    pub t3_thread: Option<String>,
+}
+
+/// What one prompt asks of the runs behind its session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "work", rename_all = "snake_case")]
+pub enum Work {
+    /// A first prompt's launch.
+    Launch(LaunchPlan),
+    /// A first prompt that fronts the existing run `handle`.
+    Attach { handle: String },
+    /// A prompt on a session that already has a run, including a first
+    /// prompt on a session that adopted its thread's recorded session.
+    Input { text: String },
+}
+
+/// The runs behind the front's sessions.
+pub trait Runs: Send + Sync {
+    /// Carry out `work` for `session`, streaming through `turn`, and answer
+    /// why the turn ended. An error ends the turn with its text shown to the
+    /// user.
+    fn turn(&self, session: &SessionRecord, work: Work, turn: &Turn) -> Result<StopReason>;
+
+    /// Stream `session`'s history through `updates` for `session/load`.
+    fn replay(&self, session: &SessionRecord, updates: &Updates) -> Result<()>;
+}
+
+/// The `session/update` stream of one session.
+#[derive(Clone)]
+pub struct Updates {
+    output: Output,
+    session: String,
+}
+
+impl Updates {
+    pub fn new(output: Output, session: &str) -> Self {
+        Self {
+            output,
+            session: session.to_owned(),
+        }
+    }
+
+    pub fn send(&self, update: &Update) {
+        self.output.send(&update.notification(&self.session));
+    }
+}
+
+/// A cancellation flag a waiter can block on.
+#[derive(Debug, Default)]
+pub struct Cancel {
+    cancelled: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Cancel {
+    pub fn cancel(&self) {
+        *self.cancelled.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.changed.notify_all();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.cancelled.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Wait up to `timeout` for cancellation; answer whether it came.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut cancelled = self.cancelled.lock().unwrap_or_else(|p| p.into_inner());
+        while !*cancelled {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            cancelled = self
+                .changed
+                .wait_timeout(cancelled, deadline - now)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        true
+    }
+}
+
+type Bind<'a> = Box<dyn Fn(&str) -> Result<()> + Send + Sync + 'a>;
+
+/// One prompt turn, as the seam sees it.
+pub struct Turn<'a> {
+    updates: Updates,
+    cancel: &'a Cancel,
+    bind: Bind<'a>,
+}
+
+impl<'a> Turn<'a> {
+    pub fn new(updates: Updates, cancel: &'a Cancel, bind: Bind<'a>) -> Self {
+        Self {
+            updates,
+            cancel,
+            bind,
+        }
+    }
+
+    pub fn update(&self, update: Update) {
+        self.updates.send(&update);
+    }
+
+    pub fn updates(&self) -> &Updates {
+        &self.updates
+    }
+
+    /// Record durably that the session fronts the run `handle`.
+    pub fn bind(&self, handle: &str) -> Result<()> {
+        (self.bind)(handle)
+    }
+
+    /// Whether the client has sent `session/cancel` for this turn.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// Wait up to `timeout` for `session/cancel`; answer whether it came.
+    pub fn wait_cancelled(&self, timeout: Duration) -> bool {
+        self.cancel.wait(timeout)
+    }
+}
+
+/// The [`Runs`] of a build whose front plans runs without starting them: it
+/// shows each plan and ends the turn.
+pub struct Unlaunched;
+
+impl Runs for Unlaunched {
+    fn turn(&self, _session: &SessionRecord, work: Work, turn: &Turn) -> Result<StopReason> {
+        let text = match work {
+            Work::Launch(plan) => format!(
+                "This agent-delegate build plans runs but does not start them. Planned in {}: agent-delegate {}",
+                plan.cwd.display(),
+                plan.args.join(" ")
+            ),
+            Work::Attach { handle } => format!(
+                "This agent-delegate build does not follow runs; {handle} is recorded for this session."
+            ),
+            Work::Input { .. } => {
+                "This agent-delegate build does not pass input to runs.".to_owned()
+            }
+        };
+        turn.update(Update::AgentMessage(text));
+        Ok(StopReason::EndTurn)
+    }
+
+    fn replay(&self, _session: &SessionRecord, _updates: &Updates) -> Result<()> {
+        Ok(())
+    }
+}

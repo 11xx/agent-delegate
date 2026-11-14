@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod activity;
 mod arc;
 mod background;

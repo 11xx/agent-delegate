@@ -66,6 +66,9 @@ enum Command {
     Swarm(agent_delegate::swarm::SwarmArgs),
     /// Use Chat On Steroids workers through the optional cos-bridge CLI.
     Cos(CosArgs),
+    /// Serve the Agent Client Protocol on stdin and stdout.
+    #[command(hide = true)]
+    Acp,
     /// Run a retained swarm controller.
     #[command(hide = true)]
     SwarmController {
@@ -1329,6 +1332,18 @@ fn main() {
     }
 }
 
+/// Check a `run` argument list, from `run` on, with the parser `run` uses.
+fn validate_run_arguments(arguments: &[String]) -> std::result::Result<(), String> {
+    let argv = std::iter::once("agent-delegate").chain(arguments.iter().map(String::as_str));
+    match Cli::try_parse_from(argv) {
+        Ok(Cli {
+            command: Some(Command::Run(_)),
+        }) => Ok(()),
+        Ok(_) => Err("not a run invocation".to_owned()),
+        Err(error) => Err(error.to_string().trim_end().to_owned()),
+    }
+}
+
 fn run_cli() -> Result<Option<i32>> {
     let Some(command) = Cli::parse().command else {
         out!("{}", agent_delegate::cli_guide());
@@ -1348,6 +1363,10 @@ fn run_cli() -> Result<Option<i32>> {
                 args.data_dir.as_deref(),
             )
             .map(Some)
+        }
+        Command::Acp => {
+            agent_delegate::acp::serve_stdio(validate_run_arguments);
+            Ok(None)
         }
         Command::ComputerUse => {
             out!("{}", computer_use_contract());
