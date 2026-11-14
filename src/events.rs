@@ -248,11 +248,12 @@ impl std::fmt::Display for Consumer {
     }
 }
 
-/// Whether a completion adapter serving `session` may deliver a run whose
-/// consumer of record is `consumer`: one without a consumer of record, or
-/// whose consumer is that session.
-pub fn delivers_to(consumer: Option<&Consumer>, session: &str) -> bool {
-    consumer.is_none_or(|consumer| consumer.id == session)
+/// Whether a completion adapter serving the session `id` of the harness or
+/// consumer kind `kind` may deliver a run whose consumer of record is
+/// `consumer`: one without a consumer of record, or whose consumer is that
+/// kind and id both, so an id shared across namespaces reaches one party.
+pub fn delivers_to(consumer: Option<&Consumer>, kind: &str, id: &str) -> bool {
+    consumer.is_none_or(|consumer| consumer.kind == kind && consumer.id == id)
 }
 
 /// The consumer of record a dispatch event's data names, if any.
@@ -1568,12 +1569,11 @@ mod tests {
         for refused in ["t3", "T3:x", ":x", "t3:", "t 3:x"] {
             assert!(Consumer::parse(refused).is_err(), "{refused}");
         }
-        assert!(delivers_to(None, "s"));
-        assert!(delivers_to(
-            Some(&Consumer::parse("claude:s").unwrap()),
-            "s"
-        ));
-        assert!(!delivers_to(Some(&consumer), "s"));
+        assert!(delivers_to(None, "claude", "s"));
+        let claude = Consumer::parse("claude:s").unwrap();
+        assert!(delivers_to(Some(&claude), "claude", "s"));
+        assert!(!delivers_to(Some(&claude), "codex", "s"));
+        assert!(!delivers_to(Some(&consumer), "t3", "s"));
     }
     use std::cell::RefCell;
 

@@ -710,9 +710,13 @@ fn hosted_summary(
     Ok(state.caller_status().unwrap_or(126))
 }
 
-/// Discover live runs and pending terminal results since the first attach.
+/// Discover live runs and pending terminal results since the first attach,
+/// of the runs the caller `session` dispatched: of its `harness` when named,
+/// and with a consumer of record only when that consumer is the session in
+/// `harness`, or, unnamed, in the harness the run recorded for its caller.
 pub fn attach(
     store: &RunStore,
+    harness: Option<&str>,
     session: &str,
     consumer: &str,
     keep_following: bool,
@@ -757,13 +761,16 @@ pub fn attach(
             let Some(event) = dispatch.as_ref().filter(|event| event.kind == "dispatched") else {
                 continue;
             };
-            if event
-                .caller
-                .as_ref()
-                .is_none_or(|caller| caller.session != session)
-                || !events::delivers_to(events::consumer_in(&event.data).as_ref(), session)
-                || is_followed(paths, consumer)?
-            {
+            let selected = event.caller.as_ref().is_some_and(|caller| {
+                caller.session == session
+                    && harness.is_none_or(|harness| caller.harness == harness)
+                    && events::delivers_to(
+                        events::consumer_in(&event.data).as_ref(),
+                        harness.unwrap_or(&caller.harness),
+                        session,
+                    )
+            });
+            if !selected || is_followed(paths, consumer)? {
                 continue;
             }
             if let Some(hosted) = hosted

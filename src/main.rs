@@ -1034,6 +1034,11 @@ struct AttachArgs {
     /// Discover eligible runs dispatched by this caller session.
     #[arg(long, value_name = "SESSION")]
     caller_session: String,
+    /// The harness of the caller session: only runs it dispatched are
+    /// discovered, and a consumer of record must be this harness's session.
+    /// Without it, the harness each run recorded for its caller is used.
+    #[arg(long, value_name = "HARNESS")]
+    caller_harness: Option<String>,
     /// Native task consumer whose live follower claims suppress rows.
     #[arg(long, value_name = "NAME")]
     consumer: String,
@@ -1060,6 +1065,9 @@ struct EventsArgs {
     runs: Vec<String>,
     #[arg(long, value_name = "SESSION", conflicts_with = "runs")]
     caller_session: Option<String>,
+    /// The harness of `--caller-session`, as for `attach`.
+    #[arg(long, value_name = "HARNESS", requires = "caller_session")]
+    caller_harness: Option<String>,
     #[arg(long, value_name = "HANDLE#SEQ")]
     after: Option<String>,
     #[arg(long, value_name = "FILE")]
@@ -1106,6 +1114,9 @@ struct AckArgs {
     runs: Vec<String>,
     #[arg(long, value_name = "SESSION")]
     caller_session: Option<String>,
+    /// The harness of `--caller-session`, as for `attach`.
+    #[arg(long, value_name = "HARNESS", requires = "caller_session")]
+    caller_harness: Option<String>,
     /// Print the acknowledged handles as a JSON array.
     #[arg(long)]
     json: bool,
@@ -1604,6 +1615,7 @@ fn run_cli() -> Result<Option<i32>> {
             let store = RunStore::from_env()?;
             agent_delegate::follow::attach(
                 &store,
+                args.caller_harness.as_deref(),
                 &args.caller_session,
                 &args.consumer,
                 args.follow,
@@ -2837,9 +2849,9 @@ fn arm_dispatch_watch(
             },
         };
     };
-    if let Some(consumer) = consumer
-        .filter(|consumer| !agent_delegate::events::delivers_to(Some(consumer), &caller.session))
-    {
+    if let Some(consumer) = consumer.filter(|consumer| {
+        !agent_delegate::events::delivers_to(Some(consumer), &caller.harness, &caller.session)
+    }) {
         return DispatchWatch::Consumed {
             consumer: consumer.to_string(),
         };
@@ -3508,11 +3520,9 @@ fn command_watch(args: WatchArgs) -> Result<()> {
     }
     agent_delegate::hosted::refuse_unwatched(&paths, "watch")?;
     let meta = paths.read_meta()?;
-    if let Some(consumer) = meta
-        .consumer
-        .as_ref()
-        .filter(|consumer| !agent_delegate::events::delivers_to(Some(consumer), &args.notify))
-    {
+    if let Some(consumer) = meta.consumer.as_ref().filter(|consumer| {
+        !agent_delegate::events::delivers_to(Some(consumer), "codex", &args.notify)
+    }) {
         bail!(
             "run {} reports its completion to consumer {consumer}, not to codex:{}",
             paths.handle,
@@ -4201,15 +4211,23 @@ fn print_wait_outcome(
     Ok(())
 }
 
+/// The selector of the Codex thread `thread`, as the Codex hook reads it.
+fn codex_thread(thread: &str) -> CallerSelector<'_> {
+    CallerSelector {
+        harness: Some("codex"),
+        session: thread,
+    }
+}
+
 /// Resolve `--run` handles, or every run a caller session dispatched.
 fn select_runs(
     store: &RunStore,
     runs: &[String],
-    caller_session: Option<&str>,
+    selector: Option<CallerSelector>,
     command: &str,
 ) -> Result<Vec<RunPaths>> {
     if runs.is_empty() {
-        return matching_event_runs(store, caller_session);
+        return matching_event_runs(store, selector);
     }
     named_event_runs(store, runs, command)
 }
@@ -4243,7 +4261,11 @@ fn named_runs(
 fn command_ack(args: AckArgs) -> Result<()> {
     let store = RunStore::from_env()?;
     let mut acknowledged = Vec::new();
-    for paths in select_runs(&store, &args.runs, args.caller_session.as_deref(), "ack")? {
+    let selector = CallerSelector::of(
+        args.caller_harness.as_deref(),
+        args.caller_session.as_deref(),
+    );
+    for paths in select_runs(&store, &args.runs, selector, "ack")? {
         if agent_delegate::events::acknowledge(&paths, &args.consumer)?.is_some() {
             acknowledged.push(paths.handle);
         }
@@ -4623,7 +4645,7 @@ fn command_wait_any(args: WaitAnyArgs) -> Result<Option<i32>> {
         let selected = select_runs(
             &store,
             &args.runs,
-            args.caller_session.as_deref(),
+            CallerSelector::of(None, args.caller_session.as_deref()),
             "wait-any",
         )?;
         for paths in &selected {
@@ -4725,11 +4747,15 @@ struct ListedRun {
 fn command_events(args: EventsArgs) -> Result<Option<i32>> {
     use agent_delegate::hosted_watch::{self, Entry, Refusal, Step, UNOBSERVABLE_EXIT};
     let store = RunStore::from_env()?;
+    let selector = CallerSelector::of(
+        args.caller_harness.as_deref(),
+        args.caller_session.as_deref(),
+    );
     if args.pending {
         let consumer = args.consumer.as_deref().expect("pending requires consumer");
         // A named hosted run is read from its recorded log, never its provider.
         let selected = if args.runs.is_empty() {
-            matching_event_runs(&store, args.caller_session.as_deref())?
+            matching_event_runs(&store, selector)?
         } else {
             named_runs(&store, &args.runs, None)?
         };
@@ -4789,7 +4815,7 @@ fn command_events(args: EventsArgs) -> Result<Option<i32>> {
     let fixed: Option<Vec<RunPaths>> = if !args.runs.is_empty() {
         Some(named_runs(&store, &args.runs, None)?)
     } else if args.until_terminal {
-        Some(matching_event_runs(&store, args.caller_session.as_deref())?)
+        Some(matching_event_runs(&store, selector)?)
     } else {
         None
     };
@@ -4835,7 +4861,7 @@ fn command_events(args: EventsArgs) -> Result<Option<i32>> {
     }
     let mut pending = match &fixed {
         Some(paths) => paths.clone(),
-        None => matching_event_runs(&store, args.caller_session.as_deref())?,
+        None => matching_event_runs(&store, selector)?,
     };
     let mut terminal_runs = std::collections::BTreeSet::new();
     let mut subscriptions = BTreeMap::new();
@@ -4949,7 +4975,7 @@ fn command_events(args: EventsArgs) -> Result<Option<i32>> {
             .filter_map(|path| {
                 let selected = match &fixed {
                     Some(paths) => paths.iter().any(|fixed| fixed.handle == path.handle),
-                    None => match event_run_matches(&path, args.caller_session.as_deref()) {
+                    None => match event_run_matches(&path, selector) {
                         Ok(matches) => matches,
                         Err(error) => return Some(Err(error)),
                     },
@@ -4960,11 +4986,14 @@ fn command_events(args: EventsArgs) -> Result<Option<i32>> {
     }
 }
 
-fn matching_event_runs(store: &RunStore, caller_session: Option<&str>) -> Result<Vec<RunPaths>> {
+fn matching_event_runs(
+    store: &RunStore,
+    selector: Option<CallerSelector>,
+) -> Result<Vec<RunPaths>> {
     let paths = store.list_paths()?;
     paths
         .into_iter()
-        .filter_map(|path| match event_run_matches(&path, caller_session) {
+        .filter_map(|path| match event_run_matches(&path, selector) {
             Ok(true) => Some(Ok(path)),
             Ok(false) => None,
             Err(error) => Some(Err(error)),
@@ -4981,7 +5010,7 @@ fn thread_event_runs(store: &RunStore, thread: &str) -> Result<(Vec<RunPaths>, V
     let mut runs = Vec::new();
     let mut unattributed = Vec::new();
     for path in store.list_paths()? {
-        match event_run_attribution(&path, Some(thread))? {
+        match event_run_attribution(&path, Some(codex_thread(thread)))? {
             Some(true) => {
                 let _ = store.index_caller_run(thread, &path.handle);
                 runs.push(path);
@@ -4996,8 +5025,8 @@ fn thread_event_runs(store: &RunStore, thread: &str) -> Result<(Vec<RunPaths>, V
 /// Whether a run carries an event stream and, when a session is named, was
 /// dispatched by it with no consumer of record other than it. A hosted run
 /// has no event stream.
-fn event_run_matches(path: &RunPaths, caller_session: Option<&str>) -> Result<bool> {
-    Ok(event_run_attribution(path, caller_session)?.unwrap_or(false))
+fn event_run_matches(path: &RunPaths, selector: Option<CallerSelector>) -> Result<bool> {
+    Ok(event_run_attribution(path, selector)?.unwrap_or(false))
 }
 
 /// The event runs the caller index lists for `thread` whose recorded caller
@@ -5006,23 +5035,53 @@ fn event_run_matches(path: &RunPaths, caller_session: Option<&str>) -> Result<bo
 fn indexed_thread_event_runs(store: &RunStore, thread: &str) -> Result<Vec<RunPaths>> {
     let mut runs = Vec::new();
     for path in store.indexed_caller_paths(thread)? {
-        if event_run_attribution(&path, Some(thread))? == Some(true) {
+        if event_run_attribution(&path, Some(codex_thread(thread)))? == Some(true) {
             runs.push(path);
         }
     }
     Ok(runs)
 }
 
+/// A session selecting the runs it dispatched, by its id and, when the
+/// selecting adapter names it, its harness.
+#[derive(Debug, Clone, Copy)]
+struct CallerSelector<'a> {
+    harness: Option<&'a str>,
+    session: &'a str,
+}
+
+impl<'a> CallerSelector<'a> {
+    /// The selector `--caller-harness` and `--caller-session` give, if any.
+    fn of(harness: Option<&'a str>, session: Option<&'a str>) -> Option<Self> {
+        session.map(|session| Self { harness, session })
+    }
+
+    /// Whether `meta`'s run was dispatched by this session and may be
+    /// delivered to it: its consumer of record, if any, is this session in
+    /// the adapter's harness, or, with none named, the caller's harness.
+    fn selects(&self, meta: &RunMeta) -> bool {
+        meta.caller.as_ref().is_some_and(|caller| {
+            caller.session == self.session
+                && self.harness.is_none_or(|harness| caller.harness == harness)
+                && agent_delegate::events::delivers_to(
+                    meta.consumer.as_ref(),
+                    self.harness.unwrap_or(&caller.harness),
+                    self.session,
+                )
+        })
+    }
+}
+
 /// [`event_run_matches`], or `None` for a run without metadata.
-fn event_run_attribution(path: &RunPaths, caller_session: Option<&str>) -> Result<Option<bool>> {
+fn event_run_attribution(
+    path: &RunPaths,
+    selector: Option<CallerSelector>,
+) -> Result<Option<bool>> {
     match path.read_meta() {
         Ok(meta) if agent_delegate::hosted::is_hosted(&meta) => Ok(Some(false)),
-        Ok(meta) => Ok(Some(caller_session.is_none_or(|session| {
-            meta.caller
-                .as_ref()
-                .is_some_and(|caller| caller.session == session)
-                && agent_delegate::events::delivers_to(meta.consumer.as_ref(), session)
-        }))),
+        Ok(meta) => Ok(Some(
+            selector.is_none_or(|selector| selector.selects(&meta)),
+        )),
         Err(error)
             if error
                 .root_cause()

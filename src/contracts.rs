@@ -400,7 +400,7 @@ native executor session, and a hosted run's provider session is not one; its
 final states end a turn, not the task. Hosted work reaches Arc through
 collection. Options that shape a local process refuse with --hosted.
 
-events [--run HANDLE...] [--caller-session SESSION] [--after HANDLE#SEQ] [--cursor FILE]
+events [--run HANDLE...] [--caller-session SESSION [--caller-harness HARNESS]] [--after HANDLE#SEQ] [--cursor FILE]
        [--follow] [--until-terminal]
 prints JSON lines from agent-delegate-run-event/3. Each event has handle,
 monotonic seq, HANDLE#SEQ id, UTC ts, attempt, kind, caller and object data.
@@ -412,9 +412,12 @@ caller records its messaging socket as inbox only when its environment session
 matches. The caller is the session that dispatched the run, read by the
 launch-parent marker, evidence, attach and delivery attribution. run
 --consumer KIND:ID records who is told when the run ends apart from it, shown
-by status and the dispatch event as {kind, id}: every completion adapter (Codex
-watch and hook, attach, events and ack by --caller-session) serving another
-session skips such a run, and no dispatch watch is armed for it. resume, fork
+by status and the dispatch event as {kind, id}, matched by kind and id both:
+every completion adapter (Codex watch and hook, attach, events and ack by
+--caller-session) whose harness and session are not the consumer's skips such
+a run, and no dispatch watch is armed for it. attach, events and ack take
+--caller-harness for the adapter's harness, else each run's recorded caller
+harness stands in. resume, fork
 and rerun take --consumer too; a continuation without it, and a queued
 follow-up's resume, has no consumer of record. A run without one is
 delivered by its caller's adapters. t3_thread is the T3 Code
@@ -748,7 +751,7 @@ repairs state and backfills retained facts; read_events() supports plural log
 viewers that keep reading delivery annotations after a terminal event.
 
 Harness adapters surface runs with native tasks:
-  agent-delegate attach --caller-session SESSION --consumer NAME [--follow]
+  agent-delegate attach --caller-session SESSION [--caller-harness HARNESS] --consumer NAME [--follow]
   agent-delegate follow HANDLE [--consumer NAME] [--json]
 attach emits agent-delegate-attach/1 JSON lines for live runs and unacknowledged
 terminal runs whose retained completion time is at or after the consumer's

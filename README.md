@@ -1215,7 +1215,8 @@ cleanup. This command-ID queue is distinct from computer-use
 
 `agent-delegate events --run HANDLE --follow` prints only JSON lines. Select
 several runs with repeated `--run`, or select runs by exact
-`--caller-session SESSION`; with neither, all retained runs match. Each event
+`--caller-session SESSION`, adding `--caller-harness HARNESS` to keep only
+that harness's session; with neither, all retained runs match. Each event
 uses `agent-delegate-run-event/3` and carries `schema`, `handle`, `seq`, `id`
 (`HANDLE#SEQ`), UTC `ts`, CU `attempt` (1 otherwise), `kind`, `caller`, and an
 object `data`. Dispatch records the route including selection kind and
@@ -1236,10 +1237,14 @@ attribution read it. Who is told when the run ends is recorded apart, as
 its consumer of record, set by `--consumer KIND:ID` on `run`, `resume`,
 `fork` or `rerun` and shown by
 `status` and the dispatch event as `{"kind": KIND, "id": ID}`. A run with a
-consumer of record is delivered only to it: every completion adapter (the
-Codex watch and hook, `attach`, `events` and `ack` selecting by
-`--caller-session`) serving another session skips the run, whoever its
-caller is, and a dispatch arms no completion watch for it. A run without one
+consumer of record is delivered only to it, matched by kind and id both:
+every completion adapter (the Codex watch and hook, `attach`, `events` and
+`ack` selecting by `--caller-session`) whose harness and session are not
+the consumer's skips the run, whoever its caller is, and a dispatch arms no
+completion watch for it, so an id shared by two namespaces reaches one
+party. An adapter selecting by `--caller-session` names its harness with
+`--caller-harness`; without it, the harness each run recorded for its caller
+stands in. A run without one
 is delivered by its caller's adapters. A consumer of record belongs to the
 launch that names it: a `resume`, `fork` or `rerun` without `--consumer`,
 and the resume a queued `follow-up` starts, have none, so a continuation
@@ -1428,7 +1433,8 @@ Acknowledge finished runs for a consumer:
 agent-delegate ack --consumer dashboard --caller-session SESSION --json
 ```
 
-Select runs with repeated `--run HANDLE` or with `--caller-session SESSION`.
+Select runs with repeated `--run HANDLE` or with `--caller-session SESSION`
+(and `--caller-harness HARNESS`, as for `events`).
 Every selected run pending for the consumer gains one `acknowledged` event
 through its terminal `seq`; a run that is not pending is left unchanged.
 `--json` prints the acknowledged handles as an array, and the plain output is
@@ -3075,7 +3081,10 @@ agent-delegate follow HANDLE --consumer native-tasks
 ```
 
 `attach` emits one `agent-delegate-attach/1` JSON object per run of the caller
-session without a held follower claim for that consumer: live runs, plus
+session without a held follower claim for that consumer, limited to runs
+dispatched by that session of `--caller-harness HARNESS` when the adapter
+names its harness, and skipping a run whose consumer of record is not that
+harness's session (see [`events`](#events)): live runs, plus
 unacknowledged terminal runs whose retained completion time is at or after
 that consumer's first attach. A persistent
 per-consumer watermark excludes earlier terminal results. Live runs are

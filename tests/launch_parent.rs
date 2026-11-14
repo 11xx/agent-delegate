@@ -632,6 +632,101 @@ fn a_consumer_of_record_belongs_only_to_the_launch_that_names_it() {
     );
 }
 
+/// Claim: a consumer of record matches an adapter by kind and id. A run
+/// whose caller is the Codex session S and whose consumer is the T3 thread
+/// with the same id S is delivered by no Codex or caller-session adapter: no
+/// dispatch watch is armed, `watch --notify S` refuses it, and `events`,
+/// `attach` and `ack` selecting by S skip it, while a run whose consumer is
+/// `codex:S` itself is still selected. An adapter naming its harness skips a
+/// run another harness's session S dispatched. Rejects matching a consumer
+/// by its id alone, which delivers the run to two parties.
+#[test]
+fn a_consumer_of_record_matches_its_kind_as_well_as_its_id() {
+    let fixture = Fixture::new();
+    let foreign = format!("t3:{CODEX_CALLER}");
+    let own = format!("codex:{CODEX_CALLER}");
+    let caller = [
+        "--caller-harness",
+        "codex",
+        "--caller-session",
+        CODEX_CALLER,
+    ];
+    let output = fixture
+        .run("claude")
+        .args(caller)
+        .args(["--consumer", &foreign])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!("completion goes to consumer {foreign}")),
+        "{stdout}"
+    );
+    let collided = handle(&output);
+    let delivered =
+        fixture.launch(
+            fixture
+                .run("claude")
+                .args(caller)
+                .args(["--consumer", &own, "--no-watch"]),
+        );
+    let refused = fixture
+        .command()
+        .args(["watch", &collided, "--notify", CODEX_CALLER])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains(&foreign),
+        "{refused:?}"
+    );
+    for selection in [
+        vec![
+            "attach",
+            "--caller-session",
+            CODEX_CALLER,
+            "--consumer",
+            "native-tasks",
+        ],
+        vec!["events", "--caller-session", CODEX_CALLER],
+        vec![
+            "ack",
+            "--consumer",
+            "fixture",
+            "--caller-session",
+            CODEX_CALLER,
+            "--json",
+        ],
+    ] {
+        let output = fixture.command().args(&selection).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!stdout.contains(&collided), "{selection:?}: {stdout}");
+        if selection[0] == "events" {
+            assert!(stdout.contains(&delivered), "{selection:?}: {stdout}");
+        }
+    }
+    let output = fixture
+        .command()
+        .args([
+            "attach",
+            "--caller-harness",
+            "claude",
+            "--caller-session",
+            CODEX_CALLER,
+            "--consumer",
+            "native-tasks",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains(&delivered), "a Claude adapter: {stdout}");
+    fixture.wait(&collided);
+    fixture.wait(&delivered);
+}
+
 /// Claim: a resume's prompt opens with the marker naming the session that
 /// dispatched the resume, not the parent run's caller. Rejects a resumed turn
 /// without a marker or one naming the earlier launcher.
