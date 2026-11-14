@@ -343,10 +343,7 @@ impl Launcher {
                 Reservation::Cancelled => return Ok(StopReason::Cancelled),
                 Reservation::Moved(handle) => return self.input(session, &handle, text, turn),
                 Reservation::Busy if Instant::now() >= until => {
-                    turn.update(Update::AgentMessage(
-                        "Another agent-delegate process is still starting or steering this conversation's run; send the message again shortly."
-                            .to_owned(),
-                    ));
+                    turn.update(Update::AgentMessage(super::server::BUSY.to_owned()));
                     return Ok(StopReason::EndTurn);
                 }
                 Reservation::Busy => {

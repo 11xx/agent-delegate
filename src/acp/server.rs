@@ -48,6 +48,9 @@ const POLL: Duration = Duration::from_millis(50);
 pub const CANCEL_WINDOW: Duration = Duration::from_millis(1500);
 /// The cancel window in whole milliseconds.
 pub const CANCEL_WINDOW_VARIABLE: &str = "AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS";
+/// The refusal of a prompt that waited a whole [`LAUNCH_WAIT`] for another
+/// process's launch, steer or cancel on its conversation.
+pub const BUSY: &str = "Another agent-delegate process is still starting, steering or stopping this conversation's run; send the message again shortly.";
 /// The prefix of a listed session that names a run no session fronts.
 pub const RUN_SESSION_PREFIX: &str = "run.";
 /// The first wait before a failed cancel is retried; each failure doubles it.
@@ -1256,6 +1259,9 @@ impl Front {
                         match self.fire(&session, &pending, false) {
                             Ok(Fire::Settled | Fire::NotDue(_)) => {}
                             Ok(Fire::Deferred) => {
+                                if Instant::now() >= wait_until {
+                                    return Err(Ended::Refused(BUSY.to_owned()));
+                                }
                                 if cancel.wait(POLL) {
                                     return Err(Ended::Cancelled);
                                 }
@@ -1284,10 +1290,7 @@ impl Front {
                 Decision::Wait => {
                     drop(lock);
                     if Instant::now() >= wait_until {
-                        return Err(Ended::Refused(
-                            "Another agent-delegate process is still starting or steering this conversation's run; send the message again shortly."
-                                .to_owned(),
-                        ));
+                        return Err(Ended::Refused(BUSY.to_owned()));
                     }
                     if cancel.wait(POLL) {
                         return Err(Ended::Cancelled);

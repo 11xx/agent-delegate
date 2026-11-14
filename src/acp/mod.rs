@@ -167,8 +167,9 @@
 //! A refusal is anything the user can correct: a prompt over one MiB, a
 //! malformed directive or one naming a route flag, an unknown handle, no
 //! selected route, a route routing refuses or does not resolve in time, a
-//! flag `run`'s parser rejects, a launch or steer another process is still
-//! carrying out after a minute, or a seam that cannot carry the work out. A refusal is sent
+//! flag `run`'s parser rejects, a `run` directive on a conversation that has
+//! a run, a launch, steer or cancel another process is still carrying out
+//! after a minute, or a seam that cannot carry the work out. A refusal is sent
 //! as an agent message, and the turn ends with `end_turn`. A protocol fault,
 //! such as an unknown session, malformed parameters, an unwritable session
 //! store or a turn that panicked, is a JSON-RPC error.
