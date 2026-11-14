@@ -671,14 +671,16 @@ Full Claude/Codex/Pi message and tool-result text uses the caller's serialized-r
 cap (at least 1024); byte_limit and elided disclose clipping. A record over 4 MiB
 is a stream failure. Persisted-output references retain their recorded previews.
 Full mode emits thought rows for normalized reasoning and tool arguments as a
-JSON value alongside the compact input summary. Both obey the row-byte cap;
+JSON value alongside the compact input summary. Function-call JSON encodings
+are decoded; literal input strings retain their type. Both obey the row-byte cap;
 arguments_elided discloses clipping while the argument value stays valid JSON.
 CLI output folds reasoning and keeps compact tools.
 Known message/tool ids replace prior rows; pending tool results complete their
 original call ids. Snapshots can revise messages and tools; metadata, absence and
 notes describe each observation without ids. Observations emit lifecycle log
 order followed by source-row order, with no shared causal clock. The terminal
-item follows the final source drain. cursor() returns a private serde checkpoint
+item follows the final source drain and includes retained exit annotations.
+cursor() returns a private serde checkpoint
 including queued rows and pending tools, using the structured surface
 agent-delegate-subscription-cursor/1. Unlimited bounds use absent options and
 null metadata fields. Its opaque JSON payload string preserves positions and

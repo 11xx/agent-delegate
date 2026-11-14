@@ -2163,3 +2163,75 @@ fn terminal_exchange_cli_keeps_exit_precedence_over_event_log_errors() {
     );
     assert!(reader.next(Duration::ZERO).is_none());
 }
+
+/// Claim: the single terminal outcome includes retained exit annotations.
+/// Rejects reporting the original status after already yielding its correction.
+#[test]
+fn subscription_terminal_outcome_includes_retained_annotations() {
+    use agent_delegate::subscription::{Item, Outcome};
+    let fixture = Fixture::new("claude");
+    fixture.append(&fixture.message("message", "assistant", "complete"));
+    fixture.add_run("run", 0, None, true);
+    fixture.end("run");
+    let original =
+        json!({"status":42,"signal":null,"reason":null,"end_timestamp":"2026-01-01T10:10:00Z"});
+    let amended = json!({"status":13,"signal":null,"reason":"retained annotation","end_timestamp":"2026-01-01T10:10:00Z"});
+    let paths = fixture.paths("run");
+    for (seq, kind, data) in [
+        (2, "exited", original),
+        (3, "exit-annotated", amended.clone()),
+    ] {
+        fs::OpenOptions::new().append(true).open(&paths.events).unwrap().write_all(line(json!({
+            "schema":"agent-delegate-run-event/3","handle":"run","seq":seq,"id":format!("run#{seq}"),
+            "ts":TIME,"attempt":1,"kind":kind,"caller":null,"data":data
+        })).as_bytes()).unwrap();
+    }
+    fs::write(&paths.exit, amended.to_string()).unwrap();
+    let mut reader = subscription(&fixture, None);
+    let items = drain(&mut reader);
+    assert!(items
+        .iter()
+        .any(|item| matches!(item, Item::Event(event) if event.kind == "exit-annotated")));
+    assert!(
+        matches!(items.last(), Some(Item::Terminal(Outcome::Ended { event, data })) if event == "exited" && data == &amended),
+        "terminal outcome must include retained exit annotation: {items:?}"
+    );
+    assert!(reader.next(Duration::ZERO).is_none());
+}
+
+/// Claim: structured-input rows preserve literal string values and decode only
+/// the wire format's encoded arguments. Rejects coercing JSON-looking strings.
+#[test]
+fn subscription_preserves_literal_string_tool_input() {
+    for (harness, custom) in [
+        ("claude", false),
+        ("pi", false),
+        ("codex", false),
+        ("codex", true),
+    ] {
+        for text in ["123", "true", "{\"literal\":\"json string\"}"] {
+            let fixture = Fixture::new(harness);
+            let record = if custom {
+                line(
+                    json!({"type":"response_item","timestamp":TIME,"payload":{"type":"custom_tool_call","call_id":"call-1","name":"fixture","input":text}}),
+                )
+            } else {
+                tool_arguments(&fixture, json!(text))
+            };
+            fixture.append(&record);
+            fixture.add_run("run", fixture.header.len() as u64, None, true);
+            fixture.end("run");
+            let mut reader = subscription(&fixture, None);
+            let items = drain(&mut reader);
+            let tool = exchange_rows(&items)
+                .into_iter()
+                .find(|row| row["kind"] == "tool")
+                .unwrap();
+            assert_eq!(
+                tool["arguments"],
+                json!(text),
+                "literal input must retain its string type: {harness} custom={custom}"
+            );
+        }
+    }
+}

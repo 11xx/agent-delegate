@@ -2701,7 +2701,8 @@ Each observation emits lifecycle records in log order followed by exchange rows
 in reader order. The logs have no shared transaction or total causal order.
 Termination is observed before reading the exchange, and every available source
 batch is drained before one terminal outcome, `Ended { event, data }` or
-`Failed { reason }`. Failures include malformed or unreadable logs and individual
+`Failed { reason }`. Retained exit annotations update the terminal outcome's
+data before it is yielded. Failures include malformed or unreadable logs and individual
 records over 4 MiB. Empty or pending recordings are normal absence. File
 notifications wake a reader where available; otherwise it polls every 250 ms.
 Subscriptions own their state and can coexist in one process.
@@ -2712,7 +2713,9 @@ calls across batches, so a later result updates its call. Snapshot readers can
 revise messages and tool rows in place. Full mode also emits `thought` rows for
 normalized reasoning text, with the same id, timestamp, text and elision fields
 as messages. Tool rows retain their compact `input` summary and carry recorded
-structured input as the JSON value `arguments`. Argument clipping preserves valid
+structured input as the JSON value `arguments`. Function-call wire arguments
+are decoded from their JSON encoding; literal input strings retain their type.
+Argument clipping preserves valid
 JSON and sets `arguments_elided`, `byte_limit` and `elided`. Metadata, absence and notes have no id;
 metadata can change with attribution, availability, source-window counts and
 terminal state. `byte_limit: true` and `elided: true` disclose clipped text; tool

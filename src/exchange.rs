@@ -2587,22 +2587,32 @@ fn recorded_details(turn: &Turn) -> Details {
     let raw = (turn.role == Role::Tool || turn.kind == TurnKind::Tool)
         .then(|| serde_json::from_str::<Value>(&turn.text).ok())
         .flatten();
-    let arguments = raw
-        .as_ref()
-        .and_then(|raw| {
+    let arguments = raw.as_ref().and_then(|raw| {
+        let encoded = raw["type"] == "function_call"
+            || turn
+                .tool
+                .as_ref()
+                .is_some_and(|tool| tool.subtype == "function_call");
+        let value = if encoded {
+            raw.get("arguments")
+        } else {
             let source = raw
                 .get("state")
                 .filter(|state| state.is_object())
                 .unwrap_or(raw);
             ["input", "arguments", "args", "command"]
                 .into_iter()
-                .find_map(|key| source.get(key).filter(|value| !value.is_null()))
-                .cloned()
-        })
-        .map(|value| match value {
-            Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
-            value => value,
-        });
+                .find_map(|key| source.get(key))
+        }?
+        .clone();
+        match value {
+            Value::Null => None,
+            Value::String(text) if encoded => {
+                Some(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+            }
+            value => Some(value),
+        }
+    });
     Details {
         thought: turn.role == Role::Reasoning || turn.kind == TurnKind::Reasoning,
         arguments,

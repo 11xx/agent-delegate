@@ -337,6 +337,11 @@ impl Subscription {
                     data: event.data.clone(),
                 });
             }
+            if event.kind == "exit-annotated" {
+                if let Some(Outcome::Ended { data, .. }) = &mut self.cursor.outcome {
+                    *data = event.data.clone();
+                }
+            }
             if event.seq > options.after {
                 self.cursor.pending.push_back(Item::Event(event));
             }
