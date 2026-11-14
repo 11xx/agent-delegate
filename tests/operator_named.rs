@@ -90,6 +90,10 @@ impl Fixture {
         for dir in [&bin, &state, &task] {
             fs::create_dir_all(dir).unwrap();
         }
+        executable::write_executable(
+            &bin.join("systemctl"),
+            "#!/bin/sh\necho 'fixture manager unavailable' >&2\nexit 1\n",
+        );
         executable::write_executable(&bin.join("agent-routing"), ROUTING);
         executable::write_executable(
             &bin.join("agent-status"),
