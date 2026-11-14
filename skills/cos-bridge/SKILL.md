@@ -8,8 +8,9 @@ description: Delegate to Chat On Steroids workers from any local harness through
 Use `agent-delegate cos <command> --request-file <json>`. The caller decides
 the work; CoS owns the browser conversations and the broker's worker state.
 Read `agent-delegate cos --help` and the Chat On Steroids section of
-`agent-delegate`'s README before dispatch. Do not install tools, change CoS
-settings, or create ChatGPT sessions automatically when a preflight refuses.
+`agent-delegate`'s manual (`docs/manual.md`) before dispatch. Do not install
+tools, change CoS settings, or create ChatGPT sessions automatically when a
+preflight refuses.
 
 The separate `cos-bridge` CLI must be available on PATH. It uses CoS's Local
 control API at `127.0.0.1`, the endpoint/token CoS creates in its user-data

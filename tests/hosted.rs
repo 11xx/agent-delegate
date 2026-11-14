@@ -918,7 +918,7 @@ fn arc_and_local_process_options_refuse_a_hosted_launch() {
     assert_eq!(fixture.calls("create"), 0);
 }
 
-/// Claim: the no-argument guide, the backend contracts and the README state
+/// Claim: the no-argument guide, the backend contracts and the manual state
 /// the hosted backend's contract: its states and their meanings,
 /// reconciliation, watching, its exit statuses including the
 /// cannot-be-observed one, and what still refuses and why. Rejects a guide
@@ -945,7 +945,7 @@ fn the_guide_states_the_hosted_contract() {
             .stdout,
     );
     let readme =
-        single(&fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md")).unwrap());
+        single(&fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/manual.md")).unwrap());
     for required in [
         "run --profile P --backend claude --hosted --dispatch FILE --brief FILE",
         "reserved the record is reserved; no create request was sent",
@@ -988,6 +988,6 @@ fn the_guide_states_the_hosted_contract() {
         "steering and cancelling a hosted session are not built",
         "`--arc` refuses with `--hosted`",
     ] {
-        assert!(readme.contains(required), "README is missing {required:?}");
+        assert!(readme.contains(required), "manual is missing {required:?}");
     }
 }

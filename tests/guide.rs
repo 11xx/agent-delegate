@@ -141,7 +141,7 @@ fn the_guide_and_help_state_read_only_as_an_instruction_not_a_fence() {
 #[test]
 fn readme_and_guide_agree_on_follow_up_batching_and_explicit_supersession() {
     let guide = guide();
-    let readme = include_str!("../README.md");
+    let readme = include_str!("../docs/manual.md");
     let section = readme
         .split("### `follow-up`")
         .nth(1)
@@ -163,7 +163,7 @@ fn readme_and_guide_agree_on_follow_up_batching_and_explicit_supersession() {
     ] {
         assert!(
             section.contains(required),
-            "README follow-up section is missing {required:?}"
+            "manual follow-up section is missing {required:?}"
         );
     }
     for required in [
@@ -295,9 +295,9 @@ fn guide_and_readme_list_every_measurement_reason_tapes_records() {
             ),
         ),
         (
-            "README",
+            "manual",
             between(
-                include_str!("../README.md"),
+                include_str!("../docs/manual.md"),
                 "the fixed reasons tapes records\nagainst it: ",
                 ". A counter absent",
             ),

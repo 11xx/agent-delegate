@@ -1,4 +1,4 @@
-# agent-delegate
+# agent-delegate manual
 
 `agent-delegate` runs a bounded task on another model through a coding-agent
 backend and reports what happened. It owns the mechanics of launching,

@@ -678,7 +678,7 @@ fn an_export_never_writes_the_run_store() {
     );
 }
 
-/// Claim: the guide, the README and `--help` name the command, the format and
+/// Claim: the guide, the manual and `--help` name the command, the format and
 /// the way tapes reads the file. Rejects an undocumented command.
 #[test]
 fn the_guide_readme_and_help_document_the_export() {
@@ -692,8 +692,8 @@ fn the_guide_readme_and_help_document_the_export() {
         .unwrap();
     let help = String::from_utf8(help.stdout).unwrap();
     let readme =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md")).unwrap();
-    for (name, text) in [("guide", &guide), ("help", &help), ("README", &readme)] {
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/manual.md")).unwrap();
+    for (name, text) in [("guide", &guide), ("help", &help), ("manual", &readme)] {
         for required in [
             "tapes-attribution-evidence/1",
             "tapes usage SESSION --family --evidence",

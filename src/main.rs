@@ -298,7 +298,7 @@ enum Command {
 
 #[derive(Debug, Args)]
 #[command(
-    after_help = "CoS workers belong to CoS's browser broker, not agent-delegate's run store. See README.md and skills/cos-bridge/SKILL.md. This command does not install cos-bridge, register Arc changes or route a subscription model."
+    after_help = "CoS workers belong to CoS's browser broker, not agent-delegate's run store. See docs/manual.md and skills/cos-bridge/SKILL.md. This command does not install cos-bridge, register Arc changes or route a subscription model."
 )]
 struct CosArgs {
     #[arg(value_enum)]
