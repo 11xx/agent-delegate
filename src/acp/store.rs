@@ -117,7 +117,9 @@ pub struct SessionRecord {
 /// unless a prompt delivered as a steer before then withdraws it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingCancel {
-    /// Unique to this cancel; each attempt's command id extends it.
+    /// Unique to this cancel across every front and process: the time and
+    /// random bits, never a per-process counter, so a steer withdraws only
+    /// the cancel it claimed. Each attempt's command id extends it.
     pub id: String,
     /// What the cancel stops.
     pub target: CancelTarget,

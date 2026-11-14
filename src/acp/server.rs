@@ -515,10 +515,7 @@ impl Front {
         self.unrecorded.fetch_add(1, Ordering::SeqCst);
         let deadline = Instant::now() + SHUTDOWN_WAIT;
         drop(lane.wait_until(|state| state.working == 0 || Instant::now() >= deadline));
-        let attempt = format!(
-            "acp-cancel-{id}-{}-direct",
-            self.next_id.fetch_add(1, Ordering::Relaxed)
-        );
+        let attempt = format!("acp-cancel-{id}-{}-direct", unique_suffix());
         let cancelled = (|| -> anyhow::Result<()> {
             let store = self
                 .store()
@@ -593,10 +590,7 @@ impl Front {
         };
         let now = Utc::now();
         let pending = PendingCancel {
-            id: format!(
-                "acp-cancel-{id}-{}",
-                self.next_id.fetch_add(1, Ordering::Relaxed)
-            ),
+            id: format!("acp-cancel-{id}-{}", unique_suffix()),
             target,
             until: now
                 + chrono::Duration::from_std(self.config.cancel_window)
@@ -1820,6 +1814,34 @@ impl Front {
             Err(Stopped::Failed(error)) => Err(refused(error)),
         }
     }
+}
+
+/// A suffix unique across every front and process: the time in nanoseconds
+/// and 128 random bits, so ids made from it never repeat between fronts.
+fn unique_suffix() -> String {
+    let mut random = [0u8; 16];
+    let mut filled = 0;
+    while filled < random.len() {
+        // SAFETY: getrandom(2) writes at most the given length into the
+        // buffer's remaining bytes.
+        let read = unsafe {
+            libc::getrandom(
+                random[filled..].as_mut_ptr().cast(),
+                random.len() - filled,
+                0,
+            )
+        };
+        if read <= 0 {
+            break;
+        }
+        filled += read as usize;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let random: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{nanos:x}-{random}")
 }
 
 /// A label unique to one launch: the directive's own label, or `acp`, with a

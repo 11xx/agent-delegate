@@ -3066,3 +3066,50 @@ fn a_wrapped_prompt_is_new_input_unless_it_resends_the_first_brief() {
     assert_eq!(count_work(&fixture, "launch"), 1);
     front.close();
 }
+
+/// Claim: a pending cancel's id is unique across fronts, so a steer
+/// withdraws only the cancel it claimed. Front A records a Stop and dies;
+/// front B claims that cancel for a steer, receives its own Stop before the
+/// steer completes, and the completed steer leaves B's Stop pending. Rejects
+/// per-process cancel ids, which repeat across loaded fronts and let the
+/// steer erase the newer Stop.
+#[test]
+fn a_steer_withdraws_only_the_cancel_it_claimed() {
+    let fixture = Fixture::new();
+    let window = ("AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS", "60000");
+    let mut origin = fixture.start(&[window]);
+    let session = origin.new_session(&fixture.cwd());
+    origin.select(&session, "claude/implement");
+    origin.prompt(&session, text_prompt("Fix it."));
+    origin.close();
+    let load = json!({"sessionId": session, "cwd": fixture.cwd(), "mcpServers": []});
+
+    let mut first = fixture.start(&[window]);
+    first.result("session/load", load.clone());
+    let id = first.start_prompt(&session, "double: wait");
+    wait_for("the first turn", || {
+        fixture
+            .turns()
+            .iter()
+            .any(|turn| turn["work"]["text"] == "double: wait")
+    });
+    first.cancel(&session);
+    assert_eq!(first.answer(id)["result"]["stopReason"], "cancelled");
+    let claimed = fixture.session_record(&session).unwrap()["pending_cancel"]["id"].clone();
+    assert!(claimed.is_string());
+    first.kill();
+
+    let mut second = fixture.start(&[window]);
+    second.result("session/load", load);
+    let id = second.start_prompt(&session, "double: deliver-after-cancel");
+    wait_for("the steer to claim the cancel", || {
+        fixture.session_record(&session).unwrap()["pending_cancel"]["held"] == "steer"
+    });
+    second.cancel(&session);
+    assert_eq!(second.answer(id)["result"]["stopReason"], "cancelled");
+    thread::sleep(Duration::from_millis(500));
+    let pending = fixture.session_record(&session).unwrap()["pending_cancel"].clone();
+    assert!(!pending.is_null(), "the steer erased the newer Stop");
+    assert_ne!(pending["id"], claimed, "{pending}");
+    second.kill();
+}

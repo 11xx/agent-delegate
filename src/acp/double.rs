@@ -24,6 +24,10 @@
 //!   latest run, waits for the turn to be cancelled, then creates the run
 //!   directory `double-resumed-<session-id>` carrying the reservation's label
 //!   and binds it, as a resume that binds after a Stop would.
+//! - `double: deliver-after-cancel` (input): waits for the turn to be
+//!   cancelled and for the session's pending cancel to be one no front
+//!   holds, then records the prompt as delivered, as a steer that completes
+//!   after a later Stop would.
 //! - `double: reserve-after-cancel` (input): waits for the turn to be
 //!   cancelled, then tries to reserve a resume and logs
 //!   `{"call":"reserved","outcome":...}`.
@@ -47,6 +51,7 @@ const DIE_MARKER: &str = "double: die-before-bind";
 const ENV_MARKER: &str = "double: env";
 const RESUME_ON_CANCEL_MARKER: &str = "double: resume-on-cancel";
 const RESERVE_AFTER_CANCEL_MARKER: &str = "double: reserve-after-cancel";
+const DELIVER_AFTER_CANCEL_MARKER: &str = "double: deliver-after-cancel";
 const WAIT_LIMIT: Duration = Duration::from_secs(60);
 
 pub struct Double {
@@ -179,6 +184,17 @@ impl Runs for Double {
                 }
                 if text.contains(RESERVE_AFTER_CANCEL_MARKER) {
                     return self.reserve(session, turn, true);
+                }
+                if text.contains(DELIVER_AFTER_CANCEL_MARKER) {
+                    turn.wait_cancelled(WAIT_LIMIT);
+                    let until = std::time::Instant::now() + Duration::from_secs(5);
+                    while recorded(&session.session)["pending_cancel"]["held"].is_string()
+                        && std::time::Instant::now() < until
+                    {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    turn.delivered()?;
+                    return Ok(StopReason::Cancelled);
                 }
                 if let Some(handle) = text
                     .lines()
