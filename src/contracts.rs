@@ -81,7 +81,10 @@ ACP FRONT (T3 CODE)
   run's flags, refusing route and brief flags, and `agent-delegate: handle
   HANDLE` fronts an existing run. Refusals are agent messages. Later prompts
   steer a live run, queue a follow-up when it takes no live input, or resume
-  an ended one. A turn follows one run to its end as message, thought and
+  an ended one. Every launch, run or resume, is reserved under a label unique
+  to it, and the run or resume command holds the reservation until it exits,
+  so after a front dies mid-launch the next prompt on the thread waits, then
+  binds the run carrying the label instead of launching another. A turn follows one run to its end as message, thought and
   tool updates, adding an outcome message unless the run exited 0. A message
   whose text grows sends the addition; one replaced by text that does not
   extend it is sent whole after a revision line. Rows are capped at 256 KiB,

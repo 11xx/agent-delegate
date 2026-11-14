@@ -96,15 +96,20 @@
 //!   own framing; that prompt follows the run without giving it the text,
 //!   so a resend neither launches the run twice nor steers the task into
 //!   it. A prompt without that framing is input to the run.
-//! - That session has a launch reserved by a process still holding it. The
-//!   prompt waits for the run to be bound, for up to a minute, and is then
-//!   input to it, or refused.
+//! - That session, or another on its adoption chain, has a launch reserved
+//!   whose launch lock is still held. The prompt waits for the launch to
+//!   settle, for up to a minute, and is then input to its run, or refused.
 //! - Neither. The prompt is prepared without the lock, then, with the lock
 //!   held again and nothing changed, its launch is reserved: the brief is
 //!   written and the session recorded with a launch intent naming the label,
-//!   before the seam is entered. A reservation whose process ended before
-//!   binding is settled by the run carrying its label, or else abandoned and
-//!   reserved afresh.
+//!   before the seam is entered.
+//!
+//! The reserving front holds the launch lock until the run is bound, and
+//! the `run` or `resume` subprocess inherits it and holds it until it exits,
+//! by when the run, if it started, is recorded under the label. A
+//! reservation whose lock is free is settled by the run carrying its label,
+//! which is bound, or else cleared, so a front that dies mid-launch leaves
+//! neither a second launch nor a lost run.
 //!
 //! A later prompt on a session that already fronts a run is input to that
 //! run.
@@ -114,9 +119,13 @@
 //! [`launcher::Launcher`] starts runs with this executable's own `run` and
 //! `resume`, binds each the moment its launch receipt names it, and follows
 //! it through a run subscription until it ends; [`launcher`] tables the
-//! updates each exchange row becomes. Input to a live run is a steer, or,
-//! when the run cannot take live input, a follow-up queued for when it
-//! ends; input to an ended run resumes its backend session.
+//! updates each exchange row becomes. A subprocess that ends without a
+//! receipt is settled by its label before the launch is called failed.
+//! Input to a live run is a steer, or, when the run cannot take live input,
+//! a follow-up queued for when it ends; input to an ended run resumes its
+//! backend session. A resume is reserved like a first launch: while another
+//! launch on the thread is reserved the prompt waits, and when that launch
+//! moved the conversation to a newer run, the prompt is input to that run.
 //!
 //! # Refusals and faults
 //!

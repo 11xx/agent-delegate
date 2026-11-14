@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::catalog::{Catalog, CatalogSource, RouteId};
 use super::prompt::{self, Directive, Task};
-use super::seam::{dispatch_caller, Cancel, LaunchPlan, Runs, Turn, Updates, Work};
+use super::seam::{dispatch_caller, Cancel, LaunchPlan, Reservation, Runs, Turn, Updates, Work};
 use super::store::{LaunchIntent, LaunchLock, Scope, SessionRecord, SessionStore, StoreLock};
 use super::subprocess::{self, Stopped};
 use super::wire::{
@@ -171,10 +171,14 @@ enum Decision {
     Free,
 }
 
-/// What a reservation found.
+/// What settling a reservation found.
+#[derive(PartialEq, Eq)]
 enum Settled {
+    /// Its launch lock is held: the launch has not finished.
     Live,
-    Bound(Box<SessionRecord>),
+    /// Its run was found by its label and bound.
+    Bound,
+    /// No run carries its label; the reservation is cleared.
     Abandoned,
 }
 
@@ -908,15 +912,14 @@ impl Front {
         thread: Option<&str>,
     ) -> anyhow::Result<Decision> {
         if let Some(own) = store.read(id)? {
+            if Self::settle_chain(store, lock, &own)? {
+                return Ok(Decision::Wait);
+            }
+            let own = store
+                .read(id)?
+                .ok_or_else(|| anyhow::anyhow!("session {id} has no record"))?;
             if own.has_run() {
                 return Ok(Decision::Run(Box::new(own)));
-            }
-            if own.launch.is_some() {
-                match Self::settle(store, lock, own)? {
-                    Settled::Live => return Ok(Decision::Wait),
-                    Settled::Bound(record) => return Ok(Decision::Run(record)),
-                    Settled::Abandoned => {}
-                }
             }
         }
         let Some(thread) = thread else {
@@ -928,15 +931,10 @@ impl Front {
         let Some(prior) = store.read(&indexed)? else {
             return Ok(Decision::Free);
         };
-        let mut prior = if prior.has_run() {
-            prior
-        } else if prior.launch.is_some() {
-            match Self::settle(store, lock, prior)? {
-                Settled::Live => return Ok(Decision::Wait),
-                Settled::Bound(record) => *record,
-                Settled::Abandoned => return Ok(Decision::Free),
-            }
-        } else {
+        if Self::settle_chain(store, lock, &prior)? {
+            return Ok(Decision::Wait);
+        }
+        let Some(mut prior) = store.read(&indexed)?.filter(SessionRecord::has_run) else {
             return Ok(Decision::Free);
         };
         let mut record = SessionRecord::new(
@@ -957,27 +955,127 @@ impl Front {
         Ok(Decision::Run(Box::new(record)))
     }
 
+    /// The sessions on `record`'s adoption chain, oldest first.
+    fn chain(store: &SessionStore, record: &SessionRecord) -> anyhow::Result<Vec<SessionRecord>> {
+        let mut seen = HashSet::from([record.session.clone()]);
+        let mut older = Vec::new();
+        let mut next = record.adopted_from.clone();
+        while let Some(session) = next.take() {
+            if !seen.insert(session.clone()) {
+                break;
+            }
+            let Some(found) = store.read(&session)? else {
+                break;
+            };
+            next = found.adopted_from.clone();
+            older.push(found);
+        }
+        older.reverse();
+        older.push(record.clone());
+        let mut next = record.adopted_by.clone();
+        while let Some(session) = next.take() {
+            if !seen.insert(session.clone()) {
+                break;
+            }
+            let Some(found) = store.read(&session)? else {
+                break;
+            };
+            next = found.adopted_by.clone();
+            older.push(found);
+        }
+        Ok(older)
+    }
+
+    /// Settle every reservation on `record`'s adoption chain, and answer
+    /// whether one is still live.
+    fn settle_chain(
+        store: &SessionStore,
+        lock: &StoreLock,
+        record: &SessionRecord,
+    ) -> anyhow::Result<bool> {
+        for member in Self::chain(store, record)? {
+            if member.launch.is_some() && Self::settle(store, lock, member)? == Settled::Live {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Settle `record`'s reservation: live while its launch lock is held;
-    /// otherwise bound to the run carrying its label, or abandoned.
+    /// otherwise bound to the run carrying its label, or cleared.
     fn settle(
         store: &SessionStore,
         lock: &StoreLock,
         mut record: SessionRecord,
     ) -> anyhow::Result<Settled> {
-        let Some(intent) = record.launch.clone() else {
+        let Some(intent) = record.launch.take() else {
             return Ok(Settled::Abandoned);
         };
         if store.launch_is_live(&record.session)? {
             return Ok(Settled::Live);
         }
-        let Some(handle) = store.find_labelled_run(&intent.label)? else {
+        let handle = store.find_labelled_run(&intent.label)?;
+        if let Some(handle) = &handle {
+            record.add_handle(handle);
+        }
+        record.updated_at = Utc::now();
+        store.write(lock, &record)?;
+        let Some(handle) = handle else {
             return Ok(Settled::Abandoned);
         };
-        record.add_handle(&handle);
-        record.launch = None;
-        store.write(lock, &record)?;
         Self::forward(store, lock, &record, &handle)?;
-        Ok(Settled::Bound(Box::new(record)))
+        Ok(Settled::Bound)
+    }
+
+    /// Reserve, for session `id`, a launch under `label` continuing its run
+    /// `parent`: busy while a reservation on its chain is live, moved when
+    /// the chain's latest run is no longer `parent`.
+    fn reserve(
+        &self,
+        id: &str,
+        scope: Scope,
+        label: &str,
+        parent: &str,
+        claim: &Mutex<Option<LaunchLock>>,
+    ) -> anyhow::Result<Reservation> {
+        claim
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let store = self
+            .store()
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        let lock = store.lock(scope)?;
+        let record = store
+            .read(id)?
+            .ok_or_else(|| anyhow::anyhow!("session {id} has no record"))?;
+        if Self::settle_chain(&store, &lock, &record)? {
+            return Ok(Reservation::Busy);
+        }
+        let chain = Self::chain(&store, &store.read(id)?.unwrap_or(record))?;
+        let latest = chain
+            .last()
+            .and_then(|newest| newest.handles.last())
+            .cloned();
+        if let Some(latest) = latest.filter(|latest| latest != parent) {
+            return Ok(Reservation::Moved(latest));
+        }
+        let Some(held) = store.claim_launch(id)? else {
+            return Ok(Reservation::Busy);
+        };
+        let mut record = store
+            .read(id)?
+            .ok_or_else(|| anyhow::anyhow!("session {id} has no record"))?;
+        record.launch = Some(LaunchIntent {
+            label: label.to_owned(),
+            reserved_at: Utc::now(),
+        });
+        record.updated_at = Utc::now();
+        store.write(&lock, &record)?;
+        *claim
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(held);
+        Ok(Reservation::Held)
     }
 
     /// Bind `handle` to every session that adopted `record`, in turn.
@@ -1046,6 +1144,14 @@ impl Front {
             Updates::new(self.output.clone(), &session),
             cancel,
             Box::new(|handle| self.bind(&session, scope, handle, &claim)),
+            Box::new(|label, parent| self.reserve(&session, scope, label, parent, &claim)),
+            Box::new(|| {
+                claim
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .as_ref()
+                    .map(LaunchLock::descriptor)
+            }),
         );
         self.config
             .runs

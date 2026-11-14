@@ -153,21 +153,61 @@ impl Cancel {
 }
 
 type Bind<'a> = Box<dyn Fn(&str) -> Result<()> + Send + Sync + 'a>;
+type Reserve<'a> = Box<dyn Fn(&str, &str) -> Result<Reservation> + Send + Sync + 'a>;
+type Descriptor<'a> = Box<dyn Fn() -> Option<std::os::fd::RawFd> + Send + Sync + 'a>;
+
+/// The answer to [`Turn::reserve`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reservation {
+    /// The launch is reserved; [`Turn::launch_lock`] names its lock.
+    Held,
+    /// Another launch on the session's thread is reserved and unsettled.
+    Busy,
+    /// The session's latest run is no longer the one the launch continues:
+    /// it is this one.
+    Moved(String),
+}
 
 /// One prompt turn, as the seam sees it.
 pub struct Turn<'a> {
     updates: Updates,
     cancel: &'a Cancel,
     bind: Bind<'a>,
+    reserve: Reserve<'a>,
+    launch_lock: Descriptor<'a>,
 }
 
 impl<'a> Turn<'a> {
-    pub fn new(updates: Updates, cancel: &'a Cancel, bind: Bind<'a>) -> Self {
+    pub fn new(
+        updates: Updates,
+        cancel: &'a Cancel,
+        bind: Bind<'a>,
+        reserve: Reserve<'a>,
+        launch_lock: Descriptor<'a>,
+    ) -> Self {
         Self {
             updates,
             cancel,
             bind,
+            reserve,
+            launch_lock,
         }
+    }
+
+    /// Reserve a launch under `label` that continues the run `parent`, as a
+    /// first prompt's launch is reserved before the turn starts: a front
+    /// that sees the reservation waits for it to settle, and settles it by
+    /// the label when its launch has ended unbound.
+    pub fn reserve(&self, label: &str, parent: &str) -> Result<Reservation> {
+        (self.reserve)(label, parent)
+    }
+
+    /// The descriptor of the launch lock this turn holds while its launch is
+    /// unbound. The `run` or `resume` subprocess must inherit it, so the
+    /// reservation lasts as long as the launch, whatever becomes of the
+    /// front.
+    pub fn launch_lock(&self) -> Option<std::os::fd::RawFd> {
+        (self.launch_lock)()
     }
 
     pub fn update(&self, update: Update) {

@@ -35,12 +35,11 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::seam::{dispatch_caller, Runs, Turn, Updates, Work};
+use super::seam::{dispatch_caller, Reservation, Runs, Turn, Updates, Work};
 use super::store::{SessionRecord, SessionStore};
 use super::subprocess::{self, Finished, Stopped};
 use super::wire::{StopReason, ToolStatus, Update};
@@ -63,6 +62,8 @@ const FOLLOW_UP_WAIT: Duration = Duration::from_secs(120);
 /// The largest exchange row a turn reads whole.
 const ROW_BYTES: usize = 256 * 1024;
 const RECEIPT_POLL: Duration = Duration::from_millis(20);
+/// How often a turn retries a reservation another launch holds.
+const RESERVE_POLL: Duration = Duration::from_millis(100);
 /// The line before a message row sent again whole, its earlier text having
 /// been replaced rather than extended.
 const REVISED: &str = "[revised: the text above was replaced by the following]";
@@ -98,7 +99,12 @@ enum Shown {
 
 /// How a launch subprocess ended.
 enum Launched {
-    Bound(String),
+    /// The run `handle` started and is bound; `warnings` say what failed
+    /// after it started.
+    Bound {
+        handle: String,
+        warnings: Vec<String>,
+    },
     Refused(String),
 }
 
@@ -161,55 +167,100 @@ impl Launcher {
         })
     }
 
-    /// Start `args` (`run` or `resume`) and bind the run its receipt names
-    /// the moment it names one.
+    /// Start `args` (`run` or `resume`), launching under `label`, and bind
+    /// the run its receipt names the moment it names one. The subprocess
+    /// inherits the turn's launch lock and writes its output to files beside
+    /// the receipt, so it finishes its launch whatever becomes of the front.
+    /// A subprocess that ends without a receipt is settled by the label.
     fn launch(
         &self,
         args: Vec<String>,
         cwd: &Path,
         receipt: &Path,
+        label: &str,
         turn: &Turn,
     ) -> Result<Launched> {
-        if let Some(dir) = receipt.parent() {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)
-                .with_context(|| format!("create {}", dir.display()))?;
-        }
-        let program: OsString = self.program.clone().into();
-        let cwd = cwd.to_owned();
-        let worker = thread::spawn(move || {
-            subprocess::run(&program, &args, Some(&cwd), LAUNCH_DEADLINE, None)
-        });
-        loop {
-            let finished = worker.is_finished();
-            match Receipt::read(receipt).context("read the launch receipt")? {
-                Some(Receipt::Launched { handle, .. }) => {
-                    turn.bind(&handle)?;
-                    return Ok(Launched::Bound(handle));
-                }
-                Some(Receipt::Refused { message, .. }) => return Ok(Launched::Refused(message)),
-                None if finished => break,
-                None => thread::sleep(RECEIPT_POLL),
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        use std::os::unix::process::CommandExt;
+        let dir = receipt
+            .parent()
+            .context("the receipt path has no directory")?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("create {}", dir.display()))?;
+        let output = |path: &Path| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)
+                .with_context(|| format!("create {}", path.display()))
+        };
+        let errors = receipt.with_extension("err");
+        let mut command = subprocess::child_command(&self.program);
+        command
+            .args(&args)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(output(&receipt.with_extension("out"))?)
+            .stderr(output(&errors)?)
+            .process_group(0);
+        if let Some(descriptor) = turn.launch_lock() {
+            command.env(super::store::LAUNCH_LOCK_VARIABLE, descriptor.to_string());
+            // SAFETY: between fork and exec the closure only calls fcntl(2),
+            // which is async-signal-safe, on the child's copy of the
+            // descriptor.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fcntl(descriptor, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
             }
         }
-        let ended = worker
-            .join()
-            .map_err(|_| anyhow::anyhow!("the launch thread panicked"))?;
-        Ok(Launched::Refused(match ended {
-            Ok(finished) => format!(
-                "agent-delegate wrote no launch receipt; it exited with {}: {}",
-                finished.status,
-                stderr_tail(&finished.stderr)
+        let mut child = command.spawn().context("start agent-delegate")?;
+        let deadline = Instant::now() + LAUNCH_DEADLINE;
+        let status = loop {
+            let exited = child.try_wait().context("watch agent-delegate")?;
+            match Receipt::read(receipt) {
+                Ok(Some(Receipt::Launched {
+                    handle, warnings, ..
+                })) => {
+                    reap(child);
+                    turn.bind(&handle)?;
+                    return Ok(Launched::Bound { handle, warnings });
+                }
+                Ok(Some(Receipt::Refused { message, .. })) => {
+                    reap(child);
+                    return Ok(Launched::Refused(message));
+                }
+                _ if exited.is_some() => break exited,
+                _ if Instant::now() >= deadline => break None,
+                _ => thread::sleep(RECEIPT_POLL),
+            }
+        };
+        let tail = stderr_tail(&std::fs::read(&errors).unwrap_or_default());
+        if let Some(handle) = self.sessions().find_labelled_run(label)? {
+            reap(child);
+            turn.bind(&handle)?;
+            return Ok(Launched::Bound {
+                handle,
+                warnings: vec![format!("agent-delegate wrote no launch receipt: {tail}")],
+            });
+        }
+        reap(child);
+        Ok(Launched::Refused(match status {
+            Some(status) => {
+                format!("agent-delegate wrote no launch receipt; it exited with {status}: {tail}")
+            }
+            None => format!(
+                "agent-delegate has not reported its launch within {}s; a run it starts is bound to this conversation by the next message.",
+                LAUNCH_DEADLINE.as_secs()
             ),
-            Err(Stopped::TimedOut(limit)) => format!(
-                "agent-delegate did not report its launch within {}s",
-                limit.as_secs()
-            ),
-            Err(Stopped::Cancelled) => "the launch was cancelled".to_owned(),
-            Err(Stopped::Failed(error)) => format!("agent-delegate could not start: {error:#}"),
         }))
     }
 
@@ -224,17 +275,40 @@ impl Launcher {
                 title: title.clone(),
             });
         }
-        match self.launch(plan.args, &plan.cwd, &plan.receipt, turn)? {
+        let launched = self.launch(plan.args, &plan.cwd, &plan.receipt, &plan.label, turn)?;
+        self.follow_launched(session, launched, turn)
+    }
+
+    /// Follow a launched run, after saying what failed around its launch, or
+    /// say why none started.
+    fn follow_launched(
+        &self,
+        session: &SessionRecord,
+        launched: Launched,
+        turn: &Turn,
+    ) -> Result<StopReason> {
+        match launched {
             Launched::Refused(message) => {
                 turn.update(Update::AgentMessage(message));
                 Ok(StopReason::EndTurn)
             }
-            Launched::Bound(handle) => self.follow(session, &handle, false, turn),
+            Launched::Bound { handle, warnings } => {
+                if !warnings.is_empty() {
+                    turn.update(Update::AgentMessage(subprocess::redact(&format!(
+                        "The run {handle} started with warnings: {}\n\n",
+                        warnings.join("; ")
+                    ))));
+                }
+                self.follow(session, &handle, false, turn)
+            }
         }
     }
 
     /// Resume the session's ended run with `text` as the brief, inheriting
-    /// its route, repository, memory cap and Arc subject.
+    /// its route, repository, memory cap and Arc subject. The resume is
+    /// reserved first; while another launch on the thread is reserved the
+    /// turn waits, and when that launch moved the conversation to another
+    /// run, `text` is input to that run instead.
     fn resume(
         &self,
         session: &SessionRecord,
@@ -243,12 +317,31 @@ impl Launcher {
         turn: &Turn,
     ) -> Result<StopReason> {
         let meta = parent.read_meta()?;
+        let label = super::server::launch_label(Some(label_prefix(&meta.label)))
+            .map_err(anyhow::Error::msg)?;
+        let until = Instant::now() + super::server::LAUNCH_WAIT;
+        loop {
+            match turn.reserve(&label, &parent.handle)? {
+                Reservation::Held => break,
+                Reservation::Moved(handle) => return self.input(session, &handle, text, turn),
+                Reservation::Busy if Instant::now() >= until => {
+                    turn.update(Update::AgentMessage(
+                        "Another agent-delegate process is still starting this conversation's run; send the message again shortly."
+                            .to_owned(),
+                    ));
+                    return Ok(StopReason::EndTurn);
+                }
+                Reservation::Busy => {
+                    if turn.wait_cancelled(RESERVE_POLL) {
+                        return Ok(StopReason::Cancelled);
+                    }
+                }
+            }
+        }
         let sessions = self.sessions();
         let brief = sessions.input_path(&session.session, "resume", "md")?;
         std::fs::write(&brief, text).with_context(|| format!("write {}", brief.display()))?;
-        let receipt = sessions.input_path(&session.session, "receipt", "json")?;
-        let label = super::server::launch_label(Some(label_prefix(&meta.label)))
-            .map_err(anyhow::Error::msg)?;
+        let receipt = sessions.receipt_path(&session.session, &label)?;
         let caller = dispatch_caller(session.t3_thread.as_deref(), &session.session);
         let args = vec![
             "resume".to_owned(),
@@ -256,7 +349,7 @@ impl Launcher {
             "--brief".to_owned(),
             brief.display().to_string(),
             "--label".to_owned(),
-            label,
+            label.clone(),
             "--caller-harness".to_owned(),
             caller.harness,
             "--caller-session".to_owned(),
@@ -264,22 +357,19 @@ impl Launcher {
             "--receipt".to_owned(),
             receipt.display().to_string(),
         ];
-        match self.launch(args, &meta.repo, &receipt, turn)? {
-            Launched::Refused(message) => {
-                turn.update(Update::AgentMessage(message));
-                Ok(StopReason::EndTurn)
-            }
-            Launched::Bound(handle) => self.follow(session, &handle, false, turn),
-        }
+        let launched = self.launch(args, &meta.repo, &receipt, &label, turn)?;
+        self.follow_launched(session, launched, turn)
     }
 
-    /// A later prompt: live input to a running run, or a resume of an
-    /// ended one.
-    fn input(&self, session: &SessionRecord, text: &str, turn: &Turn) -> Result<StopReason> {
-        let handle = session
-            .handles
-            .last()
-            .context("the session fronts no run")?;
+    /// A later prompt on the run `handle`: live input to it while it runs,
+    /// or a resume once it has ended.
+    fn input(
+        &self,
+        session: &SessionRecord,
+        handle: &str,
+        text: &str,
+        turn: &Turn,
+    ) -> Result<StopReason> {
         let paths = self.runs().paths(handle)?;
         if paths.read_exit()?.is_some() {
             return self.resume(session, &paths, text, turn);
@@ -292,7 +382,7 @@ impl Launcher {
             std::fs::write(&brief, text).with_context(|| format!("write {}", brief.display()))?;
             let answer = self.control(&[
                 "steer".to_owned(),
-                handle.clone(),
+                handle.to_owned(),
                 "--brief".to_owned(),
                 brief.display().to_string(),
                 "--command-id".to_owned(),
@@ -447,7 +537,13 @@ impl Runs for Launcher {
                 turn.bind(&handle)?;
                 self.follow(session, &handle, false, turn)
             }
-            Work::Input { text } => self.input(session, &text, turn),
+            Work::Input { text } => {
+                let handle = session
+                    .handles
+                    .last()
+                    .context("the session fronts no run")?;
+                self.input(session, handle, &text, turn)
+            }
             Work::Adopt => {
                 let handle = session
                     .handles
@@ -797,6 +893,13 @@ fn deliver(session: &SessionRecord, paths: &RunPaths) {
             paths.handle, caller.harness
         )),
     }
+}
+
+/// Reap `child` once it exits, without waiting for it here.
+fn reap(mut child: std::process::Child) {
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 /// `label` without the random suffix a launch label ends with.

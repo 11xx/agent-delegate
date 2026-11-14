@@ -932,13 +932,22 @@ root:
 acp/sessions/<id>/session.json   agent-delegate-acp-session/1: cwd, selected route,
                                  T3 thread, the runs it fronted, title
 acp/sessions/<id>/brief.md       the first launch's brief
-acp/sessions/<id>/input/         later prompts given to runs, and launch receipts
+acp/sessions/<id>/input/         later prompts given to runs, and each launch's
+                                 receipt and output
 acp/sessions/<id>/position.json  where its last turn stopped following (owner-only)
 acp/threads/<sha256>.json        the session a T3 thread's prompts belong to
 ```
 
 T3 starts a front per message, so a later prompt in a new process finds its
 session through the thread and continues from the recorded position.
+
+Every launch, a first prompt's `run` or a later prompt's `resume`, is
+reserved on the session before it starts, under a label unique to it. The
+`run` or `resume` command holds the reservation until it exits, whatever
+becomes of the front that started it, so a front that dies mid-launch
+neither loses the run nor lets another front start a second one: the next
+prompt on the thread waits for the launch to finish, for up to a minute,
+then finds the run by its label and gives it the prompt.
 `session/load` replays a session's runs in order as user, agent, thought
 and tool updates. `session/list` shows the sessions for a working
 directory, then each retained run there that no session fronts, as

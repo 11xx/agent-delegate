@@ -61,7 +61,9 @@ const LAUNCHABLE: [&str; 4] = [
 /// background process holding its stdout; `ROUTES_STDERR_BYTES` writes that
 /// much to stderr; `ROUTING_ECHO` is printed to stderr before `routes`
 /// answers. The profile `slow` takes 30 seconds to resolve, in a `sleep`
-/// whose pid it logs as `resolver-sleep PID`. With
+/// whose pid it logs as `resolver-sleep PID`. With `HOLD_SECOND` naming a
+/// path, every resolve after the first creates `<path>.held` and waits up to
+/// 30 seconds for `<path>.release`. With
 /// `REFUSE_SECOND` naming a file, every resolve after the first refuses.
 const ROUTING: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$ROUTING_LOG"
@@ -83,6 +85,15 @@ case "$1" in
       sleep 30 &
       printf 'resolver-sleep %s\n' "$!" >> "$ROUTING_LOG"
       wait
+    fi
+    if [ -n "${HOLD_SECOND:-}" ]; then
+      if [ -e "$HOLD_SECOND.first" ]; then
+        : > "$HOLD_SECOND.held"
+        i=0
+        while [ ! -e "$HOLD_SECOND.release" ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i + 1)); done
+      else
+        : > "$HOLD_SECOND.first"
+      fi
     fi
     if [ -n "${REFUSE_SECOND:-}" ]; then
       if [ -e "$REFUSE_SECOND" ]; then
@@ -449,6 +460,18 @@ impl Fixture {
     }
 
     /// The handles session `session` fronts.
+    /// Every run in the store.
+    fn runs(&self) -> Vec<String> {
+        fs::read_dir(self.state.join("agent-delegate/runs"))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn handles(&self, session: &str) -> Vec<String> {
         self.session_record(session)
             .map(|record| {
@@ -643,6 +666,12 @@ impl Front {
             assert!(Instant::now() < deadline, "acp did not exit");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// End the process with SIGKILL, as a front that dies would.
+    fn kill(mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
     }
 
     /// Close stdin and wait for the process to exit.
@@ -2347,5 +2376,115 @@ fn a_subprocess_started_inside_the_front_inherits_no_t3_variable() {
     assert_eq!(env["t3"], json!([]), "{env}");
     let turn = &fixture.turns()[0];
     assert_eq!(turn["work"]["t3_thread"], "thread:fixture-inside");
+    front.close();
+}
+
+/// Claim: a launch whose front dies while its `run` is still resolving,
+/// before the run is recorded anywhere, stays reserved until that `run`
+/// ends; the next front on the thread waits for it and binds its run rather
+/// than launching another. Rejects a reservation that lives only as long as
+/// the front.
+#[test]
+fn a_launch_outlives_its_dead_front_and_is_bound_once() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("hold");
+    let held = gate.with_extension("held");
+    let thread = ("T3CODE_THREAD_ID", "thread:fixture-dead-front");
+    let mut first = fixture.start_launching(&[thread, ("HOLD_SECOND", gate.to_str().unwrap())]);
+    let session = launching_session(&mut first, &fixture);
+    first.send(
+        "session/prompt",
+        prompt_params(&session, "scenario: hold\nlook around"),
+    );
+    wait_for("the run to resolve its route", || held.exists());
+    first.kill();
+    assert!(fixture.runs().is_empty());
+
+    let mut second = fixture.start_launching(&[thread]);
+    let resent = launching_session(&mut second, &fixture);
+    let asked = second.send("session/prompt", prompt_params(&resent, "carry on"));
+    thread::sleep(Duration::from_millis(500));
+    fs::write(gate.with_extension("release"), "").unwrap();
+    let answer = second.answer(asked);
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    let settle = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < settle && fixture.runs().len() < 2 {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let [run] = <[String; 1]>::try_from(fixture.runs()).unwrap();
+    assert_eq!(fixture.handles(&resent), std::slice::from_ref(&run));
+    fixture.wait_exit(&run);
+    second.close();
+}
+
+/// Claim: two fronts on one thread prompting an ended run together resume
+/// it once; the second waits for the first's resume and gives it its
+/// prompt as input. Rejects a resume that is not reserved.
+#[test]
+fn two_fronts_resuming_one_ended_run_start_one_resume() {
+    let fixture = Fixture::new();
+    let thread = ("T3CODE_THREAD_ID", "thread:fixture-two-resumes");
+    let mut first = fixture.start_launching(&[thread]);
+    let session = launching_session(&mut first, &fixture);
+    first.prompt(&session, text_prompt("look around"));
+    let [ended] = <[String; 1]>::try_from(fixture.handles(&session)).unwrap();
+    fixture.wait_exit(&ended);
+    first.close();
+
+    let mut second = fixture.start_launching(&[thread]);
+    let mut third = fixture.start_launching(&[thread]);
+    let at_second = launching_session(&mut second, &fixture);
+    let at_third = launching_session(&mut third, &fixture);
+    let asked_second = second.send(
+        "session/prompt",
+        prompt_params(&at_second, "scenario: hold\ncontinue"),
+    );
+    let asked_third = third.send(
+        "session/prompt",
+        prompt_params(&at_third, "scenario: hold\ncontinue too"),
+    );
+    for (front, asked) in [(&mut second, asked_second), (&mut third, asked_third)] {
+        let answer = front.answer(asked);
+        assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    }
+    let runs = fixture.runs();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    second.close();
+    third.close();
+}
+
+/// Claim: when `run` starts the run but cannot write its receipt, the front
+/// finds the run by its label, binds it and follows it. Rejects a front
+/// that reports a started run as a failed launch.
+#[test]
+fn a_run_whose_receipt_was_not_written_is_found_by_its_label() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("hold");
+    let mut front = fixture.start_launching(&[("HOLD_SECOND", gate.to_str().unwrap())]);
+    let session = launching_session(&mut front, &fixture);
+    let asked = front.send("session/prompt", prompt_params(&session, "look around"));
+    wait_for("the run to resolve its route", || {
+        gate.with_extension("held").exists()
+    });
+    let input = fixture
+        .state
+        .join("agent-delegate/acp/sessions")
+        .join(&session)
+        .join("input");
+    let errors = fs::read_dir(&input)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "err"))
+        .expect("the launch's stderr file");
+    fs::create_dir(errors.with_extension("json")).unwrap();
+    fs::write(gate.with_extension("release"), "").unwrap();
+    let answer = front.answer(asked);
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    let [handle] = <[String; 1]>::try_from(fixture.handles(&session)).unwrap();
+    assert_eq!(fixture.runs(), [handle]);
+    let text = front.agent_text(&session);
+    assert!(text.contains("final: look around"), "{text}");
+    assert!(text.contains("launch receipt"), "{text}");
     front.close();
 }

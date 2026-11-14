@@ -5,7 +5,8 @@
 //! acp/sessions/<session-id>/brief.md       the brief its launch plan names
 //! acp/sessions/<session-id>/input/         later prompts' text, as briefs for
 //!                                          steer, follow-up and resume, and
-//!                                          the receipts of its launches
+//!                                          the receipt of each launch with
+//!                                          its stdout (.out) and stderr (.err)
 //! acp/sessions/<session-id>/position.json  where its last turn stopped
 //!                                          following its run (mode 0600)
 //! acp/threads/<sha256 of the thread>.json  {"thread": ..., "session": ...}
@@ -20,12 +21,19 @@
 //! ([`SessionStore::lock`]); [`SessionStore::write`] and
 //! [`SessionStore::set_index`] take that lock as proof.
 //!
-//! A launch is reserved before it starts: the record gains a [`LaunchIntent`]
-//! naming the label the run is launched under, and the reserving process
-//! holds the session's launch lock until the run is bound to the record. A
-//! reservation whose launch lock is free belongs to a process that ended
-//! first; its run, if it started, is the one carrying the label
-//! ([`SessionStore::find_labelled_run`]).
+//! Every launch, a first `run` or a `resume`, is reserved before it starts:
+//! the record gains a [`LaunchIntent`] naming the label the run is launched
+//! under, and the session's launch lock is taken. The reserving front holds
+//! the lock until the run is bound to the record, and the `run` or `resume`
+//! subprocess inherits it ([`LAUNCH_LOCK_VARIABLE`]) and holds it until that
+//! subprocess exits, by which time the run's metadata, carrying the label,
+//! exists if the run started. A reservation whose launch lock is free
+//! therefore belongs to a launch that has finished: its run, if it started,
+//! is the one carrying the label ([`SessionStore::find_labelled_run`]).
+//!
+//! Sessions on one thread form a chain through `adopted_from` and
+//! `adopted_by`; a reservation anywhere on the chain holds back every launch
+//! and adoption on it until it is settled.
 //!
 //! The thread index names one session for a thread: the first session
 //! recorded on it, then each session that adopts the indexed one. Saving a
@@ -152,7 +160,43 @@ pub struct StoreLock {
 
 /// A held launch lock: the reservation it guards is live while it is held.
 pub struct LaunchLock {
-    _file: File,
+    file: File,
+}
+
+impl LaunchLock {
+    /// The descriptor the lock is held on, for a launch subprocess to
+    /// inherit under [`LAUNCH_LOCK_VARIABLE`].
+    pub fn descriptor(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.file.as_raw_fd()
+    }
+}
+
+/// Names the descriptor of an inherited launch lock in a launch subprocess's
+/// environment.
+pub const LAUNCH_LOCK_VARIABLE: &str = "AGENT_DELEGATE_ACP_LAUNCH_LOCK";
+
+/// Keep a launch lock this process inherited for the rest of its life, and
+/// out of every process it starts: the descriptor named by
+/// [`LAUNCH_LOCK_VARIABLE`] is marked close-on-exec and the variable is
+/// removed. It must run before the process starts a second thread.
+pub fn keep_inherited_launch_lock() {
+    let Some(value) = std::env::var_os(LAUNCH_LOCK_VARIABLE) else {
+        return;
+    };
+    std::env::remove_var(LAUNCH_LOCK_VARIABLE);
+    let Some(descriptor) = value
+        .to_str()
+        .and_then(|text| text.parse::<std::os::fd::RawFd>().ok())
+        .filter(|descriptor| *descriptor > 2)
+    else {
+        return;
+    };
+    // SAFETY: fcntl on a descriptor number changes only that descriptor's
+    // flags, and fails harmlessly when none is open under it.
+    unsafe {
+        libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
 }
 
 fn digest(text: &str) -> String {
@@ -211,7 +255,7 @@ impl SessionStore {
         let path = self.lock_path(&format!("launch-{session}"))?;
         Ok(crate::events::lock(&path, Some(Instant::now()))
             .ok()
-            .map(|file| LaunchLock { _file: file }))
+            .map(|file| LaunchLock { file }))
     }
 
     /// Whether some holder has the launch lock of `session`.

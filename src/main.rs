@@ -1350,6 +1350,7 @@ enum PlaygroundPlan {
 fn main() {
     // Started through /proc/<pid>/exe, the process is otherwise named "exe".
     unsafe { libc::prctl(libc::PR_SET_NAME, c"agent-delegate".as_ptr()) };
+    agent_delegate::acp::store::keep_inherited_launch_lock();
     match run_cli() {
         Ok(Some(status)) => process::exit(status),
         Ok(None) => {}
