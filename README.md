@@ -960,8 +960,8 @@ pending, and only then answers the prompt `cancelled`. The pending cancel
 names the conversation's current launch: while a launch or resume is
 reserved and not yet bound, the run that launch produces; otherwise the
 latest run. A Stop belongs to the conversation, whichever front took it:
-every Stop recorded or carried out advances the session's stop generation,
-and a turn that started before it, in any front, starts no launch or resume
+every Stop advances the session's stop generation once, when it is recorded
+(or, if it cannot be, when it is carried out), and a turn that started before it, in any front, starts no launch or resume
 afterwards. A turn holding text drops it and says in the thread that the
 conversation was stopped. The
 window ends 1.5 seconds, or `AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS`

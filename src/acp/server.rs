@@ -799,10 +799,7 @@ impl Front {
                 .filter(|current| current.id == pending)
             {
                 match &cancelled {
-                    Ok(()) => {
-                        record.pending_cancel = None;
-                        record.stops += 1;
-                    }
+                    Ok(()) => record.pending_cancel = None,
                     Err(error) => {
                         current.attempts += 1;
                         current.last_error = Some(subprocess::redact(&format!("{error:#}")));

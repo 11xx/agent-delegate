@@ -56,8 +56,8 @@
 //!   can be written, or is reported in the thread when it fails. A cancel reaches a turn at
 //!   every stage: while its route resolves, which is abandoned, while it
 //!   waits for another process's launch, and in the seam. Every Stop
-//!   recorded or carried out advances the conversation's stop generation
-//!   under the update lock, and a turn reserves a launch or resume, under
+//!   advances the conversation's stop generation once under the update
+//!   lock, when it is recorded or, failing that, carried out, and a turn reserves a launch or resume, under
 //!   that lock, only while the generation is the one it started under, so a
 //!   launch is either not started or named by the cancel, whichever front
 //!   took the Stop; a turn holding text drops it and says the conversation

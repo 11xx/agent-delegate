@@ -3260,3 +3260,55 @@ fn held_text_is_dropped_when_an_unrecorded_stop_cancels_its_run() {
     first.close();
     second.close();
 }
+
+/// Claim: a Stop advances the stop generation once, however many attempts
+/// its cancel takes, so a message sent after the Stop, while the cancel is
+/// still failing, may still resume once the cancel succeeds, here carried
+/// out by another front's next prompt. Rejects
+/// advancing the generation again when a recorded Stop is carried out,
+/// which refuses that message as if a later Stop had come.
+#[test]
+fn a_stop_advances_the_generation_once_however_many_attempts_it_takes() {
+    let fixture = Fixture::new();
+    let failing = PathBuf::from(format!("{}.cancel-fails", fixture.double_log.display()));
+    let mut front = fixture.start(&[]);
+    let session = front.new_session(&fixture.cwd());
+    front.select(&session, "claude/implement");
+    front.prompt(&session, text_prompt("Fix it."));
+    fs::write(&failing, "").unwrap();
+    let id = front.start_prompt(&session, "double: wait");
+    wait_for("the waiting turn", || {
+        fixture
+            .turns()
+            .iter()
+            .any(|turn| turn["work"]["text"] == "double: wait")
+    });
+    front.cancel(&session);
+    assert_eq!(front.answer(id)["result"]["stopReason"], "cancelled");
+    wait_for("a failed cancel attempt", || {
+        fixture.session_record(&session).unwrap()["pending_cancel"]["attempts"].as_u64() >= Some(1)
+    });
+    let id = front.start_prompt(&session, "double: reserve-after-settled");
+    wait_for("the later turn", || {
+        fixture
+            .turns()
+            .iter()
+            .any(|turn| turn["work"]["text"] == "double: reserve-after-settled")
+    });
+    fs::remove_file(&failing).unwrap();
+    let mut other = fixture.start(&[]);
+    other.result(
+        "session/load",
+        json!({"sessionId": session, "cwd": fixture.cwd(), "mcpServers": []}),
+    );
+    other.start_prompt(&session, "double: wait");
+    assert_eq!(front.answer(id)["result"]["stopReason"], "end_turn");
+    other.kill();
+    let tried = fixture
+        .double_calls()
+        .into_iter()
+        .find(|call| call["call"] == "reserved")
+        .expect("a reservation");
+    assert_eq!(tried["outcome"], "held", "{tried}");
+    front.close();
+}
