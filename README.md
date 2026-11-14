@@ -896,12 +896,15 @@ follows the thread's workspace, not a directive's `--repo`: changes a run
 makes in another repository do not show there.
 
 A later prompt goes to the conversation's latest run: as live input through
-[`steer`](#steer) while the run is live and accepts it; queued as a
-[`follow-up`](#follow-up) when the run cannot take live input or refuses the
-steer, the turn then following the run the follow-up starts; and as a
-resume once the run has ended, of the same backend session, inheriting its
-route, repository, memory cap and Arc subject. An accepted steer is input
-the run received, not a sign the backend acted on it.
+[`steer`](#steer) while the run is live and accepts it, and as a resume once
+the run has ended, of the same backend session, inheriting its route,
+repository, memory cap and Arc subject. An accepted steer is input the run
+received, not a sign the backend acted on it. When the live run cannot take
+live input or refuses the steer, the front says so in one message and holds
+the text itself: the turn follows the run to its end, then resumes it with
+the text and follows the resume. Held text exists only in that turn. A Stop
+drops it with the cancel, and if the front dies first the text is lost and
+the thread shows the prompt unanswered; nothing is queued for the run.
 
 Each turn follows one run to its end. Assistant text, thoughts, tool calls
 with their input, and their results arrive as ACP updates; the brief and
@@ -932,14 +935,12 @@ prompt. The front answers the cancel at once and records it on the session
 as pending, naming the run and when its window ends: 1.5 seconds, or
 `AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS` milliseconds, after the cancel. A
 prompt read inside the window, by this front or by another serving the same
-thread, is a steer: once the run takes it, as live input, a queued
-follow-up or a resume, the pending cancel is withdrawn. A prompt that never
+thread, is a steer: once the run takes it, as live input, text the turn
+holds for the run's end, or a resume, the pending cancel is withdrawn. A prompt that never
 reaches the run leaves the cancel pending.
 
 A cancel still pending when its window ends is carried out: the run is
-cancelled, every follow-up the conversation's prompts queued behind it is
-withdrawn before it starts, and a run such a follow-up already started is
-cancelled too. Stop therefore takes effect when the window ends. A front
+cancelled. Stop therefore takes effect when the window ends. A front
 that ends, by its stdin closing or by SIGTERM, SIGINT or SIGHUP, first
 carries out the pending cancels it holds, whether or not their windows have
 ended. A cancel that fails or is rejected stays pending, with the failure
@@ -1199,10 +1200,7 @@ Use `--supersedes COMMAND-ID` to withdraw one queued command under the same
 parent when submitting its replacement. The withdrawn command has outcome
 `superseded` and names its replacement in `superseded_by`; the replacement takes
 its own submission position. An unknown, dispatching or terminal target is
-`rejected`. Other queued commands keep their positions and are delivered. A
-queued command withdrawn before it starts, as the [ACP front](#acp-front)
-withdraws its own when the client stops their run, has outcome `withdrawn`
-and starts nothing.
+`rejected`. Other queued commands keep their positions and are delivered.
 
 `accepted` means the brief is retained or dispatching. `applied` means it was
 delivered to a launched resume, with `new_handle` and the ordered `command_ids`

@@ -3,7 +3,7 @@
 //! The front uses it only when [`crate::memory::TESTING_VARIABLE`] is set and
 //! [`DOUBLE_VARIABLE`] names a log file. Each call appends one JSON line to
 //! that file: `{"call":"turn","session":...,"work":{...},"recorded":...}` or
-//! `{"call":"replay","session":...}` or `{"call":"cancel","session":...}`,
+//! `{"call":"replay","session":...}` or `{"call":"cancel","handle":...}`,
 //! where `recorded` is the session's durable record as the call found it on
 //! entry.
 //!
@@ -147,10 +147,8 @@ impl Runs for Double {
         }
     }
 
-    fn cancel(&self, session: &SessionRecord, handle: &str, attempt: &str) -> Result<()> {
-        self.append(
-            json!({"call": "cancel", "session": session.session, "handle": handle, "attempt": attempt}),
-        )
+    fn cancel(&self, handle: &str, attempt: &str) -> Result<()> {
+        self.append(json!({"call": "cancel", "handle": handle, "attempt": attempt}))
     }
 
     fn replay(&self, session: &SessionRecord, updates: &Updates) -> Result<()> {

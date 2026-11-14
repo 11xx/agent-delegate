@@ -4,7 +4,7 @@
 //! acp/sessions/<session-id>/session.json   the session record
 //! acp/sessions/<session-id>/brief.md       the brief its launch plan names
 //! acp/sessions/<session-id>/input/         later prompts' text, as briefs for
-//!                                          steer, follow-up and resume, and
+//!                                          steer and resume, and
 //!                                          the receipt of each launch with
 //!                                          its stdout (.out) and stderr (.err)
 //! acp/sessions/<session-id>/position.json  where its last turn stopped

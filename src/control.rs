@@ -1012,37 +1012,6 @@ pub fn serve_steers(
     Ok(())
 }
 
-/// Withdraw the queued follow-up `command_id` of the run at `paths` before
-/// it starts: an `accepted` command becomes `withdrawn`, with `detail`, and
-/// its keeper starts nothing for it. A command already dispatching or
-/// applied is left as it is. Answers the command's outcome afterwards, or
-/// `None` for a command the run does not have.
-pub fn withdraw_follow_up(
-    paths: &RunPaths,
-    command_id: &str,
-    detail: &str,
-) -> Result<Option<ControlOutcome>> {
-    paths.with_cancel_lock(|| {
-        let mut controls = read_controls(paths)?;
-        let Some(index) = controls
-            .follow_up
-            .iter()
-            .position(|entry| entry.command_id == command_id)
-        else {
-            return Ok(None);
-        };
-        if controls.follow_up[index].outcome == "accepted" {
-            let command = &mut controls.follow_up[index];
-            command.outcome = "withdrawn".into();
-            command.detail = Some(detail.to_owned());
-            let command = command.clone();
-            write_controls(paths, &controls)?;
-            event(paths, "follow-up", &command);
-        }
-        Ok(Some(result(paths, &controls.follow_up[index])))
-    })
-}
-
 pub fn request_follow_up(
     paths: &RunPaths,
     command_id: &str,

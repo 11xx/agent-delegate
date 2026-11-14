@@ -89,11 +89,10 @@ pub trait Runs: Send + Sync {
     /// Stream `session`'s history through `updates` for `session/load`.
     fn replay(&self, session: &SessionRecord, updates: &Updates) -> Result<()>;
 
-    /// Cancel the run `handle` of `session`, if it is still running, with
-    /// every follow-up the session's prompts queued behind it, under the
-    /// command id `attempt`. An error is a cancel that failed or was
-    /// rejected; it is retried under another id.
-    fn cancel(&self, session: &SessionRecord, handle: &str, attempt: &str) -> Result<()>;
+    /// Cancel the run `handle`, if it is still running, under the command
+    /// id `attempt`. An error is a cancel that failed or was rejected; it is
+    /// retried under another id.
+    fn cancel(&self, handle: &str, attempt: &str) -> Result<()>;
 }
 
 /// The `session/update` stream of one session.
@@ -214,8 +213,8 @@ impl<'a> Turn<'a> {
     }
 
     /// Record that the prompt is now input to the session's run: a steer it
-    /// accepted, a follow-up queued behind it, or a resume of it. A cancel
-    /// the prompt was sent inside the window of is withdrawn.
+    /// accepted, text the turn holds until the run ends, or a resume of it.
+    /// A cancel the prompt was sent inside the window of is withdrawn.
     pub fn delivered(&self) -> Result<()> {
         (self.hooks.delivered)()
     }

@@ -2382,13 +2382,14 @@ fn the_provider_entry_names_this_executable_and_writes_nothing() {
     assert!(guide.contains("agent-delegate acp t3-provider"), "{guide}");
 }
 
-/// Claim: a prompt on a live run that takes no live input is queued as a
-/// follow-up, the message says so, and the turn follows the run to its end
-/// and then the resumed run the follow-up starts, which keeps the session
-/// as its consumer of record. Rejects a prompt lost, steered into a run that cannot take
+/// Claim: a prompt on a live run that takes no live input is held by the
+/// front, which says so in one message, follows the run to its end and then
+/// resumes the run's session with the held text in the same turn, the
+/// resume carrying the session as its consumer of record. Rejects a prompt
+/// handed to the follow-up queue, lost, steered into a run that cannot take
 /// it, or launched as a second fresh run.
 #[test]
-fn a_prompt_on_a_run_without_live_input_is_queued_as_a_follow_up() {
+fn a_prompt_on_a_run_without_live_input_is_held_and_resumed_when_it_ends() {
     let fixture = Fixture::new();
     let gate = fixture.root.join("gate");
     let gate_text = gate.display().to_string();
@@ -2403,10 +2404,21 @@ fn a_prompt_on_a_run_without_live_input_is_queued_as_a_follow_up() {
     front.cancel(&session);
     assert_eq!(front.answer(id)["result"]["stopReason"], "cancelled");
     let id = front.start_prompt(&session, "next brief");
-    front.until(&session, "queued", says("queued as follow-up"));
+    front.until(&session, "held", says("cannot take live input"));
+    let controls = fixture.run_file(&first, "controls.json");
+    let queued = fs::read_to_string(&controls)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map(|controls| controls["follow_up"].clone())
+        .unwrap_or(Value::Null);
+    assert!(
+        queued.as_array().is_none_or(Vec::is_empty),
+        "the front queued a follow-up: {queued}"
+    );
     fs::write(&gate, "").unwrap();
     assert_eq!(front.answer(id)["result"]["stopReason"], "end_turn");
     let text = front.agent_text(&session);
+    assert_eq!(text.matches("cannot take live input").count(), 1, "{text}");
     assert!(
         text.ends_with("final: plain holdfinal: next brief"),
         "{text}"
@@ -2620,12 +2632,16 @@ fn a_run_with_no_readable_recording_still_answers_in_the_thread() {
     front.close();
 }
 
-/// Whether `handle`'s events record a cancellation.
+/// Whether `handle`'s exit record or events record a cancellation; the exit
+/// record is written before the event.
 fn was_cancelled(fixture: &Fixture, handle: &str) -> bool {
     fixture
-        .events(handle)
-        .iter()
-        .any(|event| event["kind"] == "cancelled")
+        .exit(handle)
+        .is_some_and(|exit| exit["kind"] == "cancelled")
+        || fixture
+            .events(handle)
+            .iter()
+            .any(|event| event["kind"] == "cancelled")
 }
 
 fn set_mode(path: &Path, mode: u32) {
@@ -2721,12 +2737,11 @@ fn a_cancel_left_pending_at_exit_is_carried_out_by_the_next_front() {
     second.close();
 }
 
-/// Claim: a cancel no prompt answers stops the run and every follow-up a
-/// prompt queued behind it: the queued follow-up is withdrawn before it
-/// starts, and no successor runs. Rejects a cancel that stops only the
-/// parent, after which the follow-up starts anyway.
+/// Claim: a Stop on a turn holding text for a run that takes no live input
+/// drops the text with the cancel: the run is cancelled and nothing resumes
+/// it. Rejects held text that outlives the Stop and starts a successor.
 #[test]
-fn a_cancel_withdraws_the_follow_ups_queued_behind_the_run() {
+fn a_stop_drops_the_text_held_for_a_run() {
     let fixture = Fixture::new();
     let gate = fixture.root.join("gate");
     let mut front = fixture.start_launching(&[("BACKEND_GATE", gate.to_str().unwrap())]);
@@ -2740,24 +2755,12 @@ fn a_cancel_withdraws_the_follow_ups_queued_behind_the_run() {
     front.cancel(&session);
     assert_eq!(front.answer(id)["result"]["stopReason"], "cancelled");
     let id = front.start_prompt(&session, "next brief");
-    front.until(&session, "queued", says("queued as follow-up"));
+    front.until(&session, "held", says("cannot take live input"));
     front.cancel(&session);
     assert_eq!(front.answer(id)["result"]["stopReason"], "cancelled");
     fixture.wait_exit(&first);
     assert!(was_cancelled(&fixture, &first));
-    let controls = fixture.run_file(&first, "controls.json");
-    wait_for("the follow-up to settle", || {
-        fs::read_to_string(&controls)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .is_some_and(|controls| controls["follow_up"][0]["outcome"] != "accepted")
-    });
-    thread::sleep(Duration::from_secs(1));
-    let controls: Value = serde_json::from_str(&fs::read_to_string(&controls).unwrap()).unwrap();
-    assert_eq!(
-        controls["follow_up"][0]["outcome"], "withdrawn",
-        "{controls}"
-    );
+    thread::sleep(Duration::from_secs(2));
     assert_eq!(fixture.runs(), [first]);
     front.close();
 }

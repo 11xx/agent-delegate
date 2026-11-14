@@ -82,8 +82,9 @@ ACP FRONT (T3 CODE)
   run's flags, refusing route and brief flags, and `agent-delegate: handle
   HANDLE` fronts an existing run. Refusals are agent messages. Later prompts
   go to the latest run: a steer while it is live and accepts it, a queued
-  follow-up when it takes no live input or refuses the steer, or a resume
-  once it ended. Every launch, run or resume, is reserved under a label unique
+  resume once it ended; text a live run cannot take or refuses is held by the
+  turn, which follows the run to its end and then resumes it with the text,
+  and is lost if a Stop comes first or the front dies. Every launch, run or resume, is reserved under a label unique
   to it, and the run or resume command holds the reservation until it exits,
   so after a front dies mid-launch the next prompt on the thread waits, then
   binds the run carrying the label instead of launching another. A turn follows one run to its end as message, thought and
@@ -99,9 +100,7 @@ ACP FRONT (T3 CODE)
   records a pending cancel on the session, its window ending after
   AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS (1500): a prompt read inside the window,
   by any front on the thread, withdraws it once the run takes the prompt;
-  otherwise the run is cancelled when the window ends, with the follow-ups
-  the conversation queued behind it withdrawn and any successor they started
-  cancelled. A front that ends carries out its pending cancels first; a
+  otherwise the run is cancelled when the window ends. A front that ends carries out its pending cancels first; a
   cancel that fails stays pending and is retried, one still failing at exit
   is reported in the thread, and the next prompt carries it out. Sessions (agent-delegate-acp-session/1) live under the run
   store's acp/ directory; session/list adds unfronted runs in the cwd as
@@ -878,8 +877,7 @@ Dispatch output escapes control characters in every printed value, so each
 field is one line; resume output that repeats a field is rejected.
 Each command has its own queue, dispatch and delivery events. A rejected command
 names the failure; an explicitly superseded command has outcome superseded and
-superseded_by, and one withdrawn before it started, as the ACP front withdraws
-its own when the client stops their run, has outcome withdrawn. Pending launches retain the keeper's Linux process ID, boot ID
+superseded_by. Pending launches retain the keeper's Linux process ID, boot ID
 and process start time. Observing an exited keeper records rejection; a death
 during dispatch marks delivery unverified, so inspect retained results before
 retrying. Terminal pending commands without keeper identity are rejected as

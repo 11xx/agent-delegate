@@ -54,12 +54,11 @@
 //!   started is bound before the turn stops, so the cancel can reach its
 //!   run. Under the thread's update lock, a prompt read inside the window,
 //!   by this process or another on the thread, holds the cancel while it is
-//!   delivered and withdraws it once the run takes it as live input, a
-//!   queued follow-up or a resume; a prompt that never reaches the run hands
-//!   it back. A cancel still pending when its window ends is carried out
-//!   through the seam ([`seam::Runs::cancel`]), which also withdraws the
-//!   follow-ups prompts queued behind the run and cancels any run they
-//!   started. The window's end, stdin closing and termination each re-read
+//!   delivered and withdraws it once the run takes it as live input, as text
+//!   the turn holds for the run's end, or as a resume; a prompt that never
+//!   reaches the run hands it back. A cancel still pending when its window
+//!   ends is carried out through the seam ([`seam::Runs::cancel`]). The
+//!   window's end, stdin closing and termination each re-read
 //!   the record under the lock and cancel only what is still pending. A
 //!   cancel that fails or is rejected stays pending, recorded with the
 //!   failure, and is retried with backoff while the process lives; any
@@ -137,9 +136,11 @@
 //! it through a run subscription until it ends; [`launcher`] tables the
 //! updates each exchange row becomes. A subprocess that ends without a
 //! receipt is settled by its label before the launch is called failed.
-//! Input to a live run is a steer, or, when the run cannot take live input
-//! or refuses the steer, a follow-up queued for when it ends; input to an
-//! ended run resumes its backend session. A resume is reserved like a first launch: while another
+//! Input to a live run is a steer. When the run cannot take live input or
+//! refuses the steer, the turn holds the text, follows the run to its end and
+//! then resumes it with the text; the text lives only in that turn, so a
+//! cancel drops it and a front that dies loses it. Input to an ended run
+//! resumes its backend session. A resume is reserved like a first launch: while another
 //! launch on the thread is reserved the prompt waits, and when that launch
 //! moved the conversation to a newer run, the prompt is input to that run.
 //!

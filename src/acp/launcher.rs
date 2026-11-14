@@ -5,8 +5,10 @@
 //! `--receipt` naming a file in the session's `input` directory. The handle
 //! is bound to the session as soon as the receipt names it; a refusal's
 //! message becomes the turn's agent message. Live input goes through the
-//! `steer` and `follow-up` commands and cancellation through `cancel`, as
-//! subprocesses built the same way.
+//! `steer` command and cancellation through `cancel`, as subprocesses built
+//! the same way. Input a live run cannot take is held by the turn, which
+//! follows the run to its end and then resumes it with that input; the
+//! front never queues a follow-up.
 //!
 //! A turn follows its run through a [`Subscription`] in full mode and maps
 //! each exchange row to ACP updates:
@@ -57,22 +59,18 @@ use crate::{RunMeta, RunPaths, RunStore};
 
 /// How long `run` or `resume` may take to report its launch.
 const LAUNCH_DEADLINE: Duration = Duration::from_secs(300);
-/// How long `steer`, `follow-up` or `cancel` may take; `steer` itself waits
-/// up to 30 seconds for delivery.
+/// How long `steer` or `cancel` may take; `steer` itself waits up to 30
+/// seconds for delivery.
 const CONTROL_DEADLINE: Duration = Duration::from_secs(60);
 /// How long one wait for the next row lasts before cancellation is checked.
 const FOLLOW_POLL: Duration = Duration::from_millis(200);
 /// How often a turn records its position while rows arrive.
 const SAVE_EVERY: Duration = Duration::from_secs(1);
-/// How long a queued follow-up may take to start once its run has ended.
-const FOLLOW_UP_WAIT: Duration = Duration::from_secs(120);
 /// The largest exchange row a turn reads whole.
 const ROW_BYTES: usize = 256 * 1024;
 const RECEIPT_POLL: Duration = Duration::from_millis(20);
 /// The reason a cancel from the client records.
 const STOP_REASON: &str = "stopped from the ACP client";
-/// The start of the command id of every follow-up a prompt queues.
-const FOLLOW_UP_PREFIX: &str = "acp-follow-up-";
 /// How often a turn retries a reservation another launch holds.
 const RESERVE_POLL: Duration = Duration::from_millis(100);
 /// The line before a message row sent again whole, its earlier text having
@@ -409,15 +407,16 @@ impl Launcher {
                 return self.resume(session, &paths, text, turn);
             }
             let reason = answer["detail"].as_str().unwrap_or("the run refused it");
-            return self.queue(session, &paths, text, reason, turn);
+            return self.hold(session, &paths, text, reason, turn);
         }
         let reason = unavailable.unwrap_or_default();
-        self.queue(session, &paths, text, &reason, turn)
+        self.hold(session, &paths, text, &reason, turn)
     }
 
-    /// Queue `text` as a follow-up of a run that cannot take live input,
-    /// follow the run to its end, then the run the follow-up starts.
-    fn queue(
+    /// Hold `text` for a live run that cannot take it: say so, follow the
+    /// run to its end, then resume its session with `text`, all in this
+    /// turn. A cancelled turn drops the text; it is kept nowhere else.
+    fn hold(
         &self,
         session: &SessionRecord,
         paths: &RunPaths,
@@ -425,70 +424,23 @@ impl Launcher {
         reason: &str,
         turn: &Turn,
     ) -> Result<StopReason> {
-        let brief = self
-            .sessions()
-            .input_path(&session.session, "follow-up", "md")?;
-        std::fs::write(&brief, text).with_context(|| format!("write {}", brief.display()))?;
-        let id = command_id("follow-up", &session.session);
-        let answer = self.control(&[
-            "follow-up".to_owned(),
-            paths.handle.clone(),
-            "--brief".to_owned(),
-            brief.display().to_string(),
-            "--command-id".to_owned(),
-            id.clone(),
-            "--json".to_owned(),
-        ])?;
-        if answer["outcome"] != "accepted" && answer["outcome"] != "applied" {
+        turn.delivered()?;
+        turn.update(Update::AgentMessage(format!(
+            "The run {} cannot take live input ({reason}), so this message is held here and resumes its session when the run ends.\n\n",
+            paths.handle
+        )));
+        let stop = self.follow(session, &paths.handle, true, turn)?;
+        if stop == StopReason::Cancelled {
+            return Ok(stop);
+        }
+        if paths.read_exit()?.is_none() {
             turn.update(Update::AgentMessage(format!(
-                "The run {} cannot take live input ({reason}), and queueing the message as a follow-up was refused: {}",
-                paths.handle,
-                answer["detail"].as_str().unwrap_or("no reason given")
+                "The run {} could not be followed to its end, so the held message was not given to it; send it again once the run has ended.",
+                paths.handle
             )));
             return Ok(StopReason::EndTurn);
         }
-        turn.delivered()?;
-        turn.update(Update::AgentMessage(format!(
-            "The run {} cannot take live input ({reason}), so the message is queued as follow-up {id}; it starts when the run ends.\n\n",
-            paths.handle
-        )));
-        if answer["outcome"] != "applied" {
-            let stop = self.follow(session, &paths.handle, true, turn)?;
-            if stop == StopReason::Cancelled {
-                return Ok(stop);
-            }
-        }
-        let until = Instant::now() + FOLLOW_UP_WAIT;
-        loop {
-            let outcomes = crate::control::follow_up_outcomes_stored(paths)?;
-            let outcome = outcomes.iter().find(|outcome| outcome.command_id == id);
-            match outcome.map(|outcome| (outcome.outcome.as_str(), outcome)) {
-                Some(("applied", applied)) => {
-                    let Some(handle) = applied.new_handle.clone() else {
-                        bail!("follow-up {id} was applied without naming its run");
-                    };
-                    turn.bind(&handle)?;
-                    return self.follow(session, &handle, false, turn);
-                }
-                Some(("rejected" | "superseded", refused)) => {
-                    turn.update(Update::AgentMessage(format!(
-                        "Follow-up {id} did not start: {}",
-                        refused.detail.as_deref().unwrap_or(&refused.outcome)
-                    )));
-                    return Ok(StopReason::EndTurn);
-                }
-                _ => {}
-            }
-            if Instant::now() >= until {
-                turn.update(Update::AgentMessage(format!(
-                    "Follow-up {id} has not started yet; send another message to follow it."
-                )));
-                return Ok(StopReason::EndTurn);
-            }
-            if turn.wait_cancelled(FOLLOW_POLL) {
-                return Ok(StopReason::Cancelled);
-            }
-        }
+        self.resume(session, paths, text, turn)
     }
 
     /// Follow `handle` until it ends or the turn is cancelled: from the
@@ -672,49 +624,11 @@ impl Runs for Launcher {
         Ok(())
     }
 
-    fn cancel(&self, _session: &SessionRecord, handle: &str, attempt: &str) -> Result<()> {
-        let paths = self.runs().paths(handle)?;
-        let mut stopped = Vec::new();
-        for queued in crate::control::follow_up_outcomes_stored(&paths)? {
-            if !queued.command_id.starts_with(FOLLOW_UP_PREFIX) {
-                continue;
-            }
-            let after = match queued.outcome.as_str() {
-                "accepted" => crate::control::withdraw_follow_up(
-                    &paths,
-                    &queued.command_id,
-                    &format!("withdrawn: {STOP_REASON}"),
-                )?
-                .unwrap_or(queued),
-                _ => queued,
-            };
-            stopped.push(after.command_id);
+    fn cancel(&self, handle: &str, attempt: &str) -> Result<()> {
+        if self.runs().paths(handle)?.read_exit()?.is_some() {
+            return Ok(());
         }
-        if paths.read_exit()?.is_none() {
-            self.cancel_one(handle, attempt)?;
-        }
-        let until = Instant::now() + FOLLOW_UP_WAIT;
-        for (index, id) in stopped.iter().enumerate() {
-            let successor = loop {
-                let outcome = crate::control::follow_up_outcomes_stored(&paths)?
-                    .into_iter()
-                    .find(|outcome| &outcome.command_id == id);
-                match outcome {
-                    Some(outcome) if outcome.outcome == "dispatching" && Instant::now() < until => {
-                        thread::sleep(FOLLOW_POLL);
-                    }
-                    Some(outcome) => break outcome.new_handle,
-                    None => break None,
-                }
-            };
-            let Some(successor) = successor else {
-                continue;
-            };
-            if self.runs().paths(&successor)?.read_exit()?.is_none() {
-                self.cancel_one(&successor, &format!("{attempt}-follow-up-{index}"))?;
-            }
-        }
-        Ok(())
+        self.cancel_one(handle, attempt)
     }
 }
 

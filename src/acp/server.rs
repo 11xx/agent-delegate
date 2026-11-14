@@ -637,7 +637,7 @@ impl Front {
         };
         let attempt = format!("{}-{}", pending.id, pending.attempts + 1);
         let cancelled = match &handle {
-            Some(handle) => self.config.runs.cancel(&record, handle, &attempt),
+            Some(handle) => self.config.runs.cancel(handle, &attempt),
             None => Ok(()),
         };
         record.updated_at = Utc::now();
