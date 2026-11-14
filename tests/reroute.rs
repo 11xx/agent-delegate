@@ -67,9 +67,13 @@ else:
     sys.exit(64)
 "#;
 
-/// A stream-json Claude that answers control requests with success, or with
-/// an error while `refuse-control` exists, logs its launches and input, and
-/// ends when `gate` exists.
+/// A stream-json Claude that answers control requests: `apply_flag_settings`
+/// changes the settings in force, after `apply-delay` seconds when that file
+/// holds a number, and steps a requested model down to `invented-lesser`
+/// while `step-down` exists; `get_settings` reports the settings in force,
+/// which `claude-state.json` also holds. Every request is refused while
+/// `refuse-control` exists. It logs its launches and input, and ends when
+/// `gate` exists.
 const CLAUDE: &str = r#"#!/usr/bin/env python3
 import json, os, sys, threading, time
 d = os.environ['FAKE_DIR']
@@ -79,18 +83,38 @@ def log(name, value):
         f.write(json.dumps(value) + '\n')
 log('launches.jsonl', {'backend': 'claude', 'argv': args, 'pid': os.getpid()})
 sid = args[args.index('--resume') + 1] if '--resume' in args else '00000000-0000-4000-8000-0000000000c1'
+state = {'model': args[args.index('--model') + 1], 'effort': args[args.index('--effort') + 1]}
+def save():
+    with open(os.path.join(d, 'claude-state.json'), 'w') as f:
+        json.dump(state, f)
+save()
 log('input.jsonl', json.loads(sys.stdin.readline()))
 print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid}), flush=True)
+def answer(record):
+    request = record['request']
+    if os.path.exists(os.path.join(d, 'refuse-control')):
+        return {'subtype': 'error', 'request_id': record['request_id'], 'error': 'the fixture refuses'}
+    if request['subtype'] == 'apply_flag_settings':
+        delay = os.path.join(d, 'apply-delay')
+        if os.path.exists(delay):
+            time.sleep(float(open(delay).read() or 0))
+        settings = request['settings']
+        if 'model' in settings:
+            state['model'] = 'invented-lesser' if os.path.exists(os.path.join(d, 'step-down')) else settings['model']
+        if 'effortLevel' in settings:
+            state['effort'] = settings['effortLevel']
+        save()
+        return {'subtype': 'success', 'request_id': record['request_id'], 'response': {}}
+    if request['subtype'] == 'get_settings':
+        return {'subtype': 'success', 'request_id': record['request_id'],
+                'response': {'applied': dict(state)}}
+    return {'subtype': 'success', 'request_id': record['request_id'], 'response': {}}
 def serve():
     for line in sys.stdin:
         record = json.loads(line)
         log('input.jsonl', record)
         if record.get('type') == 'control_request':
-            if os.path.exists(os.path.join(d, 'refuse-control')):
-                answer = {'subtype': 'error', 'request_id': record['request_id'], 'error': 'the fixture refuses'}
-            else:
-                answer = {'subtype': 'success', 'request_id': record['request_id'], 'response': {}}
-            print(json.dumps({'type': 'control_response', 'response': answer}), flush=True)
+            print(json.dumps({'type': 'control_response', 'response': answer(record)}), flush=True)
 threading.Thread(target=serve, daemon=True).start()
 while not os.path.exists(os.path.join(d, 'gate')):
     time.sleep(0.02)
@@ -137,6 +161,63 @@ if resumed and os.path.exists(status):
     sys.exit(int(open(status).read()))
 "#;
 
+/// A Pi in RPC mode that, as Pi does, serves each command line as it reads
+/// it: `set_model` answers after 0.4 seconds and resets the thinking level to
+/// the model's default, `medium`; `set_thinking_level` and `get_state` answer
+/// at once. `pi-state.json` holds the state in force. It ends when `gate`
+/// exists.
+const PI: &str = r#"#!/usr/bin/env python3
+import json, os, sys, threading, time
+d = os.environ['FAKE_DIR']
+args = sys.argv[1:]
+def arg(name):
+    return args[args.index(name) + 1] if name in args else None
+def log(name, value):
+    with open(os.path.join(d, name), 'a') as f:
+        f.write(json.dumps(value) + '\n')
+log('launches.jsonl', {'backend': 'pi', 'argv': args, 'pid': os.getpid()})
+state = {'model': arg('--model'), 'provider': arg('--provider'), 'thinking': arg('--thinking')}
+out = threading.Lock()
+def respond(value):
+    with out:
+        print(json.dumps(value), flush=True)
+def save():
+    with open(os.path.join(d, 'pi-state.json'), 'w') as f:
+        json.dump(state, f)
+save()
+first = json.loads(sys.stdin.readline())
+log('input.jsonl', first)
+respond({'type': 'response', 'id': first.get('id'), 'command': 'prompt', 'success': True,
+         'data': {'disposition': 'started'}})
+def set_model(record):
+    time.sleep(0.4)
+    state.update(model=record['modelId'], provider=record['provider'], thinking='medium')
+    save()
+    respond({'type': 'response', 'id': record['id'], 'command': 'set_model', 'success': True,
+             'data': {'id': record['modelId'], 'provider': record['provider']}})
+def serve():
+    for line in sys.stdin:
+        record = json.loads(line)
+        log('input.jsonl', record)
+        kind = record.get('type')
+        if kind == 'set_model':
+            threading.Thread(target=set_model, args=(record,)).start()
+        elif kind == 'set_thinking_level':
+            state['thinking'] = record['level']
+            save()
+            respond({'type': 'response', 'id': record['id'], 'command': kind, 'success': True})
+        elif kind == 'get_state':
+            respond({'type': 'response', 'id': record['id'], 'command': kind, 'success': True,
+                     'data': {'model': {'id': state['model'], 'provider': state['provider']},
+                              'thinkingLevel': state['thinking']}})
+        else:
+            respond({'type': 'response', 'id': record.get('id'), 'command': kind, 'success': True})
+threading.Thread(target=serve, daemon=True).start()
+while not os.path.exists(os.path.join(d, 'gate')):
+    time.sleep(0.02)
+respond({'type': 'agent_settled'})
+"#;
+
 /// An `arc` that logs each call and names a dispatch event.
 const ARC: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_DIR/arc.log"
@@ -175,6 +256,7 @@ impl Fixture {
         executable::write_executable(&bin.join("agent-routing"), ROUTING);
         executable::write_executable(&bin.join("claude"), CLAUDE);
         executable::write_executable(&bin.join("codex"), CODEX);
+        executable::write_executable(&bin.join("pi"), PI);
         executable::write_executable(&bin.join("arc"), ARC);
         let brief = root.join("brief.md");
         fs::write(&brief, "the task").unwrap();
@@ -344,6 +426,11 @@ impl Fixture {
             .unwrap()
     }
 
+    /// The JSON object the fixture file `name` holds.
+    fn json(&self, name: &str) -> Value {
+        serde_json::from_slice(&fs::read(self.root.join(name)).unwrap()).unwrap()
+    }
+
     /// Start `wait HANDLE --json` in the background.
     fn spawn_wait(&self, handle: &str) -> Child {
         self.command()
@@ -459,10 +546,11 @@ fn a_refused_route_leaves_the_run_untouched() {
 }
 
 /// Claim: a Claude stream-json run takes a new effort on its live session:
-/// the backend gets one `apply_flag_settings` request, the run keeps its
-/// handle and process, and the run records the route in force, the change
-/// and a `route-changed` event. Rejects a live-capable run being restarted,
-/// and a change applied without being recorded.
+/// the backend gets one `apply_flag_settings` request and then a
+/// `get_settings` that reads the route back, the run keeps its handle and
+/// process, and the run records the route in force, the change and a
+/// `route-changed` event. Rejects a live-capable run being restarted, and a
+/// change applied without being recorded.
 #[test]
 fn a_live_claude_run_switches_on_its_session_and_keeps_its_process() {
     let fixture = Fixture::new();
@@ -477,8 +565,9 @@ fn a_live_claude_run_switches_on_its_session_and_keeps_its_process() {
         .into_iter()
         .filter(|input| input["type"] == "control_request")
         .collect();
-    assert_eq!(controls.len(), 1, "{controls:?}");
+    assert_eq!(controls.len(), 2, "{controls:?}");
     assert_eq!(controls[0]["request"]["subtype"], "apply_flag_settings");
+    assert_eq!(controls[1]["request"]["subtype"], "get_settings");
     assert_eq!(
         controls[0]["request"]["settings"],
         serde_json::json!({"effortLevel": "high"})
@@ -502,33 +591,146 @@ fn a_live_claude_run_switches_on_its_session_and_keeps_its_process() {
     assert_eq!(status["route"]["changes"].as_array().unwrap().len(), 1);
 }
 
-/// Claim: a backend that refuses the live change leaves the run's recorded
-/// route as it was and the command fails naming the refusal. Rejects
-/// recording a route the backend never took.
+/// Claim: a live change the backend refuses is not recorded as live: the
+/// run's recorded route stays as it was, and the reroute falls back to
+/// interrupting the run and resuming its session under the whole requested
+/// route, saying so and why. Rejects recording a route the backend never
+/// took, and a failed reroute that leaves the change undone.
 #[test]
-fn a_live_change_the_backend_refuses_is_not_recorded() {
+fn a_live_change_the_backend_refuses_is_resumed_under_the_route() {
     let fixture = Fixture::new();
-    let handle = fixture.run("claude", &[]);
+    let old = fixture.run("claude", &["--no-watch"]);
     fixture.open("refuse-control");
-    let output = fixture.reroute(&handle, &["--variant", "high"]);
-    assert!(!output.status.success());
+    let answer = fixture.reroute_json(&old, &["--variant", "high"]);
+    assert_eq!(answer["applied"], "resumed", "{answer}");
     assert!(
-        text(&output.stderr).contains("the fixture refuses"),
-        "{}",
-        text(&output.stderr)
+        answer["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("the fixture refuses")),
+        "{answer}"
     );
-    assert_eq!(fixture.meta(&handle)["route"]["effort"], "low");
-    assert!(fixture.record(&handle).is_null());
+    assert_eq!(fixture.meta(&old)["route"]["effort"], "low");
+    let new = answer["run"].as_str().unwrap();
+    let launch = &fixture.lines("launches.jsonl")[1];
+    let argv: Vec<&str> = launch["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    assert!(
+        argv.windows(2).any(|pair| pair == ["--effort", "high"]),
+        "{argv:?}"
+    );
+    assert!(
+        argv.windows(2).any(|pair| pair[0] == "--resume"),
+        "{argv:?}"
+    );
+    let record = fixture.record(new);
+    let changes = record["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1, "{record}");
+    assert_eq!(changes[0]["applied"], "resumed");
+}
+
+/// Claim: a live change the backend acknowledges but answers with another
+/// model in force, as Claude does when it steps a model down, is not
+/// reported live; the run is resumed under the requested model instead.
+/// Rejects reporting and recording a route that is not running.
+#[test]
+fn a_substituted_model_is_resumed_not_reported_live() {
+    let fixture = Fixture::new();
+    let old = fixture.run("claude", &["--no-watch"]);
+    fixture.open("step-down");
+    let answer = fixture.reroute_json(&old, &["--variant", "other-model"]);
+    assert_eq!(answer["applied"], "resumed", "{answer}");
+    assert!(
+        answer["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("invented-lesser")),
+        "{answer}"
+    );
+    assert_eq!(fixture.meta(&old)["route"]["model"], "invented-model");
+    let launch = &fixture.lines("launches.jsonl")[1];
+    assert!(
+        launch["argv"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|pair| pair == ["--model", "invented-model-b"]),
+        "{launch}"
+    );
+}
+
+/// Claim: a reroute of a live run started while another is in flight is
+/// carried out after it, built on and confirmed against the route the first
+/// left, so the route the run records is the route the backend runs.
+/// Rejects two concurrent patches combining into a tuple nobody asked for,
+/// recorded as another.
+#[test]
+fn concurrent_reroutes_of_one_run_are_confirmed_one_at_a_time() {
+    let fixture = Fixture::new();
+    let handle = fixture.run("claude", &["--no-watch"]);
+    fs::write(fixture.root.join("apply-delay"), "0.5").unwrap();
+    let first = fixture.spawn(&["reroute", &handle, "--variant", "other-model", "--json"]);
+    fixture.wait_for("the model change in flight", || {
+        fixture.lines("input.jsonl").iter().any(|input| {
+            input["request"]["subtype"] == "apply_flag_settings"
+                && input["request"]["settings"]["model"] == "invented-model-b"
+        })
+    });
+    let second = fixture.spawn(&["reroute", &handle, "--variant", "medium", "--json"]);
+    for child in [first, second] {
+        let output = finish(child, Duration::from_secs(60)).expect("a reroute never returned");
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(answer["applied"], "live", "{answer}");
+    }
+    let running = fixture.json("claude-state.json");
+    let recorded = fixture.meta(&handle)["route"].clone();
+    assert_eq!(
+        (&recorded["model"], &recorded["effort"]),
+        (&running["model"], &running["effort"]),
+        "recorded {recorded} while the backend runs {running}"
+    );
+    let record = fixture.record(&handle);
+    let changes = record["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 2, "{record}");
+    assert_eq!(changes[1]["from"], changes[0]["to"], "{record}");
+}
+
+/// Claim: a Pi route change is sent one command at a time, each once the
+/// one before it is answered, and confirmed by the state Pi reports after
+/// the last, so a model switch that completes late does not undo the
+/// thinking level set after it. Rejects writing every command at once,
+/// which lets Pi apply them out of order.
+#[test]
+fn a_pi_route_change_is_sent_one_command_at_a_time() {
+    let fixture = Fixture::new();
+    let handle = fixture.run("pi", &["--no-watch"]);
+    let answer = fixture.reroute_json(&handle, &["--variant", "other-model"]);
+    assert_eq!(answer["applied"], "live", "{answer}");
+    let state = fixture.json("pi-state.json");
+    assert_eq!(state["model"], "invented-model-b", "{state}");
+    assert_eq!(state["thinking"], "high", "{state}");
+    let kinds: Vec<String> = fixture
+        .lines("input.jsonl")
+        .iter()
+        .filter_map(|input| input["type"].as_str().map(str::to_owned))
+        .filter(|kind| kind != "prompt")
+        .collect();
+    assert_eq!(kinds, ["set_model", "set_thinking_level", "get_state"]);
+    assert_eq!(fixture.meta(&handle)["route"]["model"], "invented-model-b");
 }
 
 /// Claim: a run with no live channel is interrupted and exactly one new run
 /// resumes the same backend session under the new route, inheriting the
 /// repository, memory cap, sandbox, caller and consumer, with a brief saying
 /// to continue; the old handle forwards; a `wait` started before the
-/// reroute returns only when the new run ends, with its outcome; and status
-/// on either handle shows the history. Rejects a reroute that starts a fresh
-/// session, a second run, a waiter released by the interruption, and a
-/// history visible on one handle only.
+/// reroute returns only when the new run ends, with its outcome, here a
+/// failing status; and status on either handle shows the history. Rejects a
+/// reroute that starts a fresh session, a second run, a waiter released by
+/// the interruption, a waiter that reports success whatever the work's
+/// outcome, and a history visible on one handle only.
 #[test]
 fn a_run_without_a_live_channel_is_resumed_once_and_its_handle_forwards() {
     let fixture = Fixture::new();
@@ -624,9 +826,10 @@ fn a_run_without_a_live_channel_is_resumed_once_and_its_handle_forwards() {
         assert_eq!(changes[0]["continued_by"], new.as_str());
     }
 
+    fs::write(fixture.root.join("resume-status"), "3").unwrap();
     fixture.open("gate-resume");
     let output = finish(waiter, Duration::from_secs(20)).expect("the wait never returned");
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output.stderr));
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["handle"], new.as_str(), "{result}");
     assert!(text(&output.stderr).contains("was rerouted"));
@@ -836,6 +1039,224 @@ fn ended_runs_and_queued_follow_ups_are_refused_with_what_to_do() {
         .unwrap()
         .iter()
         .any(|arg| arg == "model_reasoning_effort=\"high\""));
+}
+
+/// Wait until run `handle` has been signalled by a reroute's interrupt.
+fn await_interrupt(fixture: &Fixture, handle: &str) {
+    fixture.wait_for("the reroute's interrupt", || {
+        fixture.meta(handle)["cancel_signal_command_id"]
+            .as_str()
+            .is_some_and(|command| command.ends_with("-interrupt"))
+    });
+}
+
+/// Claim: a cancel of the old handle that arrives while a reroute is
+/// interrupting the run is a cancel of the work: the reroute launches no
+/// continuation and says why, and the run ends cancelled. Rejects a reroute
+/// that takes another command's cancel for its own interruption and starts
+/// the work again after it was cancelled.
+#[test]
+fn a_cancel_during_the_interrupt_stops_the_work() {
+    let fixture = Fixture::new();
+    fixture.open("slow-term");
+    let old = fixture.run("codex", &["--no-steerable", "--no-watch"]);
+    let reroute = fixture.spawn(&["reroute", &old, "--variant", "high", "--json"]);
+    await_interrupt(&fixture, &old);
+    let cancelled = fixture.invoke(&["cancel", &old, "--json"]);
+    assert!(cancelled.status.success(), "{}", text(&cancelled.stderr));
+    let cancel: Value = serde_json::from_slice(&cancelled.stdout).unwrap();
+    let output = finish(reroute, Duration::from_secs(60)).expect("the reroute never returned");
+    assert!(!output.status.success(), "{}", text(&output.stdout));
+    assert!(
+        text(&output.stderr).contains(cancel["command_id"].as_str().unwrap()),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(fixture.runs(), vec![old.clone()]);
+    assert_eq!(fixture.exit(&old).unwrap()["kind"], "cancelled");
+    assert!(fixture.record(&old)["forwarded_to"].is_null());
+}
+
+/// Claim: a cancel that meets a reroute after its continuation started
+/// cancels the continuation, whichever of the two settles first. Rejects a
+/// cancel that reaches only the interrupted run while the work goes on.
+#[test]
+fn a_cancel_during_the_handoff_cancels_the_continuation() {
+    let fixture = Fixture::new();
+    let old = fixture.run("codex", &["--no-steerable", "--no-watch"]);
+    let reroute = {
+        let mut command = fixture.command();
+        command
+            .args(["reroute", &old, "--variant", "high", "--json"])
+            .env("AGENT_DELEGATE_REROUTE_FAULT", "launched")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command.spawn().unwrap()
+    };
+    fixture.wait_for("the continuation", || fixture.runs().len() == 2);
+    let cancelled = fixture.invoke(&["cancel", &old, "--json"]);
+    assert!(cancelled.status.success(), "{}", text(&cancelled.stderr));
+    let _ = finish(reroute, Duration::from_secs(60)).expect("the reroute never returned");
+    let new = fixture
+        .runs()
+        .into_iter()
+        .find(|handle| *handle != old)
+        .unwrap();
+    fixture.wait_for("the continuation's end", || fixture.exit(&new).is_some());
+    assert_eq!(fixture.exit(&new).unwrap()["kind"], "cancelled");
+    assert_eq!(fixture.runs().len(), 2);
+}
+
+/// Claim: while a reroute is carrying a run over, a follow-up cannot be
+/// queued on it, and the refusal says so; the reroute then starts the one
+/// continuation. Rejects a follow-up whose keeper resumes the session beside
+/// the reroute's own continuation.
+#[test]
+fn a_follow_up_is_refused_while_a_reroute_is_reserved() {
+    let fixture = Fixture::new();
+    fixture.open("slow-term");
+    let old = fixture.run("codex", &["--no-steerable", "--no-watch"]);
+    let reroute = fixture.spawn(&["reroute", &old, "--variant", "high", "--json"]);
+    await_interrupt(&fixture, &old);
+    let follow_up = fixture.root.join("follow-up.md");
+    fs::write(&follow_up, "then this").unwrap();
+    let queued = fixture.invoke(&[
+        "follow-up",
+        &old,
+        "--brief",
+        follow_up.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(!queued.status.success(), "{}", text(&queued.stdout));
+    assert!(
+        text(&queued.stderr).contains("is being rerouted"),
+        "{}",
+        text(&queued.stderr)
+    );
+    let output = finish(reroute, Duration::from_secs(60)).expect("the reroute never returned");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(fixture.runs().len(), 2);
+    assert_eq!(fixture.lines("launches.jsonl").len(), 2);
+}
+
+/// Claim: the reroute command's death once the run is reserved does not
+/// strand the work: the handoff carries on, starts the continuation and
+/// binds it. Rejects a reroute whose interrupted run is left with nothing
+/// doing its work.
+#[test]
+fn the_handoff_outlives_the_reroute_command() {
+    let fixture = Fixture::new();
+    fixture.open("slow-term");
+    let old = fixture.run("codex", &["--no-steerable", "--no-watch"]);
+    let mut reroute = fixture.spawn(&["reroute", &old, "--variant", "high", "--json"]);
+    await_interrupt(&fixture, &old);
+    reroute.kill().unwrap();
+    reroute.wait().unwrap();
+    fixture.wait_for("the forward", || {
+        fixture.record(&old)["forwarded_to"].is_string()
+    });
+    let new = fixture.record(&old)["forwarded_to"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(fixture.meta(&new)["route"]["effort"], "high");
+    assert_eq!(fixture.runs().len(), 2);
+}
+
+/// Claim: a handoff that ends at any of its steps is recovered from the
+/// reservation it left: before the interrupt the run keeps its route and
+/// the reroute says it was not applied; after the interrupt the
+/// continuation is launched by a later attempt; after the launch the
+/// continuation that started is bound, not launched again. Rejects
+/// abandoning interrupted work, and a second continuation.
+#[test]
+fn a_handoff_ended_at_any_step_is_recovered() {
+    for step in ["reserved", "interrupted", "launched"] {
+        let fixture = Fixture::new();
+        let old = fixture.run("codex", &["--no-steerable", "--no-watch"]);
+        let output = fixture
+            .command()
+            .args(["reroute", &old, "--variant", "high", "--json"])
+            .env("AGENT_DELEGATE_REROUTE_FAULT", step)
+            .output()
+            .unwrap();
+        if step == "reserved" {
+            assert!(!output.status.success(), "{step}: {}", text(&output.stdout));
+            assert!(
+                text(&output.stderr).contains("before it interrupted the run"),
+                "{step}: {}",
+                text(&output.stderr)
+            );
+            assert!(fixture.exit(&old).is_none(), "{step}");
+            assert_eq!(fixture.runs(), vec![old.clone()], "{step}");
+            continue;
+        }
+        assert!(output.status.success(), "{step}: {}", text(&output.stderr));
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(answer["applied"], "resumed", "{step}: {answer}");
+        let new = answer["run"].as_str().unwrap();
+        assert_eq!(fixture.record(&old)["forwarded_to"], new, "{step}");
+        assert_eq!(fixture.runs().len(), 2, "{step}");
+        assert_eq!(fixture.lines("launches.jsonl").len(), 2, "{step}");
+    }
+}
+
+/// Claim: the continuation is watched for exactly the session the old run
+/// was watched for, a manually armed one included, and a run with no watch
+/// leaves its continuation unwatched; the result is queued once, to that
+/// session, when the work ends. Rejects a continuation that derives a new
+/// target from its caller, or drops the watch the old run had.
+#[test]
+fn a_pinned_watch_moves_to_the_continuation() {
+    const THREAD: &str = "019f0000-0000-7000-8000-0000000000b7";
+    let fixture = Fixture::new();
+    let rollout = fixture
+        .root
+        .join(".codex/sessions/2026/10/24")
+        .join(format!("rollout-2026-10-24T12-00-00-000Z-{THREAD}.jsonl"));
+    fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+    fs::write(
+        &rollout,
+        format!(
+            "{}\n",
+            serde_json::json!({"type": "session_meta", "payload": {"id": THREAD}})
+        ),
+    )
+    .unwrap();
+    let old = fixture.run("codex", &["--no-steerable", "--no-watch"]);
+    let watched = fixture.invoke(&["watch", &old, "--notify", THREAD]);
+    assert!(watched.status.success(), "{}", text(&watched.stderr));
+    let new = fixture.reroute_json(&old, &["--variant", "high"])["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let watch: Value =
+        serde_json::from_slice(&fs::read(fixture.run_dir(&new).join("watch.json")).unwrap())
+            .unwrap();
+    assert_eq!(watch["notify_target"]["session_id"], THREAD, "{watch}");
+    fixture.open("gate-resume");
+    fixture.wait_for("the notification", || {
+        fixture
+            .lines("queue.jsonl")
+            .iter()
+            .any(|call| call.to_string().contains(THREAD) && !call.to_string().contains("--help"))
+    });
+    thread::sleep(Duration::from_millis(500));
+    let queued: Vec<Value> = fixture
+        .lines("queue.jsonl")
+        .into_iter()
+        .filter(|call| !call.to_string().contains("--help"))
+        .collect();
+    assert_eq!(queued.len(), 1, "{queued:?}");
+
+    let unwatched = Fixture::new();
+    let old = unwatched.run("codex", &["--no-steerable", "--no-watch"]);
+    let new = unwatched.reroute_json(&old, &["--variant", "high"])["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!unwatched.run_dir(&new).join("watch.json").exists());
 }
 
 /// Claim: `events --follow`, `log --follow` and `follow` started on a run

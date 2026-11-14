@@ -1292,42 +1292,86 @@ effort the backend cannot run, another backend (`--backend` may name only the
 run's own), another provider and the route the run already has are refused
 before the run is touched.
 
-How the change is applied depends on the backend:
+Route changes of one run happen one at a time: each holds the run's route
+lock (`.reroute.lock`) from its request through the backend's confirmation to
+the record, and is built on the route the one before it confirmed. How a
+change is applied depends on the backend:
 
 | Run | Applied | How |
 | --- | --- | --- |
-| Claude, stream-json input | `live` | one `apply_flag_settings` control request with the changed `model` and `effortLevel` |
-| Pi, RPC input | `live` | `set_model` when the model changes, `set_thinking_level`, then `get_state`, which must show the route asked for |
+| Claude, stream-json input | `live` | one `apply_flag_settings` control request with the changed `model` and `effortLevel`, then `get_settings`, whose `applied` model and effort must be the route asked for |
+| Pi, RPC input | `live` | `set_model` when the model changes, `set_thinking_level`, then `get_state`, each sent once the one before it is answered; the state must be the whole route asked for |
 | Codex app-server | `resumed` | `turn/start` takes a model and effort only for the turns after the running one |
 | Codex exec, OpenCode, any `--no-steerable` run | `resumed` | no live input channel |
 
-A live change keeps the run's handle, process and turn, applies from its next
-model request, and counts only once the backend confirms it; a refusal leaves
-the run's route as it was and fails the command with the backend's reason. A
-resumed change interrupts the turn and resumes the same backend session as
-one new run under the new route, inheriting repository, sandbox, memory cap,
-Arc subject, caller, consumer and completion watch. Its brief says the route
-changed and to continue from the state on disk and in the conversation rather
-than start over. `--message` or `--brief` text is added to that brief, or
-steered to a live-switched run. The answer says which way the change was
-applied, the route before and after, and the run doing the work; `--json`
-prints it as one object with `handle`, `command_id`, `applied`, `from`, `to`,
-`run`, and `reason`, `on_behalf_of` and `message` when they apply.
+A live change keeps the run's handle, process and turn and applies from its
+next model request. It counts only when the state the backend reads back is
+the whole route asked for: Claude may step a model down and still acknowledge
+the change, and Pi clamps a thinking level the model does not offer. A switch
+the backend refuses, does not answer, or answers with another route in force
+is recorded as no change, and the reroute falls back to interrupting the run,
+saying why in `reason`.
+
+A resumed change interrupts the turn and resumes the same backend session as
+one new run under the whole requested route, inheriting repository, sandbox,
+memory cap, Arc subject, caller, consumer and the exact completion watch
+target, a manually armed one included. Its brief says the route changed and
+to continue from the state on disk and in the conversation rather than start
+over. `--message` or `--brief` text is added to that brief, or steered to a
+live-switched run. The answer says which way the change was applied, the
+route before and after, and the run doing the work; `--json` prints it as
+one object with `handle`, `command_id`, `applied`, `from`, `to`, `run`, and
+`reason`, `requested`, `on_behalf_of` and `message` when they apply.
 
 Refusals name what to do instead: an ended run (`resume HANDLE --variant
 VARIANT`), a hosted run, a computer-use round, a shared-daemon Codex turn and
-a run with a queued follow-up.
+a run with a queued follow-up. `follow-up` in turn refuses a run that is being
+rerouted, or that forwards, naming the run to queue it on.
+
+#### The handoff
+
+Before it interrupts anything, a resumed change checks what the continuation
+needs: the backend session, the sandbox, an effort the backend cannot run,
+and the memory pool's admission, which the continuation takes over from the
+run it replaces. It then reserves the handoff in the run's `route.json` and
+starts a detached `__reroute` process that inherits the route lock and
+carries it out:
+
+1. It interrupts the run with its own cancel command id, and counts the run's
+   end as its interrupt only when that command signalled it.
+2. It launches the continuation under a label fixed by the run and the
+   command (`<label>-<12 hex>`), so every attempt shares it. A continuation
+   that cannot start under the route asked for resumes the session under the
+   run's own route, and the answer's `requested` names the route asked for.
+3. It binds the continuation: the completion watch is handed over, the
+   continuation's history is written, and then the old run links to it.
+
+The reservation outlives the command that made it. The next process to read
+the run with its route lock free recovers it: a continuation carrying the
+label is bound, an interrupt that left no continuation is followed by another
+launch attempt (up to three), and a reroute that never interrupted the run,
+or whose run ended otherwise, is withdrawn with its reason. Repeating
+`reroute` with the same `--command-id` carries a standing reservation out, or
+answers what the command did.
+
+A cancel of the run during a reroute is a cancel of the work: it is recorded
+on the reservation, the handoff launches no continuation after it, a
+continuation it launched is cancelled, and `cancel` waits for the reroute to
+settle and reaches the run doing the work. A cancel from the ACP front or
+`dash` takes the same path.
 
 #### Forwarding
 
 A resumed reroute leaves the old handle valid. `wait`, `wait-any`, `status`,
 `log`, `exchange`, `events`, `follow`, `steer` and `cancel` given it act on
-the run doing the work, through any number of reroutes, and say so once on
-stderr. `wait`, `follow`, `events --follow` and `log --follow` already
-running on the old run keep going through the interrupt and end when the
-work ends, with the continuation's outcome; `follow` emits a `forwarded` item, a run subscription
-yields `Item::Forwarded`, and the old run's completion watch yields to the
-continuation's. `events --pending` reports the old run as `forwarded`, with
+the run doing the work, through every hop of a chain of reroutes, up to 64,
+and say so once on stderr. `wait`, `follow`, `events --follow` and
+`log --follow` already running on the old run keep going through the
+interrupt and end when the work ends, with the continuation's outcome;
+`follow` emits a `forwarded` item, a run subscription yields
+`Item::Forwarded`, and the old run's completion watch yields only once the
+continuation is watched for the same session, reporting a watch failure if
+it cannot be. `events --pending` reports the old run as `forwarded`, with
 `forwarded_to`.
 
 #### The route record
@@ -1344,19 +1388,25 @@ Every route change is recorded in the run's `route.json`
               "to": {"profile": "implement", "backend": "codex", "provider": "example",
                      "model": "invented-model", "effort": "high", "selection_kind": "resolved"},
               "applied": "resumed", "run": "OLD", "continued_by": "NEW",
-              "on_behalf_of": "codex:invented-model#high"}],
- "forwarded_to": "NEW", "forwarded_from": null, "pending": null}
+              "on_behalf_of": "codex:invented-model#high",
+              "reason": "codex has no live channel for a route change on this run"}],
+ "forwarded_to": "NEW"}
 ```
 
-`requester` is the caller as a dispatch records it. `pending` holds the
-command id and the process of a reroute that is interrupting the run; one
-whose process died is abandoned on the next read. The continuation inherits
-the history, so `status` on either handle shows the route in force and every
-change (`route` in `status --json`: `in_force`, `changes`, `forwarded_from`,
-`forwarded_to`). Events mark each step: `route-changed` on the run the route
-applies to, `forward-pending` while the old run is interrupted, `forwarded`
-(`to`, `command_id`) once the continuation started, and `forward-abandoned`
-(`reason`) when it could not start, leaving the old handle the run's own.
+`requester` is the caller as a dispatch records it; `requested` appears when
+the continuation runs another route than the one asked for. While a handoff
+is under way the record holds `reservation`: `command_id`, `since`, `label`,
+`interrupt` (the interrupt's cancel command id), the requested `route`,
+`requester`, `reason`, `on_behalf_of`, `trailer`, `message`, `attempts`, and
+`cancel` (`command_id`, `at`) once a cancel of the work arrived. The
+continuation's history is written before the old run links to it, so
+`status` on either handle shows the route in force and every change (`route`
+in `status --json`: `in_force`, `changes`, `forwarded_from`, `forwarded_to`).
+Events mark each step: `route-changed` on the run the route applies to,
+`forward-pending` (`command_id`, `label`) when the handoff is reserved,
+`forwarded` (`to`, `command_id`) once the continuation is bound, and
+`forward-abandoned` (`command_id`, `reason`) when the reservation is
+withdrawn, leaving the old handle the run's own.
 
 #### Arc
 
@@ -3423,8 +3473,10 @@ follow-up-keepers.json   # automatic follow-up keeper identities by command ID
 control-follow-up-N.md   # retained automatic follow-up brief, when queued
 report                 # optional Codex report
 watch.json             # durable completion notification state, when armed
-route.json             # route changes and forwarding links, once rerouted
+route.json             # route changes, forwarding links and a handoff's reservation
 .route.lock            # route-record write lock
+.reroute.lock          # route lock: one route change, or follow-up queueing, at a time
+reroute.log            # diagnostics of the processes carrying out a handoff
 exit                   # written after the child exits
 .arc-bind-claimed      # Arc-enabled runs only, while a bind is in flight or done
 .arc-end-claimed       # Arc-enabled runs only, while an end is in flight or done

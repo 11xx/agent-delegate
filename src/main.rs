@@ -278,6 +278,10 @@ enum Command {
     /// Internal keeper for an ordered computer-use follow-up.
     #[command(name = "__queue", hide = true)]
     Queue(QueueArgs),
+    /// Internal process that carries a reserved reroute over to its
+    /// continuation.
+    #[command(name = "__reroute", hide = true)]
+    RerouteHandoff(RerouteHandoffArgs),
     /// Internal keeper for a queued native follow-up.
     #[command(name = "__follow_up_keeper", hide = true)]
     FollowUpKeeper(QueueArgs),
@@ -1262,6 +1266,14 @@ struct QueueArgs {
 }
 
 #[derive(Debug, Args)]
+struct RerouteHandoffArgs {
+    #[arg(long)]
+    run_dir: PathBuf,
+    #[arg(long)]
+    command_id: String,
+}
+
+#[derive(Debug, Args)]
 #[command(group(ArgGroup::new("content").required(true).args(["message", "brief"])))]
 struct SteerArgs {
     #[arg(value_name = "HANDLE")]
@@ -1276,7 +1288,7 @@ struct SteerArgs {
     json: bool,
 }
 
-const REROUTE_HELP: &str = "The route is named as run names it: --variant of the run's profile, a directed tuple (--model, --effort, --provider, --reason), or neither for the profile's default route. It is resolved or validated through agent-routing as a dispatch's is, and a prohibited tier, an effort the backend cannot run, another backend or another provider is refused with the run untouched. A Claude stream-json or Pi RPC run takes the route on its live session, from the next model request of its running turn, and keeps its process and handle (applied: live). Any other run has its turn interrupted and its backend session resumed under the route as a new run, inheriting repository, memory cap, sandbox, Arc subject, caller and consumer, with a brief saying to continue (applied: resumed); the handle forwards to that run. --message or --brief is delivered with the change. An ended run is refused: resume it with a route. So are hosted runs, computer-use rounds, runs with a queued follow-up and shared-daemon Codex turns.";
+const REROUTE_HELP: &str = "The route is named as run names it: --variant of the run's profile, a directed tuple (--model, --effort, --provider, --reason), or neither for the profile's default route. It is resolved or validated through agent-routing as a dispatch's is, and a prohibited tier, an effort the backend cannot run, another backend or another provider is refused with the run untouched. Route changes of one run happen one at a time. A Claude stream-json or Pi RPC run is asked to switch on its live session and keeps its process and handle when the state it reads back is the whole route asked for (applied: live). Any other run, and one whose switch is refused or not confirmed, has its turn interrupted and its backend session resumed under the route as a new run, inheriting repository, memory cap, sandbox, Arc subject, caller, consumer and completion watch, with a brief saying to continue (applied: resumed, with the reason); the handle forwards to that run. The handoff is reserved on the run first and carried out by a detached process, so it completes, or is recovered by the next reader of the run, if this command ends; repeating it with the same --command-id carries it out or answers what it did. A cancel of the run during a reroute cancels the work. --message or --brief is delivered with the change. An ended run is refused: resume it with a route. So are hosted runs, computer-use rounds, runs with a queued follow-up and shared-daemon Codex turns.";
 
 #[derive(Debug, Args)]
 struct RerouteArgs {
@@ -1711,6 +1723,10 @@ fn run_cli() -> Result<Option<i32>> {
             }
         },
         Command::ScopeExec(args) => agent_delegate::run_scope_exec(&args.run_dir).map(Some),
+        Command::RerouteHandoff(args) => {
+            reroute_handoff(&args.run_dir, &args.command_id)?;
+            Ok(None)
+        }
         Command::Queue(args) => match run_queued_follow_up(&args.run_dir) {
             Ok(()) => Ok(None),
             Err(error) => {
@@ -3470,9 +3486,26 @@ fn command_cancel(args: CancelArgs) -> Result<()> {
             .as_nanos();
         format!("cancel-{}-{nonce}", process::id())
     });
-    let outcome = agent_delegate::cancel_run(&paths, &command_id, args.reason.as_deref())?;
-    if let Some(exit) = paths.read_exit()? {
-        record_arc_end(&paths, &exit);
+    let mut paths = paths;
+    let mut outcome = cancel_through_reroutes(&paths, &command_id, args.reason.as_deref())?;
+    // A run a reroute is carrying over ends into the run that continues its
+    // work, which the cancel then reaches, through every reroute in progress.
+    for _ in 0..agent_delegate::reroute::MAX_HOPS {
+        if paths.read_exit()?.is_none() {
+            break;
+        }
+        let deadline = Instant::now() + CANCEL_FORWARD_WAIT;
+        match agent_delegate::reroute::continuation(&store, &paths, Some(deadline))? {
+            Some(next) if next.handle != paths.handle => {
+                eprintln!(
+                    "agent-delegate: {} was rerouted; the cancel acts on {}",
+                    paths.handle, next.handle
+                );
+                paths = next;
+                outcome = cancel_through_reroutes(&paths, &command_id, args.reason.as_deref())?;
+            }
+            _ => break,
+        }
     }
     if args.json {
         outln!("{}", serde_json::to_string(&outcome)?);
@@ -3488,6 +3521,24 @@ fn command_cancel(args: CancelArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// How long a cancel waits for a reroute in progress to settle into the run
+/// that continues the work.
+const CANCEL_FORWARD_WAIT: Duration = Duration::from_secs(60);
+
+/// Cancel the run at `paths`; a reroute carrying its work over records the
+/// cancel as one of the work ([`agent_delegate::cancel_run`]).
+fn cancel_through_reroutes(
+    paths: &RunPaths,
+    command_id: &str,
+    reason: Option<&str>,
+) -> Result<agent_delegate::CancelOutcome> {
+    let outcome = agent_delegate::cancel_run(paths, command_id, reason)?;
+    if let Some(exit) = paths.read_exit()? {
+        record_arc_end(paths, &exit);
+    }
+    Ok(outcome)
 }
 
 /// The run `handle` names, through its forwards: the run doing its work now.
@@ -3624,6 +3675,10 @@ struct RerouteAnswer {
     applied: agent_delegate::reroute::Applied,
     from: agent_delegate::reroute::RouteCoordinate,
     to: agent_delegate::reroute::RouteCoordinate,
+    /// The route asked for, when the continuation could not start under it
+    /// and runs the route it had.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested: Option<agent_delegate::reroute::RouteCoordinate>,
     /// The run doing the work after the change.
     run: String,
     /// Why the change could not be applied on the live session.
@@ -3636,6 +3691,33 @@ struct RerouteAnswer {
     message: Option<String>,
 }
 
+/// How long a reroute waits for another route change of the same run.
+const ROUTE_LOCK_WAIT: Duration = Duration::from_secs(180);
+/// How long a reroute waits for its continuation to be bound once its
+/// handoff process ended without binding it.
+const HANDOFF_SETTLE_WAIT: Duration = Duration::from_secs(120);
+
+impl RerouteAnswer {
+    /// The answer a recorded change gives, for the run named `handle`.
+    fn of(change: &agent_delegate::reroute::RouteChange, handle: &str) -> Self {
+        Self {
+            handle: change.run.clone(),
+            command_id: change.command_id.clone(),
+            applied: change.applied,
+            from: change.from.clone(),
+            to: change.to.clone(),
+            requested: change.requested.clone(),
+            run: change
+                .continued_by
+                .clone()
+                .unwrap_or_else(|| handle.to_owned()),
+            reason: change.reason.clone(),
+            on_behalf_of: change.on_behalf_of.clone(),
+            message: None,
+        }
+    }
+}
+
 fn command_reroute(args: RerouteArgs) -> Result<()> {
     let store = RunStore::from_env()?;
     let resolved = agent_delegate::reroute::resolve(&store, &args.handle)?;
@@ -3644,53 +3726,13 @@ fn command_reroute(args: RerouteArgs) -> Result<()> {
     if !paths.meta.is_file() {
         bail!("unknown run handle {}", args.handle);
     }
-    let meta = paths.read_meta()?;
-    let backend = parse_backend(&meta.backend)?;
-    let route = reroute_route(&args, &paths, &meta, backend)?;
-    let coordinate = reroute_coordinate(&args, &meta, &route)?;
-    let message = match (&args.message, &args.brief) {
-        (Some(message), _) => Some(message.clone()),
-        (None, Some(path)) => Some(read_brief(path)?),
-        (None, None) => None,
-    };
-    let (requester, _) = agent_delegate::events::capture_caller(
-        args.caller_harness.as_deref(),
-        args.caller_session.as_deref(),
-    );
     let command_id = args
         .command_id
         .clone()
         .unwrap_or_else(|| control_command_id("reroute"));
-    let trailer = coordinate.as_ref().and_then(|new| {
-        meta.arc
-            .as_ref()
-            .and_then(|arc| arc.on_behalf_of.as_deref())
-            .filter(|old| *old != new)
-            .map(|old| (old.to_owned(), new.clone()))
-    });
-    let answer = match agent_delegate::control::live_reroute_unavailable(&paths)? {
-        None => reroute_live(
-            &paths,
-            &meta,
-            &route,
-            &command_id,
-            requester,
-            coordinate,
-            trailer,
-            message.as_deref(),
-        )?,
-        Some(reason) => reroute_by_resume(
-            &store,
-            &paths,
-            &meta,
-            route,
-            &command_id,
-            requester,
-            coordinate,
-            trailer,
-            message.as_deref(),
-            reason,
-        )?,
+    let answer = match recorded_reroute(&store, &args.handle, &command_id)? {
+        Some(answer) => answer,
+        None => reroute_once(&store, &args, &paths, &command_id)?,
     };
     if args.json {
         outln!("{}", serde_json::to_string(&answer)?);
@@ -3699,6 +3741,9 @@ fn command_reroute(args: RerouteArgs) -> Result<()> {
         outln!("command id: {}", answer.command_id);
         outln!("applied: {}", answer.applied.as_str());
         outln!("route: {} -> {}", answer.from, answer.to);
+        if let Some(requested) = &answer.requested {
+            outln!("requested: {requested}");
+        }
         if let Some(reason) = &answer.reason {
             outln!("not live: {reason}");
         }
@@ -3715,6 +3760,160 @@ fn command_reroute(args: RerouteArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What command `command_id` did to the run `handle` names, when it already
+/// ran: a repeated reroute answers its recorded change.
+fn recorded_reroute(
+    store: &RunStore,
+    handle: &str,
+    command_id: &str,
+) -> Result<Option<RerouteAnswer>> {
+    let resolved = agent_delegate::reroute::resolve(store, handle)?;
+    let record = agent_delegate::reroute::read(&resolved.paths)?;
+    Ok(record
+        .changes
+        .iter()
+        .rev()
+        .find(|change| change.command_id == command_id)
+        .map(|change| RerouteAnswer::of(change, &resolved.paths.handle)))
+}
+
+/// Carry out one reroute of the run at `paths`, holding its route lock
+/// throughout, so route changes of one run happen one at a time.
+fn reroute_once(
+    store: &RunStore,
+    args: &RerouteArgs,
+    paths: &RunPaths,
+    command_id: &str,
+) -> Result<RerouteAnswer> {
+    let lock =
+        agent_delegate::reroute::RouteLock::acquire(paths, Instant::now() + ROUTE_LOCK_WAIT)?;
+    if let Some(reservation) = agent_delegate::reroute::read(paths)?.reservation {
+        if reservation.command_id == command_id {
+            // The same command, retried: carry its reservation out.
+            return hand_off(store, paths, command_id, lock);
+        }
+        match agent_delegate::reroute::recover(paths, &lock)? {
+            agent_delegate::reroute::Forward::None => {}
+            agent_delegate::reroute::Forward::To(next) => bail!(
+                "refused: run {} was rerouted by command {} and forwards to {next}; reroute {next} instead",
+                paths.handle,
+                reservation.command_id
+            ),
+            agent_delegate::reroute::Forward::Pending => bail!(
+                "refused: run {} is being rerouted by command {}; reroute the run it forwards to once it does",
+                paths.handle,
+                reservation.command_id
+            ),
+        }
+    }
+    let meta = paths.read_meta()?;
+    let backend = parse_backend(&meta.backend)?;
+    let route = reroute_route(args, paths, &meta, backend)?;
+    let coordinate = reroute_coordinate(args, &meta, &route)?;
+    let message = match (&args.message, &args.brief) {
+        (Some(message), _) => Some(message.clone()),
+        (None, Some(path)) => Some(read_brief(path)?),
+        (None, None) => None,
+    };
+    let (requester, _) = agent_delegate::events::capture_caller(
+        args.caller_harness.as_deref(),
+        args.caller_session.as_deref(),
+    );
+    let trailer = coordinate.as_ref().and_then(|new| {
+        meta.arc
+            .as_ref()
+            .and_then(|arc| arc.on_behalf_of.as_deref())
+            .filter(|old| *old != new)
+            .map(|old| (old.to_owned(), new.clone()))
+    });
+    let reason = match agent_delegate::control::live_reroute_unavailable(paths)? {
+        None => match reroute_live(
+            paths,
+            &meta,
+            &route,
+            command_id,
+            requester.clone(),
+            coordinate.clone(),
+            trailer.clone(),
+            message.as_deref(),
+        )? {
+            Ok(answer) => return Ok(answer),
+            Err(reason) => reason,
+        },
+        Some(reason) => reason,
+    };
+    let meta = paths.read_meta()?;
+    let reservation = agent_delegate::reroute::Reservation {
+        command_id: command_id.to_owned(),
+        since: Utc::now(),
+        label: agent_delegate::reroute::continuation_label(&meta.label, &paths.handle, command_id),
+        interrupt: format!("{command_id}-interrupt"),
+        route: serde_json::to_value(&route)?,
+        requester,
+        reason,
+        on_behalf_of: coordinate,
+        trailer,
+        message,
+        attempts: 0,
+        cancel: None,
+    };
+    // Everything the continuation needs is checked before the turn is
+    // interrupted: its session, its sandbox, an effort or model the backend
+    // cannot run, and the memory pool's admission, which the continuation
+    // takes over from the run it replaces.
+    let session_id = continuation_session(paths, &meta)?;
+    let (plan, brief) = continuation_plan(paths, &meta, &reservation, &route, &session_id)?;
+    build_invocation(&plan, None, &brief, None)?;
+    check_continuation_admission(store, &plan)?;
+    agent_delegate::reroute::reserve(paths, reservation)?;
+    hand_off(store, paths, command_id, lock)
+}
+
+/// Start the handoff of `command_id`'s reservation of `paths` and answer how
+/// it settled: forwarded to its continuation, or withdrawn with its reason.
+fn hand_off(
+    store: &RunStore,
+    paths: &RunPaths,
+    command_id: &str,
+    lock: agent_delegate::reroute::RouteLock,
+) -> Result<RerouteAnswer> {
+    let mut child = agent_delegate::reroute::spawn_handoff(paths, command_id, &lock)?;
+    let status = child.wait().context("wait for the reroute handoff")?;
+    drop(lock);
+    let deadline = Instant::now() + HANDOFF_SETTLE_WAIT;
+    loop {
+        match agent_delegate::reroute::forward(paths)? {
+            agent_delegate::reroute::Forward::To(_) => {
+                return recorded_reroute(store, &paths.handle, command_id)?.with_context(|| {
+                    format!("run {} forwards, but not by command {command_id}", paths.handle)
+                });
+            }
+            agent_delegate::reroute::Forward::None => {
+                let why = abandoned_reason(paths, command_id)
+                    .unwrap_or_else(|| format!("its handoff process ended with {status}"));
+                bail!("run {} was not rerouted: {why}", paths.handle);
+            }
+            agent_delegate::reroute::Forward::Pending if Instant::now() >= deadline => bail!(
+                "run {}'s reroute has not settled; its reservation stands and is carried out by the next reader of the run, or by repeating: agent-delegate reroute {} --command-id {command_id}",
+                paths.handle,
+                paths.handle
+            ),
+            agent_delegate::reroute::Forward::Pending => thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// The reason recorded when `command_id`'s reservation of `paths` was
+/// withdrawn.
+fn abandoned_reason(paths: &RunPaths, command_id: &str) -> Option<String> {
+    agent_delegate::events::read(paths)
+        .ok()?
+        .into_iter()
+        .rev()
+        .find(|event| event.kind == "forward-abandoned" && event.data["command_id"] == command_id)
+        .and_then(|event| event.data["reason"].as_str().map(str::to_owned))
 }
 
 /// The route `args` names for the run, resolved or validated through
@@ -3828,7 +4027,7 @@ fn reroute_live(
     coordinate: Option<String>,
     trailer: Option<(String, String)>,
     message: Option<&str>,
-) -> Result<RerouteAnswer> {
+) -> Result<std::result::Result<RerouteAnswer, String>> {
     let outcome = agent_delegate::control::request_live_reroute(
         paths,
         command_id,
@@ -3837,12 +4036,11 @@ fn reroute_live(
         coordinate.clone(),
     )?;
     if outcome.outcome != "applied" {
-        bail!(
-            "the route change was {} on the live session, and run {} keeps its recorded route: {}",
+        return Ok(Err(format!(
+            "the live switch was {}: {}",
             outcome.outcome,
-            paths.handle,
             outcome.detail.unwrap_or_default()
-        );
+        )));
     }
     roll_arc_dispatch(paths, route, coordinate.as_deref());
     let notice = (trailer.is_some() || message.is_some()).then(|| {
@@ -3866,17 +4064,18 @@ fn reroute_live(
             Err(error) => format!("not delivered: {error:#}"),
         }
     });
-    Ok(RerouteAnswer {
+    Ok(Ok(RerouteAnswer {
         handle: paths.handle.clone(),
         command_id: command_id.to_owned(),
         applied: agent_delegate::reroute::Applied::Live,
         from: (&meta.route).into(),
         to: route.into(),
+        requested: None,
         run: paths.handle.clone(),
         reason: None,
         on_behalf_of: coordinate,
         message: delivered,
-    })
+    }))
 }
 
 /// End the run's Arc dispatch at a live route change and dispatch and bind
@@ -3935,35 +4134,36 @@ fn roll_arc_dispatch(paths: &RunPaths, route: &Route, coordinate: Option<&str>) 
     bind_identified_executor(paths);
 }
 
-/// Interrupt the run's turn and resume its backend session under `route` as
-/// a new run that inherits the run's settings, then forward the handle.
-#[allow(clippy::too_many_arguments)]
-fn reroute_by_resume(
-    store: &RunStore,
+/// The backend session a continuation of the run resumes, recorded on the
+/// run once read from its log.
+fn continuation_session(paths: &RunPaths, meta: &RunMeta) -> Result<String> {
+    if let Some(session_id) = meta.session_id.clone() {
+        return Ok(session_id);
+    }
+    let session_id = agent_delegate::logged_session_id(paths).with_context(|| {
+        format!(
+            "refused: run {} has no backend session yet to resume; reroute it once its session is identified",
+            paths.handle
+        )
+    })?;
+    paths.modify_meta(|meta| {
+        meta.session_id.get_or_insert_with(|| session_id.clone());
+    })?;
+    Ok(session_id)
+}
+
+/// The launch that continues the run at `paths` under `route`: its backend
+/// session resumed, inheriting repository, sandbox, memory cap, Arc subject,
+/// caller and consumer, with the reservation's brief. The completion watch
+/// is handed over when the continuation is bound.
+fn continuation_plan(
     paths: &RunPaths,
     meta: &RunMeta,
-    route: Route,
-    command_id: &str,
-    requester: Option<agent_delegate::events::Caller>,
-    coordinate: Option<String>,
-    trailer: Option<(String, String)>,
-    message: Option<&str>,
-    reason: String,
-) -> Result<RerouteAnswer> {
-    let handle = &paths.handle;
+    reservation: &agent_delegate::reroute::Reservation,
+    route: &Route,
+    session_id: &str,
+) -> Result<(LaunchPlan, String)> {
     let backend = parse_backend(&meta.backend)?;
-    let session_id = match meta.session_id.clone() {
-        Some(session_id) => session_id,
-        None => {
-            let session_id = agent_delegate::logged_session_id(paths).with_context(|| {
-                format!("refused: run {handle} has no backend session yet to resume; reroute it once its session is identified")
-            })?;
-            paths.modify_meta(|meta| {
-                meta.session_id.get_or_insert_with(|| session_id.clone());
-            })?;
-            session_id
-        }
-    };
     let sandbox = recorded_sandbox(backend, meta)?;
     check_preconditions(
         backend,
@@ -3973,26 +4173,42 @@ fn reroute_by_resume(
         recorded_clean_room(meta),
     )?;
     let (memory, budget) = memory::selected_continuing(None, meta.memory.as_ref())?;
-    let brief = agent_delegate::reroute::continuation_brief(
-        &meta.route,
-        &route,
-        true,
-        trailer
-            .as_ref()
-            .map(|(old, new)| (old.as_str(), new.as_str())),
-        message,
-    );
+    let requested = reservation.route()?;
+    let taken = route.model == requested.model && route.effort == requested.effort;
+    let brief = if taken {
+        agent_delegate::reroute::continuation_brief(
+            &meta.route,
+            route,
+            true,
+            reservation
+                .trailer
+                .as_ref()
+                .map(|(old, new)| (old.as_str(), new.as_str())),
+            reservation.message.as_deref(),
+        )
+    } else {
+        agent_delegate::reroute::kept_route_brief(&requested, reservation.message.as_deref())
+    };
     let arc = meta.arc.as_ref().map(|arc| ArcOptions {
         change: arc.change.clone(),
         journal: arc.journal.clone(),
-        on_behalf_of: coordinate.clone().or(arc.on_behalf_of.clone()),
+        on_behalf_of: if taken {
+            reservation
+                .on_behalf_of
+                .clone()
+                .or(arc.on_behalf_of.clone())
+        } else {
+            arc.on_behalf_of.clone()
+        },
     });
     let plan = LaunchPlan {
         attachments: Vec::new(),
         codex_daemon: false,
         memory,
         budget,
-        memory_overcommit: false,
+        // Admission was checked before the run was interrupted; the
+        // continuation takes over what the run it replaces held.
+        memory_overcommit: true,
         caller: meta.caller.clone(),
         caller_candidates: meta.caller_candidates.clone(),
         consumer: meta.consumer.clone(),
@@ -4001,10 +4217,12 @@ fn reroute_by_resume(
         repo: meta.repo.clone(),
         sandbox,
         pi_options: recorded_pi_options(meta),
-        operation: OperationPlan::Resume { session_id },
+        operation: OperationPlan::Resume {
+            session_id: session_id.to_owned(),
+        },
         mode: RunMode::Resume,
-        label: meta.label.clone(),
-        parent_handle: Some(handle.clone()),
+        label: reservation.label.clone(),
+        parent_handle: Some(paths.handle.clone()),
         rerouted_from: None,
         first_output_timeout_secs: if meta.first_output_timeout_secs == 0 {
             default_first_output_timeout(backend.as_str())
@@ -4020,74 +4238,148 @@ fn reroute_by_resume(
         supersedes: None,
         steerable: false,
         no_steerable: agent_delegate::control::steer_support(meta).is_none(),
-        arm_watch: paths.read_completion_watch().ok().flatten().is_some(),
+        arm_watch: false,
     };
-    // An effort or model the backend cannot run is refused here, before the
-    // turn is interrupted, by building the invocation the resume would run.
-    build_invocation(&plan, None, &brief, None)?;
-    agent_delegate::reroute::begin_forward(paths, command_id)?;
-    let interrupt = format!("{command_id}-interrupt");
-    let cancelled = agent_delegate::cancel_run(paths, &interrupt, Some("reroute"));
-    let exit = paths.read_exit()?;
-    let interrupted = cancelled
-        .as_ref()
-        .is_ok_and(|outcome| matches!(outcome.outcome.as_str(), "applied" | "accepted"))
-        && exit
-            .as_ref()
-            .is_some_and(|exit| exit.kind.as_deref() == Some("cancelled"));
-    if !interrupted {
-        let why = match (&cancelled, &exit) {
-            (Err(error), _) => format!("its interrupt failed: {error:#}"),
-            (Ok(_), Some(_)) => "it ended before it could be interrupted".to_owned(),
-            (Ok(outcome), None) => format!(
-                "its interrupt was {}{}",
-                outcome.outcome,
-                outcome
-                    .reason
-                    .as_deref()
-                    .map(|reason| format!(": {reason}"))
-                    .unwrap_or_default()
+    Ok((plan, brief))
+}
+
+/// Refuse a continuation the memory pool would not admit now for reasons the
+/// interrupted run's own charge does not explain: unreadable counters,
+/// pressure, host headroom, or a pool already over budget without it.
+fn check_continuation_admission(store: &RunStore, plan: &LaunchPlan) -> Result<()> {
+    let capacity = agent_delegate::capacity::discover(plan.memory.slice());
+    let pool = memory::pool(&capacity, &plan.budget)?;
+    let usage = memory::usage_status(store, &pool)?;
+    let host = memory::host(
+        plan.memory
+            .host_reserve_bytes
+            .unwrap_or_else(|| pool.default_host_reserve_bytes()),
+    );
+    memory::admit(&pool, &usage, &host, 0, false)
+        .map(|_| ())
+        .context("refused: the continuation would not be admitted, so the run was not interrupted")
+}
+
+/// Exit at `step` on a reservation's first attempt when the build asks for
+/// it, so tests can end a handoff at each of its steps.
+#[cfg(debug_assertions)]
+fn handoff_fault(step: &str, reservation: &agent_delegate::reroute::Reservation) {
+    if reservation.attempts == 1
+        && std::env::var("AGENT_DELEGATE_REROUTE_FAULT").as_deref() == Ok(step)
+    {
+        std::process::exit(70);
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn handoff_fault(_step: &str, _reservation: &agent_delegate::reroute::Reservation) {}
+
+/// Carry a reserved reroute of the run in `run_dir` over to its
+/// continuation: interrupt the run unless the reservation's interrupt
+/// already ended it, launch the continuation under the reserved route, or
+/// under the run's own route when that launch fails, and bind it. The route
+/// lock is inherited from the process that started this one. A cancel that
+/// reached the reservation, or a run that ended otherwise, withdraws it.
+fn reroute_handoff(run_dir: &Path, command_id: &str) -> Result<()> {
+    let _lock = agent_delegate::reroute::RouteLock::inherited()?
+        .context("a reroute handoff runs only under the route lock it inherits")?;
+    let (store, paths) = agent_delegate::reroute::handoff_run(run_dir)?;
+    let Some(reservation) = agent_delegate::reroute::begin_attempt(&paths, command_id)? else {
+        return Ok(());
+    };
+    handoff_fault("reserved", &reservation);
+    if let Some(next) = agent_delegate::reroute::labelled_continuation(&paths, &reservation.label)?
+    {
+        return agent_delegate::reroute::complete(&paths, &next, &reservation);
+    }
+    if let Some(intent) = &reservation.cancel {
+        agent_delegate::reroute::abandon(
+            &paths,
+            command_id,
+            &format!(
+                "cancel {} stopped the work while it was rerouted",
+                intent.command_id
             ),
+        );
+        return Ok(());
+    }
+    if paths.read_exit()?.is_none() {
+        if let Err(error) =
+            agent_delegate::cancel_run(&paths, &reservation.interrupt, Some("reroute"))
+        {
+            eprintln!("agent-delegate: interrupt run {}: {error:#}", paths.handle);
+        }
+    }
+    let Some(exit) = paths.read_exit()? else {
+        agent_delegate::reroute::abandon(
+            &paths,
+            command_id,
+            "the run did not end when the reroute interrupted it, and keeps its route",
+        );
+        return Ok(());
+    };
+    if !agent_delegate::reroute::interrupted_by_reroute(&paths, &reservation)? {
+        let why = match agent_delegate::reroute::recover(&paths, &_lock)? {
+            agent_delegate::reroute::Forward::To(_) => return Ok(()),
+            _ => abandoned_reason(&paths, command_id),
         };
-        agent_delegate::reroute::abandon_forward(paths, command_id, &why);
-        bail!("run {handle} was not rerouted: {why}; resume it under the new route once it has ended: agent-delegate resume {handle} --variant VARIANT --brief FILE");
+        if let Some(why) = why {
+            eprintln!("agent-delegate: {why}");
+        }
+        return Ok(());
     }
-    if let Some(exit) = &exit {
-        record_arc_end(paths, exit);
+    record_arc_end(&paths, &exit);
+    handoff_fault("interrupted", &reservation);
+    let Some(reservation) = agent_delegate::reroute::reservation(&paths, command_id)? else {
+        return Ok(());
+    };
+    if let Some(intent) = &reservation.cancel {
+        agent_delegate::reroute::abandon(
+            &paths,
+            command_id,
+            &format!(
+                "cancel {} stopped the work while it was rerouted",
+                intent.command_id
+            ),
+        );
+        return Ok(());
     }
+    let meta = paths.read_meta()?;
+    let session_id = continuation_session(&paths, &meta)?;
+    let requested = reservation.route()?;
     QUIET_LAUNCH.store(true, AtomicOrdering::SeqCst);
-    let started = start_plan(store, plan, brief, format!("reroute {command_id}"));
+    let started = continuation_plan(&paths, &meta, &reservation, &requested, &session_id)
+        .and_then(|(plan, brief)| start_plan(&store, plan, brief, format!("reroute {command_id}")))
+        .or_else(|error| {
+            eprintln!(
+                "agent-delegate: the continuation of run {} could not start under {}#{}: {error:#}; resuming it under its own route",
+                paths.handle, requested.model, requested.effort
+            );
+            continuation_plan(&paths, &meta, &reservation, &meta.route, &session_id)
+                .and_then(|(plan, brief)| {
+                    start_plan(&store, plan, brief, format!("reroute {command_id}"))
+                })
+                .map_err(|fallback| (error, fallback))
+        });
     QUIET_LAUNCH.store(false, AtomicOrdering::SeqCst);
-    let new_paths = match started {
-        Ok(new_paths) => new_paths,
-        Err(error) => {
-            agent_delegate::reroute::abandon_forward(paths, command_id, "the resume failed");
-            bail!("run {handle} was interrupted, but its session could not be resumed under {}#{}: {error:#}; resume it with: agent-delegate resume {handle} --variant VARIANT --brief FILE", route.model, route.effort);
+    let next = match started {
+        Ok(next) => next,
+        Err((error, fallback)) => {
+            agent_delegate::reroute::abandon(
+                &paths,
+                command_id,
+                &format!(
+                    "the run was interrupted, and its session could not be resumed under {}#{} ({error:#}) nor under its own route ({fallback:#}); resume it with: agent-delegate resume {} --variant VARIANT --brief FILE",
+                    requested.model, requested.effort, paths.handle
+                ),
+            );
+            return Ok(());
         }
     };
-    let change = agent_delegate::reroute::RouteChange {
-        at: Utc::now(),
-        command_id: command_id.to_owned(),
-        requester,
-        from: (&meta.route).into(),
-        to: (&route).into(),
-        applied: agent_delegate::reroute::Applied::Resumed,
-        run: handle.clone(),
-        continued_by: Some(new_paths.handle.clone()),
-        on_behalf_of: coordinate.clone(),
-    };
-    agent_delegate::reroute::complete_forward(paths, &new_paths, &change)?;
-    Ok(RerouteAnswer {
-        handle: handle.clone(),
-        command_id: command_id.to_owned(),
-        applied: agent_delegate::reroute::Applied::Resumed,
-        from: (&meta.route).into(),
-        to: (&route).into(),
-        run: new_paths.handle.clone(),
-        reason: Some(reason),
-        on_behalf_of: coordinate,
-        message: None,
-    })
+    handoff_fault("launched", &reservation);
+    let reservation =
+        agent_delegate::reroute::reservation(&paths, command_id)?.unwrap_or(reservation);
+    agent_delegate::reroute::complete(&paths, &next, &reservation)
 }
 
 fn command_follow_up_control(args: FollowUpControlArgs) -> Result<()> {

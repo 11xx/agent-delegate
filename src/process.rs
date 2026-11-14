@@ -3098,6 +3098,10 @@ pub fn cancel_run(
     if command_id.trim().is_empty() {
         bail!("command id must not be empty");
     }
+    // A cancel that meets a reroute carrying the run's work over is a cancel
+    // of the work: the reroute starts no continuation after it and cancels
+    // one it started.
+    crate::reroute::record_cancel(paths, command_id)?;
     let finished = |outcome: &str, reason: Option<String>| CancelOutcome {
         handle: paths.handle.clone(),
         command_id: command_id.into(),

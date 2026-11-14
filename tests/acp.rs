@@ -133,7 +133,8 @@ esac
 /// final message is `final: ` and its prompt's last line.
 /// A steer containing `linger` keeps the run alive four more seconds. A
 /// control request on its input is answered with success and its request
-/// logged to `$BACKEND_LOG.control`.
+/// logged to `$BACKEND_LOG.control`; `apply_flag_settings` changes the
+/// model and effort it reports to `get_settings`.
 /// `scenario: huge` records a message over 4 MiB, which its recording's
 /// reader refuses; `scenario: unrecorded` records nothing and only prints its
 /// result, and with `scenario: silent` not even that.
@@ -147,15 +148,26 @@ with open(os.environ['BACKEND_LOG'], 'a') as log:
                           'blocked': status['SigBlk'].strip(), 'ignored': status['SigIgn'].strip(),
                           't3': {k: v for k, v in os.environ.items() if k.startswith('T3')}}) + '\n')
 CONTROL = object()
+settings = {'model': args[args.index('--model') + 1] if '--model' in args else None,
+            'effort': args[args.index('--effort') + 1] if '--effort' in args else None}
 def read_message():
     line = sys.stdin.readline()
     if not line:
         return None
     message = json.loads(line)
     if message.get('type') == 'control_request':
+        request = message['request']
         with open(os.environ['BACKEND_LOG'] + '.control', 'a') as log:
-            log.write(json.dumps(message['request']) + '\n')
-        print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': message['request_id'], 'response': {}}}), flush=True)
+            log.write(json.dumps(request) + '\n')
+        response = {}
+        if request.get('subtype') == 'apply_flag_settings':
+            if 'model' in request['settings']:
+                settings['model'] = request['settings']['model']
+            if 'effortLevel' in request['settings']:
+                settings['effort'] = request['settings']['effortLevel']
+        elif request.get('subtype') == 'get_settings':
+            response = {'applied': dict(settings)}
+        print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': message['request_id'], 'response': response}}), flush=True)
         return CONTROL
     content = message['message']['content']
     return content if isinstance(content, str) else ''.join(part.get('text', '') for part in content)

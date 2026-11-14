@@ -924,43 +924,69 @@ run's own profile or a directed tuple with the same opt-ins, and resolved or
 validated by agent-routing as a dispatch's is. A prohibited tier, an effort
 the backend cannot run, another backend (--backend may only name the run's
 own), another provider and the route the run already has are refused before
-the run is touched. A Claude stream-json run takes the route on its live
-session through one apply_flag_settings control request, and a Pi RPC run
-through set_model, set_thinking_level and a get_state that must show the
-route asked for, since Pi clamps a level the model does not offer; either
-keeps its handle, process and turn, the change applying from its next model
-request, and counts only once the backend confirms it (applied: live). Every
-other run, Codex app-server included, whose turn/start route applies only to
-later turns, has its turn interrupted and its backend session resumed under
-the route as one new run, inheriting repository, sandbox, memory cap, Arc
-subject, caller, consumer and completion watch, with a brief saying the route
-changed and to continue from the state on disk and in the conversation
-(applied: resumed). --message or --brief text is added to that brief, or
-steered to a live-switched run. The answer names applied, the route before
-and after, and the run doing the work. Refused, each naming what to do
-instead: an ended run (resume HANDLE --variant VARIANT), a hosted run, a
-computer-use round, a shared-daemon Codex turn and a run with a queued
-follow-up.
+the run is touched. Route changes of one run happen one at a time: each holds
+the run's route lock from its request through the backend's confirmation to
+the record, and is built on the route the one before it confirmed.
+A Claude stream-json run is asked to switch on its live session with one
+apply_flag_settings control request, then get_settings; a Pi RPC run with
+set_model when the model changes, set_thinking_level and get_state, each
+sent once the one before it is answered. The change is applied live only
+when the state read back is the whole route asked for; the run keeps its
+handle, process and turn, and the route applies from its next model request
+(applied: live). A switch the backend refuses, does not answer, or answers
+with another route in force (Claude may step a model down and still
+acknowledge; Pi clamps a level the model does not offer) is recorded as no
+change, and the reroute falls back to interrupting the run.
+Every other run, Codex app-server included, whose turn/start route applies
+only to later turns, is interrupted and its backend session resumed under the
+whole route as one new run, inheriting repository, sandbox, memory cap, Arc
+subject, caller, consumer and the exact completion watch target, with a brief
+saying the route changed and to continue from the state on disk and in the
+conversation (applied: resumed, with the reason it was not live). Before the
+interrupt the reroute checks the session, the sandbox, the backend's effort
+and the memory pool's admission, which the continuation takes over, then
+reserves the handoff on the run: route.json's reservation names the command,
+the continuation's label, the interrupt's command id and everything the
+launch needs. A detached handoff process, inheriting the run's route lock,
+interrupts the run, launches the continuation under that label and binds it;
+a continuation that cannot start under the route asked for resumes the
+session under the run's own route instead, and the answer names the route
+requested. The reservation outlives the reroute command: whichever process
+next reads the run with the lock free binds a continuation that started,
+launches one again after an interrupt that left none (up to three attempts),
+and otherwise withdraws the reservation with its reason; repeating the
+reroute with the same --command-id carries it out or answers what it did.
+--message or --brief text is added to the brief, or steered to a
+live-switched run. The answer names applied, the route before and after,
+and the run doing the work.
+A cancel of the run during a reroute is a cancel of the work: the handoff
+counts the run's end as its interrupt only when its own command signalled
+it, launches no continuation after a cancel, and cancels one it launched;
+cancel, from any front, reaches the continuation. Refused, each naming what
+to do instead: an ended run (resume HANDLE --variant VARIANT), a hosted run,
+a computer-use round, a shared-daemon Codex turn and a run with a queued
+follow-up; follow-up in turn refuses a run being rerouted or forwarded.
 A resumed reroute's old handle forwards: wait, wait-any, status, log,
 exchange, events, follow, steer and cancel given it act on the run doing the
-work, through any number of reroutes, saying so once on stderr. wait,
-follow, events --follow and log --follow already running on the old run keep
-going through the interrupt and end when the work ends, with the
-continuation's outcome; follow emits a
-forwarded item, and the old run's completion watch yields to the
-continuation's. events --pending reports the old run as forwarded.
+work, through every hop of a chain of reroutes (at most 64), saying so once
+on stderr. wait, follow, events --follow and log --follow already running on
+the old run keep going through the interrupt and end when the work ends,
+with the continuation's outcome; follow emits a forwarded item, and the old
+run's completion watch yields only once the continuation is watched for the
+same session. events --pending reports the old run as forwarded.
 Every run keeps its route history in route.json,
 agent-delegate-route-record/1: {schema, changes, forwarded_to,
-forwarded_from, pending}, each change {at, command_id, requester (the caller
-as a dispatch records it), from, to, applied (live or resumed), run,
-continued_by, on_behalf_of} with from and to {profile, backend, provider,
-model, effort, selection_kind}. A continuation inherits the history, so
-status on either handle shows the route in force and every change (JSON:
-route {in_force, changes, forwarded_from, forwarded_to}). Events mark it:
-route-changed on the run the route applies to, forward-pending while the old
-run is interrupted, forwarded {to, command_id} once the continuation started
-and forward-abandoned {reason} when it could not start; the old handle then
-stays the run's own.
+forwarded_from, reservation}, each change {at, command_id, requester (the
+caller as a dispatch records it), from, to, applied (live or resumed), run,
+continued_by, on_behalf_of, reason, requested} with from, to and requested
+{profile, backend, provider, model, effort, selection_kind}. A continuation's
+history is written before the old run links to it, so status on either
+handle shows the route in force and every change (JSON: route {in_force,
+changes, forwarded_from, forwarded_to}). Events mark it: route-changed on the
+run the route applies to, forward-pending {command_id, label} when the
+handoff is reserved, forwarded {to, command_id} once the continuation is
+bound, and forward-abandoned {command_id, reason} when the reservation is
+withdrawn; the old handle then stays the run's own.
 On an Arc-bound run the dispatch in force ends at the change (outcome
 stopped) and a dispatch under the new coordinate takes over, bound to the
 same executor session: --on-behalf-of's model#effort is rewritten to the new
@@ -1334,8 +1360,9 @@ claude
   steer: enabled by default for ordinary local runs (stream-json input);
          --no-steerable selects plain stdin
   reroute: live on stream-json input (control_request apply_flag_settings
-           with model and effortLevel, from the turn's next model request);
-           interrupt and resume on plain stdin
+           with model and effortLevel, confirmed by get_settings' applied
+           model and effort, from the turn's next model request); interrupt
+           and resume on plain stdin or when the read-back differs
   follow-up: supported (supervised resume after exit)
   Fresh: claude -p --model <model> --effort <effort>
          --output-format stream-json --verbose --disable-slash-commands
@@ -1388,8 +1415,9 @@ claude --hosted
 pi
   steer: enabled by default (RPC input); --no-steerable selects plain stdin
   reroute: live on RPC input (set_model, set_thinking_level, then get_state,
-           which must show the route asked for); interrupt and resume on
-           plain stdin
+           each once the one before it is answered; get_state must show the
+           whole route asked for); interrupt and resume on plain stdin or
+           when it does not
   follow-up: supported (supervised resume after exit)
   Fresh: pi --mode rpc --provider <provider> --model <model> --thinking <effort>
         --session-id <caller-minted-id> [isolation flags]

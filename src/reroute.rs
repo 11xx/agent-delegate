@@ -8,13 +8,16 @@
 //! and resumed the same backend session under the new route continues the
 //! work as another run, and the two records name each other
 //! (`forwarded_to`, `forwarded_from`). The continuing run's record carries
-//! the whole history, so either handle shows it.
+//! the whole history, written before the interrupted run links to it, so
+//! either handle shows it.
 //!
-//! A forward is announced before the interrupted run ends: `pending` names
-//! the command and the process carrying it out. A reader that finds a
-//! terminal run with a live pending forward waits for it to settle, so a
-//! waiter returns when the work ends rather than when the turn was
-//! interrupted. A pending forward whose process is gone is abandoned.
+//! Route changes of one run take its route lock ([`RouteLock`]) one at a
+//! time. An interrupt-and-resume change is reserved on the run before its
+//! turn is interrupted ([`Reservation`]), and a handoff process holding the
+//! lock carries it out. A reader that finds a terminal run with a
+//! reservation waits while the lock is held, so a waiter returns when the
+//! work ends rather than when the turn was interrupted; with the lock free,
+//! the reader recovers the reservation ([`forward`]).
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
@@ -28,8 +31,14 @@ use crate::{Route, RunPaths, RunStore, SelectionKind};
 pub const RECORD_SCHEMA: &str = "agent-delegate-route-record/1";
 const RECORD_FILE: &str = "route.json";
 const LOCK_FILE: &str = ".route.lock";
+const ROUTE_LOCK_FILE: &str = ".reroute.lock";
+/// Where the processes carrying out a run's reservations write their
+/// diagnostics.
+const HANDOFF_LOG: &str = "reroute.log";
 /// A forwarding chain longer than this is refused as a cycle.
 pub const MAX_HOPS: usize = 64;
+/// Launches of one continuation tried before its reservation is withdrawn.
+const MAX_ATTEMPTS: u32 = 3;
 const POLL: Duration = Duration::from_millis(50);
 
 /// How a route change reached the backend.
@@ -107,25 +116,67 @@ pub struct RouteChange {
     /// The Arc coordinate the work is recorded under from this change on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_behalf_of: Option<String>,
+    /// Why the change was not applied on the live session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The route asked for, when the continuation could not start under it
+    /// and resumed the session under the route it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested: Option<RouteCoordinate>,
 }
 
-/// A forward announced before the run it leaves ends.
+/// A cancel of the work that arrived while a reroute carried it over.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PendingForward {
+pub struct CancelIntent {
+    pub command_id: String,
+    pub at: DateTime<Utc>,
+}
+
+/// An interrupt-and-resume reroute of a run, reserved on the run before its
+/// turn is interrupted. It holds everything the continuation's launch needs,
+/// so the launch can be carried out, or retried, by whichever process finds
+/// the reservation with its owner gone.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Reservation {
     pub command_id: String,
     pub since: DateTime<Utc>,
-    /// The process carrying the forward out.
-    pub pid: u32,
+    /// The label the continuation is launched under: the retained run
+    /// carrying it, with this run as its parent, is the continuation.
+    pub label: String,
+    /// The command id of the cancel that interrupts the turn; the run's end
+    /// is the reroute's own only when that cancel signalled it.
+    pub interrupt: String,
+    /// The route asked for, as a run record stores it.
+    pub route: serde_json::Value,
+    pub requester: Option<Caller>,
+    /// Why the change could not be applied on the live session.
+    pub reason: String,
+    /// The Arc coordinate the continuation is recorded under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<String>,
+    /// The Arc trailer coordinates before and after, when they differ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailer: Option<(String, String)>,
+    /// Text delivered with the change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Launch attempts started for the continuation.
     #[serde(default)]
-    pub start_time_ticks: Option<u64>,
+    pub attempts: u32,
+    /// A cancel of the work received during the handoff: no continuation is
+    /// launched after it, and one already launched is cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel: Option<CancelIntent>,
 }
 
-impl PendingForward {
-    fn is_live(&self) -> bool {
-        crate::is_process_alive(self.pid)
-            && self.start_time_ticks.is_none_or(|ticks| {
-                crate::process::process_start_time_ticks(self.pid) == Some(ticks)
-            })
+impl Reservation {
+    /// The route asked for.
+    pub fn route(&self) -> Result<Route> {
+        Ok(
+            serde_json::from_value::<crate::route::RouteJson>(self.route.clone())
+                .context("read the reserved route")?
+                .into(),
+        )
     }
 }
 
@@ -140,7 +191,7 @@ pub struct RouteRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarded_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending: Option<PendingForward>,
+    pub reservation: Option<Reservation>,
 }
 
 impl Default for RouteRecord {
@@ -150,7 +201,7 @@ impl Default for RouteRecord {
             changes: Vec::new(),
             forwarded_to: None,
             forwarded_from: None,
-            pending: None,
+            reservation: None,
         }
     }
 }
@@ -195,74 +246,386 @@ pub fn update<T>(
     Ok(answer)
 }
 
+/// The run-level lock that serializes the route changes of one run, from the
+/// request through the backend's confirmation to the record, and that a
+/// follow-up's queueing takes too, so the two exclude each other. The
+/// process carrying out a reservation holds it, and a reservation whose lock
+/// is free has lost its owner.
+pub struct RouteLock {
+    file: std::fs::File,
+}
+
+/// The variable naming the route lock's descriptor a handoff process
+/// inherits.
+pub const LOCK_FD_VARIABLE: &str = "AGENT_DELEGATE_ROUTE_LOCK_FD";
+
+impl RouteLock {
+    fn path(paths: &RunPaths) -> std::path::PathBuf {
+        paths.dir.join(ROUTE_LOCK_FILE)
+    }
+
+    /// Take the lock, waiting until `deadline`.
+    pub fn acquire(paths: &RunPaths, deadline: Instant) -> Result<Self> {
+        crate::events::lock(&Self::path(paths), Some(deadline))
+            .map(|file| Self { file })
+            .with_context(|| {
+                format!(
+                    "another route change of run {} is in progress",
+                    paths.handle
+                )
+            })
+    }
+
+    /// Take the lock if no one holds it.
+    pub fn try_acquire(paths: &RunPaths) -> Result<Option<Self>> {
+        match crate::events::lock(&Self::path(paths), Some(Instant::now())) {
+            Ok(file) => Ok(Some(Self { file })),
+            Err(error) if error.to_string().starts_with("timed out locking") => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Adopt the lock a handoff process inherited, closing it on exec so
+    /// processes it starts do not hold it.
+    pub fn inherited() -> Result<Option<Self>> {
+        use std::os::fd::FromRawFd;
+        let Some(value) = std::env::var_os(LOCK_FD_VARIABLE) else {
+            return Ok(None);
+        };
+        let fd: i32 = value
+            .to_str()
+            .and_then(|value| value.parse().ok())
+            .context("the inherited route lock descriptor is malformed")?;
+        // SAFETY: the parent passes a descriptor it opened for this lock and
+        // cleared close-on-exec on for this process alone.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(std::io::Error::last_os_error()).context("adopt the route lock");
+        }
+        std::env::remove_var(LOCK_FD_VARIABLE);
+        Ok(Some(Self {
+            // SAFETY: the descriptor is open and owned by this process now.
+            file: unsafe { std::fs::File::from_raw_fd(fd) },
+        }))
+    }
+}
+
+/// Start the process that carries out the reservation of `paths`, handing it
+/// `lock` so the reservation keeps its owner while it runs, whatever becomes
+/// of the process that started it.
+pub fn spawn_handoff(
+    paths: &RunPaths,
+    command_id: &str,
+    lock: &RouteLock,
+) -> Result<std::process::Child> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let fd = lock.file.as_raw_fd();
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths.dir.join(HANDOFF_LOG))
+        .context("open the reroute log")?;
+    let mut command = std::process::Command::new(crate::process::own_image());
+    command
+        .arg("__reroute")
+        .arg("--run-dir")
+        .arg(&paths.dir)
+        .arg("--command-id")
+        .arg(command_id)
+        .env(LOCK_FD_VARIABLE, fd.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(log)
+        .process_group(0);
+    // SAFETY: between fork and exec the closure only calls fcntl(2), which is
+    // async-signal-safe, on the child's copy of the descriptor.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.spawn().context("start the reroute handoff")
+}
+
+/// The store and run a handoff process was started for, from the run's
+/// directory.
+pub fn handoff_run(run_dir: &Path) -> Result<(RunStore, RunPaths)> {
+    let handle = run_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("the run directory has no handle")?
+        .to_owned();
+    crate::store::validate_handle(&handle)?;
+    let root = run_dir
+        .parent()
+        .and_then(Path::parent)
+        .context("the run directory is outside a run store")?;
+    Ok((
+        RunStore::new(root),
+        RunPaths::from_dir(handle, run_dir.to_path_buf()),
+    ))
+}
+
 /// Where a run's work stands with respect to forwarding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Forward {
     /// The run's work is its own.
     None,
-    /// A forward is being carried out; the run's end is not the work's.
+    /// A reroute is carrying the work over; the run's end is not the work's.
     Pending,
     /// The work continues in this run.
     To(String),
 }
 
-/// The run's forwarding state. A pending forward whose process is gone
-/// counts as none.
+/// The run's forwarding state. A reservation whose owner is gone is
+/// recovered here: a continuation that started is bound, one that never
+/// started after the reroute interrupted the run is launched again, and a
+/// reroute that never interrupted the run, or that a cancel overtook, is
+/// withdrawn with its reason.
 pub fn forward(paths: &RunPaths) -> Result<Forward> {
     let record = read(paths)?;
-    Ok(match (record.forwarded_to, record.pending) {
-        (Some(handle), _) => Forward::To(handle),
-        (None, Some(pending)) if pending.is_live() => Forward::Pending,
-        (None, Some(pending)) => {
-            abandon_forward(paths, &pending.command_id, "the rerouting process ended");
-            Forward::None
+    if let Some(handle) = record.forwarded_to {
+        return Ok(Forward::To(handle));
+    }
+    if record.reservation.is_none() {
+        return Ok(Forward::None);
+    }
+    let Some(lock) = RouteLock::try_acquire(paths)? else {
+        return Ok(Forward::Pending);
+    };
+    recover(paths, &lock)
+}
+
+/// Settle the reservation of `paths` while holding its `lock`.
+pub fn recover(paths: &RunPaths, lock: &RouteLock) -> Result<Forward> {
+    let record = read(paths)?;
+    if let Some(handle) = record.forwarded_to {
+        return Ok(Forward::To(handle));
+    }
+    let Some(reservation) = record.reservation else {
+        return Ok(Forward::None);
+    };
+    if let Some(next) = labelled_continuation(paths, &reservation.label)? {
+        complete(paths, &next, &reservation)?;
+        return Ok(Forward::To(next.handle));
+    }
+    match interruption(paths, &reservation)? {
+        Interruption::InFlight => Ok(Forward::Pending),
+        Interruption::NotStarted => {
+            abandon(
+                paths,
+                &reservation.command_id,
+                "the reroute ended before it interrupted the run, which keeps its route",
+            );
+            Ok(Forward::None)
         }
-        (None, None) => Forward::None,
+        Interruption::Overtaken(why) => {
+            abandon(paths, &reservation.command_id, &why);
+            Ok(Forward::None)
+        }
+        Interruption::Ours if reservation.cancel.is_some() => {
+            let cancel = reservation
+                .cancel
+                .as_ref()
+                .map(|intent| intent.command_id.as_str())
+                .unwrap_or_default();
+            abandon(
+                paths,
+                &reservation.command_id,
+                &format!("cancel {cancel} stopped the work while it was rerouted"),
+            );
+            Ok(Forward::None)
+        }
+        Interruption::Ours if reservation.attempts >= MAX_ATTEMPTS => {
+            abandon(
+                paths,
+                &reservation.command_id,
+                &format!(
+                    "no continuation started after {} attempts; resume the session with: agent-delegate resume {} --variant VARIANT --brief FILE",
+                    reservation.attempts, paths.handle
+                ),
+            );
+            Ok(Forward::None)
+        }
+        Interruption::Ours => {
+            let mut child = spawn_handoff(paths, &reservation.command_id, lock)?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(Forward::Pending)
+        }
+    }
+}
+
+/// How far the reservation's interruption of the run got.
+enum Interruption {
+    /// The run has not been signalled by the reroute and is still live.
+    NotStarted,
+    /// The reroute signalled the run, which has not ended yet.
+    InFlight,
+    /// The reroute's own signal ended the run.
+    Ours,
+    /// The run ended otherwise: on its own or by another cancel.
+    Overtaken(String),
+}
+
+fn interruption(paths: &RunPaths, reservation: &Reservation) -> Result<Interruption> {
+    let meta = paths.read_meta()?;
+    let signalled =
+        meta.cancel_signal_command_id.as_deref() == Some(reservation.interrupt.as_str());
+    Ok(match paths.read_exit()? {
+        None if signalled => Interruption::InFlight,
+        None => Interruption::NotStarted,
+        Some(exit) if signalled && exit.kind.as_deref() == Some("cancelled") => Interruption::Ours,
+        Some(exit) => Interruption::Overtaken(match meta.cancel_signal_command_id {
+            Some(command) if exit.kind.as_deref() == Some("cancelled") => {
+                format!("cancel {command} ended the run before the reroute interrupted it")
+            }
+            _ => "the run ended before the reroute interrupted it".to_owned(),
+        }),
     })
 }
 
-/// Announce a forward of `paths` carried out by this process under
-/// `command_id`. Refuses a run already forwarded or with a live forward in
-/// progress.
-pub fn begin_forward(paths: &RunPaths, command_id: &str) -> Result<()> {
-    update(paths, |record| {
+/// Whether the reroute's own interrupt ended the run.
+pub fn interrupted_by_reroute(paths: &RunPaths, reservation: &Reservation) -> Result<bool> {
+    Ok(matches!(
+        interruption(paths, reservation)?,
+        Interruption::Ours
+    ))
+}
+
+/// The continuation of `paths` launched under `label`, if it was.
+pub fn labelled_continuation(paths: &RunPaths, label: &str) -> Result<Option<RunPaths>> {
+    let Some(runs) = paths.dir.parent() else {
+        return Ok(None);
+    };
+    let prefix = format!("{}-", crate::store::sanitize_label(label)?);
+    for entry in std::fs::read_dir(runs).with_context(|| format!("read {}", runs.display()))? {
+        let entry = entry?;
+        let handle = entry.file_name().to_string_lossy().into_owned();
+        if !handle.starts_with(&prefix) || handle == paths.handle {
+            continue;
+        }
+        let candidate = RunPaths::from_dir(handle, entry.path());
+        let Ok(meta) = candidate.read_meta() else {
+            continue;
+        };
+        if meta.label == label && meta.parent_handle.as_deref() == Some(paths.handle.as_str()) {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+/// The label a continuation of `handle` launched by command `command_id` is
+/// launched under: the run's own label, less a launch suffix, with a suffix
+/// fixed by the handle and command, so every attempt of one reroute shares it.
+pub fn continuation_label(label: &str, handle: &str, command_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let base = match label.rsplit_once('-') {
+        Some((base, suffix))
+            if !base.is_empty()
+                && suffix.len() == 12
+                && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            base
+        }
+        _ => label,
+    };
+    let digest = Sha256::digest(format!("{handle}\n{command_id}").as_bytes());
+    let suffix: String = digest
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{base}-{suffix}")
+}
+
+/// Reserve an interrupt-and-resume reroute of `paths`. Refuses a run already
+/// forwarded or reserved by another command; repeating the reserving command
+/// keeps its reservation.
+pub fn reserve(paths: &RunPaths, reservation: Reservation) -> Result<Reservation> {
+    let reserved = update(paths, |record| {
         if let Some(handle) = &record.forwarded_to {
             bail!("run {} already forwards to {handle}", paths.handle);
         }
-        if let Some(pending) = record.pending.as_ref().filter(|pending| pending.is_live()) {
-            bail!(
-                "run {} is already being rerouted by command {}",
-                paths.handle,
-                pending.command_id
-            );
+        if let Some(existing) = &record.reservation {
+            if existing.command_id != reservation.command_id {
+                bail!(
+                    "run {} is already being rerouted by command {}",
+                    paths.handle,
+                    existing.command_id
+                );
+            }
+            return Ok(existing.clone());
         }
-        let pid = std::process::id();
-        record.pending = Some(PendingForward {
-            command_id: command_id.to_owned(),
-            since: Utc::now(),
-            pid,
-            start_time_ticks: crate::process::process_start_time_ticks(pid),
-        });
-        Ok(())
+        record.reservation = Some(reservation.clone());
+        Ok(reservation.clone())
     })?;
     crate::events::emit_best_effort(
         paths,
         "forward-pending",
-        serde_json::json!({"command_id": command_id}),
+        serde_json::json!({"command_id": reserved.command_id, "label": reserved.label}),
     );
-    Ok(())
+    Ok(reserved)
 }
 
-/// Withdraw this process's pending forward of `paths`: the run's end is the
+/// Count a launch attempt of the reservation, answering it as it stands.
+pub fn begin_attempt(paths: &RunPaths, command_id: &str) -> Result<Option<Reservation>> {
+    update(paths, |record| {
+        Ok(record
+            .reservation
+            .as_mut()
+            .filter(|reservation| reservation.command_id == command_id)
+            .map(|reservation| {
+                reservation.attempts += 1;
+                reservation.clone()
+            }))
+    })
+}
+
+/// The reservation of `paths`, if it is `command_id`'s.
+pub fn reservation(paths: &RunPaths, command_id: &str) -> Result<Option<Reservation>> {
+    Ok(read(paths)?
+        .reservation
+        .filter(|reservation| reservation.command_id == command_id))
+}
+
+/// Record cancel `command_id` of the run at `paths` as a cancel of the work
+/// on a reservation carrying it over, unless it is the reservation's own
+/// interrupt, answering whether one took it.
+pub fn record_cancel(paths: &RunPaths, command_id: &str) -> Result<bool> {
+    if !record_path(paths).is_file() {
+        return Ok(false);
+    }
+    update(paths, |record| {
+        Ok(match record.reservation.as_mut() {
+            Some(reservation) if reservation.interrupt == command_id => false,
+            Some(reservation) => {
+                reservation.cancel.get_or_insert_with(|| CancelIntent {
+                    command_id: command_id.to_owned(),
+                    at: Utc::now(),
+                });
+                true
+            }
+            None => false,
+        })
+    })
+}
+
+/// Withdraw `command_id`'s reservation of `paths`: the run's end is the
 /// work's end.
-pub fn abandon_forward(paths: &RunPaths, command_id: &str, reason: &str) {
+pub fn abandon(paths: &RunPaths, command_id: &str, reason: &str) {
     let withdrawn = update(paths, |record| {
         let ours = record
-            .pending
+            .reservation
             .as_ref()
-            .is_some_and(|pending| pending.command_id == command_id);
+            .is_some_and(|reservation| reservation.command_id == command_id);
         if ours {
-            record.pending = None;
+            record.reservation = None;
         }
         Ok(ours)
     });
@@ -275,33 +638,81 @@ pub fn abandon_forward(paths: &RunPaths, command_id: &str, reason: &str) {
     }
 }
 
-/// Link `from` to `to`, the run continuing its work, record `change` on
-/// both, and end the pending forward. The continuing run's record starts
-/// with the whole history of the run it continues.
-pub fn complete_forward(from: &RunPaths, to: &RunPaths, change: &RouteChange) -> Result<()> {
-    let history = update(from, |record| {
-        record.forwarded_to = Some(to.handle.clone());
-        record.pending = None;
-        record.changes.push(change.clone());
-        Ok(record.changes.clone())
-    })?;
+/// Bind `to`, the continuation of `from`'s reservation: hand the completion
+/// watch over, write the continuation's history, then publish the link on
+/// `from`. A cancel the reservation received is carried to the continuation.
+/// Repeating it is harmless.
+pub fn complete(from: &RunPaths, to: &RunPaths, reservation: &Reservation) -> Result<()> {
+    let meta = to.read_meta()?;
+    let requested = reservation.route()?;
+    let previous = from.read_meta()?.route;
+    let fell_back = meta.route.model != requested.model || meta.route.effort != requested.effort;
+    let change = RouteChange {
+        at: Utc::now(),
+        command_id: reservation.command_id.clone(),
+        requester: reservation.requester.clone(),
+        from: (&previous).into(),
+        to: (&meta.route).into(),
+        applied: Applied::Resumed,
+        run: from.handle.clone(),
+        continued_by: Some(to.handle.clone()),
+        on_behalf_of: meta.arc.as_ref().and_then(|arc| arc.on_behalf_of.clone()),
+        reason: Some(reservation.reason.clone()),
+        requested: fell_back.then(|| (&requested).into()),
+    };
+    if let Some(watch) = from.read_completion_watch()? {
+        if let Err(error) = crate::watch::arm_completion_watch_for(to, watch.notify_target, false) {
+            eprintln!(
+                "warning: completion-watch-unarmed: run {}: {error:#}",
+                to.handle
+            );
+        }
+    }
+    let history = read(from)?.changes;
     update(to, |record| {
         record.forwarded_from = Some(from.handle.clone());
-        let own = std::mem::take(&mut record.changes);
-        record.changes = history;
-        record.changes.extend(own);
+        if !record
+            .changes
+            .iter()
+            .any(|known| known.command_id == change.command_id)
+        {
+            let own = std::mem::take(&mut record.changes);
+            record.changes = history.clone();
+            record.changes.push(change.clone());
+            record.changes.extend(own);
+        }
         Ok(())
     })?;
-    crate::events::emit_best_effort(
-        from,
-        "forwarded",
-        serde_json::json!({"to": to.handle, "command_id": change.command_id}),
-    );
-    crate::events::emit_best_effort(
-        to,
-        "route-changed",
-        serde_json::to_value(change).unwrap_or_default(),
-    );
+    let published = update(from, |record| {
+        if record.forwarded_to.is_some() {
+            return Ok(false);
+        }
+        record.forwarded_to = Some(to.handle.clone());
+        record.reservation = None;
+        record.changes.push(change.clone());
+        Ok(true)
+    })?;
+    if published {
+        crate::events::emit_best_effort(
+            from,
+            "forwarded",
+            serde_json::json!({"to": to.handle, "command_id": change.command_id}),
+        );
+        crate::events::emit_best_effort(
+            to,
+            "route-changed",
+            serde_json::to_value(&change).unwrap_or_default(),
+        );
+    }
+    if let Some(intent) = &reservation.cancel {
+        if to.read_exit()?.is_none() {
+            let _ = crate::process::cancel_run(
+                to,
+                &intent.command_id,
+                Some("cancelled while rerouted"),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -430,6 +841,20 @@ pub fn continuation_brief(
             "\n\nCommits you make from now on carry `Implemented-by: {new}` in place of `Implemented-by: {old}`."
         ));
     }
+    if let Some(message) = message.filter(|message| !message.trim().is_empty()) {
+        text.push_str("\n\n");
+        text.push_str(message);
+    }
+    text
+}
+
+/// The brief of a continuation that could not start under the route asked
+/// for, `requested`, and resumed the session under the route it had.
+pub fn kept_route_brief(requested: &Route, message: Option<&str>) -> String {
+    let mut text = format!(
+        "Your route was to change to {}#{}, which could not start, so it stays as it was. The previous turn was interrupted to apply it. Continue the task from where it stopped, using the state on disk and in this conversation; do not start it over.",
+        requested.model, requested.effort
+    );
     if let Some(message) = message.filter(|message| !message.trim().is_empty()) {
         text.push_str("\n\n");
         text.push_str(message);

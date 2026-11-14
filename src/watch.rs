@@ -313,16 +313,33 @@ pub fn run_completion_watcher(run_dir: &Path, attempt: u32) -> Result<()> {
     };
 
     // A rerouted run's end is not the work's: the run continuing it is
-    // watched for its caller, so this one wakes nobody.
+    // watched for the same session, and this watch yields to that one only
+    // once it is armed.
     loop {
         match crate::reroute::forward(&paths)? {
             crate::reroute::Forward::Pending => thread::sleep(Duration::from_millis(50)),
             crate::reroute::Forward::To(handle) => {
-                return revoke_completion_watch_attempt(
-                    &paths,
-                    attempt,
-                    &format!("rerouted to {handle}, whose watch reports the result"),
-                );
+                let (store, _) = crate::reroute::handoff_run(&paths.dir)?;
+                let next = crate::reroute::resolve(&store, &handle)?.paths;
+                return match hand_over(&next, &watch.notify_target) {
+                    Ok(()) => revoke_completion_watch_attempt(
+                        &paths,
+                        attempt,
+                        &format!(
+                            "rerouted to {}, whose watch for the same session reports the result",
+                            next.handle
+                        ),
+                    ),
+                    Err(error) => record_watch_failure(
+                        &paths,
+                        attempt,
+                        &format!(
+                            "rerouted to {}, whose watch could not be armed: {error:#}; watch it with: agent-delegate watch {} --notify {}",
+                            next.handle, next.handle, watch.notify_target.session_id
+                        ),
+                        DeliveryOutcome::NothingSent,
+                    ),
+                };
             }
             crate::reroute::Forward::None => break,
         }
@@ -1079,6 +1096,19 @@ fn record_queued(paths: &RunPaths, attempt: u32, exit: &ExitRecord) -> Result<()
 enum DeliveryOutcome {
     NothingSent,
     Uncertain,
+}
+
+/// Make sure `next`, the run continuing a watched run's work, is watched for
+/// `target`.
+fn hand_over(next: &RunPaths, target: &NotificationTarget) -> Result<()> {
+    match next.read_completion_watch()? {
+        Some(watch)
+            if watch.notify_target == *target && watch.state != CompletionWatchState::Failed =>
+        {
+            Ok(())
+        }
+        _ => arm_completion_watch_for(next, target.clone(), false).map(|_| ()),
+    }
 }
 
 fn record_watch_failure(

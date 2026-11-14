@@ -152,9 +152,15 @@ struct LiveReroute {
     /// The Arc coordinate the work is recorded under once it applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     on_behalf_of: Option<String>,
+    /// Written one at a time, each once the one before it is answered.
     requests: Vec<LiveRequest>,
-    /// `in-flight` until written, `sent` until answered, then `applied`,
-    /// `rejected` or `unconfirmed`.
+    /// How many of `requests` were written.
+    #[serde(default)]
+    written: usize,
+    /// `in-flight` until its first request is written, `sent` until the
+    /// backend's state is read back, then `applied` when that state is the
+    /// whole route asked for, `rejected` when a request was refused or the
+    /// state differs, or `unconfirmed` when an answer never came.
     outcome: String,
     #[serde(default)]
     detail: Option<String>,
@@ -1058,6 +1064,10 @@ pub fn serve_steers(
     Ok(())
 }
 
+/// How long a follow-up waits for the route lock a reader may hold briefly
+/// before it reads the run as being rerouted.
+const FOLLOW_UP_ROUTE_WAIT: Duration = Duration::from_secs(2);
+
 /// How long a live route change waits for the backend to answer it.
 const LIVE_REROUTE_WAIT: Duration = Duration::from_secs(30);
 
@@ -1104,11 +1114,20 @@ fn live_requests(
             if to.effort != from.effort {
                 settings.insert("effortLevel".into(), json!(to.effort));
             }
-            vec![LiveRequest {
-                id: id(""),
-                line: line(json!({"type":"control_request","request_id":id(""),
-                    "request":{"subtype":"apply_flag_settings","settings":settings}})),
-            }]
+            vec![
+                LiveRequest {
+                    id: id(""),
+                    line: line(json!({"type":"control_request","request_id":id(""),
+                        "request":{"subtype":"apply_flag_settings","settings":settings}})),
+                },
+                LiveRequest {
+                    id: id(":settings"),
+                    line: line(
+                        json!({"type":"control_request","request_id":id(":settings"),
+                        "request":{"subtype":"get_settings"}}),
+                    ),
+                },
+            ]
         }
         "pi" => {
             let mut requests = Vec::new();
@@ -1144,10 +1163,14 @@ pub struct LiveRerouteOutcome {
 }
 
 /// Ask the run's supervisor to switch its live session to `route`, and wait
-/// for the backend's answer. An applied change is recorded on the run by the
-/// supervisor before this returns: the route in force, the change in the
-/// route record and a `route-changed` event. Repeating a command id answers
-/// its recorded outcome.
+/// for the backend to confirm it. The change is built on the route in force
+/// once every earlier change has settled, and is `applied` only when the
+/// state the backend reads back is the whole of `route`; the supervisor then
+/// records it on the run before this returns: the route in force, the change
+/// in the route record and a `route-changed` event. A change the backend
+/// does not answer in time is settled `unconfirmed`. Repeating a command id
+/// answers its recorded outcome. The caller serializes route changes of one
+/// run ([`crate::reroute::RouteLock`]).
 pub fn request_live_reroute(
     paths: &RunPaths,
     command_id: &str,
@@ -1157,6 +1180,23 @@ pub fn request_live_reroute(
 ) -> Result<LiveRerouteOutcome> {
     if command_id.trim().is_empty() {
         bail!("command id must not be empty");
+    }
+    // An earlier change, of a command that did not live to see it settle,
+    // settles before this one is built on the route it leaves in force.
+    let settled_by = Instant::now() + LIVE_REROUTE_WAIT * 4;
+    loop {
+        let controls = read_controls(paths)?;
+        let earlier = controls.reroute.iter().find(|entry| {
+            entry.command_id != command_id && matches!(entry.outcome.as_str(), "in-flight" | "sent")
+        });
+        match earlier {
+            None => break,
+            Some(entry) if Instant::now() >= settled_by => bail!(
+                "an earlier route change ({}) has not settled; retry once it has",
+                entry.command_id
+            ),
+            Some(_) => thread::sleep(POLL),
+        }
     }
     let immediate = paths.with_cancel_lock(|| {
         let mut controls = read_controls(paths)?;
@@ -1186,6 +1226,7 @@ pub fn request_live_reroute(
             route: serde_json::to_value(route)?,
             on_behalf_of,
             requests: live_requests(backend, command_id, &meta.route, route)?,
+            written: 0,
             outcome: "in-flight".into(),
             detail: None,
             sent_at: None,
@@ -1196,7 +1237,7 @@ pub fn request_live_reroute(
     if let Some(outcome) = immediate {
         return Ok(outcome);
     }
-    let deadline = Instant::now() + LIVE_REROUTE_WAIT + Duration::from_secs(5);
+    let mut deadline = None;
     loop {
         let controls = read_controls(paths)?;
         let command = controls
@@ -1210,8 +1251,18 @@ pub fn request_live_reroute(
                 detail: command.detail.clone(),
             });
         }
+        let requests = u32::try_from(command.requests.len()).unwrap_or(u32::MAX);
+        let deadline = *deadline
+            .get_or_insert_with(|| Instant::now() + LIVE_REROUTE_WAIT * requests.saturating_add(1));
         if Instant::now() >= deadline {
-            bail!("the backend has not answered the route change; retry with the same command id to read its outcome");
+            settle_reroute(
+                paths,
+                command_id,
+                "unconfirmed",
+                Some("the run's supervisor did not carry the route change to the backend".into()),
+                None,
+            )?;
+            continue;
         }
         thread::sleep(POLL);
     }
@@ -1262,6 +1313,8 @@ fn settle_reroute(
                     run: paths.handle.clone(),
                     continued_by: None,
                     on_behalf_of: settled.on_behalf_of.clone(),
+                    reason: None,
+                    requested: None,
                 },
             )?;
         }
@@ -1304,87 +1357,46 @@ fn live_answer(
     })
 }
 
-/// Write pending live route changes to the backend's input and settle the
-/// ones it answered.
+/// Carry the oldest unsettled live route change one step: write its next
+/// request once the one before it is answered, and settle it when a request
+/// is refused, an answer is overdue, or the state read back is known. One
+/// change is carried at a time, so each is built on, and confirmed against,
+/// the route the one before it settled.
 fn serve_reroutes(paths: &RunPaths, backend: &str, stdin: &mut impl Write, controls: &Controls) {
-    for command in controls
+    let Some(command) = controls
         .reroute
         .iter()
-        .filter(|entry| entry.outcome == "in-flight")
-    {
-        let sent_at = chrono::Utc::now();
-        let written = command
-            .requests
-            .iter()
-            .try_for_each(|request| stdin.write_all(request.line.as_bytes()))
-            .and_then(|()| stdin.flush());
-        let _ = match written {
-            Ok(()) => paths.with_cancel_lock(|| {
-                let mut controls = read_controls(paths)?;
-                if let Some(entry) = controls
-                    .reroute
-                    .iter_mut()
-                    .find(|entry| entry.command_id == command.command_id)
-                {
-                    entry.outcome = "sent".into();
-                    entry.sent_at = Some(sent_at);
-                }
-                write_controls(paths, &controls)
-            }),
-            Err(error) => settle_reroute(
-                paths,
-                &command.command_id,
-                "rejected",
-                Some(format!("backend input failed: {error}")),
-                None,
-            ),
-        };
+        .find(|entry| matches!(entry.outcome.as_str(), "in-flight" | "sent"))
+    else {
+        return;
+    };
+    let records: Vec<serde_json::Value> = if command.written == 0 {
+        Vec::new()
+    } else {
+        tail_text(&paths.log, 1_048_576)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    };
+    let mut answers = Vec::new();
+    for request in command.requests.iter().take(command.written) {
+        match live_answer(backend, &records, &request.id) {
+            Some(answer) => answers.push((request.id.as_str(), answer)),
+            None => break,
+        }
     }
-    let sent: Vec<&LiveReroute> = controls
-        .reroute
-        .iter()
-        .filter(|entry| entry.outcome == "sent")
-        .collect();
-    if sent.is_empty() {
+    if let Some((_, Err(detail))) = answers.iter().find(|(_, answer)| answer.is_err()) {
+        let _ = settle_reroute(
+            paths,
+            &command.command_id,
+            "rejected",
+            Some(format!("the backend refused the route change: {detail}")),
+            None,
+        );
         return;
     }
-    let records: Vec<serde_json::Value> = tail_text(&paths.log, 1_048_576)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
-    for command in sent {
-        let mut answers = Vec::new();
-        for request in &command.requests {
-            match live_answer(backend, &records, &request.id) {
-                Some(answer) => answers.push((request.id.as_str(), answer)),
-                None => break,
-            }
-        }
-        if let Some((_, Err(detail))) = answers.iter().find(|(_, answer)| answer.is_err()) {
-            let _ = settle_reroute(
-                paths,
-                &command.command_id,
-                "rejected",
-                Some(format!("the backend refused the route change: {detail}")),
-                None,
-            );
-            continue;
-        }
-        if answers.len() == command.requests.len() {
-            let mismatch = (backend == "pi")
-                .then(|| pi_state_mismatch(command, &answers))
-                .flatten();
-            let (outcome, detail) = match mismatch {
-                Some(detail) => ("rejected", Some(detail)),
-                None => (
-                    "applied",
-                    Some("the backend confirmed the route change".to_owned()),
-                ),
-            };
-            let _ = settle_reroute(paths, &command.command_id, outcome, detail, None);
-            continue;
-        }
+    if answers.len() < command.written {
         if command.sent_at.is_some_and(|sent| {
             (chrono::Utc::now() - sent).to_std().unwrap_or_default() >= LIVE_REROUTE_WAIT
         }) {
@@ -1399,31 +1411,96 @@ fn serve_reroutes(paths: &RunPaths, backend: &str, stdin: &mut impl Write, contr
                 None,
             );
         }
+        return;
     }
+    if let Some(request) = command.requests.get(command.written) {
+        let sent_at = chrono::Utc::now();
+        let written = stdin
+            .write_all(request.line.as_bytes())
+            .and_then(|()| stdin.flush());
+        let _ = match written {
+            Ok(()) => paths.with_cancel_lock(|| {
+                let mut controls = read_controls(paths)?;
+                if let Some(entry) = controls
+                    .reroute
+                    .iter_mut()
+                    .find(|entry| entry.command_id == command.command_id)
+                {
+                    entry.written += 1;
+                    entry.outcome = "sent".into();
+                    entry.sent_at = Some(sent_at);
+                }
+                write_controls(paths, &controls)
+            }),
+            Err(error) => settle_reroute(
+                paths,
+                &command.command_id,
+                "rejected",
+                Some(format!("backend input failed: {error}")),
+                None,
+            ),
+        };
+        return;
+    }
+    let (outcome, detail) = match route_mismatch(backend, &command.route, &answers) {
+        Some(detail) => ("rejected", detail),
+        None => (
+            "applied",
+            "the backend reported the whole route in force".to_owned(),
+        ),
+    };
+    let _ = settle_reroute(paths, &command.command_id, outcome, Some(detail), None);
 }
 
-/// How Pi's state after a route change differs from the route asked for:
-/// Pi clamps a thinking level the model does not offer.
-fn pi_state_mismatch(
-    command: &LiveReroute,
+/// The names a route's model may be reported under.
+fn model_names(route: &serde_json::Value) -> Vec<&str> {
+    ["model", "backend_model", "canonical_model"]
+        .iter()
+        .filter_map(|key| route[*key].as_str())
+        .collect()
+}
+
+/// How the state a backend read back after a route change differs from
+/// `wanted`, the whole route asked for, or `None` when it is that route.
+/// Claude may substitute another model for the one asked for and still
+/// acknowledge the change, and Pi clamps a thinking level the model does not
+/// offer, so only the state read back confirms a change.
+fn route_mismatch(
+    backend: &str,
+    wanted: &serde_json::Value,
     answers: &[(&str, std::result::Result<serde_json::Value, String>)],
 ) -> Option<String> {
-    let state = answers
-        .iter()
-        .find(|(id, _)| id.ends_with(":state"))
-        .and_then(|(_, answer)| answer.as_ref().ok())?;
-    let model = state["model"]["id"].as_str().unwrap_or("");
-    let provider = state["model"]["provider"].as_str().unwrap_or("");
-    let level = state["thinkingLevel"].as_str().unwrap_or("");
-    let wanted = &command.route;
-    (model != wanted["model"].as_str().unwrap_or_default()
-        || provider != wanted["provider"].as_str().unwrap_or_default()
-        || level != wanted["effort"].as_str().unwrap_or_default())
-    .then(|| {
-        format!(
-            "Pi runs {provider}/{model} at thinking level {level:?} instead of the route asked for"
-        )
-    })
+    let state = answers.last().and_then(|(_, answer)| answer.as_ref().ok());
+    let effort = wanted["effort"].as_str().unwrap_or_default();
+    match backend {
+        "claude" => {
+            let applied = state.map(|answer| &answer["response"]["applied"]);
+            let Some(applied) = applied.filter(|applied| applied.is_object()) else {
+                return Some("Claude did not report the settings in force".to_owned());
+            };
+            let model = applied["model"].as_str().unwrap_or("");
+            let level = applied["effort"].as_str().unwrap_or("");
+            (!model_names(wanted).contains(&model) || level != effort)
+                .then(|| format!("Claude runs {model}#{level} instead of the route asked for"))
+        }
+        "pi" => {
+            let Some(state) = state else {
+                return Some("Pi did not report its state".to_owned());
+            };
+            let model = state["model"]["id"].as_str().unwrap_or("");
+            let provider = state["model"]["provider"].as_str().unwrap_or("");
+            let level = state["thinkingLevel"].as_str().unwrap_or("");
+            (!model_names(wanted).contains(&model)
+                || provider != wanted["provider"].as_str().unwrap_or_default()
+                || level != effort)
+                .then(|| {
+                    format!(
+                        "Pi runs {provider}/{model} at thinking level {level:?} instead of the route asked for"
+                    )
+                })
+        }
+        _ => Some(format!("{backend} has no live channel for a route change")),
+    }
 }
 
 /// Settle every live route change still waiting when the backend's input
@@ -1504,6 +1581,32 @@ pub fn request_follow_up_with_images(
     }
     let hash = digest(brief)?;
     let (requester, _) = capture_caller(None, None);
+    // Queueing a follow-up and reserving a reroute take the same lock, and
+    // each refuses while the other is pending: a follow-up resumes the
+    // session the reroute's continuation resumes too.
+    let route_lock = crate::reroute::RouteLock::acquire(paths, Instant::now() + FOLLOW_UP_ROUTE_WAIT)
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "refused: run {} is being rerouted; queue the follow-up once the reroute settles, on the run its handle forwards to then",
+                paths.handle
+            )
+        })?;
+    let record = crate::reroute::read(paths)?;
+    if let Some(next) = &record.forwarded_to {
+        bail!(
+            "refused: run {} was rerouted and its work continues in {next}; queue the follow-up there",
+            paths.handle
+        );
+    }
+    if let Some(reservation) = &record.reservation {
+        if crate::reroute::recover(paths, &route_lock)? != crate::reroute::Forward::None {
+            bail!(
+                "refused: run {} is being rerouted by command {}; queue the follow-up on the run its handle forwards to once it does",
+                paths.handle,
+                reservation.command_id
+            );
+        }
+    }
     let selected = paths.with_cancel_lock(|| {
         let mut controls = read_controls(paths)?;
         reconcile_follow_ups(paths, &mut controls, None)?;
@@ -1879,11 +1982,13 @@ mod reroute_tests {
             .collect()
     }
 
-    /// Claim: Claude's live change carries only what changed, in one
-    /// `apply_flag_settings` request. Rejects settings that restate an
-    /// unchanged model, which would reset a model the session switched to.
+    /// Claim: Claude's live change is the settings that change, in one
+    /// `apply_flag_settings` request, followed by a `get_settings` that reads
+    /// back what is in force. Rejects a change taken as applied on the
+    /// acknowledgement alone, which Claude gives even when it substitutes
+    /// another model.
     #[test]
-    fn claude_is_sent_only_the_settings_that_change() {
+    fn claude_is_sent_the_change_then_asked_what_is_in_force() {
         let from = route("invented-alpha", "high");
         let requests =
             live_requests("claude", "c1", &from, &route("invented-alpha", "low")).unwrap();
@@ -1892,7 +1997,9 @@ mod reroute_tests {
             [
                 json!({"type": "control_request", "request_id": "reroute:c1",
                     "request": {"subtype": "apply_flag_settings",
-                                "settings": {"effortLevel": "low"}}})
+                                "settings": {"effortLevel": "low"}}}),
+                json!({"type": "control_request", "request_id": "reroute:c1:settings",
+                    "request": {"subtype": "get_settings"}})
             ]
         );
         let requests =
@@ -1901,6 +2008,43 @@ mod reroute_tests {
             lines(&requests)[0]["request"]["settings"],
             json!({"model": "invented-beta"})
         );
+    }
+
+    /// Claim: a Claude change is confirmed only when the settings read back
+    /// apply the whole route asked for. Rejects recording a route whose
+    /// model Claude stepped down, or whose settings it did not report.
+    #[test]
+    fn claude_settings_read_back_confirm_the_whole_route() {
+        let wanted = json!({"model": "invented-alpha", "effort": "low", "provider": "fixture"});
+        let settings = |model: &str, effort: &str| {
+            Ok(
+                json!({"subtype": "success", "request_id": "reroute:c:settings",
+                      "response": {"applied": {"model": model, "effort": effort}}}),
+            )
+        };
+        assert_eq!(
+            route_mismatch(
+                "claude",
+                &wanted,
+                &[("reroute:c:settings", settings("invented-alpha", "low"))]
+            ),
+            None
+        );
+        let stepped = route_mismatch(
+            "claude",
+            &wanted,
+            &[("reroute:c:settings", settings("invented-lesser", "low"))],
+        );
+        assert!(stepped.is_some_and(|detail| detail.contains("invented-lesser#low")));
+        assert!(route_mismatch(
+            "claude",
+            &wanted,
+            &[(
+                "reroute:c:settings",
+                Ok(json!({"subtype": "success", "response": {}}))
+            )]
+        )
+        .is_some());
     }
 
     /// Claim: Pi switches the model only when it changes, always sets the
@@ -1935,16 +2079,7 @@ mod reroute_tests {
     /// recorded as the route in force.
     #[test]
     fn a_clamped_pi_state_is_a_mismatch() {
-        let command = LiveReroute {
-            command_id: "p".into(),
-            requester: None,
-            route: json!({"model": "invented-alpha", "provider": "fixture", "effort": "high"}),
-            on_behalf_of: None,
-            requests: Vec::new(),
-            outcome: "sent".into(),
-            detail: None,
-            sent_at: None,
-        };
+        let wanted = json!({"model": "invented-alpha", "provider": "fixture", "effort": "high"});
         let state = |level: &str| {
             Ok(
                 json!({"model": {"id": "invented-alpha", "provider": "fixture"},
@@ -1952,10 +2087,10 @@ mod reroute_tests {
             )
         };
         assert_eq!(
-            pi_state_mismatch(&command, &[("reroute:p:state", state("high"))]),
+            route_mismatch("pi", &wanted, &[("reroute:p:state", state("high"))]),
             None
         );
-        let mismatch = pi_state_mismatch(&command, &[("reroute:p:state", state("medium"))]);
+        let mismatch = route_mismatch("pi", &wanted, &[("reroute:p:state", state("medium"))]);
         assert!(mismatch.is_some_and(|detail| detail.contains("\"medium\"")));
     }
 
