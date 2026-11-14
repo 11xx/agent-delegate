@@ -1073,11 +1073,14 @@ several runs with repeated `--run`, or select runs by exact
 uses `agent-delegate-run-event/3` and carries `schema`, `handle`, `seq`, `id`
 (`HANDLE#SEQ`), UTC `ts`, CU `attempt` (1 otherwise), `kind`, `caller`, and an
 object `data`. Dispatch records the route including selection kind and
-`route_version`, backend, mode, parent, label, repo, caller, and Arc change.
-`--caller-harness` and `--caller-session` on dispatch override harness session
-variables; an ambiguous environment records candidates and leaves `caller`
-null. A Claude caller's messaging socket is retained as `inbox` only when the
-environment session matches the recorded caller session.
+`route_version`, backend, mode, parent, label, repo, caller, `t3_thread`, and
+Arc change. `--caller-harness` and `--caller-session` on dispatch override
+harness session variables; an ambiguous environment records candidates and
+leaves `caller` null. A Claude caller's messaging socket is retained as
+`inbox` only when the environment session matches the recorded caller
+session. `t3_thread` is the T3 Code thread the dispatch ran in, from
+`T3CODE_THREAD_ID`; it is recorded beside the caller, never in the
+launch-parent marker, and a backend child does not inherit the variable.
 
 A run whose dispatch records a caller hands its backend a prompt whose first
 line is tapes' launch-parent marker naming that caller, with the brief after

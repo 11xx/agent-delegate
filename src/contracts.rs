@@ -360,10 +360,12 @@ events [--run HANDLE...] [--caller-session SESSION] [--after HANDLE#SEQ] [--curs
 prints JSON lines from agent-delegate-run-event/3. Each event has handle,
 monotonic seq, HANDLE#SEQ id, UTC ts, attempt, kind, caller and object data.
 Dispatch includes the route and its selection kind and route_version, backend,
-mode, parent, label, repo, caller and Arc change. Dispatch flags
+mode, parent, label, repo, caller, t3_thread and Arc change. Dispatch flags
 --caller-harness and --caller-session override harness variables; ambiguous
 variables keep candidates and leave caller null. A Claude caller records its
-messaging socket as inbox only when its environment session matches. Lifecycle kinds are dispatched, started,
+messaging socket as inbox only when its environment session matches.
+t3_thread is the T3 Code thread from T3CODE_THREAD_ID, recorded beside the
+caller and never in the launch-parent marker. Lifecycle kinds are dispatched, started,
 executor-identified, first-output, stalled, cancel-requested, exited,
 cancelled, launch-failed and executor-lost. Exactly one terminal kind (exited,
 cancelled, launch-failed or executor-lost) may occur; only non-lifecycle kinds
