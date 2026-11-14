@@ -932,8 +932,12 @@ pub struct RunMeta {
     pub caller: Option<crate::events::Caller>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caller_candidates: Vec<crate::events::Caller>,
-    /// The T3 Code thread the run was dispatched from, when its dispatching
-    /// process ran in one.
+    /// Who is told when the run ends, apart from its caller
+    /// ([`crate::events::Consumer`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumer: Option<crate::events::Consumer>,
+    /// The T3 Code thread the run is shown in: its T3 consumer of record, or
+    /// the thread its dispatching process ran in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t3_thread: Option<String>,
     #[serde(default)]
@@ -1019,6 +1023,8 @@ struct RunMetaJson {
     #[serde(default)]
     caller_candidates: Vec<crate::events::Caller>,
     #[serde(default)]
+    consumer: Option<crate::events::Consumer>,
+    #[serde(default)]
     t3_thread: Option<String>,
     #[serde(default)]
     session_id: Option<String>,
@@ -1086,6 +1092,7 @@ impl From<RunMetaJson> for RunMeta {
             label: meta.label,
             caller: meta.caller,
             caller_candidates: meta.caller_candidates,
+            consumer: meta.consumer,
             t3_thread: meta.t3_thread,
             session_id: meta.session_id,
             child_pid: meta.child_pid,
@@ -2317,6 +2324,7 @@ mod tests {
             label: "round-trip".to_owned(),
             caller: None,
             caller_candidates: Vec::new(),
+            consumer: None,
             t3_thread: None,
             session_id: Some("session".to_owned()),
             child_pid: Some(42),
@@ -2372,6 +2380,7 @@ mod tests {
             label: "original".to_owned(),
             caller: None,
             caller_candidates: Vec::new(),
+            consumer: None,
             t3_thread: None,
             session_id: None,
             child_pid: None,

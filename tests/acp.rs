@@ -841,10 +841,8 @@ fn t3_and_plain_prompts_yield_task_directive_and_brief() {
             brief_path.display().to_string(),
             "--repo",
             cwd,
-            "--caller-harness",
-            "acp",
-            "--caller-session",
-            wrapped,
+            "--consumer",
+            format!("acp:{wrapped}"),
             "--receipt",
             plan["receipt"]
         ])
@@ -896,7 +894,7 @@ fn t3_and_plain_prompts_yield_task_directive_and_brief() {
     );
     assert_eq!(plan["args"][7], "--label");
     assert_eq!(plan["args"][8], plan["label"]);
-    assert_eq!(plan["args"].as_array().unwrap().len(), 19);
+    assert_eq!(plan["args"].as_array().unwrap().len(), 17);
 
     let plain = front.new_session(&cwd);
     front.select(&plain, "claude/implement");
@@ -909,7 +907,7 @@ fn t3_and_plain_prompts_yield_task_directive_and_brief() {
     assert_eq!(plan["brief"], "Do the plain thing.");
     assert_eq!(plan["args"][5], "--label");
     assert!(plan["args"][6].as_str().unwrap().starts_with("plain-"));
-    assert_eq!(plan["args"].as_array().unwrap().len(), 17);
+    assert_eq!(plan["args"].as_array().unwrap().len(), 15);
     front.close();
 }
 
@@ -1010,10 +1008,8 @@ fn the_run_directive_yields_arguments_run_accepts() {
             "--no-steerable",
             "--brief",
             brief,
-            "--caller-harness",
-            "acp",
-            "--caller-session",
-            accepted,
+            "--consumer",
+            format!("acp:{accepted}"),
             "--receipt",
             plan["receipt"]
         ])
@@ -2230,11 +2226,12 @@ mod libc_signal {
     pub const TERM: u32 = 15;
 }
 
-/// Claim: a run the front launches is dispatched by the T3 thread, so the
-/// harness session the front runs in gets no completion delivery of it,
-/// and the front records the thread's consumer taking the result when it
-/// shows the outcome. Rejects a run whose caller is the surrounding harness
-/// session, which that session's adapter would deliver a second time.
+/// Claim: a run the front launches names the T3 thread as its consumer of
+/// record and no origin caller, even inside a harness session, so that
+/// session's adapters never deliver it; the front acknowledges consumer
+/// `t3` and records the stage against the thread when it shows the outcome.
+/// Rejects a run that takes the surrounding harness session as its origin
+/// or its consumer.
 #[test]
 fn a_front_launched_run_has_no_second_completion_delivery() {
     let fixture = Fixture::new();
@@ -2249,7 +2246,9 @@ fn a_front_launched_run_has_no_second_completion_delivery() {
     let [handle] = <[String; 1]>::try_from(fixture.handles(&session)).unwrap();
     fixture.wait_exit(&handle);
     let meta = fixture.meta(&handle);
-    assert_eq!(meta["caller"], json!({"harness": "t3", "session": thread}));
+    assert!(meta["caller"].is_null(), "{meta}");
+    assert_eq!(meta["consumer"], json!({"kind": "t3", "id": thread}));
+    assert_eq!(meta["t3_thread"], thread);
     let attached = fixture
         .command()
         .args([
@@ -2277,6 +2276,45 @@ fn a_front_launched_run_has_no_second_completion_delivery() {
         stage["data"]["caller"],
         json!({"harness": "t3", "session": thread})
     );
+    front.close();
+}
+
+/// Claim: a directive's `--caller-harness` and `--caller-session` are the
+/// run's origin, passed to `run` once, while the thread stays its consumer
+/// of record, so the origin's adapters still deliver nothing. Rejects a
+/// launch that appends a second caller pair, and an origin that becomes the
+/// consumer.
+#[test]
+fn a_directive_caller_is_the_origin_and_the_thread_the_consumer() {
+    let fixture = Fixture::new();
+    let thread = "thread:fixture-origin";
+    let lead = "30000000-0000-4000-8000-0000000000ab";
+    let mut front = fixture.start_launching(&[("T3CODE_THREAD_ID", thread)]);
+    let session = launching_session(&mut front, &fixture);
+    let directive =
+        format!("agent-delegate: run --caller-harness claude --caller-session {lead}\nlook around");
+    let answer = front.prompt(&session, text_prompt(&directive));
+    assert_eq!(answer["stopReason"], "end_turn", "{answer}");
+    let [handle] = <[String; 1]>::try_from(fixture.handles(&session))
+        .unwrap_or_else(|_| panic!("{}", front.agent_text(&session)));
+    let meta = fixture.meta(&handle);
+    assert_eq!(meta["caller"]["harness"], "claude", "{meta}");
+    assert_eq!(meta["caller"]["session"], lead);
+    assert_eq!(meta["consumer"], json!({"kind": "t3", "id": thread}));
+    fixture.wait_exit(&handle);
+    let attached = fixture
+        .command()
+        .args([
+            "attach",
+            "--caller-session",
+            lead,
+            "--consumer",
+            "native-tasks",
+        ])
+        .output()
+        .unwrap();
+    assert!(attached.status.success(), "{attached:?}");
+    assert_eq!(String::from_utf8_lossy(&attached.stdout), "");
     front.close();
 }
 
@@ -2342,10 +2380,8 @@ fn a_prompt_on_a_run_without_live_input_is_queued_as_a_follow_up() {
     assert_eq!(handles[0], first);
     let resumed = fixture.meta(&handles[1]);
     assert_eq!(resumed["parent_handle"], first);
-    assert_eq!(
-        resumed["caller"],
-        json!({"harness": "acp", "session": session})
-    );
+    assert!(resumed["caller"].is_null(), "{resumed}");
+    assert_eq!(resumed["consumer"], json!({"kind": "acp", "id": session}));
     assert_eq!(fixture.exit(&first).unwrap()["status"], 0);
     front.close();
 }

@@ -116,6 +116,9 @@ pub struct StatusSignals {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review: Option<serde_json::Value>,
     pub handle: String,
+    /// Who is told when the run ends, apart from its caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consumer: Option<crate::events::Consumer>,
     pub process: String,
     pub log: String,
     pub first_output: String,
@@ -227,6 +230,9 @@ pub fn render_status(signals: &StatusSignals) -> String {
         signals.backend_session_file,
         signals.exit,
     );
+    if let Some(consumer) = &signals.consumer {
+        report.push_str(&format!("consumer: {consumer}\n"));
+    }
     report.push_str(&format!("steering: {}\n", signals.steering.render()));
     if let Some(placement) = &signals.supervisor_unit {
         report.push_str(&format!("supervisor unit: {}\n", placement.render()));
@@ -376,6 +382,7 @@ fn build_status_signals(
         author: meta.route.author.clone(),
         review: meta.route.review.clone(),
         handle: paths.handle.clone(),
+        consumer: meta.consumer.clone(),
         process,
         log,
         first_output,
@@ -1221,6 +1228,7 @@ mod tests {
                 label: "status".to_owned(),
                 caller: None,
                 caller_candidates: Vec::new(),
+                consumer: None,
                 t3_thread: None,
                 session_id: None,
                 child_pid: Some(0),

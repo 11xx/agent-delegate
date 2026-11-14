@@ -850,11 +850,14 @@ naming this executable, for T3's settings; it writes nothing:
 ### A front, not a supervisor
 
 Every run the front starts is an ordinary run in the run store, launched by
-this executable's own `run` or `resume` with a [launch receipt](#run) and
-dispatched with the T3 thread as its caller, or with the ACP session outside
-T3 (see [`events`](#events)). The thread is the run's completion consumer:
-no harness adapter delivers the run's result anywhere else, and the front
-acknowledges consumer `t3` (or `acp`) when it shows the outcome. A run keeps
+this executable's own `run` or `resume` with a [launch receipt](#run), with
+the T3 thread as its consumer of record (`--consumer t3:THREAD`), or the ACP
+session outside T3 (see [`events`](#events)): no harness adapter delivers
+the run's result anywhere else, and the front acknowledges consumer `t3` (or
+`acp`) when it shows the outcome. The run records no caller unless the
+first prompt's directive names one with `--caller-harness` and
+`--caller-session`, which pass to `run` as given; the harness session the
+front itself may run inside is never taken for it. A run keeps
 going when the front exits; closing the front stops no run except through
 the cancel window below. No T3 variable reaches a run's backend, and T3's
 MCP credential reaches no process the front starts.
@@ -879,7 +882,8 @@ brief. Its first line may be a directive instead:
   `--label`, `--repo`, `--arc --change ID` or `--memory-max`. A flag that
   chooses the route or the brief (`--profile`, `--backend`, `--variant`,
   `--model`, `--effort`, `--provider`, `--reason`, `--operator-named`,
-  `--brief`) is refused: the route is chosen in the client.
+  `--brief`) is refused: the route is chosen in the client. So are
+  `--consumer` and `--receipt`, which the front sets itself.
 - `agent-delegate: handle <HANDLE>` fronts an existing run: the turn follows
   it from its first row until it ends, or replays it when it has ended.
 
@@ -1193,24 +1197,30 @@ uses `agent-delegate-run-event/3` and carries `schema`, `handle`, `seq`, `id`
 (`HANDLE#SEQ`), UTC `ts`, CU `attempt` (1 otherwise), `kind`, `caller`, and an
 object `data`. Dispatch records the route including selection kind and
 `route_version`, backend, mode, parent, label, repo, caller, `t3_thread`, and
-Arc change. `--caller-harness` and `--caller-session` on dispatch override
-harness session variables; an ambiguous environment records candidates and
-leaves `caller` null. A Claude caller's messaging socket is retained as
-`inbox` only when the environment session matches the recorded caller
-session. `t3_thread` is the T3 Code thread the run is shown in: the caller
-itself when the caller is a T3 thread, else the thread the dispatch ran in,
-from `T3CODE_THREAD_ID`. It is recorded beside the caller, never in the
+Arc change, and the consumer of record when the run has one.
+`--caller-harness` and `--caller-session` on dispatch override harness
+session variables; an ambiguous environment records candidates and leaves
+`caller` null. A Claude caller's messaging socket is retained as `inbox`
+only when the environment session matches the recorded caller session.
+`t3_thread` is the T3 Code thread the run is shown in: the consumer of
+record when it is a T3 thread, else the thread the dispatch ran in, from
+`T3CODE_THREAD_ID`. It is recorded beside the caller, never in the
 launch-parent marker, and a backend child does not inherit the variable.
 
-A caller whose harness is `t3` is a T3 Code thread, and its session is the
-thread's ID; one whose harness is `acp` is an ACP session with no T3 thread,
-named by its session ID. The [ACP front](#acp-front) dispatches
-every run it starts with one of the two. Such a run belongs to that thread
-or session: no harness adapter selects it, no completion watch is armed for
-it, and the front acknowledges the consumer named by the caller's harness
-(`t3` or `acp`) when it shows the run's outcome. Its `resume` and `fork`, and
-the resume a queued `follow-up` starts, keep that caller unless they name
-their own.
+The caller is the harness session that dispatched the run: the
+launch-parent marker, [`evidence`](#evidence), `attach` and delivery
+attribution read it. Who is told when the run ends is recorded apart, as
+its consumer of record, set by `run --consumer KIND:ID` and shown by
+`status` and the dispatch event as `{"kind": KIND, "id": ID}`. A run with a
+consumer of record is delivered only to it: every completion adapter (the
+Codex watch and hook, `attach`, `events` and `ack` selecting by
+`--caller-session`) serving another session skips the run, whoever its
+caller is, and a dispatch arms no completion watch for it. A run without one
+is delivered by its caller's adapters. `resume`, `fork`, `rerun` and the
+resume a queued `follow-up` starts keep the consumer of record, while each
+records the caller that dispatched it. The [ACP front](#acp-front) gives
+every run it starts the consumer `t3:THREAD`, or `acp:SESSION` outside a T3
+thread, and acknowledges consumer `t3` or `acp` when it shows the outcome.
 
 A run whose dispatch records a caller hands its backend a prompt whose first
 line is tapes' launch-parent marker naming that caller, with the brief after

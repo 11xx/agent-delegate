@@ -289,6 +289,26 @@ impl Fixture {
         serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
     }
 
+    fn events(&self, handle: &str) -> Vec<serde_json::Value> {
+        fs::read_to_string(
+            self.state
+                .join("agent-delegate/runs")
+                .join(handle)
+                .join("events.jsonl"),
+        )
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+    }
+
+    /// The JSON line a command prints.
+    fn json(&self, args: &[&str]) -> serde_json::Value {
+        let output = self.command().args(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
     fn wait_for_session(&self, handle: &str) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while self.meta(handle)["session_id"].is_null() {
@@ -480,48 +500,114 @@ fn a_run_inside_a_t3_thread_records_the_thread_beside_its_caller() {
     assert_eq!(dispatched["data"]["t3_thread"], T3_THREAD);
 }
 
-/// Claim: a run dispatched by a T3 thread is shown in that thread: it
-/// records the thread as where it is shown, hands the backend the brief with
-/// no launch-parent marker, and its resume keeps the thread as its caller
-/// even when the resuming process runs in a Codex thread, arming no watch
-/// there. Rejects a resume that takes the Codex thread as its caller, which
-/// would deliver the result to that thread as well as to T3.
+/// Claim: a run records who dispatched it and who is told when it ends
+/// separately. `--consumer t3:THREAD` sets the consumer of record and the T3
+/// thread beside the origin caller the marker names; the dispatch event and
+/// status show the consumer; resume, fork, rerun and a follow-up keep it
+/// while each records its own origin; and no harness adapter of the origin
+/// session delivers the run. Rejects a consumer that replaces the origin, is
+/// lost on a continuation, or leaves the origin's adapters delivering.
 #[test]
-fn a_run_dispatched_by_a_t3_thread_keeps_it_as_caller_across_a_resume() {
+fn the_consumer_of_record_is_kept_apart_from_the_origin_across_continuations() {
     let fixture = Fixture::new();
+    let consumer = serde_json::json!({"kind": "t3", "id": T3_THREAD});
+    let named = format!("t3:{T3_THREAD}");
     let parent = fixture.launch(fixture.run("claude").args([
         "--caller-harness",
-        "t3",
+        "claude",
         "--caller-session",
-        T3_THREAD,
+        CLAUDE_CALLER,
+        "--consumer",
+        &named,
     ]));
     let [received] = <[Received; 1]>::try_from(fixture.received("claude", 1)).unwrap();
-    assert_eq!(received.stdin, BRIEF);
+    assert_eq!(received.stdin, marked("claude", CLAUDE_CALLER, BRIEF));
     let meta = fixture.meta(&parent);
-    assert_eq!(meta["caller"]["harness"], "t3");
-    assert_eq!(meta["caller"]["session"], T3_THREAD);
+    assert_eq!(meta["caller"]["harness"], "claude", "{meta}");
+    assert_eq!(meta["caller"]["session"], CLAUDE_CALLER);
+    assert_eq!(meta["consumer"], consumer);
     assert_eq!(meta["t3_thread"], T3_THREAD);
+    let dispatched = fixture
+        .events(&parent)
+        .into_iter()
+        .find(|event| event["kind"] == "dispatched")
+        .expect("a dispatched event");
+    assert_eq!(dispatched["data"]["consumer"], consumer);
+    let status = fixture.json(&["status", &parent, "--json"]);
+    assert_eq!(status["signals"]["consumer"], consumer, "{status}");
+    for selection in [
+        vec![
+            "attach",
+            "--caller-session",
+            CLAUDE_CALLER,
+            "--consumer",
+            "native-tasks",
+        ],
+        vec!["events", "--caller-session", CLAUDE_CALLER],
+    ] {
+        let output = fixture.command().args(&selection).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!stdout.contains(&parent), "{selection:?}: {stdout}");
+    }
     fixture.wait_for_session(&parent);
     fixture.wait(&parent);
 
     let output = fixture
         .command()
         .env("CODEX_THREAD_ID", CODEX_CALLER)
-        .arg("resume")
-        .arg(&parent)
-        .arg("--brief")
+        .args(["resume", &parent, "--brief"])
         .arg(&fixture.brief)
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(!stdout.contains("watch:"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("completion goes to consumer t3:{T3_THREAD}")),
+        "{stdout}"
+    );
     let resumed = handle(&output);
     let meta = fixture.meta(&resumed);
-    assert_eq!(meta["caller"]["harness"], "t3", "{meta}");
-    assert_eq!(meta["caller"]["session"], T3_THREAD);
+    assert_eq!(meta["caller"]["harness"], "codex", "{meta}");
+    assert_eq!(meta["consumer"], consumer, "resume");
     assert_eq!(meta["t3_thread"], T3_THREAD);
     fixture.wait(&resumed);
+
+    let forked = fixture.launch(
+        fixture
+            .command()
+            .args(["fork", &parent, "--brief"])
+            .arg(&fixture.brief),
+    );
+    assert_eq!(fixture.meta(&forked)["consumer"], consumer, "fork");
+    fixture.wait(&forked);
+
+    let followed = fixture.json(&[
+        "follow-up",
+        &parent,
+        "--brief",
+        fixture.brief.to_str().unwrap(),
+        "--json",
+    ]);
+    let next = followed["new_handle"]
+        .as_str()
+        .expect("an applied follow-up");
+    assert_eq!(fixture.meta(next)["consumer"], consumer, "follow-up");
+    fixture.wait(next);
+
+    let silent = fixture.launch(
+        fixture
+            .run("claude")
+            .args(["--consumer", &named, "--first-output-timeout", "0"])
+            .env("FAKE_SILENT", "1"),
+    );
+    let rerun = fixture.launch(
+        fixture
+            .command()
+            .args(["rerun", &silent])
+            .env("FAKE_SILENT", "1"),
+    );
+    assert_eq!(fixture.meta(&rerun)["consumer"], consumer, "rerun");
 }
 
 /// Claim: a resume's prompt opens with the marker naming the session that

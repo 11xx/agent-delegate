@@ -68,6 +68,7 @@ impl StoreFixture {
                 label: label.to_owned(),
                 caller: None,
                 caller_candidates: Vec::new(),
+                consumer: None,
                 t3_thread: None,
                 session_id: None,
                 child_pid: None,

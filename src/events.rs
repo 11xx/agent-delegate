@@ -195,26 +195,76 @@ pub fn capture_t3_thread() -> Option<String> {
         .filter(|thread| !thread.is_empty())
 }
 
-/// The harness name of a caller that is a T3 Code thread: a run the ACP
-/// front starts is dispatched by the thread it is shown in, so the thread,
-/// not a harness session, takes its result.
-pub const T3_HARNESS: &str = "t3";
-
-/// The harness name of a caller that is an ACP session with no T3 thread.
-pub const ACP_HARNESS: &str = "acp";
-
-/// Whether the ACP front dispatched by `caller`: a T3 thread or an ACP
-/// session, whose runs no harness adapter delivers.
-pub fn is_front_caller(caller: &Caller) -> bool {
-    matches!(caller.harness.as_str(), T3_HARNESS | ACP_HARNESS)
+/// Who is told when a run ends, recorded apart from the caller that
+/// dispatched it: `run --consumer KIND:ID`. A run with one is delivered only
+/// to it: every completion adapter serving another session skips the run,
+/// whoever its caller is. A run without one is delivered by its caller's
+/// adapters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Consumer {
+    /// What kind of consumer it is, such as [`T3_CONSUMER`] or
+    /// [`ACP_CONSUMER`].
+    pub kind: String,
+    /// The consumer's own id, such as a T3 thread or an ACP session.
+    pub id: String,
 }
 
-/// The T3 thread a run dispatched by `caller` is shown in: the caller itself
-/// when it is a T3 thread, else the thread the dispatching process runs in.
-pub fn t3_thread_of(caller: Option<&Caller>) -> Option<String> {
-    caller
-        .filter(|caller| caller.harness == T3_HARNESS)
-        .map(|caller| caller.session.clone())
+/// The consumer kind of a T3 Code thread, whose id is the thread.
+pub const T3_CONSUMER: &str = "t3";
+
+/// The consumer kind of an ACP session outside T3, whose id is the session.
+pub const ACP_CONSUMER: &str = "acp";
+
+impl Consumer {
+    /// Parse `KIND:ID`: a kind of lowercase letters, digits and hyphens, and
+    /// a non-empty id, which may itself contain colons.
+    pub fn parse(text: &str) -> std::result::Result<Self, String> {
+        let (kind, id) = text
+            .split_once(':')
+            .ok_or_else(|| format!("{text:?} is not KIND:ID"))?;
+        if kind.is_empty()
+            || !kind
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            return Err(format!(
+                "consumer kind {kind:?} must be lowercase letters, digits and hyphens"
+            ));
+        }
+        if id.trim().is_empty() {
+            return Err("the consumer id is empty".to_owned());
+        }
+        Ok(Self {
+            kind: kind.to_owned(),
+            id: id.to_owned(),
+        })
+    }
+}
+
+impl std::fmt::Display for Consumer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.kind, self.id)
+    }
+}
+
+/// Whether a completion adapter serving `session` may deliver a run whose
+/// consumer of record is `consumer`: one without a consumer of record, or
+/// whose consumer is that session.
+pub fn delivers_to(consumer: Option<&Consumer>, session: &str) -> bool {
+    consumer.is_none_or(|consumer| consumer.id == session)
+}
+
+/// The consumer of record a dispatch event's data names, if any.
+pub fn consumer_in(data: &Value) -> Option<Consumer> {
+    serde_json::from_value(data.get("consumer")?.clone()).ok()
+}
+
+/// The T3 thread a run is shown in: its consumer of record when that is a T3
+/// thread, else the thread the dispatching process runs in.
+pub fn t3_thread_of(consumer: Option<&Consumer>) -> Option<String> {
+    consumer
+        .filter(|consumer| consumer.kind == T3_CONSUMER)
+        .map(|consumer| consumer.id.clone())
         .or_else(capture_t3_thread)
 }
 
@@ -944,7 +994,7 @@ fn transition(
 }
 
 pub fn dispatch(paths: &RunPaths, meta: &RunMeta) -> Result<()> {
-    let mut data = json!({"route": meta.route, "backend": meta.backend, "mode": meta.mode, "parent_handle": meta.parent_handle, "rerouted_from": meta.rerouted_from, "label": meta.label, "repo": meta.repo, "caller": meta.caller, "caller_candidates": meta.caller_candidates, "t3_thread": meta.t3_thread, "arc_change": meta.arc.as_ref().and_then(|arc| arc.change.clone()), "memory": meta.memory});
+    let mut data = json!({"route": meta.route, "backend": meta.backend, "mode": meta.mode, "parent_handle": meta.parent_handle, "rerouted_from": meta.rerouted_from, "label": meta.label, "repo": meta.repo, "caller": meta.caller, "caller_candidates": meta.caller_candidates, "consumer": meta.consumer, "t3_thread": meta.t3_thread, "arc_change": meta.arc.as_ref().and_then(|arc| arc.change.clone()), "memory": meta.memory});
     if meta.codex_daemon.is_some() {
         data["execution"] = json!("codex-daemon");
         data["process_ownership"] = json!("transport-only");
@@ -1297,7 +1347,7 @@ fn legacy(paths: &RunPaths) -> Result<Vec<RunEvent>> {
         attempt,
         kind: "dispatched".into(),
         caller: meta.caller.clone(),
-        data: json!({"route": meta.route, "backend": meta.backend, "mode": meta.mode, "parent_handle": meta.parent_handle, "label": meta.label, "repo": meta.repo, "caller": meta.caller, "t3_thread": meta.t3_thread, "arc_change": meta.arc.as_ref().and_then(|arc| arc.change.clone())}),
+        data: json!({"route": meta.route, "backend": meta.backend, "mode": meta.mode, "parent_handle": meta.parent_handle, "label": meta.label, "repo": meta.repo, "caller": meta.caller, "consumer": meta.consumer, "t3_thread": meta.t3_thread, "arc_change": meta.arc.as_ref().and_then(|arc| arc.change.clone())}),
         synthesized: true,
     }];
     if let Some(exit) = paths.read_exit_unchecked()? {
@@ -1507,6 +1557,23 @@ pub fn acknowledge_best_effort(paths: &RunPaths, consumer: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_consumer_is_a_kind_and_an_id_that_may_hold_colons() {
+        let consumer = Consumer::parse("t3:thread:delegated-task:one").unwrap();
+        assert_eq!(consumer.kind, "t3");
+        assert_eq!(consumer.id, "thread:delegated-task:one");
+        assert_eq!(consumer.to_string(), "t3:thread:delegated-task:one");
+        for refused in ["t3", "T3:x", ":x", "t3:", "t 3:x"] {
+            assert!(Consumer::parse(refused).is_err(), "{refused}");
+        }
+        assert!(delivers_to(None, "s"));
+        assert!(delivers_to(
+            Some(&Consumer::parse("claude:s").unwrap()),
+            "s"
+        ));
+        assert!(!delivers_to(Some(&consumer), "s"));
+    }
     use std::cell::RefCell;
 
     thread_local! {

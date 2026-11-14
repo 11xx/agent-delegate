@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use super::store::SessionRecord;
 use super::wire::{Output, StopReason, Update};
-use crate::events::Caller;
+use crate::events::Consumer;
 
 /// What a first prompt asks to start: a `run` invocation the front has
 /// already validated with `run`'s own parser.
@@ -36,30 +36,28 @@ pub struct LaunchPlan {
     pub label: String,
     /// The directory the run is started in: the session's cwd.
     pub cwd: PathBuf,
-    /// The caller the run is dispatched by, already in `args`: the client
-    /// thread the session belongs to, or the session itself.
-    pub caller: Caller,
+    /// The run's consumer of record, already in `args`: the client thread
+    /// the session belongs to, or the session itself.
+    pub consumer: Consumer,
     /// The client thread the session belongs to.
     pub t3_thread: Option<String>,
     /// The launch receipt `args` names.
     pub receipt: PathBuf,
 }
 
-/// The caller a session's runs are dispatched by: its client thread, or,
+/// The consumer of record of a session's runs: its client thread, or,
 /// without one, the session itself. Either keeps the run's result out of
 /// every harness adapter's delivery; the session acknowledges it as the
-/// consumer named by the caller's harness.
-pub fn dispatch_caller(thread: Option<&str>, session: &str) -> Caller {
+/// consumer named by its kind.
+pub fn dispatch_consumer(thread: Option<&str>, session: &str) -> Consumer {
     match thread {
-        Some(thread) => Caller {
-            harness: crate::events::T3_HARNESS.to_owned(),
-            session: thread.to_owned(),
-            inbox: None,
+        Some(thread) => Consumer {
+            kind: crate::events::T3_CONSUMER.to_owned(),
+            id: thread.to_owned(),
         },
-        None => Caller {
-            harness: crate::events::ACP_HARNESS.to_owned(),
-            session: session.to_owned(),
-            inbox: None,
+        None => Consumer {
+            kind: crate::events::ACP_CONSUMER.to_owned(),
+            id: session.to_owned(),
         },
     }
 }

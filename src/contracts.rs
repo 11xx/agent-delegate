@@ -71,8 +71,9 @@ ACP FRONT (T3 CODE)
   entry that starts it ({driver: acpRegistry, config: {source: local,
   commandPath, commandArgs: [acp]}}) and writes nothing. It is a front, not a
   supervisor: runs are ordinary runs launched by this executable's run and
-  resume --receipt, dispatched with the T3 thread (t3) or the ACP session
-  (acp) as caller and consumer, and closing the front stops none of them
+  resume --receipt, with the T3 thread (--consumer t3:THREAD) or the ACP
+  session (acp:SESSION) as consumer of record and no caller unless a
+  directive names one, and closing the front stops none of them
   except through the cancel window. The model selector lists the launchable
   routes of agent-routing routes --json, cached and refreshed hourly. A first
   prompt launches the selected route with the text as brief, --repo
@@ -396,18 +397,20 @@ events [--run HANDLE...] [--caller-session SESSION] [--after HANDLE#SEQ] [--curs
 prints JSON lines from agent-delegate-run-event/3. Each event has handle,
 monotonic seq, HANDLE#SEQ id, UTC ts, attempt, kind, caller and object data.
 Dispatch includes the route and its selection kind and route_version, backend,
-mode, parent, label, repo, caller, t3_thread and Arc change. Dispatch flags
---caller-harness and --caller-session override harness variables; ambiguous
-variables keep candidates and leave caller null. A Claude caller records its
-messaging socket as inbox only when its environment session matches.
-t3_thread is the T3 Code thread the run is shown in: a t3 caller's own
-thread, else T3CODE_THREAD_ID; it is recorded beside the caller and never in
-the launch-parent marker. A caller of harness t3 is a T3 thread, and one of
-harness acp an ACP session without one; the ACP front dispatches its runs
-with them. No harness adapter or completion watch takes such a run, the
-front acknowledges the consumer named by the harness when it shows the
-outcome, and resume, fork and queued follow-ups keep that caller unless they
-name their own. Lifecycle kinds are dispatched, started,
+mode, parent, label, repo, caller, t3_thread, Arc change and any consumer of
+record. Dispatch flags --caller-harness and --caller-session override harness
+variables; ambiguous variables keep candidates and leave caller null. A Claude
+caller records its messaging socket as inbox only when its environment session
+matches. The caller is the session that dispatched the run, read by the
+launch-parent marker, evidence, attach and delivery attribution. run
+--consumer KIND:ID records who is told when the run ends apart from it, shown
+by status and the dispatch event as {kind, id}: every completion adapter (Codex
+watch and hook, attach, events and ack by --caller-session) serving another
+session skips such a run, no dispatch watch is armed for it, and resume, fork,
+rerun and queued follow-ups keep it while recording their own caller. A run
+without one is delivered by its caller's adapters. t3_thread is the T3 Code
+thread the run is shown in: a t3 consumer's id, else T3CODE_THREAD_ID; it is
+recorded beside the caller and never in the launch-parent marker. Lifecycle kinds are dispatched, started,
 executor-identified, first-output, stalled, cancel-requested, exited,
 cancelled, launch-failed and executor-lost. Exactly one terminal kind (exited,
 cancelled, launch-failed or executor-lost) may occur; only non-lifecycle kinds

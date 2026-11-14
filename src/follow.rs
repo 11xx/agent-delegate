@@ -761,6 +761,7 @@ pub fn attach(
                 .caller
                 .as_ref()
                 .is_none_or(|caller| caller.session != session)
+                || !events::delivers_to(events::consumer_in(&event.data).as_ref(), session)
                 || is_followed(paths, consumer)?
             {
                 continue;

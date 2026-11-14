@@ -244,14 +244,25 @@ pub fn split_words(text: &str) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
-/// The first flag in `flags` a `run` directive may not carry.
+/// Flags the front sets on every launch itself, which a directive may not
+/// carry: the run's consumer of record and its launch receipt.
+pub const FRONT_FLAGS: [&str; 2] = ["--consumer", "--receipt"];
+
+/// The first flag in `flags` a `run` directive may not carry because it
+/// chooses the route or the brief.
 pub fn refused_flag(flags: &[String]) -> Option<&'static str> {
+    first_of(flags, &REFUSED_FLAGS)
+}
+
+/// The first flag in `flags` the front sets itself.
+pub fn front_flag(flags: &[String]) -> Option<&'static str> {
+    first_of(flags, &FRONT_FLAGS)
+}
+
+fn first_of(flags: &[String], names: &[&'static str]) -> Option<&'static str> {
     flags.iter().find_map(|flag| {
         let name = flag.split_once('=').map_or(flag.as_str(), |(name, _)| name);
-        REFUSED_FLAGS
-            .iter()
-            .copied()
-            .find(|refused| *refused == name)
+        names.iter().copied().find(|refused| *refused == name)
     })
 }
 
@@ -294,6 +305,17 @@ pub fn run_arguments(route: &RouteId, label: &str, flags: &[String], brief: &Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flags_the_front_sets_are_found_in_a_directive() {
+        let flags = |text: &str| -> Vec<String> { text.split(' ').map(str::to_owned).collect() };
+        assert_eq!(
+            front_flag(&flags("--label x --consumer t3:y")),
+            Some("--consumer")
+        );
+        assert_eq!(front_flag(&flags("--receipt=/r.json")), Some("--receipt"));
+        assert_eq!(front_flag(&flags("--label x --repo /r")), None);
+    }
     use serde_json::json;
 
     fn text(blocks: &[&str]) -> Vec<Value> {

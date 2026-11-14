@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::seam::{dispatch_caller, Reservation, Runs, Turn, Updates, Work};
+use super::seam::{dispatch_consumer, Reservation, Runs, Turn, Updates, Work};
 use super::store::{SessionRecord, SessionStore};
 use super::subprocess::{self, Finished, Stopped};
 use super::wire::{StopReason, ToolStatus, Update};
@@ -342,7 +342,6 @@ impl Launcher {
         let brief = sessions.input_path(&session.session, "resume", "md")?;
         std::fs::write(&brief, text).with_context(|| format!("write {}", brief.display()))?;
         let receipt = sessions.receipt_path(&session.session, &label)?;
-        let caller = dispatch_caller(session.t3_thread.as_deref(), &session.session);
         let args = vec![
             "resume".to_owned(),
             parent.handle.clone(),
@@ -350,10 +349,6 @@ impl Launcher {
             brief.display().to_string(),
             "--label".to_owned(),
             label.clone(),
-            "--caller-harness".to_owned(),
-            caller.harness,
-            "--caller-session".to_owned(),
-            caller.session,
             "--receipt".to_owned(),
             receipt.display().to_string(),
         ];
@@ -863,20 +858,24 @@ fn outcome_message(handle: &str, outcome: &Outcome) -> Option<String> {
     }
 }
 
-/// Record that the session's thread took the run's result: the consumer
-/// named for the dispatch caller acknowledges it, and the stage says the
-/// result was placed in the thread.
+/// Record that the run's consumer of record took its result: the
+/// consumer named by its kind acknowledges it, and the stage says the
+/// result was placed in the thread or session.
 fn deliver(session: &SessionRecord, paths: &RunPaths) {
-    let caller = dispatch_caller(session.t3_thread.as_deref(), &session.session);
-    match crate::events::acknowledge(paths, &caller.harness) {
+    let consumer = paths
+        .read_meta()
+        .ok()
+        .and_then(|meta| meta.consumer)
+        .unwrap_or_else(|| dispatch_consumer(session.t3_thread.as_deref(), &session.session));
+    match crate::events::acknowledge(paths, &consumer.kind) {
         Ok(Some(_)) => {
             let stage = StageRecord::new(
-                &caller.harness,
+                &consumer.kind,
                 Stage::ContextEmitted,
                 Adapter::Acp,
                 Some(Target {
-                    harness: caller.harness.clone(),
-                    session: caller.session.clone(),
+                    harness: consumer.kind.clone(),
+                    session: consumer.id.clone(),
                 }),
                 None,
             );
@@ -890,7 +889,7 @@ fn deliver(session: &SessionRecord, paths: &RunPaths) {
         Ok(None) => {}
         Err(error) => subprocess::diagnostic(&format!(
             "acknowledge {} for {}: {error:#}",
-            paths.handle, caller.harness
+            paths.handle, consumer.kind
         )),
     }
 }

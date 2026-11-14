@@ -6,7 +6,8 @@
 //! [`t3_variable`]), so no process anything in the front starts, a library's
 //! included, inherits them. Every subprocess the front starts itself, the
 //! launcher of runs included, is built by [`child_command`], which removes
-//! them as well. Text that leaves the front, on stdout or stderr, passes
+//! them as well, with the variables naming a harness session the front runs
+//! inside ([`HARNESS_SESSION_VARIABLES`]). Text that leaves the front, on stdout or stderr, passes
 //! [`redact`], which replaces the credential's value wherever a subprocess
 //! or anything else put it.
 
@@ -33,6 +34,18 @@ pub const T3_VARIABLES: [&str; 5] = [
     crate::events::T3_THREAD_VARIABLE,
 ];
 
+/// The variables naming a harness session the front itself may run inside,
+/// which `run` would otherwise record as the session dispatching the run.
+/// Runs the front starts are dispatched by its client, so their origin is
+/// recorded only when a directive names one.
+pub const HARNESS_SESSION_VARIABLES: [&str; 5] = [
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CODEX_THREAD_ID",
+    "PI_SESSION_ID",
+    "OPENCODE_SESSION",
+];
+
 /// The variables whose values are credentials.
 const CREDENTIAL_VARIABLES: [&str; 1] = ["T3_ACP_MCP_AUTHORIZATION"];
 
@@ -46,11 +59,12 @@ const OUTPUT_LIMIT: usize = 16 << 20;
 /// descendant, before that descendant's process group is killed.
 const EXIT_GRACE: Duration = Duration::from_millis(500);
 
-/// A command for `program` with [`T3_VARIABLES`] removed from its
-/// environment. Every subprocess the front starts is built here.
+/// A command for `program` with [`T3_VARIABLES`] and
+/// [`HARNESS_SESSION_VARIABLES`] removed from its environment. Every
+/// subprocess the front starts is built here.
 pub fn child_command(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
-    for variable in T3_VARIABLES {
+    for variable in T3_VARIABLES.into_iter().chain(HARNESS_SESSION_VARIABLES) {
         command.env_remove(variable);
     }
     command

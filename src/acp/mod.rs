@@ -73,15 +73,18 @@
 //!   directive's own `--label` with a random suffix, or `acp-` and one), then
 //!   the directive's other flags, then `--brief` naming a file holding the
 //!   brief, `--repo` naming the session's cwd unless the directive names
-//!   one, the dispatch caller (`--caller-harness t3 --caller-session
-//!   THREAD` on a client thread, else `acp` and the session id) and
-//!   `--receipt` naming the launch receipt, all checked by `run`'s own
-//!   parser. The route is resolved through
+//!   one, the consumer of record (`--consumer t3:THREAD` on a client
+//!   thread, else `acp:` and the session id) and `--receipt` naming the
+//!   launch receipt, all checked by `run`'s own parser. The run's caller is
+//!   the directive's `--caller-harness` and `--caller-session` when it names
+//!   them, and otherwise none: the front's subprocesses do not see the
+//!   harness session the front may run inside. The route is resolved through
 //!   routing first, for at most thirty seconds, so a route routing refuses
 //!   is refused here. A directive naming `--profile`, `--backend`,
 //!   `--variant`, `--model`, `--effort`, `--provider`, `--reason`,
 //!   `--operator-named` or `--brief` is refused: the route is chosen in the
-//!   client.
+//!   client. One naming `--consumer` or `--receipt` is refused as well: the
+//!   front sets them.
 //! - `agent-delegate: handle <HANDLE>`: fronts the existing run `HANDLE`.
 //! - `agent-delegate: swarm <ID>`: refused; this build fronts no swarms.
 //!

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::catalog::{Catalog, CatalogSource, RouteId};
 use super::prompt::{self, Directive, Task};
-use super::seam::{dispatch_caller, Cancel, LaunchPlan, Reservation, Runs, Turn, Updates, Work};
+use super::seam::{dispatch_consumer, Cancel, LaunchPlan, Reservation, Runs, Turn, Updates, Work};
 use super::store::{LaunchIntent, LaunchLock, Scope, SessionRecord, SessionStore, StoreLock};
 use super::subprocess::{self, Stopped};
 use super::wire::{
@@ -1202,6 +1202,11 @@ impl Front {
                 "agent-delegate: run does not take {flag}: the route is chosen in the client's model selector, and the brief is the task text."
             )));
         }
+        if let Some(flag) = prompt::front_flag(&flags) {
+            return Err(Ended::Refused(format!(
+                "agent-delegate: run does not take {flag} here: the front sets it on every launch."
+            )));
+        }
         let brief = parsed.brief;
         if brief.is_empty() {
             return Err(Ended::Refused("The task has no brief to run.".to_owned()));
@@ -1220,16 +1225,14 @@ impl Front {
         self.config.catalog.refresh_unless(&resolved.route_version);
         let brief_path = store.brief_path(id).map_err(fault)?;
         let receipt = store.receipt_path(id, &label).map_err(fault)?;
-        let caller = dispatch_caller(thread, id);
+        let consumer = dispatch_consumer(thread, id);
         let mut args = prompt::run_arguments(&route, &label, &flags, &brief_path);
         if flag_value(&flags, "--repo").is_none() {
             args.extend(["--repo".to_owned(), cwd.display().to_string()]);
         }
         args.extend([
-            "--caller-harness".to_owned(),
-            caller.harness.clone(),
-            "--caller-session".to_owned(),
-            caller.session.clone(),
+            "--consumer".to_owned(),
+            consumer.to_string(),
             "--receipt".to_owned(),
             receipt.display().to_string(),
         ]);
@@ -1241,7 +1244,7 @@ impl Front {
             brief_path,
             label,
             cwd: cwd.to_owned(),
-            caller,
+            consumer,
             t3_thread: thread.map(str::to_owned),
             receipt,
         };

@@ -554,6 +554,11 @@ struct LaunchOptions {
     /// object naming the run or why none started, to this file.
     #[arg(long, value_name = "FILE", conflicts_with = "hosted")]
     receipt: Option<PathBuf>,
+    /// Who is told when the run ends, as KIND:ID, recorded apart from the
+    /// caller: every completion adapter serving another session skips the
+    /// run, and its resumes, forks, reruns and follow-ups keep it.
+    #[arg(long, value_name = "KIND:ID", value_parser = agent_delegate::events::Consumer::parse, conflicts_with = "hosted")]
+    consumer: Option<agent_delegate::events::Consumer>,
 }
 
 #[derive(Debug, Args, Clone)]
@@ -1305,6 +1310,7 @@ struct LaunchPlan {
     memory_overcommit: bool,
     caller: Option<agent_delegate::events::Caller>,
     caller_candidates: Vec<agent_delegate::events::Caller>,
+    consumer: Option<agent_delegate::events::Consumer>,
     route: Route,
     backend: Backend,
     repo: PathBuf,
@@ -1797,6 +1803,7 @@ fn command_run(args: RunArgs) -> Result<Option<i32>> {
         memory_overcommit: args.options.memory_overcommit,
         caller,
         caller_candidates,
+        consumer: args.options.consumer.clone(),
         route,
         backend: args.backend,
         repo,
@@ -2088,6 +2095,7 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
         memory_overcommit: args.memory_overcommit,
         caller,
         caller_candidates,
+        consumer: original_meta.consumer.clone(),
         route,
         backend,
         repo,
@@ -2188,30 +2196,6 @@ fn kill_stalled_run(paths: &RunPaths, meta: &RunMeta) -> Result<ExitRecord> {
         close_computer_use_playground(paths)?;
     }
     Ok(exit)
-}
-
-/// The caller of a follow-up of `parent`: the one the options name, else a
-/// T3 thread or ACP session the parent was dispatched by, whose run its
-/// follow-ups stay in, else the harness session variables.
-fn follow_up_caller(
-    parent: &RunMeta,
-    options: &FollowOptions,
-) -> (
-    Option<agent_delegate::events::Caller>,
-    Vec<agent_delegate::events::Caller>,
-) {
-    let named = options.caller_harness.is_some() || options.caller_session.is_some();
-    if let Some(thread) = parent
-        .caller
-        .as_ref()
-        .filter(|caller| !named && agent_delegate::events::is_front_caller(caller))
-    {
-        return (Some(thread.clone()), Vec::new());
-    }
-    agent_delegate::events::capture_caller(
-        options.caller_harness.as_deref(),
-        options.caller_session.as_deref(),
-    )
 }
 
 fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Result<()> {
@@ -2318,7 +2302,10 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         args.options.journal.clone(),
         args.options.on_behalf_of.clone(),
     );
-    let (caller, caller_candidates) = follow_up_caller(&parent, &args.options);
+    let (caller, caller_candidates) = agent_delegate::events::capture_caller(
+        args.options.caller_harness.as_deref(),
+        args.options.caller_session.as_deref(),
+    );
     let (memory, budget) =
         memory::selected_continuing(args.options.memory_max.as_deref(), parent.memory.as_ref())?;
     let plan = LaunchPlan {
@@ -2329,6 +2316,7 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         memory_overcommit: args.options.memory_overcommit,
         caller,
         caller_candidates,
+        consumer: parent.consumer.clone(),
         route,
         backend,
         repo: parent.repo.clone(),
@@ -2435,6 +2423,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         memory_overcommit: args.options.memory_overcommit,
         caller,
         caller_candidates,
+        consumer: None,
         route,
         backend,
         repo,
@@ -2611,7 +2600,8 @@ fn start_plan(
         label: plan.label.clone(),
         caller: plan.caller.clone(),
         caller_candidates: plan.caller_candidates.clone(),
-        t3_thread: agent_delegate::events::t3_thread_of(plan.caller.as_ref()),
+        consumer: plan.consumer.clone(),
+        t3_thread: agent_delegate::events::t3_thread_of(plan.consumer.as_ref()),
         session_id,
         child_pid: None,
         child_start_time_ticks: None,
@@ -2777,6 +2767,7 @@ fn start_plan(
         plan.arm_watch,
         plan.caller.as_ref(),
         &plan.caller_candidates,
+        plan.consumer.as_ref(),
     );
     print_started(
         &paths,
@@ -2800,6 +2791,11 @@ enum DispatchWatch {
     NoCaller {
         ambiguous: bool,
     },
+    /// The run's consumer of record is not its caller: completion goes to
+    /// that consumer.
+    Consumed {
+        consumer: String,
+    },
     Unresolved {
         thread: String,
         error: String,
@@ -2818,15 +2814,28 @@ fn arm_dispatch_watch(
     arm_watch: bool,
     caller: Option<&agent_delegate::events::Caller>,
     caller_candidates: &[agent_delegate::events::Caller],
+    consumer: Option<&agent_delegate::events::Consumer>,
 ) -> DispatchWatch {
     if !arm_watch {
         return DispatchWatch::Quiet;
     }
     let Some(caller) = caller else {
-        return DispatchWatch::NoCaller {
-            ambiguous: !caller_candidates.is_empty(),
+        return match consumer {
+            Some(consumer) => DispatchWatch::Consumed {
+                consumer: consumer.to_string(),
+            },
+            None => DispatchWatch::NoCaller {
+                ambiguous: !caller_candidates.is_empty(),
+            },
         };
     };
+    if let Some(consumer) = consumer
+        .filter(|consumer| !agent_delegate::events::delivers_to(Some(consumer), &caller.session))
+    {
+        return DispatchWatch::Consumed {
+            consumer: consumer.to_string(),
+        };
+    }
     if caller.harness != "codex" {
         return DispatchWatch::Quiet;
     }
@@ -3084,6 +3093,10 @@ fn print_started(
         DispatchWatch::NoCaller { ambiguous: false } => {
             outln!("watch:   no completion notification is armed: no caller session is recorded")
         }
+        DispatchWatch::Consumed { consumer } => outln!(
+            "watch:   no completion notification is armed: completion goes to consumer {}",
+            one_line(consumer)
+        ),
         DispatchWatch::NoCaller { ambiguous: true } => outln!(
             "watch:   no completion notification is armed: the session variables name more than one caller"
         ),
@@ -3486,7 +3499,18 @@ fn command_watch(args: WatchArgs) -> Result<()> {
         bail!("unknown run handle {}", args.handle);
     }
     agent_delegate::hosted::refuse_unwatched(&paths, "watch")?;
-    let _ = paths.read_meta()?;
+    let meta = paths.read_meta()?;
+    if let Some(consumer) = meta
+        .consumer
+        .as_ref()
+        .filter(|consumer| !agent_delegate::events::delivers_to(Some(consumer), &args.notify))
+    {
+        bail!(
+            "run {} reports its completion to consumer {consumer}, not to codex:{}",
+            paths.handle,
+            args.notify
+        );
+    }
     let result = arm_completion_watch(&paths, &args.notify, args.rearm)?;
     if args.json {
         let (outcome, watch) = match &result {
@@ -4962,7 +4986,8 @@ fn thread_event_runs(store: &RunStore, thread: &str) -> Result<(Vec<RunPaths>, V
 }
 
 /// Whether a run carries an event stream and, when a session is named, was
-/// dispatched by it. A hosted run has no event stream.
+/// dispatched by it with no consumer of record other than it. A hosted run
+/// has no event stream.
 fn event_run_matches(path: &RunPaths, caller_session: Option<&str>) -> Result<bool> {
     Ok(event_run_attribution(path, caller_session)?.unwrap_or(false))
 }
@@ -4988,6 +5013,7 @@ fn event_run_attribution(path: &RunPaths, caller_session: Option<&str>) -> Resul
             meta.caller
                 .as_ref()
                 .is_some_and(|caller| caller.session == session)
+                && agent_delegate::events::delivers_to(meta.consumer.as_ref(), session)
         }))),
         Err(error)
             if error
@@ -6782,6 +6808,7 @@ mod tests {
             label: "run".to_owned(),
             caller: None,
             caller_candidates: Vec::new(),
+            consumer: None,
             t3_thread: None,
             session_id: None,
             child_pid: None,
@@ -7052,6 +7079,7 @@ mod tests {
             label: "run".to_owned(),
             caller: None,
             caller_candidates: Vec::new(),
+            consumer: None,
             t3_thread: None,
             session_id: None,
             child_pid: None,
