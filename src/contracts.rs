@@ -414,9 +414,10 @@ launch-parent marker, evidence, attach and delivery attribution. run
 --consumer KIND:ID records who is told when the run ends apart from it, shown
 by status and the dispatch event as {kind, id}: every completion adapter (Codex
 watch and hook, attach, events and ack by --caller-session) serving another
-session skips such a run, no dispatch watch is armed for it, and resume, fork,
-rerun and queued follow-ups keep it while recording their own caller. A run
-without one is delivered by its caller's adapters. t3_thread is the T3 Code
+session skips such a run, and no dispatch watch is armed for it. resume, fork
+and rerun take --consumer too; a continuation without it, and a queued
+follow-up's resume, has no consumer of record. A run without one is
+delivered by its caller's adapters. t3_thread is the T3 Code
 thread the run is shown in: a t3 consumer's id, else T3CODE_THREAD_ID; it is
 recorded beside the caller and never in the launch-parent marker. Lifecycle kinds are dispatched, started,
 executor-identified, first-output, stalled, cancel-requested, exited,

@@ -1233,17 +1233,20 @@ launch-parent marker, and a backend child does not inherit the variable.
 The caller is the harness session that dispatched the run: the
 launch-parent marker, [`evidence`](#evidence), `attach` and delivery
 attribution read it. Who is told when the run ends is recorded apart, as
-its consumer of record, set by `run --consumer KIND:ID` and shown by
+its consumer of record, set by `--consumer KIND:ID` on `run`, `resume`,
+`fork` or `rerun` and shown by
 `status` and the dispatch event as `{"kind": KIND, "id": ID}`. A run with a
 consumer of record is delivered only to it: every completion adapter (the
 Codex watch and hook, `attach`, `events` and `ack` selecting by
 `--caller-session`) serving another session skips the run, whoever its
 caller is, and a dispatch arms no completion watch for it. A run without one
-is delivered by its caller's adapters. `resume`, `fork`, `rerun` and the
-resume a queued `follow-up` starts keep the consumer of record, while each
-records the caller that dispatched it. The [ACP front](#acp-front) gives
-every run it starts the consumer `t3:THREAD`, or `acp:SESSION` outside a T3
-thread, and acknowledges consumer `t3` or `acp` when it shows the outcome.
+is delivered by its caller's adapters. A consumer of record belongs to the
+launch that names it: a `resume`, `fork` or `rerun` without `--consumer`,
+and the resume a queued `follow-up` starts, have none, so a continuation
+started from a shell is delivered to that shell's harness. The
+[ACP front](#acp-front) passes the consumer `t3:THREAD`, or `acp:SESSION`
+outside a T3 thread, on every launch and resume it makes, and acknowledges
+consumer `t3` or `acp` when it shows the outcome.
 
 A run whose dispatch records a caller hands its backend a prompt whose first
 line is tapes' launch-parent marker naming that caller, with the brief after

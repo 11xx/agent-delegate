@@ -196,7 +196,8 @@ pub fn capture_t3_thread() -> Option<String> {
 }
 
 /// Who is told when a run ends, recorded apart from the caller that
-/// dispatched it: `run --consumer KIND:ID`. A run with one is delivered only
+/// dispatched it: `--consumer KIND:ID` on the launch, never inherited by a
+/// continuation. A run with one is delivered only
 /// to it: every completion adapter serving another session skips the run,
 /// whoever its caller is. A run without one is delivered by its caller's
 /// adapters.

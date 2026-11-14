@@ -317,7 +317,8 @@ impl Launcher {
     }
 
     /// Resume the session's ended run with `text` as the brief, inheriting
-    /// its route, repository, memory cap and Arc subject. The resume is
+    /// its route, repository, memory cap and Arc subject, with the session's
+    /// consumer of record. The resume is
     /// reserved first; while another launch on the thread is reserved the
     /// turn waits, and when that launch moved the conversation to another
     /// run, `text` is input to that run instead.
@@ -354,6 +355,7 @@ impl Launcher {
         let brief = sessions.input_path(&session.session, "resume", "md")?;
         std::fs::write(&brief, text).with_context(|| format!("write {}", brief.display()))?;
         let receipt = sessions.receipt_path(&session.session, &label)?;
+        let consumer = dispatch_consumer(session.t3_thread.as_deref(), &session.session);
         let args = vec![
             "resume".to_owned(),
             parent.handle.clone(),
@@ -361,6 +363,8 @@ impl Launcher {
             brief.display().to_string(),
             "--label".to_owned(),
             label.clone(),
+            "--consumer".to_owned(),
+            consumer.to_string(),
             "--receipt".to_owned(),
             receipt.display().to_string(),
         ];

@@ -501,14 +501,17 @@ fn a_run_inside_a_t3_thread_records_the_thread_beside_its_caller() {
 }
 
 /// Claim: a run records who dispatched it and who is told when it ends
-/// separately. `--consumer t3:THREAD` sets the consumer of record and the T3
-/// thread beside the origin caller the marker names; the dispatch event and
-/// status show the consumer; resume, fork, rerun and a follow-up keep it
-/// while each records its own origin; and no harness adapter of the origin
-/// session delivers the run. Rejects a consumer that replaces the origin, is
-/// lost on a continuation, or leaves the origin's adapters delivering.
+/// separately, and a consumer of record belongs only to the launch that
+/// names it. `--consumer t3:THREAD` sets the consumer and the T3 thread
+/// beside the origin caller the marker names; the dispatch event and status
+/// show the consumer; no harness adapter of the origin session delivers the
+/// run. A resume, fork, rerun or follow-up started without `--consumer` has
+/// none, so its completion reaches the harness that started it, and one
+/// started with it has the consumer it names. Rejects a consumer that
+/// replaces the origin, leaves the origin's adapters delivering, or is
+/// inherited by a continuation started from a shell.
 #[test]
-fn the_consumer_of_record_is_kept_apart_from_the_origin_across_continuations() {
+fn a_consumer_of_record_belongs_only_to_the_launch_that_names_it() {
     let fixture = Fixture::new();
     let consumer = serde_json::json!({"kind": "t3", "id": T3_THREAD});
     let named = format!("t3:{T3_THREAD}");
@@ -562,16 +565,24 @@ fn the_consumer_of_record_is_kept_apart_from_the_origin_across_continuations() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains(&format!("completion goes to consumer t3:{T3_THREAD}")),
-        "{stdout}"
-    );
+    assert!(!stdout.contains("completion goes to consumer"), "{stdout}");
     let resumed = handle(&output);
     let meta = fixture.meta(&resumed);
     assert_eq!(meta["caller"]["harness"], "codex", "{meta}");
-    assert_eq!(meta["consumer"], consumer, "resume");
-    assert_eq!(meta["t3_thread"], T3_THREAD);
+    assert!(meta["consumer"].is_null(), "resume: {meta}");
+    assert!(meta["t3_thread"].is_null(), "resume: {meta}");
     fixture.wait(&resumed);
+
+    let named_resume = fixture.launch(
+        fixture
+            .command()
+            .args(["resume", &parent, "--consumer", &named, "--brief"])
+            .arg(&fixture.brief),
+    );
+    let meta = fixture.meta(&named_resume);
+    assert_eq!(meta["consumer"], consumer, "named resume");
+    assert_eq!(meta["t3_thread"], T3_THREAD);
+    fixture.wait(&named_resume);
 
     let forked = fixture.launch(
         fixture
@@ -579,7 +590,7 @@ fn the_consumer_of_record_is_kept_apart_from_the_origin_across_continuations() {
             .args(["fork", &parent, "--brief"])
             .arg(&fixture.brief),
     );
-    assert_eq!(fixture.meta(&forked)["consumer"], consumer, "fork");
+    assert!(fixture.meta(&forked)["consumer"].is_null(), "fork");
     fixture.wait(&forked);
 
     let followed = fixture.json(&[
@@ -592,7 +603,7 @@ fn the_consumer_of_record_is_kept_apart_from_the_origin_across_continuations() {
     let next = followed["new_handle"]
         .as_str()
         .expect("an applied follow-up");
-    assert_eq!(fixture.meta(next)["consumer"], consumer, "follow-up");
+    assert!(fixture.meta(next)["consumer"].is_null(), "follow-up");
     fixture.wait(next);
 
     let silent = fixture.launch(
@@ -607,7 +618,18 @@ fn the_consumer_of_record_is_kept_apart_from_the_origin_across_continuations() {
             .args(["rerun", &silent])
             .env("FAKE_SILENT", "1"),
     );
-    assert_eq!(fixture.meta(&rerun)["consumer"], consumer, "rerun");
+    assert!(fixture.meta(&rerun)["consumer"].is_null(), "rerun");
+    let named_rerun = fixture.launch(
+        fixture
+            .command()
+            .args(["rerun", &silent, "--consumer", &named])
+            .env("FAKE_SILENT", "1"),
+    );
+    assert_eq!(
+        fixture.meta(&named_rerun)["consumer"],
+        consumer,
+        "named rerun"
+    );
 }
 
 /// Claim: a resume's prompt opens with the marker naming the session that

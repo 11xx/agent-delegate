@@ -140,7 +140,8 @@
 //! refuses the steer, the turn holds the text, follows the run to its end and
 //! then resumes it with the text; the text lives only in that turn, so a
 //! cancel drops it and a front that dies loses it. Input to an ended run
-//! resumes its backend session. A resume is reserved like a first launch: while another
+//! resumes its backend session, under the same consumer of record as a
+//! first launch: a resume inherits none. A resume is reserved like a first launch: while another
 //! launch on the thread is reserved the prompt waits, and when that launch
 //! moved the conversation to a newer run, the prompt is input to that run.
 //!

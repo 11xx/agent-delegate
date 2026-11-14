@@ -555,8 +555,8 @@ struct LaunchOptions {
     #[arg(long, value_name = "FILE", conflicts_with = "hosted")]
     receipt: Option<PathBuf>,
     /// Who is told when the run ends, as KIND:ID, recorded apart from the
-    /// caller: every completion adapter serving another session skips the
-    /// run, and its resumes, forks, reruns and follow-ups keep it.
+    /// caller: every completion adapter but that consumer's skips the run.
+    /// It belongs to this launch only; a continuation names its own.
     #[arg(long, value_name = "KIND:ID", value_parser = agent_delegate::events::Consumer::parse, conflicts_with = "hosted")]
     consumer: Option<agent_delegate::events::Consumer>,
 }
@@ -666,6 +666,10 @@ struct FollowOptions {
     /// object naming the run or why none started, to this file.
     #[arg(long, value_name = "FILE")]
     receipt: Option<PathBuf>,
+    /// Who is told when this run ends, as KIND:ID; the parent's consumer is
+    /// not inherited.
+    #[arg(long, value_name = "KIND:ID", value_parser = agent_delegate::events::Consumer::parse)]
+    consumer: Option<agent_delegate::events::Consumer>,
 }
 
 #[derive(Debug, Args)]
@@ -858,6 +862,10 @@ struct RerunArgs {
     /// collect the result synchronously with wait.
     #[arg(long)]
     no_watch: bool,
+    /// Who is told when the replacement ends, as KIND:ID; the original's
+    /// consumer is not inherited.
+    #[arg(long, value_name = "KIND:ID", value_parser = agent_delegate::events::Consumer::parse)]
+    consumer: Option<agent_delegate::events::Consumer>,
     #[arg(value_name = "HANDLE")]
     handle: String,
     #[arg(long)]
@@ -2095,7 +2103,7 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
         memory_overcommit: args.memory_overcommit,
         caller,
         caller_candidates,
-        consumer: original_meta.consumer.clone(),
+        consumer: args.consumer.clone(),
         route,
         backend,
         repo,
@@ -2316,7 +2324,7 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
         memory_overcommit: args.options.memory_overcommit,
         caller,
         caller_candidates,
-        consumer: parent.consumer.clone(),
+        consumer: args.options.consumer.clone(),
         route,
         backend,
         repo: parent.repo.clone(),
@@ -2423,7 +2431,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
         memory_overcommit: args.options.memory_overcommit,
         caller,
         caller_candidates,
-        consumer: None,
+        consumer: args.options.consumer.clone(),
         route,
         backend,
         repo,
