@@ -1901,6 +1901,29 @@ event when Arc returns one. The brief is copied into the run directory before
 the child is detached. A computer-use run also prints its round budget and
 handle-specific cancellation command.
 
+`--receipt FILE` on `run`, `resume` and `fork` writes one JSON object, so a
+program that starts them reads that instead of their printed lines. A local
+run is required: `--hosted` refuses it. A launched run writes, once it is
+live and before the dispatch lines print:
+
+```json
+{"schema":"agent-delegate-launch-receipt/1","outcome":"launched","handle":"HANDLE","route":{"...":"..."},"arc_dispatch_event":null}
+```
+
+`route` is the route the run recorded and `arc_dispatch_event` the Arc
+dispatch event's ID, or `null`. A command that starts no run writes
+`"outcome":"refused"` with `kind`, `message` (the error it printed) and
+`refusal`:
+
+- `routing`: `agent-routing` refused the route; `refusal` is routing's own
+  `agent-routing-refusal/1` object.
+- `memory-admission`: [memory admission](#memory-limits) refused the run.
+- `invalid-arguments`: the command line did not parse.
+- `launch-failed`: anything else.
+
+`refusal` is `null` for every kind but `routing`. The file is replaced
+atomically, so a reader finds no receipt or a whole one.
+
 ### `resume`
 
 Continue a retained session with a new brief:

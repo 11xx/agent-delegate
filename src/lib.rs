@@ -33,6 +33,7 @@ pub mod pickup_reconcile;
 pub mod pickup_run;
 pub mod pickup_select;
 mod process;
+pub mod receipt;
 mod route;
 mod state_file;
 mod status;

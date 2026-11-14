@@ -1576,11 +1576,12 @@ pub fn admit(
     let remedies = remedies.join(", ");
     let mut remedies = remedies.chars();
     let first = remedies.next().map(|c| c.to_ascii_uppercase());
-    bail!(
+    Err(crate::receipt::AdmissionRefused(format!(
         "{ADMISSION_REFUSED}: {reasons}. {}{}, or pass --memory-overcommit to start it anyway",
         first.map(String::from).unwrap_or_default(),
         remedies.as_str()
-    )
+    ))
+    .into())
 }
 
 /// What the pool used, what its runs hold and what this run asks for, against

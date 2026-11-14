@@ -782,6 +782,12 @@ started carries the child PID, process group, start-time ticks and supervisor
 PID. cancel-requested carries command_id, requester and reason. cancelled
 carries command_id and confirmed_by with its exit fields. executor-lost
 carries the recorded supervisor and child identities as evidence.
+run, resume and fork --receipt FILE write one agent-delegate-launch-receipt/1
+JSON object, replaced atomically: {schema, outcome: launched, handle, route,
+arc_dispatch_event} once the run is live, or {schema, outcome: refused, kind,
+message, refusal} when none started. kind is routing (refusal is routing's
+own agent-routing-refusal/1 object), memory-admission, invalid-arguments or
+launch-failed; refusal is null for every kind but routing.
 steer HANDLE (--message TEXT | --brief FILE) [--command-id ID] [--json]
 delivers to a running run with live input enabled. Ordinary local Codex,
 Claude and Pi runs enable live input by default; --no-steerable selects plain

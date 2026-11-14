@@ -458,6 +458,9 @@ pub struct Refusal {
     pub profile_backends: Vec<String>,
     #[serde(default)]
     pub backend_routes: Vec<String>,
+    /// The payload as the resolver wrote it.
+    #[serde(skip)]
+    pub payload: serde_json::Value,
 }
 
 const REFUSAL_SCHEMA: &str = "agent-routing-refusal/1";
@@ -479,6 +482,7 @@ pub fn parse_refusal(stderr: &str) -> Option<Refusal> {
         override_flag: field(&value, "override"),
         profile_backends: list_field(&value, "profile_backends"),
         backend_routes: list_field(&value, "backend_routes"),
+        payload: value,
     })
 }
 
@@ -720,7 +724,11 @@ pub(crate) fn interpret_resolution(
     if !status.success() {
         let stderr = String::from_utf8_lossy(stderr);
         if let Some(refusal) = parse_refusal(&stderr) {
-            bail!("{}", describe_refusal(&refusal));
+            return Err(crate::receipt::RoutingRefused {
+                message: describe_refusal(&refusal),
+                payload: refusal.payload,
+            }
+            .into());
         }
         let detail = stderr.trim();
         if detail.is_empty() {
@@ -751,7 +759,11 @@ pub fn validate_selection(request: &DirectedRequest, offered: &[OptIn]) -> Resul
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if let Some(refusal) = parse_refusal(&stderr) {
-            bail!("{}", describe_selection_refusal(&refusal, offered));
+            return Err(crate::receipt::RoutingRefused {
+                message: describe_selection_refusal(&refusal, offered),
+                payload: refusal.payload,
+            }
+            .into());
         }
         let detail = stderr.trim();
         if detail.is_empty() {

@@ -6,10 +6,13 @@ use chrono::Utc;
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, ChildStdin, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -530,6 +533,10 @@ struct LaunchOptions {
     journal: Option<String>,
     #[arg(long = "on-behalf-of", requires = "arc")]
     on_behalf_of: Option<String>,
+    /// Write the launch receipt, one agent-delegate-launch-receipt/1 JSON
+    /// object naming the run or why none started, to this file.
+    #[arg(long, value_name = "FILE", conflicts_with = "hosted")]
+    receipt: Option<PathBuf>,
 }
 
 #[derive(Debug, Args, Clone)]
@@ -633,6 +640,10 @@ struct FollowOptions {
     journal: Option<String>,
     #[arg(long = "on-behalf-of", requires = "arc")]
     on_behalf_of: Option<String>,
+    /// Write the launch receipt, one agent-delegate-launch-receipt/1 JSON
+    /// object naming the run or why none started, to this file.
+    #[arg(long, value_name = "FILE")]
+    receipt: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -1344,8 +1355,73 @@ fn validate_run_arguments(arguments: &[String]) -> std::result::Result<(), Strin
     }
 }
 
+/// Where this process writes its launch receipt, from `--receipt`.
+static RECEIPT: OnceLock<PathBuf> = OnceLock::new();
+/// Whether this process has written a launch receipt naming a run.
+static RECEIPT_LAUNCHED: AtomicBool = AtomicBool::new(false);
+
+/// Run `launch` with its receipt written to `path`: the launch receipt by
+/// [`start_plan`], or, when `launch` fails without one, the refusal.
+fn with_receipt<T>(path: Option<PathBuf>, launch: impl FnOnce() -> Result<T>) -> Result<T> {
+    let Some(path) = path else {
+        return launch();
+    };
+    let _ = RECEIPT.set(path.clone());
+    let result = launch();
+    if let Err(error) = &result {
+        if !RECEIPT_LAUNCHED.load(AtomicOrdering::SeqCst) {
+            if let Err(write) = agent_delegate::receipt::Receipt::refused(error).write(&path) {
+                eprintln!("warning: launch-receipt-unwritten: {write:#}");
+            }
+        }
+    }
+    result
+}
+
+/// Write the launch receipt of the run at `paths`, when one was asked for.
+fn write_launch_receipt(paths: &RunPaths, meta: &RunMeta) {
+    let Some(path) = RECEIPT.get() else {
+        return;
+    };
+    let event = meta
+        .arc
+        .as_ref()
+        .and_then(|arc| arc.dispatch_event_id.as_deref());
+    match agent_delegate::receipt::Receipt::launched(&paths.handle, &meta.route, event).write(path)
+    {
+        Ok(()) => RECEIPT_LAUNCHED.store(true, AtomicOrdering::SeqCst),
+        Err(error) => eprintln!(
+            "warning: launch-receipt-unwritten: run {}: {error:#}",
+            paths.handle
+        ),
+    }
+}
+
+/// Parse the command line. A launch whose arguments do not parse still
+/// writes its receipt when the line names one.
+fn parse_cli() -> Cli {
+    match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let arguments: Vec<OsString> = std::env::args_os().collect();
+            let launches = arguments
+                .get(1)
+                .and_then(|word| word.to_str())
+                .is_some_and(|word| matches!(word, "run" | "resume" | "fork"));
+            if launches && error.use_stderr() {
+                if let Some(path) = agent_delegate::receipt::named_in(&arguments[1..]) {
+                    let message = error.to_string();
+                    let _ = agent_delegate::receipt::Receipt::invalid_arguments(message.trim_end())
+                        .write(&path);
+                }
+            }
+            error.exit()
+        }
+    }
+}
+
 fn run_cli() -> Result<Option<i32>> {
-    let Some(command) = Cli::parse().command else {
+    let Some(command) = parse_cli().command else {
         out!("{}", agent_delegate::cli_guide());
         return Ok(None);
     };
@@ -1382,13 +1458,17 @@ fn run_cli() -> Result<Option<i32>> {
         Command::SwarmController { swarm_dir } => {
             agent_delegate::swarm::run_controller(&swarm_dir).map(|_| None)
         }
-        Command::Run(args) => command_run(args),
+        Command::Run(args) => with_receipt(args.options.receipt.clone(), || command_run(args)),
         Command::Resume(args) => {
-            command_follow(args, RunMode::Resume)?;
+            with_receipt(args.options.receipt.clone(), || {
+                command_follow(args, RunMode::Resume)
+            })?;
             Ok(None)
         }
         Command::Fork(args) => {
-            command_follow(args, RunMode::Fork)?;
+            with_receipt(args.options.receipt.clone(), || {
+                command_follow(args, RunMode::Fork)
+            })?;
             Ok(None)
         }
         Command::Rerun(args) => {
@@ -2623,6 +2703,7 @@ fn start_plan(
             recorded_meta = meta;
         }
     }
+    write_launch_receipt(&paths, &recorded_meta);
     let watch = arm_dispatch_watch(
         &paths,
         plan.arm_watch,
