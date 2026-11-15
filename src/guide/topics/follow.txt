@@ -29,7 +29,9 @@ waits for queued automatic follow-up launch attempts. The summary carries
 status, duration, the last assistant message or typed absence read through
 Timeline when the summary prints, warnings, pending background work, follow-up
 outcomes and usage. Lifecycle records contain process and delivery facts;
-message and message_unreadable belong to the summary, never state.exit. Terminal kind exited returns the child's status; every
+message and message_unreadable belong to the summary, never state.exit. In the
+text summary the message follows "result: " with its later lines indented two
+spaces, so only the summary's first line starts with a terminal kind. Terminal kind exited returns the child's status; every
 other terminal kind returns 126. A kindless legacy exit uses exited.
 --json emits agent-delegate-follow/2 lines. Conversation rows carry id,
 time (RFC 3339 or null), role, complete sanitized text and item (the typed

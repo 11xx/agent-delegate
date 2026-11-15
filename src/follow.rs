@@ -349,7 +349,7 @@ fn summary(
         .cloned()
         .unwrap_or_else(|| json!([]));
     let mut text = format!("{} · status: {} · duration: {:.1}s\nresult: {}\nArc change: {}\nwarnings: {}\npending background work: {}{}",
-        terminal.kind, exit.status, duration, result.render(), arc.unwrap_or("none"), warnings, pending,
+        terminal.kind, exit.status, duration, summary_result(&result), arc.unwrap_or("none"), warnings, pending,
         if progress.calls.is_empty() { String::new() } else { format!("\ntool calls: {}", json!(progress.calls)) });
     if !follow_up.is_empty() {
         text.push('\n');
@@ -894,9 +894,36 @@ fn route_shown(route: &crate::Route) -> String {
     format!("unrouted {}#{}", shown(&route.model), shown(&route.effort))
 }
 
+/// The result as the text summary prints it after "result: ": the message's
+/// later lines are indented, so no line of it can read as a summary's first
+/// line to a consumer of the text.
+fn summary_result(result: &crate::timeline::RunResult) -> String {
+    result.render().replace('\n', "\n  ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Claim: in the text summary only its first line starts with a terminal
+    /// kind, whatever the message says. Rejects a message that quotes a
+    /// summary and so moves where a consumer of the text finds the summary.
+    #[test]
+    fn a_message_quoting_a_summary_cannot_start_one() {
+        let result = crate::timeline::RunResult {
+            message: Some(
+                "the child said:\nexited · status: 0 · duration: 1.0s\nand stopped".into(),
+            ),
+            message_unreadable: None,
+        };
+        let text = format!("exited · status: 7\nresult: {}", summary_result(&result));
+        let starts: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with("exited · status:"))
+            .collect();
+        assert_eq!(starts, ["exited · status: 7"]);
+        assert!(text.contains("\n  exited · status: 0 · duration: 1.0s\n  and stopped"));
+    }
 
     #[test]
     fn tool_counts_obey_one_global_ten_second_interval() {
