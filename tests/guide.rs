@@ -20,8 +20,9 @@ fn guide_names_native_tasks_for_adapters_and_the_follow_up_shapes() {
     for required in [
         "agent-delegate attach --caller-session SESSION --consumer NAME --follow",
         "agent-delegate follow HANDLE --consumer NAME",
-        "exchange HANDLE [--json] [--follow] [--tail N]",
-        "JSON lines use agent-delegate-exchange/1",
+        "exchange HANDLE [--tools] [--items N] [--before MARK | --after MARK] [--follow]",
+        "--page prints agent-delegate-timeline/1 objects",
+        "--json prints agent-delegate-exchange/1 lines",
         "It never acknowledges a consumer, holds a follow claim",
         "agent-delegate watch <HANDLE> --notify <SESSION-ID>",
         "run, resume, fork and rerun arm the recorded Codex caller's completion watch",
@@ -124,7 +125,11 @@ fn the_guide_and_help_state_read_only_as_an_instruction_not_a_fence() {
     }
     let backends = stdout_of(&["backends"]);
     for text in [&guide, &backends] {
-        assert!(!text.contains("--tools"), "{text}");
+        // exchange's --tools is a view of a recording, not a backend fence.
+        let fences = text
+            .replace("exchange HANDLE [--tools]", "")
+            .replace("exchange --tools", "");
+        assert!(!fences.contains("--tools"), "{text}");
         assert!(!text.contains("plan mode"), "{text}");
         assert!(!text.contains("<plan|"), "{text}");
     }

@@ -54,6 +54,9 @@ const UNCACHED_DEADLINE: Duration = Duration::from_secs(5);
 /// How long a background refresh waits for routing.
 const REFRESH_DEADLINE: Duration = Duration::from_secs(60);
 
+/// The config option that switches tool detail on for a session.
+pub const TOOLS_OPTION: &str = "tools";
+
 /// One route as `agent-routing routes --json` lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogRoute {
@@ -255,10 +258,11 @@ impl Catalog {
     }
 
     /// The `configOptions` list: the `model` select, its current value the
-    /// session's selection or `""` when there is none. A value outside the
-    /// options leaves a client showing no current model and sending its own
-    /// choice before the first prompt.
-    pub fn config_options(&self, selected: Option<&str>) -> Value {
+    /// session's selection or `""` when there is none, then the `tools`
+    /// select, `off` or `on`. A value outside the model options leaves a
+    /// client showing no current model and sending its own choice before
+    /// the first prompt.
+    pub fn config_options(&self, selected: Option<&str>, tools: bool) -> Value {
         let options: Vec<Value> = self
             .routes
             .iter()
@@ -270,6 +274,13 @@ impl Catalog {
         json!([{
             "id": "model", "name": "Model", "category": "model", "type": "select",
             "currentValue": selected.unwrap_or(""), "options": options,
+        }, {
+            "id": TOOLS_OPTION, "name": "Tool detail", "category": "other", "type": "select",
+            "currentValue": if tools { "on" } else { "off" },
+            "options": [
+                {"value": "off", "name": "Prose", "description": "The operator's prompts and the assistant's messages."},
+                {"value": "on", "name": "Prose and tools", "description": "Reasoning, tool calls and tool results beside the prose."},
+            ],
         }])
     }
 }
@@ -523,7 +534,7 @@ mod tests {
     #[test]
     fn options_name_profile_variant_model_and_effort() {
         let catalog = Catalog::from_routes_json(ROUTES).unwrap();
-        let options = catalog.config_options(Some("codex/implement:deep"));
+        let options = catalog.config_options(Some("codex/implement:deep"), false);
         assert_eq!(options[0]["id"], "model");
         assert_eq!(options[0]["category"], "model");
         assert_eq!(options[0]["currentValue"], "codex/implement:deep");
@@ -531,7 +542,7 @@ mod tests {
             options[0]["options"][1]["name"],
             "implement:deep — model-b (xhigh)"
         );
-        assert_eq!(catalog.config_options(None)[0]["currentValue"], "");
+        assert_eq!(catalog.config_options(None, false)[0]["currentValue"], "");
     }
 
     #[test]

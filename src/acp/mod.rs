@@ -35,10 +35,15 @@
 //!   source and five for its list, and fails with the cause after that
 //!   ([`catalog`]). A selected or recorded route the cached list lacks
 //!   is looked up in routing's list before it is refused.
-//! - Config options: one select, `id: "model"`, `category: "model"`, whose
-//!   values are the launchable routes routing allows. Its current value is
-//!   `""` until the session selects a route.
-//! - `session/set_config_option`: selects a route for the session, records
+//! - Config options: a select `id: "model"`, `category: "model"`, whose
+//!   values are the launchable routes routing allows, with current value
+//!   `""` until the session selects a route; and a select `id: "tools"`,
+//!   `category: "other"`, `off` or `on`, default `off`. With `tools` on the
+//!   session shows reasoning, tool calls and tool results beside the prose,
+//!   the items `exchange --tools` shows. Setting `tools` records it on the
+//!   session's record and applies from the next turn or replay.
+//! - `session/set_config_option`: `tools` as above; `model` selects a route
+//!   for the session, records
 //!   it on the session's record when the session is recorded, and answers
 //!   the full option list. A selection that changes the route of the
 //!   session's live run reroutes it through the seam
@@ -100,8 +105,9 @@
 //!   session fronts, each as a session whose id is `run.` and its handle;
 //!   filtered by `cwd` when given (a run by its repository or working
 //!   directory), newest first.
-//! - `session/load`: restores a recorded session's route selection, replays
-//!   its history through the seam, and answers the config options. A
+//! - `session/load`: restores a recorded session's route selection and tool
+//!   detail, replays its history through the seam, and answers the config
+//!   options. A
 //!   `run.<HANDLE>` id names a run no session fronts: loading it records a
 //!   session fronting that run, on the client thread when there is one. A
 //!   turn the session is running in this process keeps running.

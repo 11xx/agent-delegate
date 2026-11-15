@@ -659,8 +659,8 @@ fn lineage_swarm_stop_cancels_lanes() {
 }
 
 /// Claim: a late projection diagnostic stays visible without becoming the
-/// delegated run's result. Rejects ending a successful turn with a bridge
-/// warning after the backend's final reply has already streamed.
+/// delegated run's result: the session retains the run's final message.
+/// Rejects retaining the bridge warning as the result.
 #[test]
 fn lineage_projection_warning_preserves_parent_result() {
     let f = Fixture::new();
@@ -687,10 +687,12 @@ fn lineage_projection_warning_preserves_parent_result() {
     fs::write(f.root.join("final-hold-parent.done.exit"), "").unwrap();
     assert_eq!(front.answer(id)["result"]["stopReason"], "end_turn");
     f.finish_lineage("child", &child);
-    assert!(
-        front
-            .agent_text(&session)
-            .ends_with("final: final-hold-parent"),
+    let text = front.agent_text(&session);
+    assert!(text.contains("final: final-hold-parent"), "{text}");
+    assert!(text.contains("Descendants are not shown"), "{text}");
+    assert_eq!(
+        f.session_record(&session).unwrap()["final_message"],
+        "final: final-hold-parent",
         "projection warning replaced the run result"
     );
     front.close();

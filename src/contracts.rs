@@ -147,16 +147,16 @@ ACP FRONT (T3 CODE)
   under. Every launch, run or resume, is reserved under a label unique
   to it, and the run or resume command holds the reservation until it exits,
   so after a front dies mid-launch the next prompt on the thread waits, then
-  binds the run carrying the label instead of launching another. A turn follows one run to its end as message, thought and
-  tool updates, adding an outcome message unless the run exited 0; a run
-  with no readable recording answers with its final report, or how it ended
-  and log HANDLE, and a live run whose recording fails is followed by its
-  lifecycle to its end after one message saying why. A message
-  whose text grows sends the addition; one replaced by text that does not
-  extend it is sent whole after a revision line. Rows are capped at 256 KiB,
-  and shortened text ends with a line giving the bytes omitted and naming
-  status HANDLE --json, whose backend_session_file holds it whole; OpenCode
-  text is also bounded by its reader. session/cancel answers at once and
+  binds the run carrying the label instead of launching another. A turn follows one run's
+  timeline to its end, prose by default: assistant messages, complete and
+  sent once each. The session config option tools (off|on, default off)
+  adds thought and tool updates, the items exchange --tools shows, from the
+  next turn or replay. A run that exited 0 adds nothing after its last
+  message; another end adds an outcome message. A run of which no message
+  was shown ends with its last assistant message from its recording, or a
+  message saying there is none, with the recording's state and log HANDLE;
+  a live run whose recording cannot be read is followed by its lifecycle to
+  its end after one message saying why. session/cancel answers at once and
   records a pending cancel on the session before it answers the prompt
   cancelled. A Stop belongs to the conversation: every recorded Stop
   advances the session's stop generation once, and a turn in any front that
@@ -176,7 +176,9 @@ ACP FRONT (T3 CODE)
   a thread's update lock while it awaits a cancel, a run or a timer; a prompt
   reaching another front waits for an in-progress cancel, not the lock. Sessions (agent-delegate-acp-session/1) live under the run
   store's acp/ directory; session/list adds unfronted runs in the cwd as
-  run.HANDLE, and session/load replays a session's runs. Structured surfaces
+  run.HANDLE, and session/load replays each conversation the session's runs
+  recorded into, in order, from its session file through the same reader and
+  in the session's view, then each run's outcome. Structured surfaces
   are agent-delegate-acp-session/1, agent-delegate-acp-routes/1 (the route
   cache), agent-delegate-acp-projection/1 and agent-delegate-launch-receipt/1.
 
@@ -740,92 +742,80 @@ opening each run's exchange and report, with background reads and independent
 pane scroll positions. Missing spans use an exclusive session or an estimated
 window of recorded run times. Action checks run in the background with a
 half-second deadline; pending reads and checks keep quit keys and signals live.
-exchange HANDLE [--json] [--follow] [--tail N] [--message-chars N] [--message-tail] reads the same run-scoped
-operator/assistant messages and compact paired tools for adapter viewers.
-It never acknowledges a consumer, holds a follow claim, repairs lifecycle
-artifacts or changes run state. --follow advances through complete records,
-skips an unchanged recording, drains available terminal exchange and exits 0,
-including normal absence; read failures exit 1 independently of the backend's status.
-A retained exit is authoritative for CLI exchange completion even when the
-lifecycle log is unreadable; full subscriptions report lifecycle source failures.
-Unsupported file
-cursors fall back to bounded snapshots and emit new or changed entries.
---tail retains the last N normalized backend turns before pairing and omission,
-default 200, range 1-2000, separately per snapshot and incremental follow batch.
-Captured file reads decode at most 4 MiB per batch and reject records over
-4 MiB; attribution and native lineage scans can traverse earlier records.
-JSON lines use agent-delegate-exchange/1. Every record has schema, kind,
-handle and sanitized rendered plain text. metadata carries backend,
-availability (available|pending|absent|failed), estimated (boolean|null),
-terminal, tail, message_chars, message_tail, earlier and reader (snapshot|incremental|snapshot-fallback).
-Legacy handles resolve an unambiguous session-ID prefix and cache the canonical
-session for incremental reads. Boundary capture and status lookup use the same
-native-store resolution: exact IDs take precedence and ambiguous prefixes are
-unavailable.
-estimated is true for shared legacy time windows, false for captured spans
-or exclusive legacy sessions, and null until attribution is known.
-absence carries reason; note carries text. Missing recordings say
-no exchange recorded for this run yet. Pending confirmed turns name their
-missing recording; metadata distinguishes normal absence from failure.
-Runs share a session when their IDs, abbreviated or full, resolve to one
-recording, and each run reads through the store that resolved it. Only a
-session the stores do not hold is absence: resolver, store and recording
-failures fail the read, and a peer whose session or boundary cannot be read
-fails a captured read or makes a legacy attribution estimated.
-message carries stable opaque id, nullable RFC 3339 timestamp, role
-(operator|assistant), text, elided and omitted_chars. tool carries id,
-timestamp, name, input and result=null|{text,error,elided}. Pairing is within
-one read: later results are separate tool/name=result entries with their own
-id and timestamp, not updates to previously emitted calls. Snapshot fallback
-may emit changed entries under the same id; callers upsert those ids.
-All JSON string content and human text is sanitized, including terminal and
-bidirectional controls. Message text retains at most message_chars sanitized
-characters; tool results retain at most 2000. Names, inputs, notes and reasons
-retain at most 240, plus an elision marker. rendered includes the time/role header or shared compact tool rendering.
-omitted_chars counts source message clipping; elided also covers sanitized
-content clipping. Notes describe omitted turns and bytes. Raw recording bytes,
-shared-session usage and shared-session cost are not projected.
-Message text defaults to 2000 Unicode characters; --message-chars permits
-1..51200 for result consumers. Tool summaries keep their compact bounds, and
-metadata records message_chars. Larger message bounds preserve the same
-source byte limits, run attribution, and read-only behavior. --message-tail
-keeps the newest message characters with a leading elision marker. earlier
-counts normalized turns before the read window, or is null when unknown.
-Library readers use subscription::Subscription::open(RunPaths, exchange::Stores,
-Options::full(max_row_bytes), saved_cursor), then next(timeout). Items contain
-lifecycle events, exchange rows or one terminal outcome with the run's outcome or
-source failure. File cursors read appended bytes and buffer incomplete records;
-large initial histories stream in bounded batches. OpenCode and record-based
-boundaries use snapshot reads, whose cost grows with the selected session.
-OpenCode's pinned Tapes database reader retains 1000 messages, 4000 characters
-per message/reasoning text and 2000 per tool payload field. The limits live in
-tapes-core/src/backend/opencode.rs: MAX_DB_MESSAGES, MAX_DB_TEXT_CHARS,
-MAX_DB_TOOL_CHARS and database_part_row. Normalized text may be cut without a
-per-row marker; full mode retains what that backend returns. Recorded source
-truncation evidence sets elided and, for tool results, result.elided.
-Full Claude/Codex/Pi message and tool-result text uses the caller's serialized-row byte
-cap (at least 1024); byte_limit and elided disclose clipping, and a shortened
-text or result.text carries omitted_bytes beside it. A record over 4 MiB
-is a stream failure. Persisted-output references retain their recorded previews.
-Full mode emits thought rows for normalized reasoning and tool arguments as a
-JSON value alongside the compact input summary. Function-call JSON encodings
-are decoded; literal input strings retain their type. Both obey the row-byte cap;
-arguments_elided discloses clipping while the argument value stays valid JSON.
-CLI output folds reasoning and keeps compact tools.
-Known message/tool ids replace prior rows; pending tool results complete their
-original call ids. Snapshots can revise messages and tools; metadata, absence and
-notes describe each observation without ids. Observations emit lifecycle log
-order followed by source-row order, with no shared causal clock. The terminal
-item follows the final source drain and includes retained exit annotations.
+exchange HANDLE [--tools] [--items N] [--before MARK | --after MARK] [--follow]
+[--json | --page] reads the run's timeline: its span of the backend's session
+file, as typed items in recording order. A run is a span from the boundary it
+recorded when it started (byte offsets in exchange-boundary.json) to the end
+it recorded when it stopped, or open-ended while it runs; a span relocated or
+forked into another file joins the first file's part the second copied to the
+second file after that copy, without a gap or a repeat. Prose, the default,
+is the operator's prompts and the assistant's messages; exchange --tools adds
+reasoning, tool calls and tool results, selected in the reader. Text is
+complete and never clipped; content is sanitized, including terminal and
+bidirectional controls. A run whose span cannot be established reads as the
+whole conversation it recorded into, with one note saying so: OpenCode, and a
+run without a boundary whose session no other run shares. A run without a
+boundary whose session another run shares reads the items its recorded times
+enclose, and its attribution is estimated.
+Pages are by position. The newest page is shown by default; --before MARK
+pages backwards from a mark, --after MARK reads forwards from one, and
+--follow reads forwards from the page until the run ends, then exits 0.
+--items N bounds a page (default 40, range 1-10000; --tail is an alias).
+Text output names the command for the earlier page. A mark is an opaque
+string; pass it unchanged. It never acknowledges a consumer, holds a follow
+claim, repairs lifecycle artifacts or changes run state. A retained exit is
+authoritative for completion even when the lifecycle log is unreadable.
+A recording that cannot be read is one typed state: pending (not yet
+written), missing, replaced (replaced or truncated under a recorded
+position), changed (the content under a position changed), unsupported or
+failed. Pending and missing exit 0; the others exit 1, independently of the
+backend's status.
+--page prints agent-delegate-timeline/1 objects: schema, handle, view
+(prose|tools), scope (run|conversation|estimated), notes, unreadable
+(null|{state,reason}), terminal, items, start, end, more_before and
+more_after. Each item has id (the mark before it), end (the mark after it),
+kind (user|assistant|reasoning|tool-call|tool-result or another kind Tapes
+names), complete text, and when recorded ts, message_id, call_id and tool
+{name, arguments, output, status}. Following prints one object per batch with
+schema, handle, view, unreadable, terminal and items.
+--json prints agent-delegate-exchange/1 lines, one rendering of the same
+items. Every record has schema, kind, handle and sanitized rendered text.
+metadata carries backend, availability (available|pending|absent|failed),
+estimated (boolean|null), scope, view, terminal, tail (the page's item
+bound), more_before, start, end, and reader (page|incremental); message_chars
+is null, message_tail false and earlier null. absence carries state and
+reason; note carries text. message carries stable opaque id, nullable RFC 3339
+timestamp, role (operator|assistant), complete text, elided=false and
+omitted_chars=0. thought carries reasoning the same way. tool carries an id
+its call and result share, timestamp, name, input (a one-line label of the
+arguments), arguments (the structured value, every string sanitized) and
+result=null|{text,error,elided=false}; a result arriving later repeats the
+row under the same id, so callers upsert by id. Names, inputs, notes and
+reasons retain at most 240 characters plus an elision marker. A terminal
+follow ends with a metadata row whose terminal is true, and a reroute that
+was abandoned or held adds its notice row.
+Library readers open timeline::Timeline::run(stores, paths, view) or
+Timeline::conversation(stores, harness, session, view) and page with
+newest(n), before(mark, n) and after(mark, n); last_message() is the
+trailing assistant items of one native message, joined. Errors are
+timeline::Unreadable.
+Library followers use subscription::Subscription::open(RunPaths,
+exchange::Stores, Options::timeline(view), saved_cursor), then next(timeout).
+Items are lifecycle events, timeline items, notes (once each), unreadable
+states (once per change), Forwarded and one terminal outcome. Each wake
+checks the recording's length and modification time and reads only records
+past the subscription's mark. A timeline replaced or changed under that mark,
+or one that cannot be read once the run has ended, ends it with a Failed
+terminal. Options::from_mark(mark) starts after a mark; exit_authoritative()
+takes the retained exit as the end without reading events after it.
 A run a reroute interrupted has no terminal item: the subscription yields
 Forwarded {from, to} and continues on the run doing the work; a chain that
 returns to a run it passed, or passes 64 hops, ends with a Failed terminal.
-cursor() returns a private serde checkpoint
-including queued rows and pending tools, using the structured surface
-agent-delegate-subscription-cursor/1. Unlimited bounds use absent options and
-null metadata fields. Its opaque JSON payload string preserves positions and
-argument numbers through double-number JSON consumers; forward it unchanged.
-Resume with the same run, stores and options.
+cursor() returns a private serde checkpoint including queued items and the
+timeline mark, using the structured surface
+agent-delegate-subscription-cursor/2. Its opaque JSON payload string
+preserves positions and argument numbers through double-number JSON
+consumers; forward it unchanged. Resume with the same run, stores and options.
 Options::events(after_sequence) selects events only. Options::event_log also
 repairs state and backfills retained facts; read_events() supports plural log
 viewers that keep reading delivery annotations after a terminal event.

@@ -74,19 +74,6 @@ pub struct RunCursor {
 type PeerVerdicts = BTreeMap<String, (crate::store::FileStamp, Option<crate::RunMeta>)>;
 
 impl RunCursor {
-    pub(crate) fn streaming() -> Self {
-        Self {
-            streaming: true,
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn source_path(&self) -> Option<&std::path::Path> {
-        self.path.as_deref()
-    }
-    pub(crate) fn has_more(&self) -> bool {
-        self.more
-    }
     /// Retain a bounded window of normalized turns across file appends.
     /// Tool results can then complete calls from an earlier read.
     pub fn retaining() -> Self {
@@ -1531,15 +1518,6 @@ impl Stores {
     /// or an explicitly estimated time window before applying the tail.
     pub fn read_run(&self, paths: &crate::RunPaths, limits: Limits) -> Result<Exchange> {
         self.read_run_from(paths, limits, None, false)
-    }
-
-    pub(crate) fn read_run_text(
-        &self,
-        paths: &crate::RunPaths,
-        limits: Limits,
-        full: bool,
-    ) -> Result<Exchange> {
-        self.read_run_from(paths, limits, None, full)
     }
 
     /// Decode newly completed records, retaining the same attribution as read_run.

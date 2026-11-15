@@ -999,32 +999,31 @@ only in that turn. A Stop
 drops it with the cancel, and if the front dies first the text is lost and
 the thread shows the prompt unanswered; nothing is queued for the run.
 
-Each turn follows one run to its end. Assistant text, thoughts, tool calls
-with their input, and their results arrive as ACP updates; a tool call's
-title is its shell command's first line, its file tool's verb and path, or
-else the tool's name; the brief and
-steers are not echoed. Each assistant message, and each message of the
-front's own, is a paragraph of its own, after a blank line. A message whose
-recorded text grows sends only what was added, continuing its paragraph; one whose text is replaced by text that does not extend what was
-sent is sent again whole, after a line saying the earlier text was revised.
-A run that exits 0 ends with its final message; any other end adds one
-message naming the outcome, the exit status or reason, and the handle. A run
-whose recording is absent or unreadable still answers: with its retained
-final report, or else with how it ended and `agent-delegate log HANDLE` to
-read its output. When a live run's recording cannot be read, the turn says
-so once, with the reason, and keeps following the run's lifecycle until it
-ends; the next prompt reads the recording afresh. `session/load` reports an
-unreadable recording once too, and records no position for it, so the next
-prompt follows the run until it ends.
+Each turn follows one run's timeline to its end (see
+[`exchange`](#exchange)). By default it shows prose: the assistant's
+messages, each complete and sent once, as a paragraph of its own after a
+blank line; the brief and steers are not echoed. The session's **Tool
+detail** option (`tools`, `off` or `on`) adds reasoning as thoughts, tool
+calls with their arguments, and their results, the same items
+`exchange --tools` shows. A tool call's title is its shell command's first
+line, its file tool's verb and path, or else the tool's name. The option is
+kept on the session and applies from the next prompt or `session/load`.
 
-Following reads the run's exchange with each row capped at 256 KiB of JSON.
-A message, thought or tool result the cap shortened ends with a line giving
-the bytes omitted and naming `agent-delegate status HANDLE --json`, whose
-`backend_session_file` holds the whole text; a tool call whose arguments were
-clipped says so. An OpenCode run shows what its reader keeps: at most 1,000
-messages, 4,000 characters per message or reasoning text and 2,000 per tool
-payload field, and text may be cut without a marker (see
-[Run subscriptions](#run-subscriptions)).
+A run that exits 0 ends with its final message, its last assistant message;
+any other end adds one message naming the outcome, the exit status or
+reason, and the handle. A run of which no message was shown answers with its
+last assistant message read from its recording, or says there is none, with
+the recording's state when it cannot be read (missing, replaced, changed),
+and names `agent-delegate log HANDLE` to read its output. When a live run's
+recording cannot be read, the turn says so once, with the reason, and keeps
+following the run's lifecycle until it ends; the next prompt reads the
+recording afresh.
+
+`session/load` replays each conversation the session's runs recorded into,
+oldest first, from its session file through the same reader and in the
+session's view, the operator's prompts included, then the outcome of each run
+that did not exit 0. A conversation that cannot be read is reported once and
+records no position, so the next prompt follows the run until it ends.
 
 ### Stop and the cancel window
 
@@ -3369,68 +3368,50 @@ activity` with the text labels and no escapes, then exits 0.
 
 ### Run subscriptions
 
-Library callers hold `subscription::Subscription` for one `RunPaths` and
-`exchange::Stores`. `Options::full(max_row_bytes)` selects complete message text
-and tool results on Claude, Codex and Pi, with a caller-selected UTF-8 byte cap on each serialized exchange
-row (minimum 1024). `Subscription::open(paths, stores, options, saved_cursor)`
-starts at the beginning or resumes a serde `Cursor`; `next(timeout)` returns an
-`Item::Event`, `Item::Exchange`, `Item::Forwarded { from, to }` or
-`Item::Terminal`. A run a reroute interrupted yields no terminal item: the
-subscription yields `Item::Forwarded` and continues on the run doing the
-work, from its first record, and `handle()` names the run it follows. A
-chain that comes back to a run it passed, or passes 64 hops, ends with a
-`Failed` terminal outcome. `cursor()` checkpoints the
-position after the last consumed item, including unread queued rows and pending
-tool calls. The cursor uses `agent-delegate-subscription-cursor/1`; retain it
-privately because it contains source text. Unlimited text and tail bounds use
-absent options and null metadata fields. The checkpoint's versioned wire object
-carries an opaque JSON `payload` string; forward it unchanged to preserve numeric
-positions and argument values through JSON consumers that represent numbers as
-doubles. Resume with the same run, stores and
-options. `is_finished()` distinguishes terminal exhaustion from a timeout.
+Library callers read a run's timeline with `timeline::Timeline`:
+`Timeline::run(stores, paths, view)` opens a run's span and
+`Timeline::conversation(stores, harness, session, view)` a whole
+conversation; `newest(n)`, `before(mark, n)` and `after(mark, n)` page it,
+and `last_message()` is its last assistant message, the trailing assistant
+items of one native message joined. A timeline that cannot be read is a
+`timeline::Unreadable` state (see [`exchange`](#exchange)).
 
-Each observation emits lifecycle records in log order followed by exchange rows
-in reader order. The logs have no shared transaction or total causal order.
-Termination is observed before reading the exchange, and every available source
-batch is drained before one terminal outcome, `Ended { event, data }` or
-`Failed { reason }`. Retained exit annotations update the terminal outcome's
-data before it is yielded. Failures include malformed or unreadable logs and individual
-records over 4 MiB. Empty or pending recordings are normal absence. File
-notifications wake a reader where available; otherwise it polls every 250 ms.
-Subscriptions own their state and can coexist in one process.
+Followers hold `subscription::Subscription` for one `RunPaths` and
+`exchange::Stores`. `Options::timeline(view)` selects lifecycle events and the
+run's timeline in a view; `from_mark(mark)` starts after a mark rather than at
+the span's start, and `exit_authoritative()` takes a retained exit as the end
+without reading events after it. `Subscription::open(paths, stores, options,
+saved_cursor)` starts at the beginning or resumes a serde `Cursor`;
+`next(timeout)` returns an `Item::Event`, `Item::Timeline` (one item),
+`Item::Note` (once per note), `Item::Unreadable` (once per change of state),
+`Item::Forwarded { from, to }` or `Item::Terminal`. A run a reroute
+interrupted yields no terminal item: the subscription yields
+`Item::Forwarded` and continues on the run doing the work, from the start of
+its span, and `handle()` names the run it follows. A chain that comes back to
+a run it passed, or passes 64 hops, ends with a `Failed` terminal outcome.
+`cursor()` checkpoints the position after the last consumed item, including
+unread queued items and the timeline mark. The cursor uses
+`agent-delegate-subscription-cursor/2`; retain it privately because it
+contains conversation text. Its versioned wire object carries an opaque JSON
+`payload` string; forward it unchanged to preserve positions and argument
+values through JSON consumers that represent numbers as doubles. Resume with
+the same run, stores and options. `is_finished()` distinguishes terminal
+exhaustion from a timeout.
 
-Messages and tools retain the exchange CLI's stable opaque ids. A row with a known
-id replaces the earlier row. Claude, Codex and Pi file readers retain pending tool
-calls across batches, so a later result updates its call. Snapshot readers can
-revise messages and tool rows in place. Full mode also emits `thought` rows for
-normalized reasoning text, with the same id, timestamp, text and elision fields
-as messages. Tool rows retain their compact `input` summary and carry recorded
-structured input as the JSON value `arguments`. Function-call wire arguments
-are decoded from their JSON encoding; literal input strings retain their type.
-Argument clipping preserves valid
-JSON and sets `arguments_elided`, `byte_limit` and `elided`. Metadata, absence and notes have no id;
-metadata can change with attribution, availability, source-window counts and
-terminal state. `byte_limit: true` and `elided: true` disclose clipped text; tool
-results carry their own `elided`. Text the row cap shortened, a row's `text` or
-its `result.text`, carries `omitted_bytes` beside it: how many bytes were cut. Full text means the recorded content: external
-persisted-output references remain references and recorded previews.
-
-File sources advance by complete records, buffering unfinished suffixes and
-streaming large histories in batches rather than discarding their beginning.
-Following a shared legacy session establishes its estimated time window once and
-then advances its file position. Snapshot readers for OpenCode and record-based
-boundaries reread the selected session on each observation; their cost grows with
-that session. OpenCode's pinned Tapes database reader retains at most 1,000
-messages, 4,000 characters per message or reasoning text and 2,000 per tool
-payload field. These limits live in `tapes-core/src/backend/opencode.rs` as
-`MAX_DB_MESSAGES`, `MAX_DB_TEXT_CHARS`, `MAX_DB_TOOL_CHARS` and
-`database_part_row`. Normalized OpenCode text may be cut without a per-row
-marker; full mode retains whatever that reader returns. Where normalized turns
-retain truncation evidence, full-mode rows set `elided`, and tool results also
-set `result.elided`. A tool part's flag can describe clipping in its input or
-result. Snapshots emit only
-new or changed rows. The CLI retains its own message, tool-summary and per-batch
-tail bounds and folds reasoning into omission counts.
+Each observation emits lifecycle records in log order followed by timeline
+items in recording order. The logs have no shared transaction or total causal
+order. Termination is observed before reading the timeline, and the items the
+recording holds are drained before one terminal outcome,
+`Ended { event, data }` or `Failed { reason }`. Retained exit annotations
+update the terminal outcome's data before it is yielded. A timeline replaced
+or changed under the subscription's mark, or one that cannot be read once the
+run has ended, ends it with `Failed`; a recording not yet written or missing
+while the run lives is a state, and the subscription keeps reading. A wake
+checks the recording's length and modification time and, when it grew, reads
+only the records after the mark; a record still being written is read once it
+is complete. File notifications wake a reader where available; otherwise it
+polls every 250 ms. Subscriptions own their state and can coexist in one
+process.
 
 `Options::events(after_sequence)` selects lifecycle records only.
 `Options::event_log(after_sequence)` also repairs the retained state and backfills
@@ -3460,104 +3441,108 @@ or from the same bounded lookup, and a position that cannot be established in
 time is retained as unavailable with its reason, which readers treat like a
 span without a captured boundary.
 
-Read a retained run's operator messages, assistant messages and compact tools:
+Read a run's timeline: its span of the backend's own session file, as items
+in recording order.
 
 ```sh
-agent-delegate exchange HANDLE --json --tail 200
-agent-delegate exchange HANDLE --json --follow
+agent-delegate exchange HANDLE                 # the newest page of prose
+agent-delegate exchange HANDLE --tools         # with reasoning and tools
+agent-delegate exchange HANDLE --before MARK   # the page before a mark
+agent-delegate exchange HANDLE --follow        # the newest page, then follow
+agent-delegate exchange HANDLE --page          # agent-delegate-timeline/1
+agent-delegate exchange HANDLE --json          # agent-delegate-exchange/1
 ```
 
-Without `--json`, the command prints the same records' `rendered` plain text.
-Snapshot and follow reads never acknowledge a consumer, hold a follow claim,
-repair lifecycle artifacts or change run state. They exit 0 on a successful
-read, including unavailable recordings; read failures exit 1 independently of
-the backend's exit status. Invalid arguments or unreadable run metadata fail
-on stderr. A follow subscribes before observing terminal state, advances
-through complete recording lines and drains the available terminal span before
-exiting. A retained exit is authoritative for CLI exchange completion;
-lifecycle-log errors do not hide that terminal exchange. Full subscriptions
-observe lifecycle-log failures as source failures. Stores without a file cursor
-use bounded snapshots, emitting new or
-changed entries. Viewers can use this interface without parsing native files.
+A run is a span of its session file: from the boundary it recorded when it
+started to the end it recorded when it stopped, or open-ended while it runs.
+A conversation resumed several times is one file, and each run reads only its
+own span of it. A span whose start and end are in different files, because
+the session was relocated or forked, reads as the part of the first file the
+second copied, then the second after that copy, without a gap or a repeat.
+A run whose span cannot be established reads as the whole conversation it
+recorded into, and says once that the view is not limited to the run:
+OpenCode, whose database has no span reads, and a run that recorded no
+boundary, whose session no other run shares. A run without a boundary whose
+session another run shares reads the items its recorded times enclose, and
+its attribution is estimated.
 
-Captured source boundaries isolate resumed and forked runs before applying the
-tail. Legacy runs use an exclusive session or an estimated window of retained
-run times. Missing sessions, empty exchanges and pending confirmed turns are
-normal absence. Missing recordings say `no exchange recorded for this run yet`;
-pending native turns name what remains unrecorded.
+**Views.** Prose, the default, is the operator's prompts and the assistant's
+messages. `--tools` is every item: reasoning, tool calls and tool results
+besides. The view is applied in the reader. Text is complete and never
+clipped; it is made safe for a terminal, with terminal and bidirectional
+controls made visible.
 
-Runs share a session when their session IDs resolve to one native recording,
-whether a handle holds an abbreviated or the full ID, so each isolates its span
-from the others. A run is read through the store that resolved its session: a
-later store of the same harness, such as OpenCode's second store, or for Claude
-the recording that status locates when the observer's configured stores do not
-hold it. Only a session the stores do not hold is absence. A resolver, store or
-recording failure is a read failure with `availability` `failed`, and a peer
-run whose metadata, boundary or session cannot be read fails a captured read and
-makes a legacy attribution estimated.
+**Pages.** Without a position the command prints the newest page. Each page
+holds at most `--items N` items (default 40, range 1–10000; `--tail` is an
+alias). `--before MARK` prints the page that ends at a mark and
+`--after MARK` the page that starts at one; text output names the command
+for the earlier page. `--follow` prints the page, then reads forwards from
+its end as the run writes, and exits 0 once the run has ended and its last
+items are printed. A mark is an opaque string; pass it unchanged.
 
-`--tail N` retains the last N normalized backend **turns before tool pairing
-and omission**, default 200, range 1–2000. In follow mode it applies separately
-to the initial read and each batch of newly completed records; it is not a
-lifetime record count. A call and its result can occupy two turns but render
-as one entry; folded reasoning or notices can occupy turns without producing
-entries. Reads can produce fewer entries than N. Captured file reads decode
-at most 4 MiB per batch and reject individual records over 4 MiB. Attribution
-and native lineage scans can traverse earlier records; follow cursors avoid
-redecoding consumed history. Notes describe clipped bytes and omitted turns.
-These bounds can exclude older tool calls from a result's read window.
+**States.** A recording that cannot be read is one typed state, the same in
+`exchange`, `wait` and the ACP front:
 
-`--message-chars N` bounds each operator or assistant message, default 2000,
-range 1–51200 Unicode characters. Result consumers can request a larger bound
-while native viewers retain the compact default. Metadata records the selected
-bound, and message records retain `elided` and `omitted_chars`. Tool/result
-summaries retain their compact bounds. Larger messages do not change the
-source byte limit, run attribution, tail selection, or read-only lifecycle.
-`--message-tail` keeps the newest characters of an oversized message rather
-than its beginning and prefixes an elision marker. Result consumers can use
-this to preserve a closing recommendation within their output budget.
+| state | meaning | exit |
+| --- | --- | --- |
+| `pending` | the run has not written its recording yet | 0 |
+| `missing` | the recording is not where the run wrote it | 0 |
+| `replaced` | the recording was replaced or truncated under a recorded position | 1 |
+| `changed` | the content under a recorded position changed | 1 |
+| `unsupported` | the recording's store cannot be read by position | 1 |
+| `failed` | the recording could not be read | 1 |
 
-`earlier` counts normalized turns before the selected read window when known,
-and is null when no read establishes the count.
+Reads never acknowledge a consumer, hold a follow claim, repair lifecycle
+artifacts or change run state. A retained exit is authoritative for
+completion even when the lifecycle log is unreadable. Invalid arguments or
+unreadable run metadata fail on stderr.
 
-Every JSON line is an `agent-delegate-exchange/1` object with `schema`, `kind`,
-`handle` and sanitized `rendered` text. Callers accept unknown future fields.
+**`--page`** prints one `agent-delegate-timeline/1` object per page:
+
+| field | meaning |
+| --- | --- |
+| `view` | `prose` or `tools` |
+| `scope` | `run`, `conversation` or `estimated` |
+| `notes` | what the view is, when it is not the run's span alone |
+| `unreadable` | null, or `{state, reason}` |
+| `terminal` | the run has ended and the page is final |
+| `items` | the page's items |
+| `start`, `end` | the marks before and after the page |
+| `more_before`, `more_after` | items precede or already follow the page |
+
+Each item has `id` (the mark before it), `end` (the mark after it), `kind`
+(`user`, `assistant`, `reasoning`, `tool-call`, `tool-result`, or another
+kind the recording names), complete `text`, and, when recorded, `ts`,
+`message_id` (shared by the parts of one native message), `call_id` (shared
+by a tool call and its result) and `tool` (`name`, `arguments`, `output`,
+`status`). Following prints one object per batch with `view`, `unreadable`,
+`terminal` and `items`.
+
+**`--json`** prints the same items as `agent-delegate-exchange/1` lines, each
+with `schema`, `kind`, `handle` and sanitized `rendered` text. Callers accept
+unknown future fields.
 
 | `kind` | Fields |
 | --- | --- |
-| `metadata` | `backend`, `availability`, `estimated`, `terminal`, `tail`, `message_chars`, `message_tail`, `earlier`, `reader` |
-| `absence` | `reason` |
+| `metadata` | `backend`, `availability`, `estimated`, `scope`, `view`, `terminal`, `tail`, `more_before`, `start`, `end`, `reader`; `message_chars` null, `message_tail` false, `earlier` null |
+| `absence` | `state`, `reason` |
 | `note` | `text` |
-| `message` | `id`, `timestamp`, `role`, `text`, `elided`, `omitted_chars` |
-| `tool` | `id`, `timestamp`, `name`, `input`, `result` |
+| `message` | `id`, `timestamp`, `role`, `text`, `elided` (false), `omitted_chars` (0) |
+| `thought` | as `message`, for reasoning |
+| `tool` | `id`, `timestamp`, `name`, `input`, `arguments`, `result` |
 
-Each snapshot starts with metadata; follows emit it when availability or
-terminal state changes. `availability` is `available`, `pending` (live absence),
-`absent` (terminal absence), or `failed` (read error). `estimated` is true for a
-shared legacy time window, false for a captured span or exclusive legacy
-session, and null until attribution is known. `reader` is `snapshot`,
-`incremental`, or `snapshot-fallback`. `absence` accompanies unavailable reads;
-use metadata to distinguish absence from failure.
-
-Messages and tools carry an opaque stable source `id` and a nullable RFC 3339
-`timestamp`. Message roles are `operator` or `assistant`. A tool's summarized
-`input` accompanies `result: null` while unanswered, or
-`result: {"text": "...", "error": false, "elided": false}`. The shared reader
-pairs calls and results within one read. A result arriving in a later follow
-batch is a separate tool entry with `name: "result"`, empty input and its own
-source id and timestamp; it does not resolve a previously emitted call entry.
-Snapshot fallback can emit a changed entry with the same id: callers upsert by
-id, replacing its prior rendering. No ordering or call correlation should be
-inferred from the opaque ids.
-
-All JSON string content is sanitized as human text is: terminal controls and
-bidirectional formatting controls become visible, and tabs expand to spaces.
-Message text retains at most the selected message_chars bound plus an elision
-marker; tool results retain at most 2000 sanitized characters plus a marker; names, inputs, notes and absence reasons retain at most 240 plus a
-marker. `rendered` includes a message's time and role header or a compact shared
-tool rendering. `omitted_chars` counts message characters omitted by the source
-read, while `elided` also covers clipping after sanitization. Raw recording
-bytes, shared-session usage and shared-session cost are not projected.
+A page starts with metadata. `availability` is `available`, `pending`,
+`absent` (missing) or `failed` (replaced, changed, unsupported or failed);
+`absence` carries the state and its reason. `tail` is the page's item bound
+and `reader` is `page`, or `incremental` when following. A follow ends with a
+metadata row whose `terminal` is true. Message roles are `operator` or
+`assistant`. A tool row's `input` is a one-line label of its arguments,
+`arguments` the structured value with every string sanitized, and `result`
+null while unanswered or `{"text", "error", "elided": false}`; a call and its
+result share an `id`, so a result arriving later repeats the row under that
+id and callers upsert by id. Names, inputs, notes and reasons retain at most
+240 characters plus an elision marker. Ids are opaque; infer no order from
+them.
 
 ### `follow` and `attach`
 

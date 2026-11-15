@@ -102,6 +102,10 @@ pub struct SessionRecord {
     /// The swarm this session fronts, instead of a single run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm: Option<String>,
+    /// Whether the session shows reasoning, tool calls and tool results
+    /// beside the prose: its `tools` config option.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tools: bool,
     /// The run's last assistant message, repeated for projected-task notices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_message: Option<String>,
@@ -192,6 +196,7 @@ impl SessionRecord {
             t3_thread,
             handles: Vec::new(),
             swarm: None,
+            tools: false,
             final_message: None,
             launch: None,
             adopted_from: None,

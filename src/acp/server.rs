@@ -105,6 +105,8 @@ pub fn cancel_window_from_env() -> Duration {
 struct Session {
     cwd: PathBuf,
     selection: Option<String>,
+    /// Whether the session shows tool detail.
+    tools: bool,
     catalog: Catalog,
     /// The client thread the session's records belong to.
     thread: Option<String>,
@@ -427,6 +429,23 @@ impl Front {
         self.sessions()
             .get(id)
             .and_then(|session| session.selection.clone())
+    }
+
+    fn tools(&self, id: &str) -> Option<bool> {
+        self.sessions().get(id).map(|session| session.tools)
+    }
+
+    /// A new record of session `id`, carrying the options it has selected.
+    fn new_record(
+        &self,
+        id: &str,
+        cwd: &Path,
+        route: Option<String>,
+        thread: Option<String>,
+    ) -> SessionRecord {
+        let mut record = SessionRecord::new(id, cwd, route, thread);
+        record.tools = self.tools(id).unwrap_or(false);
+        record
     }
 
     fn answer(&self, id: &Value, answer: Result<Value, RpcError>) {
@@ -983,12 +1002,13 @@ impl Front {
         }
         let catalog = self.catalog()?;
         let id = self.new_id();
-        let options = catalog.config_options(None);
+        let options = catalog.config_options(None, false);
         self.sessions().insert(
             id.clone(),
             Session {
                 cwd: PathBuf::from(cwd),
                 selection: None,
+                tools: false,
                 catalog,
                 thread: self.config.t3_thread.clone(),
             },
@@ -1000,6 +1020,9 @@ impl Front {
         let id = string_param(params, "sessionId")?;
         let option = string_param(params, "configId")?;
         let value = string_param(params, "value")?;
+        if option == super::catalog::TOOLS_OPTION {
+            return self.set_tools(id, value);
+        }
         if option != "model" {
             return Err(RpcError::invalid_params(format!(
                 "unknown config option {option}"
@@ -1031,7 +1054,7 @@ impl Front {
                 )));
             }
             (
-                session.catalog.config_options(Some(value)),
+                session.catalog.config_options(Some(value), session.tools),
                 session.thread.clone(),
             )
         };
@@ -1043,7 +1066,7 @@ impl Front {
                 .get(id)
                 .ok_or_else(|| RpcError::not_found(format!("unknown session {id}")))?;
             return Ok(
-                json!({"configOptions": session.catalog.config_options(session.selection.as_deref())}),
+                json!({"configOptions": session.catalog.config_options(session.selection.as_deref(), session.tools)}),
             );
         }
         if let Some(session) = self.sessions().get_mut(id) {
@@ -1152,6 +1175,47 @@ impl Front {
     }
 
     /// Record `value` as the route of session `id` when it is recorded.
+    /// Switch the session's tool detail on or off, recording it on the
+    /// session's record when the session is recorded. It applies from the
+    /// session's next turn or load.
+    fn set_tools(&self, id: &str, value: &str) -> Result<Value, RpcError> {
+        let tools = match value {
+            "on" => true,
+            "off" => false,
+            other => {
+                return Err(RpcError::invalid_params(format!(
+                    "{other} is not a tools value: on or off"
+                )))
+            }
+        };
+        let (options, thread) = {
+            let mut sessions = self.sessions();
+            let session = sessions
+                .get_mut(id)
+                .ok_or_else(|| RpcError::not_found(format!("unknown session {id}")))?;
+            session.tools = tools;
+            (
+                session
+                    .catalog
+                    .config_options(session.selection.as_deref(), tools),
+                session.thread.clone(),
+            )
+        };
+        if let Ok(store) = self.store() {
+            let persisted = (|| -> anyhow::Result<()> {
+                let lock = store.lock(Scope::of(thread.as_deref(), id))?;
+                if let Some(mut record) = store.read(id)? {
+                    record.tools = tools;
+                    record.updated_at = Utc::now();
+                    store.write(&lock, &record)?;
+                }
+                Ok(())
+            })();
+            persisted.map_err(|error| RpcError::internal(format!("{error:#}")))?;
+        }
+        Ok(json!({"configOptions": options}))
+    }
+
     fn persist_selection(&self, id: &str, thread: Option<&str>, value: &str) -> anyhow::Result<()> {
         let Ok(store) = self.store() else {
             return Ok(());
@@ -1284,12 +1348,13 @@ impl Front {
                 catalog = refreshed;
             }
         }
-        let options = catalog.config_options(record.route.as_deref());
+        let options = catalog.config_options(record.route.as_deref(), record.tools);
         self.sessions().insert(
             id.to_owned(),
             Session {
                 cwd: record.cwd.clone(),
                 selection: record.route.clone(),
+                tools: record.tools,
                 catalog,
                 thread: record.t3_thread.clone(),
             },
@@ -1503,7 +1568,7 @@ impl Front {
                         }
                         store.write_task(id, &task.text).map_err(fault)?;
                         let mut record = store.read(id).map_err(fault)?.unwrap_or_else(|| {
-                            SessionRecord::new(id, cwd, self.selection(id), thread.clone())
+                            self.new_record(id, cwd, self.selection(id), thread.clone())
                         });
                         record.swarm = Some(swarm.clone());
                         record.title = Some(format!("swarm {swarm}"));
@@ -1525,7 +1590,7 @@ impl Front {
                     Some(Prepared::Attach(handle)) => {
                         store.write_task(id, &task.text).map_err(fault)?;
                         let mut record = store.read(id).map_err(fault)?.unwrap_or_else(|| {
-                            SessionRecord::new(id, cwd, self.selection(id), thread.clone())
+                            self.new_record(id, cwd, self.selection(id), thread.clone())
                         });
                         record.add_handle(&handle);
                         record.title = Some(format!("run {handle}"));
@@ -1562,7 +1627,7 @@ impl Front {
                         let mut record = store
                             .read(id)
                             .map_err(fault)?
-                            .unwrap_or_else(|| SessionRecord::new(id, cwd, None, thread.clone()));
+                            .unwrap_or_else(|| self.new_record(id, cwd, None, thread.clone()));
                         record.route = Some(route);
                         record.launch = Some(LaunchIntent {
                             label: plan.label.clone(),
@@ -1626,7 +1691,7 @@ impl Front {
         };
         let mut record = store
             .read(id)?
-            .unwrap_or_else(|| SessionRecord::new(id, cwd, self.selection(id), None));
+            .unwrap_or_else(|| self.new_record(id, cwd, self.selection(id), None));
         record.route = prior.route.clone().or(record.route);
         record.t3_thread = Some(thread.to_owned());
         record.handles = prior.handles.clone();
@@ -1840,6 +1905,8 @@ impl Front {
         cancel: &Cancel,
         generation: u64,
     ) -> Result<StopReason, Ended> {
+        let mut record = record;
+        record.tools = self.tools(&record.session).unwrap_or(record.tools);
         let claim = Mutex::new(claim);
         let steer = Mutex::new(steer);
         let session = record.session.clone();

@@ -10,46 +10,49 @@
 //! follows the run to its end and then resumes it with that input; the
 //! front never queues a follow-up.
 //!
-//! A turn follows its run through a [`Subscription`] in full mode and maps
-//! each exchange row to ACP updates:
+//! A turn follows its run through a [`Subscription`] of its timeline and
+//! maps each item to ACP updates. The session's `tools` option selects the
+//! view: prose by default, every item when it is on, with the meaning
+//! `exchange --tools` has.
 //!
-//! | row                              | update                          |
+//! | item                             | update                          |
 //! |----------------------------------|---------------------------------|
 //! | assistant message                | `agent_message_chunk`           |
-//! | thought                          | `agent_thought_chunk`           |
-//! | tool, first seen                 | `tool_call` (`rawInput` = input)|
-//! | tool, replaced with its result   | `tool_call_update` with text    |
 //! | operator message (brief, steers) | nothing live; `user_message_chunk` on replay |
-//! | metadata, note, absence          | nothing                         |
+//! | reasoning (tools on)             | `agent_thought_chunk`           |
+//! | tool call (tools on)             | `tool_call` (`rawInput` = arguments) |
+//! | tool result (tools on)           | `tool_call_update` with its text, after a `tool_call` when its call was not shown |
+//! | note                             | an agent message, once          |
 //!
 //! A `tool_call`'s title is what the call does: a shell command's first
 //! line, a file tool's verb and path, otherwise the tool's name.
 //!
-//! Each message row, and each message of the front's own, starts a paragraph:
+//! Each message, and each message of the front's own, starts a paragraph:
 //! it follows a blank line when other agent text came before it in the turn
-//! or replay. A message row replaced under its id with text that extends
-//! what was sent sends only the addition, which continues its paragraph; replaced with any other text, it is sent whole
-//! after a [`REVISED`] line. Rows are read capped at [`ROW_BYTES`]; text the
-//! cap shortened ends with a line giving the bytes omitted and where the whole
-//! text is, and a call whose arguments were clipped says so. The turn ends
-//! with the run: after the final
-//! message of a run that exited 0, nothing more is sent; any other end adds
-//! one agent message stating the outcome, its status or reason, and the
-//! handle. A run of which no assistant message was shown, its recording
-//! absent or unreadable, ends with its retained final report, or, without
-//! one, a message giving how it ended and naming `agent-delegate log HANDLE`.
-//! When the recording of a live run cannot be read, the turn says so once,
-//! follows the run's lifecycle to its end and then ends the same way, with
-//! the final report or that message; that turn records no position, so the
-//! next one reads the recording afresh. A replay that meets an unreadable
-//! recording says so once and records no position either. Otherwise where a
-//! turn stopped is kept as the session's position, so the next turn, in
-//! this process or another, continues from there.
+//! or replay. Items are complete and are sent whole, once. The turn ends
+//! with the run, and the run's final message is the last assistant message
+//! of its span, already sent; a run that exited 0 adds nothing after it, and
+//! any other end adds one agent message stating the outcome, its status or
+//! reason, and the handle. A run of which no assistant message was shown
+//! ends with its last assistant message read from its recording, or, when
+//! there is none, a message saying so, with the state of a recording that
+//! cannot be read, and naming `agent-delegate log HANDLE`. When the
+//! recording of a live run cannot be read, the turn says so once, follows
+//! the run's lifecycle to its end and then ends the same way; that turn
+//! records no position, so the next one reads the recording afresh.
+//! Otherwise where a turn stopped is kept as the session's position, so the
+//! next turn, in this process or another, continues from there.
+//!
+//! `session/load` replays each conversation the session's runs recorded
+//! into, from its session file through the same reader, in the session's
+//! view, operator messages included; then the outcome of each run that did
+//! not exit 0. A conversation that cannot be read is said once and records
+//! no position.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -63,6 +66,7 @@ use super::wire::{StopReason, ToolStatus, Update};
 use crate::delivery::{self, Adapter, Stage, StageRecord, Target};
 use crate::receipt::Receipt;
 use crate::subscription::{Cursor, Item, Options, Outcome, Subscription};
+use crate::timeline::{self, Timeline, Unreadable, View};
 use crate::{RunMeta, RunPaths, RunStore};
 
 /// How long `run` or `resume` may take to report its launch.
@@ -72,10 +76,8 @@ const LAUNCH_DEADLINE: Duration = Duration::from_secs(300);
 const CONTROL_DEADLINE: Duration = Duration::from_secs(60);
 /// How long one wait for the next row lasts before cancellation is checked.
 const FOLLOW_POLL: Duration = Duration::from_millis(200);
-/// How often a turn records its position while rows arrive.
+/// How often a turn records its position while items arrive.
 const SAVE_EVERY: Duration = Duration::from_secs(1);
-/// The largest exchange row a turn reads whole.
-const ROW_BYTES: usize = 256 * 1024;
 const RECEIPT_POLL: Duration = Duration::from_millis(20);
 /// The reason a cancel from the client records.
 const STOP_REASON: &str = "stopped from the ACP client";
@@ -95,9 +97,6 @@ fn forward_wait() -> Duration {
 }
 /// How often a turn retries a reservation another launch holds.
 const RESERVE_POLL: Duration = Duration::from_millis(100);
-/// The line before a message row sent again whole, its earlier text having
-/// been replaced rather than extended.
-const REVISED: &str = "[revised: the text above was replaced by the following]";
 
 pub struct Launcher {
     program: PathBuf,
@@ -109,7 +108,9 @@ pub struct Launcher {
 struct Position {
     handle: String,
     cursor: Cursor,
-    shown: BTreeMap<String, Shown>,
+    /// The tool calls sent, so a result completes its call.
+    #[serde(default)]
+    calls: BTreeSet<String>,
     /// Whether an assistant message of the run was sent.
     #[serde(default)]
     answered: bool,
@@ -117,24 +118,8 @@ struct Position {
     final_message: Option<String>,
 }
 
-/// What a turn already sent for one row.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum Shown {
-    /// `bytes` of the row's text were sent, whose SHA-256 is `digest`;
-    /// `noted` when an omission line followed them.
-    Text {
-        bytes: usize,
-        digest: String,
-        noted: bool,
-    },
-    Tool {
-        done: bool,
-    },
-}
-
-/// One update a row adds, and whether it continues the message the row sent
-/// before rather than starting a new one.
+/// One update an item adds, and whether it continues the message sent
+/// before it rather than starting a new one.
 struct Piece {
     update: Update,
     continues: bool,
@@ -518,7 +503,7 @@ impl Launcher {
             .flatten()
             .filter(|position| position.handle == handle);
         let mut paths = self.runs().paths(handle)?;
-        let mut follower = Follower::open(&paths, position, false)?;
+        let mut follower = Follower::open(&paths, position, false, View::tools(session.tools))?;
         let mut saved = Instant::now();
         let mut projector = Projector::new(&self.root, session);
         if let Err(error) = self.show_thread(session, &paths) {
@@ -543,8 +528,8 @@ impl Launcher {
                     follower.rows.handle = to;
                     follower.save(&sessions, &session.session);
                 }
-                Some(Item::Exchange(row)) => {
-                    for piece in follower.show(&row) {
+                Some(Item::Timeline(item)) => {
+                    for piece in follower.show(&item) {
                         if piece.continues {
                             turn.extend(piece.update);
                         } else {
@@ -552,29 +537,30 @@ impl Launcher {
                         }
                     }
                 }
+                Some(Item::Note(note)) => {
+                    turn.update(Update::AgentMessage(format!("({note})")));
+                }
+                Some(Item::Unreadable(state)) => follower.unreadable = Some(state),
                 Some(Item::Event(_)) => {}
                 Some(Item::Terminal(Outcome::Failed { reason })) => {
                     turn.update(Update::AgentMessage(subprocess::redact(&format!(
-                        "The recording of run {handle} cannot be read: {reason}. The run goes on, and this turn follows it until it ends.\n\n"
+                        "Run {handle}: {reason}. The run goes on, and this turn follows it until it ends.\n\n"
                     ))));
                     return self.await_end(session, &paths, turn);
                 }
                 Some(Item::Terminal(outcome)) => {
                     follower.save(&sessions, &session.session);
-                    for text in ending(&paths, &outcome, follower.rows.answered) {
+                    let (texts, message) = ending(
+                        &paths,
+                        &outcome,
+                        follower.rows.final_message.clone(),
+                        follower.unreadable.as_ref(),
+                        false,
+                    );
+                    for text in texts {
                         turn.update(Update::AgentMessage(text));
                     }
-                    if let Some(message) = follower
-                        .rows
-                        .final_message
-                        .clone()
-                        .or_else(|| retained_report(&paths))
-                    {
-                        if matches!(&outcome, Outcome::Ended { event, data } if event == "exited" && data["status"] == 0)
-                            && turn.final_message().as_deref() != Some(&message)
-                        {
-                            turn.update(Update::AgentMessage(message.clone()));
-                        }
+                    if let Some(message) = message {
                         turn.retain_final_message(message);
                     }
                     deliver(session, &paths);
@@ -675,10 +661,11 @@ impl Launcher {
                     return Ok(StopReason::EndTurn);
                 }
                 Some(Item::Terminal(outcome)) => {
-                    for text in ending(&paths, &outcome, false) {
+                    let (texts, message) = ending(&paths, &outcome, None, None, true);
+                    for text in texts {
                         turn.update(Update::AgentMessage(text));
                     }
-                    if let Some(message) = retained_report(&paths) {
+                    if let Some(message) = message {
                         turn.retain_final_message(message);
                     }
                     deliver(session, &paths);
@@ -838,42 +825,79 @@ impl Runs for Launcher {
             };
             updates.send(&update);
         };
+        let view = View::tools(session.tools);
+        let stores = crate::exchange::Stores::from_env();
+        // The session's runs, grouped by the conversation each recorded
+        // into, in the order the session first fronted them.
+        type Conversation = (String, Option<String>);
+        let mut conversations: Vec<(Conversation, Vec<RunPaths>)> = Vec::new();
         for handle in &session.handles {
             let paths = self.runs().paths(handle)?;
             if let Err(error) = self.show_thread(session, &paths) {
                 subprocess::diagnostic(&format!("record the T3 view of {handle}: {error:#}"));
             }
-            let mut follower = Follower::open(&paths, None, true)?;
-            let mut unreadable = false;
-            while let Some(item) = follower.subscription.next(Duration::ZERO) {
-                match item {
-                    Item::Exchange(row) => {
-                        for piece in follower.show(&row) {
-                            send(piece);
-                        }
-                    }
-                    Item::Event(_) => {}
-                    // The run continuing this one is replayed as the
-                    // session's next run when the session binds it.
-                    Item::Forwarded { to, .. } if session.handles.contains(&to) => break,
-                    Item::Forwarded { to, .. } => follower.rows.handle = to,
-                    Item::Terminal(failed @ Outcome::Failed { .. }) => {
-                        unreadable = true;
-                        if let Some(text) = outcome_message(handle, &failed) {
-                            send(Piece::new(Update::AgentMessage(subprocess::redact(&text))));
-                        }
-                    }
-                    Item::Terminal(outcome) => {
-                        for text in ending(&paths, &outcome, follower.rows.answered) {
-                            send(Piece::new(Update::AgentMessage(text)));
-                        }
+            let key = paths
+                .read_meta()
+                .map(|meta| (meta.backend, meta.session_id))
+                .unwrap_or_else(|_| (String::new(), None));
+            match conversations
+                .iter_mut()
+                .find(|(known, _)| known.1.is_some() && *known == key)
+            {
+                Some((_, runs)) => runs.push(paths),
+                None => conversations.push((key, vec![paths])),
+            }
+        }
+        let mut position: Option<Position> = None;
+        let mut readable = true;
+        for ((backend, conversation), runs) in &conversations {
+            let last = runs.last().expect("a group holds a run");
+            let opened = match conversation {
+                Some(id) => Timeline::conversation(&stores, backend, id, view),
+                None => Err(Unreadable::Missing {
+                    reason: "the run has recorded no session".into(),
+                }),
+            };
+            let mut rows = Rows::new(&last.handle, true);
+            let mut end = None;
+            match opened.and_then(|timeline| {
+                replay_items(&timeline, &mut rows, &mut send)
+                    .map_err(|error| Unreadable::of(&error))
+            }) {
+                Ok(mark) => end = mark,
+                Err(unreadable) => {
+                    readable = false;
+                    send(Piece::new(Update::AgentMessage(subprocess::redact(
+                        &format!("The conversation of run {}: {unreadable}.", last.handle),
+                    ))));
+                }
+            }
+            for paths in runs {
+                if let Some(outcome) = run_outcome(paths) {
+                    if let Some(text) = outcome_message(&paths.handle, &outcome) {
+                        send(Piece::new(Update::AgentMessage(text)));
                     }
                 }
             }
-            // A failed subscription is finished whether or not its run is;
-            // the next turn reads the recording afresh instead.
-            if !unreadable {
-                follower.save(&sessions, &session.session);
+            // The next turn follows the session's last run from where the
+            // replay of its conversation stopped.
+            position = match (end, readable) {
+                (Some(end), true) => Follower::at(last, view, end).ok().map(|follower| Position {
+                    handle: last.handle.clone(),
+                    cursor: follower.subscription.cursor(),
+                    calls: rows.calls.clone(),
+                    answered: rows.answered,
+                    final_message: rows.final_message.clone(),
+                }),
+                _ => None,
+            };
+        }
+        if let (Some(position), true) = (position, readable) {
+            if let Err(error) = sessions.set_position(&session.session, &position) {
+                subprocess::diagnostic(&format!(
+                    "record where session {} stopped replaying: {error:#}",
+                    session.session
+                ));
             }
         }
         Ok(())
@@ -931,50 +955,118 @@ impl Runs for Launcher {
     }
 }
 
+/// Send every item of `timeline` from its start, answering the position
+/// after the last one. A conversation replayed whole needs no note that it
+/// is the whole conversation.
+fn replay_items(
+    timeline: &Timeline,
+    rows: &mut Rows,
+    send: &mut impl FnMut(Piece),
+) -> Result<Option<timeline::Mark>> {
+    let mut mark = None;
+    loop {
+        let page = timeline.after(mark.as_ref(), timeline::PAGE_ITEMS)?;
+        for item in &page.items {
+            for piece in rows.show(item) {
+                send(piece);
+            }
+        }
+        mark = Some(page.end);
+        if !page.more_after {
+            return Ok(mark);
+        }
+    }
+}
+
+/// How the run at `paths` ended, when it has.
+fn run_outcome(paths: &RunPaths) -> Option<Outcome> {
+    let exit = paths.read_exit_unchecked().ok()??;
+    Some(Outcome::Ended {
+        event: exit.kind.clone().unwrap_or_else(|| "exited".into()),
+        data: serde_json::to_value(exit).ok()?,
+    })
+}
+
 /// One run's subscription and what a turn has sent of it.
 struct Follower {
     subscription: Subscription,
     rows: Rows,
+    /// The state of a recording that could not be read, while it lasts.
+    unreadable: Option<Unreadable>,
 }
 
 impl Follower {
-    fn open(paths: &RunPaths, position: Option<Position>, operator: bool) -> Result<Self> {
-        let (cursor, shown, answered, final_message) = match position {
-            Some(position) => (
-                Some(position.cursor),
-                position.shown,
-                position.answered,
-                position.final_message,
-            ),
-            None => (None, BTreeMap::new(), false, None),
+    fn open(
+        paths: &RunPaths,
+        position: Option<Position>,
+        operator: bool,
+        view: View,
+    ) -> Result<Self> {
+        let mut rows = Rows::new(&paths.handle, operator);
+        let options = Options::timeline(view);
+        let subscription = match position {
+            Some(position) => {
+                rows.calls = position.calls;
+                rows.answered = position.answered;
+                rows.final_message = position.final_message;
+                let mark = position.cursor.mark().cloned();
+                match Subscription::open(
+                    paths.clone(),
+                    crate::exchange::Stores::from_env(),
+                    options.clone(),
+                    Some(position.cursor),
+                ) {
+                    Ok(subscription) => subscription,
+                    // A position saved in another view continues from the
+                    // same place in this one.
+                    Err(_) => Subscription::open(
+                        paths.clone(),
+                        crate::exchange::Stores::from_env(),
+                        match mark {
+                            Some(mark) => options.from_mark(mark),
+                            None => options,
+                        },
+                        None,
+                    )?,
+                }
+            }
+            None => Subscription::open(
+                paths.clone(),
+                crate::exchange::Stores::from_env(),
+                options,
+                None,
+            )?,
         };
-        let subscription = Subscription::open(
-            paths.clone(),
-            crate::exchange::Stores::from_env(),
-            Options::full(ROW_BYTES),
-            cursor,
-        )?;
         Ok(Self {
             subscription,
-            rows: Rows {
-                handle: paths.handle.clone(),
-                shown,
-                operator,
-                answered,
-                final_message,
-            },
+            rows,
+            unreadable: None,
         })
     }
 
-    fn show(&mut self, row: &Value) -> Vec<Piece> {
-        self.rows.show(row)
+    /// A follower of the run at `paths` from `mark`.
+    fn at(paths: &RunPaths, view: View, mark: timeline::Mark) -> Result<Self> {
+        Ok(Self {
+            subscription: Subscription::open(
+                paths.clone(),
+                crate::exchange::Stores::from_env(),
+                Options::timeline(view).from_mark(mark),
+                None,
+            )?,
+            rows: Rows::new(&paths.handle, false),
+            unreadable: None,
+        })
+    }
+
+    fn show(&mut self, item: &timeline::Item) -> Vec<Piece> {
+        self.rows.show(item)
     }
 
     fn save(&self, sessions: &SessionStore, session: &str) {
         let position = Position {
             handle: self.rows.handle.clone(),
             cursor: self.subscription.cursor(),
-            shown: self.rows.shown.clone(),
+            calls: self.rows.calls.clone(),
             answered: self.rows.answered,
             final_message: self.rows.final_message.clone(),
         };
@@ -987,161 +1079,94 @@ impl Follower {
     }
 }
 
-/// What a turn has sent of one run's rows.
+/// What a turn has sent of one run's items.
 struct Rows {
     handle: String,
-    shown: BTreeMap<String, Shown>,
-    /// Whether operator rows are shown, as on replay.
+    calls: BTreeSet<String>,
+    /// Whether operator messages are shown, as on replay.
     operator: bool,
     /// Whether an assistant message was sent.
     answered: bool,
     final_message: Option<String>,
+    /// The native message the last assistant item belonged to.
+    message: Option<String>,
 }
 
 impl Rows {
-    /// The updates `row` adds to what was already sent.
-    fn show(&mut self, row: &Value) -> Vec<Piece> {
-        let Some(id) = row["id"].as_str() else {
-            return Vec::new();
-        };
-        let kind = row["kind"].as_str().unwrap_or("");
-        let key = format!("{kind}:{id}");
-        match kind {
-            "message" | "thought" => {
-                let text = row["text"].as_str().unwrap_or("");
-                let operator = kind == "message" && row["role"] == "operator";
-                let what = if kind == "thought" {
-                    "this thought"
-                } else {
-                    "this message"
-                };
-                let omitted = omission(row, &self.handle, what);
-                let sent = match self.shown.get(&key) {
-                    Some(Shown::Text {
-                        bytes,
-                        digest,
-                        noted,
-                    }) => Some((*bytes, digest.as_str(), *noted)),
-                    _ => None,
-                };
-                let (mut added, continues) = match sent {
-                    None => (text.to_owned(), false),
-                    Some((_, digest, _)) if *digest == text_digest(text) => (String::new(), true),
-                    Some((bytes, digest, false))
-                        if text.is_char_boundary(bytes)
-                            && *digest == text_digest(&text[..bytes]) =>
-                    {
-                        (text[bytes..].to_owned(), true)
+    fn new(handle: &str, operator: bool) -> Self {
+        Self {
+            handle: handle.to_owned(),
+            calls: BTreeSet::new(),
+            operator,
+            answered: false,
+            final_message: None,
+            message: None,
+        }
+    }
+
+    /// The updates `item` adds.
+    fn show(&mut self, item: &timeline::Item) -> Vec<Piece> {
+        match item.kind.as_str() {
+            "assistant" => {
+                self.answered = true;
+                self.final_message = Some(match (&self.final_message, &self.message) {
+                    (Some(earlier), Some(message)) if item.message_id.as_ref() == Some(message) => {
+                        format!("{earlier}\n\n{}", item.text)
                     }
-                    Some(_) => (format!("{REVISED}\n{text}"), false),
-                };
-                let noted = sent.is_some_and(|(_, _, noted)| noted);
-                if let (Some(note), false) = (&omitted, noted) {
-                    added.push_str(&format!("\n{note}"));
-                }
-                if added.is_empty() {
-                    return Vec::new();
-                }
-                self.shown.insert(
-                    key,
-                    Shown::Text {
-                        bytes: text.len(),
-                        digest: text_digest(text),
-                        noted: noted || omitted.is_some(),
-                    },
-                );
-                let update = match (kind, operator) {
-                    ("thought", _) => Update::AgentThought(added),
-                    (_, false) => {
-                        self.answered = true;
-                        self.final_message = Some(text.to_owned());
-                        Update::AgentMessage(added)
-                    }
-                    (_, true) if self.operator => Update::UserMessage(added),
-                    (_, true) => return Vec::new(),
-                };
-                vec![Piece { update, continues }]
+                    _ => item.text.clone(),
+                });
+                self.message = item.message_id.clone();
+                vec![Piece::new(Update::AgentMessage(item.text.clone()))]
             }
-            "tool" => {
-                let call = format!("{}/{id}", self.handle);
-                let result = row["result"].as_object();
-                let mut updates = Vec::new();
-                let done = match self.shown.get(&key) {
-                    Some(Shown::Tool { done }) => *done,
-                    _ => {
-                        let name = row["name"].as_str().unwrap_or("tool");
-                        let input = match &row["arguments"] {
-                            Value::Null => row.get("input").filter(|input| !input.is_null()),
-                            arguments => Some(arguments),
-                        };
-                        updates.push(Piece::new(Update::ToolCall {
-                            id: call.clone(),
-                            title: tool_title(name, input),
-                            kind: tool_kind(name).to_owned(),
-                            status: ToolStatus::InProgress,
-                            raw_input: input.cloned(),
-                            text: (row["arguments_elided"] == true).then(|| {
-                                format!(
-                                    "[the arguments shown are clipped to fit the front's {} KiB row; \
-                                     the whole call is in the run's recording, named as \
-                                     backend_session_file by `agent-delegate status {} --json`]",
-                                    ROW_BYTES / 1024,
-                                    self.handle
-                                )
-                            }),
-                        }));
-                        false
-                    }
-                };
-                if let (false, Some(result)) = (done, result) {
-                    let failed = result.get("error").and_then(Value::as_bool) == Some(true);
-                    updates.push(Piece::new(Update::ToolCallUpdate {
+            "user" => {
+                self.message = None;
+                if self.operator {
+                    vec![Piece::new(Update::UserMessage(item.text.clone()))]
+                } else {
+                    Vec::new()
+                }
+            }
+            "reasoning" => vec![Piece::new(Update::AgentThought(item.text.clone()))],
+            "tool-call" | "tool-result" => {
+                let call = format!(
+                    "{}/{}",
+                    self.handle,
+                    item.call_id.as_deref().unwrap_or(item.id.as_str())
+                );
+                let tool = item.tool.clone().unwrap_or(timeline::Tool {
+                    name: None,
+                    arguments: None,
+                    output: None,
+                    status: None,
+                });
+                let name = tool.name.clone().unwrap_or_else(|| "tool".to_owned());
+                let mut pieces = Vec::new();
+                if self.calls.insert(call.clone()) {
+                    pieces.push(Piece::new(Update::ToolCall {
+                        id: call.clone(),
+                        title: tool_title(&name, tool.arguments.as_ref()),
+                        kind: tool_kind(&name).to_owned(),
+                        status: ToolStatus::InProgress,
+                        raw_input: tool.arguments.clone(),
+                        text: None,
+                    }));
+                }
+                if item.kind == "tool-result" {
+                    pieces.push(Piece::new(Update::ToolCallUpdate {
                         id: call,
-                        status: if failed {
+                        status: if tool.failed() {
                             ToolStatus::Failed
                         } else {
                             ToolStatus::Completed
                         },
-                        text: result.get("text").and_then(Value::as_str).map(
-                            |text| match omission(
-                                &Value::Object(result.clone()),
-                                &self.handle,
-                                "this result",
-                            ) {
-                                Some(note) => format!("{text}\n{note}"),
-                                None => text.to_owned(),
-                            },
-                        ),
+                        text: tool.output_text(),
                     }));
                 }
-                self.shown.insert(
-                    key,
-                    Shown::Tool {
-                        done: done || result.is_some(),
-                    },
-                );
-                updates
+                pieces
             }
             _ => Vec::new(),
         }
     }
-}
-
-/// The line saying how much of `what` the row cap left out of `row`, and
-/// where the whole of it is.
-fn omission(row: &Value, handle: &str, what: &str) -> Option<String> {
-    let omitted = row["omitted_bytes"].as_u64()?;
-    Some(format!(
-        "[{omitted} bytes of {what} omitted: the front shows at most {} KiB of a row; \
-         the whole text is in the run's recording, named as backend_session_file \
-         by `agent-delegate status {handle} --json`]",
-        ROW_BYTES / 1024
-    ))
-}
-
-fn text_digest(text: &str) -> String {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
 /// The longest tool title sent, in characters.
@@ -1221,27 +1246,58 @@ fn tool_kind(name: &str) -> &'static str {
     }
 }
 
-/// The agent messages a run's end adds: when no assistant message of it was
-/// `answered`, its retained final report, or how it ended and the command
-/// that shows its output; then its outcome, unless it exited 0.
-fn ending(paths: &RunPaths, outcome: &Outcome, answered: bool) -> Vec<String> {
+/// The agent messages a run's end adds, and the run's final message. A run
+/// whose final message was `shown` adds only its outcome, unless it exited
+/// 0. Otherwise its last assistant message is read from its recording and
+/// sent; without one, a message says there is none, with the state of a
+/// recording that cannot be read (`unreadable` when following found it)
+/// unless the turn `said` it already, and names the command that shows the
+/// run's output.
+fn ending(
+    paths: &RunPaths,
+    outcome: &Outcome,
+    shown: Option<String>,
+    unreadable: Option<&Unreadable>,
+    said: bool,
+) -> (Vec<String>, Option<String>) {
     let handle = &paths.handle;
     let mut texts = Vec::new();
-    if !answered {
-        texts.push(retained_report(paths).unwrap_or_else(|| {
-            let how = match outcome {
-                Outcome::Ended { event, data } => match (event.as_str(), data["status"].as_i64()) {
-                    ("exited", Some(status)) => format!(" with exit status {status}"),
-                    (event, Some(status)) => format!(" ({event}, exit status {status})"),
-                    (event, None) => format!(" ({event})"),
-                },
-                Outcome::Failed { .. } => String::new(),
-            };
-            format!(
-                "The run {handle} ended{how} with no readable recording or final report; `agent-delegate log {handle}` shows its output.\n\n"
-            )
-        }));
-    }
+    let message = match shown {
+        Some(message) => Some(message),
+        None => {
+            let read = Timeline::run_message(&crate::exchange::Stores::from_env(), paths);
+            match read {
+                Ok(Some(message)) => {
+                    texts.push(message.text.clone());
+                    Some(message.text)
+                }
+                read => {
+                    let how = match outcome {
+                        Outcome::Ended { event, data } => {
+                            match (event.as_str(), data["status"].as_i64()) {
+                                ("exited", Some(status)) => format!(" with exit status {status}"),
+                                (event, Some(status)) => {
+                                    format!(" ({event}, exit status {status})")
+                                }
+                                (event, None) => format!(" ({event})"),
+                            }
+                        }
+                        Outcome::Failed { .. } => String::new(),
+                    };
+                    let why = match (read, unreadable) {
+                        (Err(_), _) if said => " without a readable assistant message".to_owned(),
+                        (Err(state), _) => format!(": {state}"),
+                        (Ok(None), Some(state)) if !state.is_pending() => format!(": {state}"),
+                        _ => " with no assistant message in its recording".to_owned(),
+                    };
+                    texts.push(subprocess::redact(&format!(
+                        "The run {handle} ended{how}{why}; `agent-delegate log {handle}` shows its output.\n\n"
+                    )));
+                    None
+                }
+            }
+        }
+    };
     texts.extend(outcome_message(handle, outcome));
     if let Outcome::Ended { data, .. } = outcome {
         for notice in ["abandoned_reroute", "held_reroute"] {
@@ -1250,7 +1306,7 @@ fn ending(paths: &RunPaths, outcome: &Outcome, answered: bool) -> Vec<String> {
             }
         }
     }
-    texts
+    (texts, message)
 }
 
 /// How a turn that followed a run to `outcome` ends: `refusal` when the
@@ -1266,18 +1322,6 @@ fn stop_reason(outcome: &Outcome) -> StopReason {
         }
         _ => StopReason::EndTurn,
     }
-}
-
-/// The final report the run at `paths` retained, when it has one.
-fn retained_report(paths: &RunPaths) -> Option<String> {
-    let path = paths
-        .read_meta()
-        .ok()
-        .and_then(|meta| meta.report_path)
-        .unwrap_or_else(|| paths.report.clone());
-    std::fs::read_to_string(path)
-        .ok()
-        .filter(|report| !report.trim().is_empty())
 }
 
 /// The agent message a run's end adds, or none for a run that exited 0.
@@ -1437,34 +1481,53 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn follower_rows(rows: &[Value], operator: bool) -> Vec<Value> {
-        let mut state = Rows {
-            handle: "h".into(),
-            shown: BTreeMap::new(),
-            operator,
-            answered: false,
-            final_message: None,
-        };
-        rows.iter()
-            .flat_map(|row| state.show(row))
+    fn item(kind: &str, text: &str, call: Option<&str>, tool: Option<Value>) -> timeline::Item {
+        serde_json::from_value(json!({
+            "id": format!("0.{kind}-{text}"), "end": "0.end", "kind": kind, "text": text,
+            "call_id": call, "message_id": "m", "tool": tool,
+        }))
+        .unwrap()
+    }
+
+    fn updates(items: &[timeline::Item], operator: bool) -> Vec<Value> {
+        let mut rows = Rows::new("h", operator);
+        items
+            .iter()
+            .flat_map(|item| rows.show(item))
             .map(|piece| piece.update.to_json())
             .collect()
     }
 
+    /// Claim: each timeline item maps to its ACP update once, a result
+    /// completes the call it answers, and an operator message is shown only
+    /// on replay. Rejects sending a call twice or a result under another id.
     #[test]
-    fn rows_map_to_updates_once() {
-        let rows = [
-            json!({"kind":"metadata","handle":"h"}),
-            json!({"kind":"message","id":"u","role":"operator","text":"brief"}),
-            json!({"kind":"thought","id":"t","role":"assistant","text":"hmm"}),
-            json!({"kind":"tool","id":"c","name":"Bash","arguments":{"command":"ls"},"result":null}),
-            json!({"kind":"tool","id":"c","name":"Bash","arguments":{"command":"ls"},"result":{"text":"a\nb","error":false}}),
-            json!({"kind":"tool","id":"c","name":"Bash","arguments":{"command":"ls"},"result":{"text":"a\nb","error":false}}),
-            json!({"kind":"message","id":"m","role":"assistant","text":"done"}),
-            json!({"kind":"message","id":"m","role":"assistant","text":"done, really"}),
+    fn items_map_to_updates_once() {
+        let items = [
+            item("user", "brief", None, None),
+            item("reasoning", "hmm", None, None),
+            item(
+                "tool-call",
+                "",
+                Some("c"),
+                Some(json!({"name":"Bash","arguments":{"command":"ls"}})),
+            ),
+            item(
+                "tool-result",
+                "",
+                Some("c"),
+                Some(json!({"name":"Bash","output":"a\nb"})),
+            ),
+            item(
+                "tool-result",
+                "",
+                Some("orphan"),
+                Some(json!({"name":"Bash","output":"late","status":"failed"})),
+            ),
+            item("assistant", "done", None, None),
         ];
-        let updates = follower_rows(&rows, false);
-        let kinds: Vec<&str> = updates
+        let sent = updates(&items, false);
+        let kinds: Vec<&str> = sent
             .iter()
             .map(|update| update["sessionUpdate"].as_str().unwrap())
             .collect();
@@ -1474,87 +1537,38 @@ mod tests {
                 "agent_thought_chunk",
                 "tool_call",
                 "tool_call_update",
-                "agent_message_chunk",
+                "tool_call",
+                "tool_call_update",
                 "agent_message_chunk"
             ]
         );
-        assert_eq!(updates[1]["kind"], "execute");
-        assert_eq!(updates[1]["rawInput"]["command"], "ls");
-        assert_eq!(updates[1]["toolCallId"], "h/c");
-        assert_eq!(updates[2]["content"][0]["content"]["text"], "a\nb");
-        assert_eq!(updates[4]["content"]["text"], ", really");
-        let replayed = follower_rows(&rows[..2], true);
+        assert_eq!(sent[1]["kind"], "execute");
+        assert_eq!(sent[1]["rawInput"]["command"], "ls");
+        assert_eq!(sent[1]["toolCallId"], "h/c");
+        assert_eq!(sent[2]["toolCallId"], "h/c");
+        assert_eq!(sent[2]["content"][0]["content"]["text"], "a\nb");
+        assert_eq!(sent[4]["status"], "failed");
+        assert_eq!(sent[5]["content"]["text"], "done");
+        let replayed = updates(&items[..1], true);
         assert_eq!(replayed[0]["sessionUpdate"], "user_message_chunk");
     }
 
-    /// Claim: a message row is sent as its new suffix only when its text
-    /// extends what was sent; a row replaced by other text, of any length,
-    /// is sent whole after a line saying the earlier text was revised.
-    /// Rejects tracking rows by length alone.
+    /// Claim: the final message is the run's last assistant message, its
+    /// parts joined. Rejects keeping only its last part.
     #[test]
-    fn a_replaced_message_is_sent_whole_after_a_revision_marker() {
-        let message =
-            |text: &str| json!({"kind":"message","id":"m","role":"assistant","text":text});
-        let texts = |rows: &[Value]| -> Vec<String> {
-            follower_rows(rows, false)
-                .iter()
-                .map(|update| update["content"]["text"].as_str().unwrap().to_owned())
-                .collect()
-        };
-        let revised = |text: &str| format!("{REVISED}\n{text}");
+    fn the_final_message_joins_the_last_message_parts() {
+        let mut rows = Rows::new("h", false);
+        for text in ["earlier", "first part", "second part"] {
+            let mut part = item("assistant", text, None, None);
+            if text == "earlier" {
+                part.message_id = Some("other".into());
+            }
+            rows.show(&part);
+        }
         assert_eq!(
-            texts(&[message("draft one"), message("draft one, then two")]),
-            ["draft one", ", then two"]
+            rows.final_message.as_deref(),
+            Some("first part\n\nsecond part")
         );
-        assert_eq!(
-            texts(&[message("draft one"), message("final one")]),
-            ["draft one".to_owned(), revised("final one")]
-        );
-        assert_eq!(
-            texts(&[message("a long draft"), message("short")]),
-            ["a long draft".to_owned(), revised("short")]
-        );
-        assert_eq!(
-            texts(&[message("same"), message("same"), message("same, more")]),
-            ["same", ", more"]
-        );
-    }
-
-    /// Claim: a row the row cap shortened ends with a line saying how many
-    /// bytes were omitted and which command finds the whole row; tool
-    /// results say the same. Rejects dropping the clipping disclosure.
-    #[test]
-    fn a_clipped_row_says_what_was_omitted_and_where() {
-        let rows = [
-            json!({"kind":"message","id":"m","role":"assistant","text":"head","byte_limit":true,"elided":true,"omitted_bytes":4096}),
-            json!({"kind":"tool","id":"c","name":"Bash","arguments":{"command":"ls"},
-                   "result":{"text":"first","error":false,"elided":true,"omitted_bytes":70000},"byte_limit":true}),
-        ];
-        let updates = follower_rows(&rows, false);
-        let message = updates[0]["content"]["text"].as_str().unwrap();
-        assert!(message.starts_with("head\n"), "{message}");
-        let note = message.lines().last().unwrap();
-        assert!(note.contains("4096 bytes"), "{note}");
-        assert!(note.contains("agent-delegate status h --json"), "{note}");
-        let result = updates[2]["content"][0]["content"]["text"]
-            .as_str()
-            .unwrap();
-        assert!(result.starts_with("first\n"), "{result}");
-        assert!(
-            result.lines().last().unwrap().contains("70000 bytes"),
-            "{result}"
-        );
-        let clipped = follower_rows(
-            &[
-                json!({"kind":"tool","id":"d","name":"Write","arguments":{"path":"a"},
-                     "arguments_elided":true,"byte_limit":true,"elided":true,"result":null}),
-            ],
-            false,
-        );
-        let note = clipped[0]["content"][0]["content"]["text"]
-            .as_str()
-            .unwrap();
-        assert!(note.contains("arguments shown are clipped"), "{note}");
     }
 
     /// Claim: a tool call's title says what the call does: a shell
@@ -1564,16 +1578,30 @@ mod tests {
     #[test]
     fn tool_titles_say_what_the_call_does() {
         let titles: Vec<(String, String)> = [
-            json!({"kind":"tool","id":"a","name":"Bash","arguments":{"command":"cargo test\n--quiet"}}),
-            json!({"kind":"tool","id":"b","name":"exec_command","arguments":{"command":["bash","-lc","ls -la\npwd"]}}),
-            json!({"kind":"tool","id":"c","name":"Read","arguments":{"file_path":"src/main.rs"}}),
-            json!({"kind":"tool","id":"d","name":"Write","arguments":{"file_path":"notes.md","content":"x"}}),
-            json!({"kind":"tool","id":"e","name":"Edit","arguments":{"path":"lib.rs"}}),
-            json!({"kind":"tool","id":"f","name":"Grep","arguments":{"pattern":"todo"}}),
-            json!({"kind":"tool","id":"g","name":"Read","arguments":{}}),
+            ("Bash", json!({"command":"cargo test\n--quiet"})),
+            (
+                "exec_command",
+                json!({"command":["bash","-lc","ls -la\npwd"]}),
+            ),
+            ("Read", json!({"file_path":"src/main.rs"})),
+            ("Write", json!({"file_path":"notes.md","content":"x"})),
+            ("Edit", json!({"path":"lib.rs"})),
+            ("Grep", json!({"pattern":"todo"})),
+            ("Read", json!({})),
         ]
         .iter()
-        .flat_map(|row| follower_rows(std::slice::from_ref(row), false))
+        .enumerate()
+        .flat_map(|(index, (name, arguments))| {
+            updates(
+                &[item(
+                    "tool-call",
+                    "",
+                    Some(&index.to_string()),
+                    Some(json!({"name": name, "arguments": arguments})),
+                )],
+                false,
+            )
+        })
         .map(|update| {
             (
                 update["title"].as_str().unwrap().to_owned(),

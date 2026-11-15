@@ -170,7 +170,11 @@ impl Fixture {
         let parent = self.parent.replace(Some(id.into()));
         line(match self.harness.as_str() {
             "claude" => {
-                json!({"type":role,"sessionId":SESSION,"uuid":id,"timestamp":TIME,"cwd":"/fixtures/project","message":{"role":role,"content":[{"type":"text","text":text}]}})
+                let mut record = json!({"type":role,"sessionId":SESSION,"uuid":id,"timestamp":TIME,"cwd":"/fixtures/project","message":{"role":role,"content":[{"type":"text","text":text}]}});
+                if role == "user" {
+                    record["promptSource"] = json!("sdk");
+                }
+                record
             }
             "codex" => {
                 json!({"type":"response_item","timestamp":TIME,"payload":{"type":"message","id":id,"role":role,"content":[{"type":if role == "user" {"input_text"} else {"output_text"},"text":text}]}})
@@ -216,7 +220,7 @@ impl Fixture {
         let output = self.root.join("follow.jsonl");
         let child = self
             .command(handle)
-            .args(["--follow", "--json"])
+            .args(["--follow", "--json", "--tools"])
             .stdout(fs::File::create(&output).unwrap())
             .stderr(Stdio::piped())
             .spawn()
@@ -353,7 +357,11 @@ fn snapshots_and_terminal_follows_isolate_resumed_runs_in_all_file_stores() {
             assert_eq!(content(&followed), content(&snapshot));
             let tail = output_rows(&fixture.output(handle, &["--json", "--tail", "1"]));
             assert_eq!(content(&tail), vec![content(&snapshot)[1]]);
-            assert!(tail.iter().any(|row| row["kind"] == "note"));
+            assert_eq!(tail[0]["more_before"], true);
+            let start = tail[0]["start"].as_str().unwrap();
+            let earlier = output_rows(&fixture.output(handle, &["--json", "--before", start]));
+            assert_eq!(content(&earlier), vec![content(&snapshot)[0]]);
+            assert_eq!(earlier[0]["more_before"], false);
             assert_eq!(
                 tree(&fixture.paths(handle).dir),
                 before,
@@ -455,47 +463,58 @@ fn a_peer_with_an_unreadable_boundary_fails_the_read_instead_of_being_ignored() 
     assert!(rows[1]["reason"].as_str().unwrap().contains("second"));
 }
 
+/// Claim: rows and terminal text are made safe for a terminal and kept
+/// whole, and a tool's result completes its call's row under one id.
+/// Rejects clipped text, raw control characters and a result row that
+/// cannot be matched to its call.
 #[test]
-fn json_and_human_content_are_sanitized_bounded_and_tool_pairs_are_rendered() {
+fn json_and_human_content_are_sanitized_complete_and_tool_pairs_are_rendered() {
     for harness in ["claude", "codex", "pi"] {
         let fixture = Fixture::new(harness);
+        let long = "x".repeat(4000);
         fixture.append(&fixture.message(
             "text",
             "assistant",
-            &("unsafe\x1b\x07\t\u{0085}\u{202e}".to_owned() + &"x".repeat(4000)),
+            &("unsafe\x1b\x07\t\u{0085}\u{202e}".to_owned() + &long),
         ));
         fixture.append(&fixture.tool(false));
         fixture.append(&fixture.tool(true));
         fixture.add_run("run", fixture.header.len() as u64, None, true);
         fixture.end("run");
-        let output = fixture.output("run", &["--json"]);
+        let output = fixture.output("run", &["--json", "--tools"]);
         let records = output_rows(&output);
         for row in &records {
             assert_eq!(row["schema"], "agent-delegate-exchange/1");
             safe_strings(row);
         }
         let entries = content(&records);
-        assert_eq!(entries.len(), 2, "{harness}: {records:?}");
-        assert_eq!(entries[0]["elided"], true);
-        assert!(entries[0]["text"].as_str().unwrap().chars().count() <= 2010);
+        assert_eq!(entries.len(), 3, "{harness}: {records:?}");
+        assert_eq!(entries[0]["elided"], false);
+        assert!(entries[0]["text"].as_str().unwrap().ends_with(&long));
         assert_eq!(entries[1]["kind"], "tool");
-        assert!(entries[1]["result"]["text"]
+        assert!(entries[1]["result"].is_null());
+        assert_eq!(entries[2]["id"], entries[1]["id"], "{harness}");
+        assert!(entries[2]["result"]["text"]
             .as_str()
             .unwrap()
-            .contains("done␛[31m"));
-        assert!(entries[1]["rendered"]
-            .as_str()
-            .unwrap()
-            .contains("(+1 lines)"));
-        let human = fixture.output("run", &[]);
+            .contains("done␛[31m\nsecond line"));
+        let human = fixture.output("run", &["--tools"]);
         assert!(human.status.success());
-        assert_eq!(
-            String::from_utf8(human.stdout).unwrap(),
-            records
-                .iter()
-                .map(|row| row["rendered"].as_str().unwrap().to_owned() + "\n")
-                .collect::<String>()
+        let human = String::from_utf8(human.stdout).unwrap();
+        assert!(
+            human.contains(&format!("unsafe␛␇    \\u{{0085}}\\u{{202e}}{long}")),
+            "{harness}: {human}"
         );
+        assert!(
+            human.contains("tool result · fixture␛tool"),
+            "{harness}: {human}"
+        );
+        assert!(
+            human.contains("done␛[31m\nsecond line"),
+            "{harness}: {human}"
+        );
+        let prose = String::from_utf8(fixture.output("run", &[]).stdout).unwrap();
+        assert!(!prose.contains("tool result"), "{harness}: {prose}");
     }
 }
 
@@ -508,15 +527,17 @@ fn missing_pending_failed_and_terminal_absence_are_distinguishable_without_write
     let pending = output_rows(&fixture.output("run", &["--json"]));
     assert_eq!(pending[0]["availability"], "pending");
     assert!(pending[0]["estimated"].is_null());
-    assert_eq!(
-        pending[1]["reason"],
-        "no exchange recorded for this run yet"
-    );
+    assert_eq!(pending[1]["state"], "pending");
+    assert!(pending[1]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("has not written its recording yet"));
     assert_eq!(tree(&fixture.paths("run").dir), before);
     fixture.end("run");
     let before = tree(&fixture.paths("run").dir);
     let absent = output_rows(&fixture.output("run", &["--json", "--follow"]));
     assert_eq!(absent[0]["availability"], "absent");
+    assert_eq!(absent[1]["state"], "missing");
     assert_eq!(tree(&fixture.paths("run").dir), before);
     fs::write(
         &fixture.recording,
@@ -531,13 +552,14 @@ fn missing_pending_failed_and_terminal_absence_are_distinguishable_without_write
     assert_eq!(failed.status.code(), Some(1));
     let records = rows(std::str::from_utf8(&failed.stdout).unwrap());
     assert_eq!(records[0]["availability"], "failed");
+    assert_eq!(records[1]["state"], "replaced");
     assert!(records[1]["reason"]
         .as_str()
         .unwrap()
-        .contains("boundary is invalid"));
+        .contains("shorter than the run's recorded position"));
     assert!(!fixture.output("unknown", &["--json"]).status.success());
-    for tail in ["0", "2001", "-1"] {
-        assert!(!fixture.output("run", &["--tail", tail]).status.success());
+    for items in ["0", "10001", "-1"] {
+        assert!(!fixture.output("run", &["--items", items]).status.success());
     }
 }
 
@@ -596,11 +618,6 @@ fn follow_advances_complete_records_and_reports_late_tool_results_honestly() {
         assert!(!fs::read_to_string(&output_path)
             .unwrap()
             .contains("second message"));
-        // Previously consumed records would stop a fresh scan at this timestamp.
-        let poisoned = fs::read_to_string(&fixture.recording)
-            .unwrap()
-            .replace(TIME, "9999-01-01T10:00:02Z");
-        fs::write(&fixture.recording, poisoned).unwrap();
         fixture.append(&second[split..]);
         fixture.append(&fixture.tool(true));
         await_text(&output_path, "second message");
@@ -613,8 +630,11 @@ fn follow_advances_complete_records_and_reports_late_tool_results_honestly() {
         let entries = content(&records);
         assert_eq!(entries.len(), 4, "{harness}");
         assert!(entries[1]["result"].is_null());
-        assert_eq!(entries[3]["name"], "result");
-        assert_ne!(entries[1]["id"], entries[3]["id"]);
+        assert_eq!(entries[3]["id"], entries[1]["id"], "{harness}");
+        assert!(entries[3]["result"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("done␛"));
         assert_eq!(
             tree(&fixture.paths("run").dir),
             before,
@@ -623,8 +643,11 @@ fn follow_advances_complete_records_and_reports_late_tool_results_honestly() {
     }
 }
 
+/// Claim: a run whose boundary records native record ids rather than byte
+/// positions reads as the conversation, says so once, and is followed
+/// forwards like any other. Rejects re-sending earlier items on each append.
 #[test]
-fn record_span_follow_falls_back_to_bounded_snapshots() {
+fn record_mode_runs_read_and_follow_the_conversation() {
     let fixture = Fixture::new("claude");
     fixture.append(&fixture.message("first", "assistant", "first message"));
     fixture.append(&fixture.tool(false));
@@ -644,12 +667,23 @@ fn record_span_follow_falls_back_to_bounded_snapshots() {
     let before = tree(&fixture.paths("run").dir);
     follower.finish();
     let records = rows(&fs::read_to_string(output_path).unwrap());
-    assert_eq!(records[0]["reader"], "snapshot-fallback");
+    assert_eq!(records[0]["scope"], "conversation");
+    assert_eq!(
+        records
+            .iter()
+            .filter(|row| row["kind"] == "note"
+                && row["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not limited to the run"))
+            .count(),
+        1
+    );
     let entries = content(&records);
     assert_eq!(entries.len(), 4);
-    assert_eq!(entries[1]["id"], entries[2]["id"]);
+    assert_eq!(entries[1]["id"], entries[3]["id"]);
     assert!(entries[1]["result"].is_null());
-    assert!(entries[2]["result"].is_object());
+    assert!(entries[3]["result"].is_object());
     assert_eq!(tree(&fixture.paths("run").dir), before);
 }
 
@@ -703,7 +737,7 @@ fn missing_live_recording_can_appear_without_consuming_or_claiming() {
         fs::remove_file(&fixture.recording).unwrap();
         let before = tree(&fixture.paths("run").dir);
         let (mut follower, output_path) = fixture.follow("run");
-        await_text(&output_path, "no exchange recorded for this run yet");
+        await_text(&output_path, "has not written its recording yet");
         assert_eq!(tree(&fixture.paths("run").dir), before);
         fs::write(
             &fixture.recording,
@@ -721,26 +755,40 @@ fn missing_live_recording_can_appear_without_consuming_or_claiming() {
     }
 }
 
+/// Claim: a record larger than a page's default budget is read whole, and
+/// one the reader refuses is said as unreadable with a bounded diagnostic.
+/// Rejects clipping the large record and printing the refused one.
 #[test]
-fn oversized_source_records_fail_with_bounded_diagnostics() {
+fn large_records_read_whole_and_refused_ones_fail_with_bounded_diagnostics() {
     let fixture = Fixture::new("claude");
-    fixture.append(&fixture.message("large", "assistant", &"x".repeat(4 * 1024 * 1024)));
+    let large = "x".repeat(6 * 1024 * 1024);
+    fixture.append(&fixture.message("small", "user", "brief"));
+    fixture.append(&fixture.message("large", "assistant", &large));
     fixture.add_run("run", 0, None, true);
     fixture.end("run");
-    let before = tree(&fixture.paths("run").dir);
+    let rows = output_rows(&fixture.output("run", &["--json"]));
+    assert_eq!(content(&rows).last().unwrap()["text"], large);
+    let refused = Fixture::new("claude");
+    refused.append(&refused.message("large", "assistant", &"x".repeat(4 * 1024 * 1024)));
+    refused.add_run("run", 0, None, true);
+    refused.end("run");
+    let before = tree(&refused.paths("run").dir);
     for args in [&["--json"][..], &["--json", "--follow"][..], &[][..]] {
-        let output = fixture.output("run", args);
+        let output = refused.output("run", args);
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.len() < 2000);
         assert!(std::str::from_utf8(&output.stdout)
             .unwrap()
-            .contains("exchange record exceeds its read bound"));
+            .contains("cannot be read"));
     }
-    assert_eq!(tree(&fixture.paths("run").dir), before);
+    assert_eq!(tree(&refused.paths("run").dir), before);
 }
 
+/// Claim: a long final message is complete at the defaults, and the row
+/// rendering still accepts the clipping flags adapters pass. Rejects
+/// clipping message text, or refusing the flags an adapter sends.
 #[test]
-fn result_consumers_can_read_long_final_messages_without_expanding_viewer_defaults() {
+fn result_consumers_read_long_final_messages_complete() {
     for harness in ["claude", "codex", "pi"] {
         let fixture = Fixture::new(harness);
         let final_answer = "é".repeat(5900) + "\nClosing recommendation.";
@@ -750,54 +798,23 @@ fn result_consumers_can_read_long_final_messages_without_expanding_viewer_defaul
         fixture.end("run");
         let before = tree(&fixture.paths("run").dir);
         let default = output_rows(&fixture.output("run", &["--json"]));
-        assert!(content(&default).last().unwrap()["elided"]
-            .as_bool()
-            .unwrap());
-        let result = output_rows(&fixture.output(
-            "run",
-            &["--json", "--message-chars", "51200", "--tail", "20"],
-        ));
-        let last = *content(&result).last().unwrap();
-        assert_eq!(last["text"], final_answer);
+        let last = *content(&default).last().unwrap();
+        assert_eq!(last["text"], final_answer, "{harness}");
         assert_eq!(last["elided"], false);
-        assert_eq!(result[0]["message_chars"], 51200);
+        let adapter = output_rows(&fixture.output(
+            "run",
+            &[
+                "--json",
+                "--tail",
+                "20",
+                "--message-chars",
+                "51200",
+                "--message-tail",
+            ],
+        ));
+        assert_eq!(*content(&adapter).last().unwrap(), last);
         assert_eq!(before, tree(&fixture.paths("run").dir));
-        for invalid in ["0", "51201"] {
-            assert!(!fixture
-                .output("run", &["--message-chars", invalid])
-                .status
-                .success());
-        }
     }
-}
-
-#[test]
-fn tail_biased_message_bounds_preserve_closing_text_and_disclose_elision() {
-    let fixture = Fixture::new("pi");
-    fixture.append(&fixture.message(
-        "long",
-        "assistant",
-        &("old text ".repeat(7000) + "Closing recommendation."),
-    ));
-    fixture.add_run("run", fixture.header.len() as u64, None, true);
-    fixture.end("run");
-    let before = tree(&fixture.paths("run").dir);
-    let result = output_rows(&fixture.output(
-        "run",
-        &["--json", "--message-tail", "--message-chars", "51200"],
-    ));
-    let last = *content(&result).last().unwrap();
-    assert!(last["text"]
-        .as_str()
-        .unwrap()
-        .ends_with("Closing recommendation."));
-    assert!(last["text"]
-        .as_str()
-        .unwrap()
-        .starts_with("… [earlier text elided]"));
-    assert_eq!(last["elided"], true);
-    assert_eq!(result[0]["message_tail"], true);
-    assert_eq!(before, tree(&fixture.paths("run").dir));
 }
 
 #[test]
@@ -1386,7 +1403,7 @@ fn subscription(
     Subscription::open(
         fixture.paths("run"),
         Stores::rooted(&fixture.harness, root).unwrap(),
-        Options::full(64 * 1024),
+        Options::timeline(agent_delegate::timeline::View::Tools),
         cursor,
     )
     .unwrap()
@@ -1402,18 +1419,33 @@ fn drain(
     items
 }
 
-fn exchange_rows(items: &[agent_delegate::subscription::Item]) -> Vec<&Value> {
+fn timeline_items(
+    items: &[agent_delegate::subscription::Item],
+) -> Vec<&agent_delegate::timeline::Item> {
     items
         .iter()
         .filter_map(|item| match item {
-            agent_delegate::subscription::Item::Exchange(row) => Some(row),
+            agent_delegate::subscription::Item::Timeline(item) => Some(item),
             _ => None,
         })
         .collect()
 }
 
-/// Claim: callers receive complete messages and late tool results under the
-/// original tool id. Rejects preview clipping and unrelated standalone results.
+fn exchange_rows(items: &[agent_delegate::subscription::Item]) -> Vec<Value> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            agent_delegate::subscription::Item::Timeline(item) => {
+                Some(serde_json::to_value(item).unwrap())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Claim: subscribers receive complete messages, and a late tool result
+/// carries its call's id with its complete output. Rejects clipped text and
+/// a result that cannot be matched to its call.
 #[test]
 fn subscription_completes_tools_under_one_id_with_full_text() {
     for harness in ["claude", "codex", "pi"] {
@@ -1424,13 +1456,16 @@ fn subscription_completes_tools_under_one_id_with_full_text() {
         fixture.add_run("run", fixture.header.len() as u64, None, true);
         let mut subscription = subscription(&fixture, None);
         let first = drain(&mut subscription);
-        let first = exchange_rows(&first);
+        let first = timeline_items(&first);
         assert_eq!(
-            first.iter().find(|row| row["kind"] == "message").unwrap()["text"],
+            first
+                .iter()
+                .find(|item| item.kind == "assistant")
+                .unwrap()
+                .text,
             message
         );
-        let call = first.iter().find(|row| row["kind"] == "tool").unwrap();
-        assert!(call["result"].is_null());
+        let call = first.iter().find(|item| item.kind == "tool-call").unwrap();
         let output = "complete result é🐈 ".repeat(700);
         let mut result: Value = serde_json::from_str(&fixture.tool(true)).unwrap();
         match harness {
@@ -1441,14 +1476,17 @@ fn subscription_completes_tools_under_one_id_with_full_text() {
         }
         fixture.append(&line(result));
         let second = drain(&mut subscription);
-        let tools: Vec<_> = exchange_rows(&second)
+        let results: Vec<_> = timeline_items(&second)
             .into_iter()
-            .filter(|row| row["kind"] == "tool")
+            .filter(|item| item.kind == "tool-result")
             .collect();
-        assert_eq!(tools.len(), 1, "{harness}: {second:?}");
-        assert_eq!(tools[0]["id"], call["id"], "{harness}");
-        assert_eq!(tools[0]["result"]["text"], output, "{harness}");
-        assert_eq!(tools[0]["result"]["elided"], false);
+        assert_eq!(results.len(), 1, "{harness}: {second:?}");
+        assert_eq!(results[0].call_id, call.call_id, "{harness}");
+        assert_eq!(
+            results[0].tool.as_ref().unwrap().output_text().unwrap(),
+            output,
+            "{harness}"
+        );
     }
 }
 
@@ -1506,53 +1544,18 @@ fn subscription_streams_every_initial_batch() {
     let items = drain(&mut subscription);
     let messages: Vec<_> = exchange_rows(&items)
         .into_iter()
-        .filter(|row| row["kind"] == "message")
+        .filter(|row| row["kind"] == "assistant")
         .collect();
-    assert_eq!(messages.len(), 550, "{items:?}");
+    assert_eq!(messages.len(), 550);
     assert!(messages[0]["text"].as_str().unwrap().starts_with("0:"));
     assert!(messages[549]["text"].as_str().unwrap().starts_with("549:"));
     assert!(subscription.is_finished());
 }
 
-/// Claim: caller-selected byte caps preserve valid UTF-8, ids and elision
-/// evidence, and a shortened text says how many bytes it lost. Rejects
-/// unbounded full rows and silent text truncation.
+/// Claim: a recording the reader refuses is said once as unreadable and
+/// ends the subscription once. Rejects repeating the state or the terminal.
 #[test]
-fn subscription_caps_serialized_rows_and_discloses_clipping() {
-    use agent_delegate::exchange::Stores;
-    use agent_delegate::subscription::{Options, Subscription};
-    let fixture = Fixture::new("claude");
-    fixture.append(&fixture.message("long", "assistant", &"é🐈".repeat(3000)));
-    fixture.add_run("run", 0, None, true);
-    fixture.end("run");
-    let mut subscription = Subscription::open(
-        fixture.paths("run"),
-        Stores::rooted("claude", fixture.root.join("claude/projects")).unwrap(),
-        Options::full(1024),
-        None,
-    )
-    .unwrap();
-    let items = drain(&mut subscription);
-    let rows = exchange_rows(&items);
-    for row in &rows {
-        assert!(serde_json::to_vec(row).unwrap().len() <= 1024);
-    }
-    let message = rows.iter().find(|row| row["kind"] == "message").unwrap();
-    assert_eq!(message["byte_limit"], true);
-    assert_eq!(message["elided"], true);
-    assert_eq!(
-        message["omitted_bytes"].as_u64().unwrap() as usize
-            + message["text"].as_str().unwrap().len(),
-        "é🐈".repeat(3000).len(),
-        "{message}"
-    );
-    assert!(message["id"].as_str().unwrap().starts_with("source:"));
-}
-
-/// Claim: a source record over 4 MiB produces one terminal failure carrying
-/// its reason. Rejects treating an oversized record as absence or run success.
-#[test]
-fn subscription_reports_oversized_records_once() {
+fn subscription_reports_refused_recordings_once() {
     use agent_delegate::subscription::{Item, Outcome};
     let fixture = Fixture::new("claude");
     fixture.append(&fixture.message("oversized", "assistant", &"x".repeat(4 * 1024 * 1024)));
@@ -1560,8 +1563,16 @@ fn subscription_reports_oversized_records_once() {
     fixture.end("run");
     let mut subscription = subscription(&fixture, None);
     let items = drain(&mut subscription);
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| matches!(item, Item::Unreadable(state) if state.state() == "failed"))
+            .count(),
+        1,
+        "{items:?}"
+    );
     assert!(
-        matches!(items.last(), Some(Item::Terminal(Outcome::Failed { reason })) if reason.contains("record exceeds")),
+        matches!(items.last(), Some(Item::Terminal(Outcome::Failed { reason })) if reason.contains("cannot be read")),
         "{items:?}"
     );
     assert_eq!(
@@ -1600,10 +1611,10 @@ fn subscription_waits_for_an_append_and_times_out_when_quiet() {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut found = false;
     while Instant::now() < deadline {
-        if let Some(agent_delegate::subscription::Item::Exchange(row)) =
+        if let Some(agent_delegate::subscription::Item::Timeline(item)) =
             subscription.next(Duration::from_millis(200))
         {
-            if row["text"] == "waking on append" {
+            if item.text == "waking on append" {
                 found = true;
                 break;
             }
@@ -1659,7 +1670,7 @@ fn isolated_subscription_append_reads() {
         let mut subscription = Subscription::open(
             paths.clone(),
             Stores::rooted("claude", fixture.root.join("claude/projects")).unwrap(),
-            Options::full(64 * 1024),
+            Options::timeline(agent_delegate::timeline::View::Tools),
             None,
         )
         .unwrap();
@@ -1803,8 +1814,13 @@ fn subscription_restart_child() {
         }),
     )
     .unwrap();
-    let mut subscription =
-        Subscription::open(paths, stores, Options::full(64 * 1024), cursor).unwrap();
+    let mut subscription = Subscription::open(
+        paths,
+        stores,
+        Options::timeline(agent_delegate::timeline::View::Tools),
+        cursor,
+    )
+    .unwrap();
     let mut output = fs::File::create(root.join(format!("{phase}.jsonl"))).unwrap();
     for _ in 0..count.parse::<usize>().unwrap_or(usize::MAX) {
         match subscription.next(Duration::ZERO) {
@@ -1817,39 +1833,6 @@ fn subscription_restart_child() {
         serde_json::to_vec(&subscription.cursor()).unwrap(),
     )
     .unwrap();
-}
-
-/// Claim: snapshot fallback revises a tool under its original id with full
-/// results. Rejects repeated unchanged rows and reader-preview truncation.
-#[test]
-fn subscription_snapshot_fallback_replaces_tools_with_full_results() {
-    let fixture = Fixture::new("claude");
-    fixture.append(&fixture.tool(false));
-    fixture.add_run("run", 0, None, true);
-    let path = fixture.paths("run").dir.join("exchange-boundary.json");
-    let mut boundary: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    boundary["record_mode"] = json!(true);
-    fs::write(path, boundary.to_string()).unwrap();
-    let mut subscription = subscription(&fixture, None);
-    let initial = drain(&mut subscription);
-    let call = exchange_rows(&initial)
-        .into_iter()
-        .find(|row| row["kind"] == "tool")
-        .unwrap();
-    assert!(call["result"].is_null());
-    let text = "full snapshot output ".repeat(450);
-    let mut result: Value = serde_json::from_str(&fixture.tool(true)).unwrap();
-    result["message"]["content"][0]["content"] = json!(text);
-    fixture.append(&line(result));
-    let updates = drain(&mut subscription);
-    let tools: Vec<_> = exchange_rows(&updates)
-        .into_iter()
-        .filter(|row| row["kind"] == "tool")
-        .collect();
-    assert_eq!(tools.len(), 1, "{updates:?}");
-    assert_eq!(tools[0]["id"], call["id"]);
-    assert_eq!(tools[0]["result"]["text"], text);
-    assert!(drain(&mut subscription).is_empty());
 }
 
 /// Claim: an incomplete native record neither spins nor leaks a partial row,
@@ -1872,125 +1855,15 @@ fn subscription_buffers_partial_records_across_restart() {
     let items = drain(&mut reader);
     let messages: Vec<_> = exchange_rows(&items)
         .into_iter()
-        .filter(|row| row["kind"] == "message")
+        .filter(|row| row["kind"] == "assistant")
         .collect();
     assert_eq!(messages.len(), 1, "{items:?}");
     assert_eq!(messages[0]["text"], "completed partial record");
 }
 
-fn command_with_binary(command: &Command, binary: &Path) -> Command {
-    let mut result = Command::new(binary);
-    result.args(command.get_args());
-    for (key, value) in command.get_envs() {
-        match value {
-            Some(value) => {
-                result.env(key, value);
-            }
-            None => {
-                result.env_remove(key);
-            }
-        }
-    }
-    result
-}
-
-/// Claim: both follow CLIs retain the base executable's exact stdout, exit
-/// codes, --after and cursor bytes on the exchange fixtures. Rejects any
-/// adapter formatting, identity, ordering or cursor migration difference.
-/// Run with SUBSCRIPTION_BASE_BINARY naming a retained base executable.
-#[test]
-#[ignore]
-fn subscription_follow_cli_bytes_match_base_fixtures() {
-    let base = PathBuf::from(
-        std::env::var_os("SUBSCRIPTION_BASE_BINARY").expect("name the retained base executable"),
-    );
-    let mut cases = 0;
-    for harness in ["claude", "codex", "pi"] {
-        for fallback in [false, true] {
-            let fixture = Fixture::new(harness);
-            fixture.append(&fixture.message(
-                "first",
-                "assistant",
-                "fixture message é\nsecond line",
-            ));
-            fixture.append(&fixture.tool(false));
-            fixture.append(&fixture.tool(true));
-            fixture.add_run("run", fixture.header.len() as u64, None, true);
-            if fallback {
-                let path = fixture.paths("run").dir.join("exchange-boundary.json");
-                let mut boundary: Value =
-                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-                boundary["record_mode"] = json!(true);
-                fs::write(path, boundary.to_string()).unwrap();
-            }
-            fixture.end("run");
-            for args in [
-                vec!["--follow", "--json"],
-                vec!["--follow"],
-                vec![
-                    "--follow",
-                    "--json",
-                    "--message-chars",
-                    "8",
-                    "--message-tail",
-                    "--tail",
-                    "2",
-                ],
-            ] {
-                let mut command = fixture.command("run");
-                command.args(&args);
-                let expected = command_with_binary(&command, &base).output().unwrap();
-                let actual = command.output().unwrap();
-                assert_eq!(actual.status.code(), expected.status.code());
-                assert_eq!(
-                    actual.stdout, expected.stdout,
-                    "{harness} fallback={fallback} {args:?}"
-                );
-                assert_eq!(actual.stderr, expected.stderr);
-                cases += 1;
-            }
-            // Establish the retained log before comparing the read/repair CLI.
-            agent_delegate::events::read(&fixture.paths("run")).unwrap();
-            for after in [false, true] {
-                let mut command = fixture.command_for("events", "--run");
-                command.args(["run", "--follow"]);
-                if after {
-                    command.args(["--after", "run#1"]);
-                }
-                let expected = command_with_binary(&command, &base).output().unwrap();
-                let actual = command.output().unwrap();
-                assert_eq!(actual.status.code(), expected.status.code());
-                assert_eq!(
-                    actual.stdout, expected.stdout,
-                    "events {harness} after={after}"
-                );
-                assert_eq!(actual.stderr, expected.stderr);
-                cases += 1;
-            }
-            let mut cursors = Vec::new();
-            for (name, binary) in [
-                ("base", base.as_path()),
-                ("head", Path::new(env!("CARGO_BIN_EXE_agent-delegate"))),
-            ] {
-                let cursor = fixture.root.join(format!("{name}-events-cursor.json"));
-                let mut command = fixture.command_for("events", "--run");
-                command.args(["run", "--follow", "--cursor"]).arg(&cursor);
-                let first = command_with_binary(&command, binary).output().unwrap();
-                assert!(first.status.success());
-                cursors.push((first.stdout, fs::read(&cursor).unwrap()));
-                let second = command_with_binary(&command, binary).output().unwrap();
-                assert!(second.status.success());
-                assert!(second.stdout.is_empty());
-            }
-            assert_eq!(cursors[0], cursors[1]);
-            cases += 1;
-        }
-    }
-    eprintln!("{cases} fixture cases matched base stdout, stderr, exit status and cursor bytes");
-}
-
-/// Claim: a saved full-mode cursor survives a JSON consumer that represents
-/// numbers as doubles. Rejects serialized usize::MAX unlimited sentinels.
+/// Claim: a saved cursor survives a JSON consumer that represents numbers as
+/// doubles, and queued items keep their exact argument numbers. Rejects a
+/// cursor whose payload a double-number consumer corrupts.
 #[test]
 fn subscription_cursor_survives_json_double_numbers() {
     fn through_double(value: &mut Value) {
@@ -2029,12 +1902,14 @@ fn subscription_cursor_survives_json_double_numbers() {
     let expected = drain(&mut original);
     let actual = drain(&mut resumed);
     assert_eq!(actual, expected);
-    let metadata = exchange_rows(&actual)
+    let tool = timeline_items(&actual)
         .into_iter()
-        .find(|row| row["kind"] == "metadata")
+        .find(|item| item.kind == "tool-call")
         .unwrap();
-    assert!(metadata["tail"].is_null());
-    assert!(metadata["message_chars"].is_null());
+    assert_eq!(
+        tool.tool.as_ref().unwrap().arguments.as_ref().unwrap()["sequence"],
+        json!(9007199254740993u64)
+    );
 }
 
 fn thought_record(fixture: &Fixture, text: &str) -> String {
@@ -2064,9 +1939,10 @@ fn tool_arguments(fixture: &Fixture, arguments: Value) -> String {
     line(record)
 }
 
-/// Claim: full mode exposes the existing readers' reasoning and structured
-/// arguments without expanding CLI output. Rejects folded thoughts, argument
-/// previews and JSON strings in place of their recorded structured value.
+/// Claim: the tools view carries reasoning and structured arguments, and the
+/// prose view and `exchange` without --tools carry neither. Rejects folded
+/// thoughts, JSON strings in place of structured arguments, and tool detail
+/// leaking into prose.
 #[test]
 fn subscription_exposes_thoughts_and_structured_tool_arguments() {
     for harness in ["claude", "codex", "pi"] {
@@ -2079,65 +1955,34 @@ fn subscription_exposes_thoughts_and_structured_tool_arguments() {
         fixture.end("run");
         let mut reader = subscription(&fixture, None);
         let items = drain(&mut reader);
-        let rows = exchange_rows(&items);
-        let reasoning = rows
+        let items = timeline_items(&items);
+        let reasoning = items
             .iter()
-            .find(|row| row["kind"] == "thought")
-            .expect("reader reasoning must be a thought row");
-        assert_eq!(reasoning["text"], thought, "{harness}");
-        assert!(reasoning["id"].as_str().unwrap().starts_with("source:"));
-        let tool = rows.iter().find(|row| row["kind"] == "tool").unwrap();
+            .find(|item| item.kind == "reasoning")
+            .expect("reader reasoning must be an item");
+        assert_eq!(reasoning.text, thought, "{harness}");
+        let tool = items.iter().find(|item| item.kind == "tool-call").unwrap();
         assert_eq!(
-            tool["arguments"], arguments,
-            "{harness}: raw arguments must retain JSON structure"
+            tool.tool.as_ref().unwrap().arguments.as_ref(),
+            Some(&arguments),
+            "{harness}: arguments must retain JSON structure"
         );
         let cli = output_rows(&fixture.output("run", &["--follow", "--json"]));
-        assert!(!cli.iter().any(|row| row["kind"] == "thought"));
+        assert!(!cli
+            .iter()
+            .any(|row| matches!(row["kind"].as_str(), Some("thought" | "tool"))));
         assert!(
             !String::from_utf8(fixture.output("run", &["--follow"]).stdout)
                 .unwrap()
                 .contains("thinking about fixture")
         );
-        assert!(cli
-            .iter()
-            .filter(|row| row["kind"] == "tool")
-            .all(|row| row.get("arguments").is_none()));
-    }
-}
-
-/// Claim: thoughts and structured argument values obey the caller's row-byte
-/// cap with explicit elision and valid JSON. Rejects uncapped argument trees.
-#[test]
-fn subscription_caps_thought_and_argument_rows() {
-    use agent_delegate::exchange::Stores;
-    use agent_delegate::subscription::{Options, Subscription};
-    let fixture = Fixture::new("claude");
-    fixture.append(&thought_record(&fixture, &"thinking é🐈 ".repeat(700)));
-    fixture.append(&tool_arguments(&fixture, json!({"command":"fixture", "nested":{"body":"é🐈".repeat(3000)}, "numbers":(0..1000).collect::<Vec<_>>()})));
-    fixture.add_run("run", 0, None, true);
-    fixture.end("run");
-    let mut reader = Subscription::open(
-        fixture.paths("run"),
-        Stores::rooted("claude", fixture.root.join("claude/projects")).unwrap(),
-        Options::full(1024),
-        None,
-    )
-    .unwrap();
-    let items = drain(&mut reader);
-    let rows = exchange_rows(&items);
-    for row in &rows {
-        assert!(
-            serde_json::to_vec(row).unwrap().len() <= 1024,
-            "oversized row: {row}"
+        let tools = output_rows(&fixture.output("run", &["--follow", "--json", "--tools"]));
+        assert!(tools.iter().any(|row| row["kind"] == "thought"));
+        assert_eq!(
+            tools.iter().find(|row| row["kind"] == "tool").unwrap()["arguments"],
+            arguments
         );
     }
-    let thought = rows.iter().find(|row| row["kind"] == "thought").unwrap();
-    assert_eq!(thought["byte_limit"], true);
-    assert_eq!(thought["elided"], true);
-    let tool = rows.iter().find(|row| row["kind"] == "tool").unwrap();
-    assert_eq!(tool["arguments_elided"], true);
-    assert_eq!(tool["byte_limit"], true);
-    assert!(tool["arguments"].is_object());
 }
 
 /// Claim: the CLI uses a retained exit without depending on a damaged event
@@ -2230,12 +2075,12 @@ fn subscription_preserves_literal_string_tool_input() {
             fixture.end("run");
             let mut reader = subscription(&fixture, None);
             let items = drain(&mut reader);
-            let tool = exchange_rows(&items)
+            let tool = timeline_items(&items)
                 .into_iter()
-                .find(|row| row["kind"] == "tool")
+                .find(|item| item.kind == "tool-call")
                 .unwrap();
             assert_eq!(
-                tool["arguments"],
+                tool.tool.as_ref().unwrap().arguments.clone().unwrap(),
                 json!(text),
                 "literal input must retain its string type: {harness} custom={custom}"
             );

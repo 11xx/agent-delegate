@@ -138,7 +138,7 @@ esac
 /// control request on its input is answered with success and its request
 /// logged to `$BACKEND_LOG.control`; `apply_flag_settings` changes the
 /// model and effort it reports to `get_settings`.
-/// `scenario: huge` records a message over 4 MiB, which its recording's
+/// `scenario: huge` records a message over 64 MiB, which its recording's
 /// reader refuses; `scenario: unrecorded` records nothing and only prints its
 /// result, and with `scenario: silent` not even that.
 const CLAUDE: &str = r#"#!/usr/bin/env python3
@@ -186,6 +186,8 @@ def record(kind, content):
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     entry = {'type': kind, 'sessionId': sid, 'uuid': str(uuid.uuid4()), 'timestamp': now,
              'cwd': os.getcwd(), 'message': {'role': kind, 'content': content}}
+    if kind == 'user' and content[0].get('type') == 'text':
+        entry['promptSource'] = 'sdk'
     with open(recording, 'a') as f:
         f.write(json.dumps(entry) + '\n')
 streamed = '--input-format' in args
@@ -198,7 +200,7 @@ if 'scenario: unrecorded' in text:
     sys.exit(0)
 record('user', [{'type': 'text', 'text': text}])
 if 'scenario: huge' in text:
-    record('assistant', [{'type': 'text', 'text': 'x' * (5 << 20)}])
+    record('assistant', [{'type': 'text', 'text': 'x' * (65 << 20)}])
 if 'scenario: tool' in text:
     record('assistant', [{'type': 'thinking', 'thinking': 'weighing the listing'}])
     record('assistant', [{'type': 'tool_use', 'id': 'call-1', 'name': 'Bash', 'input': {'command': 'ls'}}])
@@ -645,6 +647,13 @@ impl Front {
     fn new_session(&mut self, cwd: &str) -> String {
         let result = self.result("session/new", json!({"cwd": cwd, "mcpServers": []}));
         result["sessionId"].as_str().unwrap().to_owned()
+    }
+
+    fn tools(&mut self, session: &str, value: &str) -> Value {
+        self.result(
+            "session/set_config_option",
+            json!({"sessionId": session, "configId": "tools", "value": value}),
+        )
     }
 
     fn select(&mut self, session: &str, value: &str) -> Value {
@@ -2000,17 +2009,37 @@ fn holding(front: &mut Front, fixture: &Fixture, session: &str, text: &str) -> (
     (id, handles[0].clone())
 }
 
-/// Claim: a launch streams its run as ACP updates: the title first, then
-/// the thought, the tool call with its input and its result as an update
-/// of that call, and the final message last, ending `end_turn` with the
-/// run bound to the session. Rejects a turn that ends before its run, shows
-/// a tool's result without its call, echoes the brief, or adds anything
+/// Claim: a launch streams its run as ACP updates: in prose, the title and
+/// the final message alone; with the `tools` option on, the thought, the
+/// tool call with its input and its result as an update of that call
+/// between them. The turn ends `end_turn` with the run bound to the
+/// session. Rejects tool detail in the prose view, a turn that ends before
+/// its run, a tool's result without its call, an echoed brief, or anything
 /// after the final message of a run that succeeded.
 #[test]
 fn a_launch_streams_its_run_and_ends_with_the_final_message() {
     let fixture = Fixture::new();
     let mut front = fixture.start_launching(&[]);
+    let prose = launching_session(&mut front, &fixture);
+    let answer = front.prompt(
+        &prose,
+        text_prompt("List the files.\nscenario: tool\nreport the listing"),
+    );
+    assert_eq!(answer["stopReason"], "end_turn");
+    let kinds: Vec<String> = front
+        .updates(&prose)
+        .iter()
+        .map(|update| update["sessionUpdate"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds, ["session_info_update", "agent_message_chunk"]);
+    assert_eq!(front.agent_text(&prose), "final: report the listing");
+
     let session = launching_session(&mut front, &fixture);
+    let options = front.tools(&session, "on");
+    assert_eq!(
+        options["configOptions"][1]["currentValue"], "on",
+        "{options}"
+    );
     let answer = front.prompt(
         &session,
         text_prompt("List the files.\nscenario: tool\nreport the listing"),
@@ -2044,6 +2073,39 @@ fn a_launch_streams_its_run_and_ends_with_the_final_message() {
     assert_eq!(updates[3]["content"][0]["content"]["text"], "first\nsecond");
     assert_eq!(agent_chunk(&updates[4]), Some("final: report the listing"));
     assert_eq!(fixture.exit(&handles[0]).unwrap()["status"], 0);
+
+    // `exchange --tools` shows the same items the front sent for the run.
+    let output = fixture
+        .command()
+        .args(["exchange", &handles[0], "--page", "--tools"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let page: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let shown: Vec<String> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["kind"] != "user")
+        .map(|item| item["kind"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        shown,
+        ["reasoning", "tool-call", "tool-result", "assistant"]
+    );
+    let prose_page = fixture
+        .command()
+        .args(["exchange", &handles[0], "--page"])
+        .output()
+        .unwrap();
+    let prose_page: Value = serde_json::from_slice(&prose_page.stdout).unwrap();
+    let prose_kinds: Vec<&str> = prose_page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(prose_kinds, ["user", "assistant"]);
     front.close();
 }
 
@@ -2670,8 +2732,9 @@ fn a_run_whose_receipt_was_not_written_is_found_by_its_label() {
 
 /// Claim: when a live run's recording cannot be read, the thread is told
 /// once, with the reason, and the turn still follows the run to its end,
-/// reporting its result, without recording a finished position. Rejects a
-/// turn that ends at the failure while its run goes on.
+/// then sends its last assistant message read from the recording, without
+/// recording a finished position. Rejects a turn that ends at the failure
+/// while its run goes on.
 #[test]
 fn an_unreadable_recording_is_reported_once_and_the_run_followed_to_its_end() {
     let fixture = Fixture::new();
@@ -2700,26 +2763,20 @@ fn an_unreadable_recording_is_reported_once_and_the_run_followed_to_its_end() {
 }
 
 /// Claim: a run that ends with no readable recording still answers in the
-/// thread: with its retained final report, or, without one, with how it
-/// ended and the command that shows its output. Rejects a turn that ends
-/// in silence because the run exited 0.
+/// thread: it says the recording's state and how the run ended, and names
+/// the command that shows its output. Rejects a turn that ends in silence
+/// because the run exited 0, and one that shows anything but the recording.
 #[test]
 fn a_run_with_no_readable_recording_still_answers_in_the_thread() {
     let fixture = Fixture::new();
     let mut front = fixture.start_launching(&[]);
-    let reported = launching_session(&mut front, &fixture);
-    front.prompt(&reported, text_prompt("scenario: unrecorded\nreport this"));
-    let text = front.agent_text(&reported);
-    assert!(text.contains("final: report this"), "{text}");
-
     let silent = launching_session(&mut front, &fixture);
-    front.prompt(
-        &silent,
-        text_prompt("scenario: unrecorded\nscenario: silent\nsay nothing"),
-    );
+    front.prompt(&silent, text_prompt("scenario: unrecorded\nreport this"));
     let [handle] = <[String; 1]>::try_from(fixture.handles(&silent)).unwrap();
     let text = front.agent_text(&silent);
     assert!(text.contains("exit status 0"), "{text}");
+    assert!(text.contains("recording is missing"), "{text}");
+    assert!(!text.contains("final: report this"), "{text}");
     assert!(
         text.contains(&format!("agent-delegate log {handle}")),
         "{text}"
@@ -3068,11 +3125,7 @@ fn a_replayed_unreadable_recording_leaves_the_next_prompt_following_the_run() {
     );
     assert!(loaded.get("error").is_none(), "{loaded}");
     let replayed = second.agent_text(&session);
-    assert_eq!(
-        replayed.matches("could not be followed").count(),
-        1,
-        "{replayed}"
-    );
+    assert_eq!(replayed.matches("cannot be read").count(), 1, "{replayed}");
     if let Some(position) = fixture.position(&session) {
         let cursor: Value =
             serde_json::from_str(position["cursor"]["payload"].as_str().unwrap()).unwrap();

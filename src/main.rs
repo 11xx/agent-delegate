@@ -185,9 +185,10 @@ enum Command {
     Log(LogArgs),
     /// Watch delegated runs in a terminal dashboard.
     Dash(DashArgs),
-    /// Read a run's sanitized exchange without consuming its completion.
+    /// Read a run's conversation from its session file without consuming
+    /// its completion: prose by default, everything with --tools.
     #[command(
-        after_help = "--json emits agent-delegate-exchange/1 JSON lines, including availability metadata, notes, messages and compact tools with rendered plain text. Legacy handles accept unambiguous session-ID prefixes and cache the canonical session while streaming. --tail bounds normalized source turns (default 200, maximum 2000), separately for the snapshot and each incremental follow batch. --follow exits 0 after terminal exchange drains, or 1 on a read failure; it never acknowledges a consumer or holds a follow claim."
+        after_help = "Prints the newest page of the run's span: the operator's prompts and the assistant's messages, complete. --tools adds reasoning, tool calls and tool results. --before POSITION prints the page ending there and --after POSITION the page starting there; a page names its start and end positions. --follow prints the page and then what the run writes until it ends, exiting 0 when the run has ended and 1 on a read failure. --json emits agent-delegate-exchange/1 JSON lines and --page agent-delegate-timeline/1 page objects. A recording that is missing, replaced, changed under a recorded position or not yet written is said as that state. It never acknowledges a consumer or holds a follow claim."
     )]
     Exchange(ExchangeArgs),
     /// Surface one run as a native task with progress and assistant messages.
@@ -1028,20 +1029,34 @@ struct NativeFollowArgs {
 #[derive(Debug, Args)]
 struct ExchangeArgs {
     handle: String,
-    /// Emit versioned JSON lines with sanitized strings and rendered text.
+    /// Show reasoning, tool calls and tool results beside the prose.
     #[arg(long)]
-    json: bool,
-    /// Advance through complete records until terminal exchange is drained.
-    #[arg(long)]
+    tools: bool,
+    /// Items per page.
+    #[arg(long, visible_alias = "tail", value_name = "N", default_value_t = agent_delegate::timeline::PAGE_ITEMS as u32, value_parser = clap::value_parser!(u32).range(1..=10000))]
+    items: u32,
+    /// Show the page that ends at this position (a page's `start`).
+    #[arg(long, value_name = "POSITION", conflicts_with = "after")]
+    before: Option<String>,
+    /// Show the page that starts at this position (a page's `end`).
+    #[arg(long, value_name = "POSITION")]
+    after: Option<String>,
+    /// After the page, print what the run writes until it ends.
+    #[arg(long, conflicts_with = "before")]
     follow: bool,
-    /// Maximum normalized turns retained per read, before tool pairing.
-    #[arg(long, value_name = "N", default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..=2000))]
-    tail: u32,
-    /// Maximum characters per message; tool summaries keep their compact bounds.
-    #[arg(long, value_name = "N", default_value_t = 2000, value_parser = clap::value_parser!(u32).range(1..=51200))]
-    message_chars: u32,
-    /// Keep the newest characters when a message exceeds its selected bound.
+    /// Emit agent-delegate-exchange/1 JSON lines.
+    #[arg(long, conflicts_with = "page")]
+    json: bool,
+    /// Emit each page as one agent-delegate-timeline/1 JSON object.
     #[arg(long)]
+    page: bool,
+    /// Accepted for adapters written against the row rendering; text is
+    /// never clipped.
+    #[arg(long, value_name = "N", hide = true)]
+    message_chars: Option<u32>,
+    /// Accepted for adapters written against the row rendering; text is
+    /// never clipped.
+    #[arg(long, hide = true)]
     message_tail: bool,
 }
 
@@ -1667,15 +1682,32 @@ fn run_cli() -> Result<Option<i32>> {
         Command::Exchange(args) => {
             let store = RunStore::from_env()?;
             let paths = forwarded_paths(&store, &args.handle, "exchange")?;
+            use agent_delegate::exchange_cli::{Format, From, Options};
+            use agent_delegate::timeline::{Mark, View};
+            let _ = (args.message_chars, args.message_tail);
+            let mark = |text: &str| {
+                Mark::parse(text).with_context(|| format!("{text} is not an exchange position"))
+            };
+            let from = match (&args.before, &args.after) {
+                (Some(before), _) => From::Before(mark(before)?),
+                (_, Some(after)) => From::After(mark(after)?),
+                _ => From::Newest,
+            };
             agent_delegate::exchange_cli::run(
                 &store,
                 &paths.handle,
-                agent_delegate::exchange_cli::Options {
-                    json_output: args.json,
+                Options {
+                    format: if args.page {
+                        Format::Page
+                    } else if args.json {
+                        Format::Rows
+                    } else {
+                        Format::Text
+                    },
+                    view: View::tools(args.tools),
+                    items: args.items as usize,
+                    from,
                     follow: args.follow,
-                    tail: args.tail as usize,
-                    message_chars: args.message_chars as usize,
-                    message_tail: args.message_tail,
                 },
                 &mut CliStdout::lock(),
             )

@@ -247,15 +247,14 @@ fn append_record(recording: &Path, session: &str, uuid: &str, text: &str) {
         .unwrap();
 }
 
-/// A follower and a fresh read must agree once a peer's abbreviated session
-/// id stops naming one recording. The peer recorded only an abbreviation and
-/// captured no boundary, so whether it shares the followed session rests on
-/// resolving that abbreviation against the store. A follower that kept the
-/// answer from its first read would keep streaming after another recording
-/// with the same prefix appears, while a fresh read refuses the now
-/// ambiguous peer.
+/// A follower and a fresh read of a run's timeline must agree once a peer's
+/// abbreviated session id stops naming one recording. The followed run
+/// captured its start; the peer recorded only an abbreviation and captured
+/// no boundary, so it cannot bound the followed span whichever recording it
+/// names, and both readers go on reading it. Rejects a follower and a fresh
+/// read that answer differently about the same span.
 #[test]
-fn a_follower_refuses_a_peer_whose_abbreviated_id_became_ambiguous() {
+fn a_follower_and_a_fresh_read_agree_when_a_peer_id_becomes_ambiguous() {
     const SESSION: &str = "00000000-0000-4000-8000-00000000e100";
     const SIBLING: &str = "00000000-0000-4000-8000-000000ffe1ff";
     let abbreviated = &SESSION[..30];
@@ -294,15 +293,20 @@ fn a_follower_refuses_a_peer_whose_abbreviated_id_became_ambiguous() {
         String::from_utf8_lossy(&fresh.stderr)
     );
     let output = fixture.root.join("follow.jsonl");
-    let mut child = fixture.follow(&followed.handle, "ambiguous", &output);
+    let mut child = fixture
+        .command(&["exchange", &followed.handle, "--follow", "--json"])
+        .stdout(fs::File::create(&output).unwrap())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
     wait_for_any(&output, &["\"kind\":\"message\""], &mut child);
 
     write_recording(&fixture.recording(SIBLING), SIBLING, 2, started);
     let fresh = fixture.exchange(&followed.handle);
     assert!(
-        !fresh.status.success(),
-        "a fresh read accepted the ambiguous peer: {}",
-        String::from_utf8_lossy(&fresh.stdout)
+        fresh.status.success(),
+        "a fresh read refused a peer that cannot bound the span: {}",
+        String::from_utf8_lossy(&fresh.stderr)
     );
     append_record(
         &recording,
@@ -312,18 +316,16 @@ fn a_follower_refuses_a_peer_whose_abbreviated_id_became_ambiguous() {
     );
     let seen = wait_for_any(
         &output,
-        &["exchange-unavailable", "appended after the sibling"],
+        &["exchange unavailable", "appended after the sibling"],
         &mut child,
     );
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(
         seen,
-        "exchange-unavailable",
-        "the follower kept its first answer about the ambiguous peer, while a fresh read \
-         refused it: {}{}",
-        String::from_utf8_lossy(&fresh.stdout),
-        String::from_utf8_lossy(&fresh.stderr)
+        "appended after the sibling",
+        "the follower refused the span a fresh read accepts: {}",
+        String::from_utf8_lossy(&fresh.stdout)
     );
 }
 
