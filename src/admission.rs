@@ -328,6 +328,29 @@ fn transaction<T>(operation: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T>
     result
 }
 
+/// Read the last atomically retained host decision without reconciliation.
+pub fn retained() -> Result<Ledger> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = directory()?.join("host-admission.json");
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => {
+            anyhow::ensure!(
+                file.metadata()?.is_file(),
+                "admission ledger is not a regular file"
+            );
+            let ledger: Ledger = serde_json::from_reader(file)?;
+            anyhow::ensure!(ledger.schema == SCHEMA, "unsupported admission ledger");
+            Ok(ledger)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Ledger::default()),
+        Err(error) => Err(error).context("read retained host admission"),
+    }
+}
+
 pub fn view() -> Result<Ledger> {
     if !directory()?.join("host-admission.json").try_exists()? {
         return Ok(Ledger::default());

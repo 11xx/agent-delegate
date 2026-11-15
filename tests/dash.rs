@@ -6,11 +6,12 @@ mod run_wait;
 #[path = "common/slice_guard.rs"]
 mod slice_guard;
 use agent_delegate::dash::{
-    self, Action, DashState, Detail, ExchangeView, Indicator, Key, Mode, Pane, Progress, Row,
-    Scope, Scroll, SteerSupport, Theme,
+    self, Action, Conversation, DashState, Detail, Indicator, Key, Mode, Pane, Row, Scope, Scroll,
+    SteerSupport, Theme,
 };
 use agent_delegate::events;
-use agent_delegate::exchange::{self, Body, Limits, Speaker, Stores};
+use agent_delegate::exchange::Stores;
+use agent_delegate::timeline::{Timeline, Unreadable, View};
 use agent_delegate::RunStore;
 use chrono::{Duration as Span, Utc};
 use std::ffi::OsString;
@@ -415,11 +416,19 @@ impl Recordings {
         Self { root }
     }
 
-    fn read(&self, harness: &str, session: &str) -> exchange::Exchange {
-        Stores::rooted(harness, self.root.join(harness))
-            .unwrap()
-            .read(harness, session, Limits::default())
-            .unwrap()
+    fn read(&self, harness: &str, session: &str) -> Conversation {
+        let stores = Stores::rooted(harness, self.root.join(harness)).unwrap();
+        let reader = Timeline::conversation(&stores, harness, session, View::Tools).unwrap();
+        let page = reader.newest(200).unwrap();
+        Conversation {
+            message_absent: false,
+            items: page.items,
+            start: Some(page.start),
+            end: Some(page.end),
+            more_before: page.more_before,
+            notes: reader.notes().to_vec(),
+            unreadable: None,
+        }
     }
 }
 
@@ -427,140 +436,6 @@ impl Drop for Recordings {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
-}
-
-fn message(entry: &exchange::Entry) -> Option<(Speaker, &str)> {
-    match &entry.body {
-        Body::Message(message) => Some((message.speaker, message.text.as_str())),
-        Body::Tool(_) => None,
-    }
-}
-
-fn tool(entry: &exchange::Entry) -> Option<&exchange::ToolAction> {
-    match &entry.body {
-        Body::Tool(action) => Some(action),
-        Body::Message(_) => None,
-    }
-}
-
-#[test]
-fn exchange_reads_recordings_of_two_harnesses() {
-    let recordings = Recordings::new();
-    let claude = recordings.read("claude", "session-claude");
-    assert_eq!(claude.harness, "claude");
-    assert_eq!(claude.model.as_deref(), Some("claude-fixture"));
-    assert_eq!(
-        message(&claude.entries[0]),
-        Some((Speaker::Operator, "Inspect the fixture."))
-    );
-    let call = tool(&claude.entries[1]).unwrap();
-    assert_eq!(call.name, "fixture_tool");
-    assert_eq!(call.input, "fixture");
-    assert_eq!(
-        call.result.as_ref().map(|result| result.text.as_str()),
-        Some("Tool complete.")
-    );
-    assert_eq!(
-        message(&claude.entries[2]),
-        Some((Speaker::Assistant, "Fixture inspected."))
-    );
-    assert_eq!(
-        message(&claude.entries[3]),
-        Some((Speaker::Operator, "Check the ending."))
-    );
-    let agent = claude
-        .entries
-        .iter()
-        .filter_map(tool)
-        .find(|action| action.name == "Agent")
-        .expect("the subagent call");
-    assert_eq!(agent.input, "Inspect the fixture subagent.");
-    let pending = tool(claude.entries.last().unwrap()).unwrap();
-    assert_eq!(pending.name, "fixture_pending");
-    assert_eq!(pending.result, None, "an unanswered call stays pending");
-    assert_eq!(claude.omitted.get("reasoning"), Some(&1));
-    assert_eq!(claude.omitted.get("control"), Some(&4));
-    assert_eq!(claude.omitted.get("notice"), Some(&1));
-    assert!(
-        !claude.entries.iter().any(|entry| {
-            message(entry).is_some_and(|(_, text)| text.contains("local-command-caveat"))
-        }),
-        "harness control messages are folded, not shown"
-    );
-
-    let codex = recordings.read("codex", "00000000-0000-0000-0000-000000000001");
-    assert_eq!(codex.harness, "codex");
-    assert_eq!(codex.model.as_deref(), Some("gpt-fixture (high)"));
-    assert_eq!(
-        message(&codex.entries[0]),
-        Some((Speaker::Operator, "Inspect the fixture."))
-    );
-    let call = tool(&codex.entries[1]).unwrap();
-    assert_eq!(
-        (call.name.as_str(), call.input.as_str()),
-        ("fixture_tool", "fixture")
-    );
-    assert_eq!(
-        call.result.as_ref().map(|result| result.text.as_str()),
-        Some("Tool complete.")
-    );
-    assert_eq!(
-        message(&codex.entries[2]),
-        Some((Speaker::Assistant, "Fixture inspected."))
-    );
-    let pending = tool(&codex.entries[3]).unwrap();
-    assert_eq!(pending.name, "fixture_pending");
-    assert_eq!(pending.input, "check fixture");
-    assert_eq!(pending.result, None);
-    assert_eq!(codex.omitted.get("reasoning"), Some(&1));
-
-    let lines: Vec<String> = exchange::lines(&claude, 60)
-        .into_iter()
-        .map(|line| line.text)
-        .collect();
-    assert!(
-        lines.iter().any(|line| line.starts_with("operator")),
-        "{lines:?}"
-    );
-    assert!(
-        lines.contains(&"  Inspect the fixture.".to_owned()),
-        "{lines:?}"
-    );
-    assert!(
-        lines.contains(&"  ⚙ fixture_tool fixture → Tool complete.".to_owned()),
-        "{lines:?}"
-    );
-    assert!(
-        lines.contains(&"  ⚙ fixture_pending fixture-pending …".to_owned()),
-        "{lines:?}"
-    );
-    assert!(
-        lines.iter().any(|line| line.contains("turns folded")),
-        "{lines:?}"
-    );
-    assert_eq!(
-        claude.latest(60).as_deref(),
-        Some("⚙ fixture_pending fixture-pending …")
-    );
-}
-
-#[test]
-fn exchange_read_misses_name_an_absent_session() {
-    let recordings = Recordings::new();
-    let stores = Stores::rooted("codex", recordings.root.join("codex")).unwrap();
-    let error = stores
-        .read(
-            "codex",
-            "ffffffff-0000-0000-0000-000000000000",
-            Limits::default(),
-        )
-        .unwrap_err();
-    assert!(exchange::is_not_found(&error), "{error:#}");
-    let wrong_store = stores
-        .read("claude", "session-claude", Limits::default())
-        .unwrap_err();
-    assert!(!exchange::is_not_found(&wrong_store), "{wrong_store:#}");
-    assert!(Stores::rooted("opencode", &recordings.root).is_err());
 }
 
 fn strip(line: &str) -> String {
@@ -584,6 +459,7 @@ fn row(handle: &str, indicator: Indicator) -> Row {
     let now = Utc::now();
     let ended = (!indicator.live()).then(|| now - Span::seconds(30));
     Row {
+        metadata_loaded: true,
         handle: handle.into(),
         label: handle
             .rsplit_once('-')
@@ -602,7 +478,6 @@ fn row(handle: &str, indicator: Indicator) -> Row {
             "⚙ Bash".into()
         },
         session: Some("session-claude".into()),
-        progress: Progress::default(),
         steer: if indicator.live() {
             SteerSupport::Ready
         } else {
@@ -760,173 +635,10 @@ fn list_bounds_the_rows_and_counts_the_hidden_ones() {
 
 fn detail(indicator: Indicator) -> Detail {
     let recordings = Recordings::new();
-    let exchange = recordings.read("claude", "session-claude");
-    let row = row("implement-1", indicator);
     Detail {
-        row,
-        exchange: ExchangeView::Loaded(exchange),
-        report: Some("# Report\n\nAll good, nothing left.\n".into()),
+        row: row("implement-1", indicator),
+        conversation: recordings.read("claude", "session-claude"),
     }
-}
-
-#[test]
-fn detail_renders_the_exchange_and_the_report_a_key_away() {
-    let rows = rows();
-    let detail = detail(Indicator::Running);
-    let mut state = DashState::default();
-    state.handle(Key::Enter, &rows);
-    state.handle(Key::Char('e'), &rows);
-    let frame = dash::render(&rows, &state, Some(&detail), 80, 16, Theme::COLOUR);
-    let lines = plain(&frame);
-    assert_eq!(lines.len(), 16);
-    assert!(
-        lines[0].starts_with("⣿ implement-1  running · 2m  claude fixture-model#low  dash-fixture"),
-        "{}",
-        lines[0]
-    );
-    assert_eq!(lines[1], "  progress [p]   ▸ exchange [e]     report");
-    let body = lines[2..15].join("\n");
-    assert!(body.contains("operator"), "{body}");
-    assert!(body.contains("  Inspect the fixture."), "{body}");
-    assert!(
-        body.contains("  ⚙ fixture_tool fixture → Tool complete."),
-        "{body}"
-    );
-    assert!(body.contains("assistant"), "{body}");
-    assert!(
-        body.contains("  ⚙ fixture_pending fixture-pending …"),
-        "{body}"
-    );
-    assert!(
-        lines[15].contains("tab report") && lines[15].contains("j/k scroll"),
-        "{}",
-        lines[15]
-    );
-    assert!(frame.pane.0 > 0 && frame.pane.1 == 13, "{:?}", frame.pane);
-
-    state.handle(Key::Tab, &rows);
-    let report = plain(&dash::render(
-        &rows,
-        &state,
-        Some(&detail),
-        80,
-        16,
-        Theme::PLAIN,
-    ));
-    assert_eq!(report[1], "  progress [p]     exchange [e]   ▸ report");
-    assert!(
-        report[2..]
-            .iter()
-            .any(|line| line == "All good, nothing left."),
-        "{report:#?}"
-    );
-    assert!(report[15].contains("tab exchange"), "{}", report[15]);
-
-    let waiting = Detail {
-        exchange: ExchangeView::Waiting("the agent has not written to its session yet".into()),
-        report: None,
-        ..detail.clone()
-    };
-    state.handle(Key::Tab, &rows);
-    let lines = plain(&dash::render(
-        &rows,
-        &state,
-        Some(&waiting),
-        80,
-        8,
-        Theme::PLAIN,
-    ));
-    assert_eq!(
-        lines[2],
-        "waiting: the agent has not written to its session yet"
-    );
-    state.handle(Key::Tab, &rows);
-    let lines = plain(&dash::render(
-        &rows,
-        &state,
-        Some(&waiting),
-        80,
-        8,
-        Theme::PLAIN,
-    ));
-    assert_eq!(lines[2], "no report yet; the run is still going");
-
-    let done = Detail {
-        row: row("implement-1", Indicator::Ready),
-        report: None,
-        ..detail.clone()
-    };
-    let lines = plain(&dash::render(
-        &rows,
-        &state,
-        Some(&done),
-        80,
-        8,
-        Theme::PLAIN,
-    ));
-    assert!(lines[0].contains("ready · 1m · 30s ago"), "{}", lines[0]);
-    assert_eq!(lines[2], "no report");
-
-    let loading = plain(&dash::render(&rows, &state, None, 80, 8, Theme::PLAIN));
-    assert_eq!(loading[2], "loading…");
-}
-
-#[test]
-fn detail_wraps_scrolls_and_fits_small_screens() {
-    let rows = rows();
-    let detail = detail(Indicator::Running);
-    let mut state = DashState::default();
-    state.handle(Key::Enter, &rows);
-    state.handle(Key::Char('e'), &rows);
-    for (width, height) in [(80, 6), (30, 8), (20, 4), (12, 3), (5, 2)] {
-        let frame = dash::render(&rows, &state, Some(&detail), width, height, Theme::COLOUR);
-        assert_eq!(frame.lines.len(), height, "{width}x{height}");
-        for line in &frame.lines {
-            assert!(
-                strip(line).chars().count() <= width,
-                "{width}x{height}: {line:?}"
-            );
-        }
-    }
-    let frame = dash::render(&rows, &state, Some(&detail), 30, 10, Theme::PLAIN);
-    let lines = plain(&frame);
-    assert!(
-        lines[2..9].iter().any(|line| line.ends_with("…")),
-        "following the end shows the pending call last: {lines:#?}"
-    );
-    state.fit(&frame);
-    state.handle(Key::Char('g'), &rows);
-    let top = plain(&dash::render(
-        &rows,
-        &state,
-        Some(&detail),
-        30,
-        10,
-        Theme::PLAIN,
-    ));
-    assert!(top[2].starts_with("("), "the fold note leads: {top:#?}");
-    assert!(
-        top[2..9].iter().any(|line| line.starts_with("operator")),
-        "{top:#?}"
-    );
-    state.handle(Key::Char('j'), &rows);
-    let down = plain(&dash::render(
-        &rows,
-        &state,
-        Some(&detail),
-        30,
-        10,
-        Theme::PLAIN,
-    ));
-    assert_eq!(down[2], top[3], "one line down");
-    state.handle(Key::Char('G'), &rows);
-    assert_eq!(
-        state.mode,
-        Mode::Detail {
-            pane: Pane::Exchange,
-            scroll: Scroll::Follow
-        }
-    );
 }
 
 #[test]
@@ -1006,7 +718,7 @@ fn list_keys_move_open_and_act() {
     assert_eq!(
         state.mode,
         Mode::Detail {
-            pane: Pane::Progress,
+            pane: Pane::Conversation,
             scroll: Scroll::Follow
         }
     );
@@ -1073,67 +785,6 @@ fn side_keys_open_and_return_like_enter_and_back() {
         assert_eq!(state.mode, Mode::List, "{back:?} returns to the list");
     }
     assert_eq!(state.selected, 0, "the selection is kept");
-}
-
-#[test]
-fn detail_keys_scroll_switch_panes_and_return_to_the_list() {
-    let rows = rows();
-    let mut state = DashState::default();
-    state.handle(Key::Char('j'), &rows);
-    state.handle(Key::Enter, &rows);
-    state.handle(Key::Char('e'), &rows);
-    state.pane_extent = (40, 10);
-    let opened = state.clone();
-    assert_eq!(state.handle(Key::Char('k'), &rows), None);
-    assert_eq!(
-        state.mode,
-        Mode::Detail {
-            pane: Pane::Exchange,
-            scroll: Scroll::At(29)
-        }
-    );
-    state.handle(Key::Up, &rows);
-    state.handle(Key::Down, &rows);
-    state.handle(Key::Char('j'), &rows);
-    assert_eq!(
-        state.mode, opened.mode,
-        "back at the end means following it"
-    );
-    state.handle(Key::Tab, &rows);
-    assert_eq!(
-        state.mode,
-        Mode::Detail {
-            pane: Pane::Report,
-            scroll: Scroll::Follow
-        }
-    );
-    assert!(state.footer(&rows, 120).contains("tab exchange"));
-    state.handle(Key::Tab, &rows);
-    assert_eq!(state.mode, opened.mode);
-    assert_eq!(state.handle(Key::Char('r'), &rows), Some(Action::Refresh));
-    assert_eq!(
-        state.handle(Key::Char('a'), &rows),
-        Some(Action::Ack("review-2".into()))
-    );
-    assert_eq!(
-        state.handle(Key::Char('s'), &rows),
-        Some(Action::Steer("review-2".into()))
-    );
-    assert_eq!(
-        state.handle(Key::Char('f'), &rows),
-        Some(Action::Queue("review-2".into()))
-    );
-    assert_eq!(state.mode, opened.mode, "actions keep the detail open");
-
-    for back in [Key::Esc, Key::Backspace, Key::Enter] {
-        let mut state = opened.clone();
-        assert_eq!(state.handle(back, &rows), None, "{back:?}");
-        assert_eq!(state.mode, Mode::List, "{back:?}");
-        assert_eq!(state.selected, 1, "{back:?}: the selection is kept");
-    }
-    let mut quitting = opened.clone();
-    assert_eq!(quitting.handle(Key::Char('q'), &rows), Some(Action::Quit));
-    assert_eq!(quitting.handle(Key::CtrlC, &rows), Some(Action::Quit));
 }
 
 #[test]
@@ -1252,15 +903,12 @@ fn hints_compact_to_the_width() {
     let state = DashState::default();
     assert_eq!(
         state.footer(&rows, 120),
-        "j/k move  enter open  c cancel  a collect  s steer  f queue  r refresh  q quit"
+        "j/k move  enter open  c cancel  a collect  s steer  f queue  r refresh  Q admission  q quit"
     );
-    assert_eq!(
-        state.footer(&rows, 72),
-        "j/k move enter open c cancel a collect s steer f queue r refresh q quit"
-    );
-    assert_eq!(state.footer(&rows, 30), "j/k enter c a s f r q");
+    assert_eq!(state.footer(&rows, 72), "j/k enter c a s f r Q q");
+    assert_eq!(state.footer(&rows, 30), "j/k enter c a s f r Q q");
     let frame = dash::render(&rows, &state, None, 30, 5, Theme::PLAIN);
-    assert_eq!(plain(&frame)[4], "j/k enter c a s f r q");
+    assert_eq!(plain(&frame)[4], "j/k enter c a s f r Q q");
 }
 
 const HOSTILE: &str = "visible\x1b]0;owned\x07\x1b[2J\t\r\x08\u{009b}2J\x00end";
@@ -1303,7 +951,6 @@ fn regression_all_run_text_is_terminal_safe() {
     run.effort = HOSTILE.into();
     run.arc = Some(HOSTILE.into());
     run.activity = HOSTILE.into();
-    run.progress.assistant = Some(HOSTILE.into());
     let runs = vec![run.clone()];
     let mut state = DashState::default();
     for line in dash::render(&runs, &state, None, 500, 10, Theme::COLOUR).lines {
@@ -1312,48 +959,22 @@ fn regression_all_run_text_is_terminal_safe() {
     assert_terminal_safe(&dash::plain_line(&run, Utc::now()));
     let mut detail = detail(Indicator::Running);
     detail.row = run;
-    detail.report = Some(HOSTILE.into());
-    if let ExchangeView::Loaded(exchange) = &mut detail.exchange {
-        exchange.notes.push(HOSTILE.into());
-        exchange.omitted.insert(HOSTILE.into(), 1);
-        for entry in &mut exchange.entries {
-            match &mut entry.body {
-                Body::Message(message) => message.text = HOSTILE.into(),
-                Body::Tool(tool) => {
-                    tool.name = HOSTILE.into();
-                    tool.input = HOSTILE.into();
-                    if let Some(result) = &mut tool.result {
-                        result.text = HOSTILE.into();
-                    }
-                }
-            }
-        }
-        for line in exchange::lines(exchange, 500) {
-            assert_terminal_safe(&line.text);
-        }
-        assert_terminal_safe(&exchange.latest(500).unwrap());
+    detail.conversation.notes.push(HOSTILE.into());
+    for item in &mut detail.conversation.items {
+        item.text = HOSTILE.into();
     }
     state.handle(Key::Enter, &runs);
-    state.handle(Key::Char('e'), &runs);
-    for pane in [Pane::Progress, Pane::Exchange, Pane::Report] {
-        state.mode = Mode::Detail {
-            pane,
-            scroll: Scroll::At(0),
-        };
-        for line in dash::render(&runs, &state, Some(&detail), 500, 100, Theme::COLOUR).lines {
-            assert_terminal_safe(&line);
-        }
-    }
-    for exchange in [
-        ExchangeView::Waiting(HOSTILE.into()),
-        ExchangeView::Failed(HOSTILE.into()),
+    for unreadable in [
+        None,
+        Some(Unreadable::Pending {
+            reason: HOSTILE.into(),
+        }),
+        Some(Unreadable::Failed {
+            reason: HOSTILE.into(),
+        }),
     ] {
-        detail.exchange = exchange;
-        state.mode = Mode::Detail {
-            pane: Pane::Exchange,
-            scroll: Scroll::Follow,
-        };
-        for line in dash::render(&runs, &state, Some(&detail), 500, 10, Theme::COLOUR).lines {
+        detail.conversation.unreadable = unreadable;
+        for line in dash::render(&runs, &state, Some(&detail), 500, 100, Theme::COLOUR).lines {
             assert_terminal_safe(&line);
         }
     }
@@ -1376,24 +997,19 @@ fn regression_all_run_text_is_terminal_safe() {
 fn regression_wide_and_combining_text_fits_tiny_frames() {
     let mut detail = detail(Indicator::Running);
     detail.row.label = "界界e\u{301}".repeat(30);
-    detail.report = Some("界界e\u{301}".repeat(30));
-    if let ExchangeView::Loaded(exchange) = &mut detail.exchange {
-        for entry in &mut exchange.entries {
-            if let Body::Message(message) = &mut entry.body {
-                message.text = "界界e\u{301}".repeat(30);
-            }
-        }
+    for item in &mut detail.conversation.items {
+        item.text = "界界e\u{301}".repeat(30);
     }
     let runs = vec![detail.row.clone()];
     let mut state = DashState::default();
     for mode in [
         Mode::List,
         Mode::Detail {
-            pane: Pane::Exchange,
+            pane: Pane::Conversation,
             scroll: Scroll::At(0),
         },
         Mode::Detail {
-            pane: Pane::Report,
+            pane: Pane::Conversation,
             scroll: Scroll::At(0),
         },
     ] {
@@ -1490,22 +1106,6 @@ fn regression_steering_uses_channel_state() {
     assert!(
         matches!(claude.steer, SteerSupport::Blocked(reason) if reason.contains("input closed"))
     );
-}
-
-#[test]
-fn regression_panes_keep_independent_scroll() {
-    let runs = rows();
-    let mut state = DashState::default();
-    state.handle(Key::Enter, &runs);
-    state.handle(Key::Char('e'), &runs);
-    state.pane_extent = (40, 10);
-    state.handle(Key::Char('g'), &runs);
-    state.handle(Key::Down, &runs);
-    let held = state.mode;
-    state.handle(Key::Tab, &runs);
-    state.handle(Key::Char('G'), &runs);
-    state.handle(Key::Tab, &runs);
-    assert_eq!(state.mode, held);
 }
 
 #[test]
@@ -2005,55 +1605,24 @@ fn regression_nonregular_action_state_is_refused_and_keeps_quit_responsive() {
 
 #[test]
 fn regression_detail_io_keeps_quit_responsive() {
-    use std::os::unix::fs::OpenOptionsExt;
     let fixture = Fixture::new();
     let handle = fixture.launch("s", None);
     fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
     let paths = fixture.paths(&handle);
-    fs::remove_file(&paths.report).unwrap();
-    let path = std::ffi::CString::new(paths.report.as_os_str().as_encoded_bytes()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let boundary = paths.dir.join("exchange-boundary.json");
+    fs::remove_file(&boundary).unwrap();
+    let name = std::ffi::CString::new(boundary.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     let mut pty = Pty::start(&fixture);
     pty.wait_text("enter open");
     pty.send(b"\r");
-    pty.wait_text("no assistant line yet");
-    let idle = fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(&paths.report)
-        .unwrap_err();
-    assert_eq!(
-        idle.raw_os_error(),
-        Some(libc::ENXIO),
-        "progress opened the report reader"
-    );
-    pty.send(b"e");
-    let deadline = Instant::now() + EVENT_WAIT;
-    let writer = loop {
-        match fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&paths.report)
-        {
-            Ok(writer) => break writer,
-            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
-                assert!(Instant::now() < deadline);
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => panic!("FIFO writer: {error}"),
-        }
-    };
+    pty.wait_text("conversation");
     pty.send(b"q");
-    let responsive = pty.exited_within(Duration::from_secs(1));
-    drop(writer);
-    if !responsive {
-        assert!(pty.exited_within(EVENT_WAIT));
-    }
-    pty.assert_restored();
     assert!(
-        responsive,
-        "detail IO blocked quit until the recording/report read finished"
+        pty.exited_within(Duration::from_secs(1)),
+        "detail IO blocked quit"
     );
+    pty.assert_restored();
 }
 
 #[test]
@@ -2073,131 +1642,6 @@ fn regression_real_completion_clears_progress_through_loop() {
     assert!(pty.exited_within(EVENT_WAIT));
     pty.assert_restored();
 }
-fn window_detail(recordings: &Recordings, start: usize, end: usize) -> Detail {
-    let path = recordings
-        .root
-        .join("claude/-fixtures-project/session-claude.jsonl");
-    let text = (0..end).map(|index| serde_json::json!({"type":"assistant", "sessionId":"session-claude", "uuid":format!("message-{index}"), "timestamp":"2026-01-01T10:00:00Z", "message":{"role":"assistant", "content":[{"type":"text", "text":format!("message {index:04} with a second wrapped line of text")}]}}).to_string() + "\n").collect::<String>();
-    fs::write(path, text).unwrap();
-    let mut exchange = recordings.read("claude", "session-claude");
-    exchange.entries.retain(|entry| {
-        message(entry).is_none_or(|(_, text)| text[8..12].parse::<usize>().unwrap() >= start)
-    });
-    Detail {
-        row: row("implement-1", Indicator::Running),
-        exchange: ExchangeView::Loaded(exchange),
-        report: None,
-    }
-}
-
-#[test]
-fn regression_held_exchange_survives_rolling_window() {
-    let runs = rows();
-    let mut state = DashState::default();
-    state.handle(Key::Enter, &runs);
-    state.handle(Key::Char('e'), &runs);
-    let recordings = Recordings::new();
-    let detail = window_detail(&recordings, 10, 210);
-    let frame = dash::render(&runs, &state, Some(&detail), 35, 10, Theme::PLAIN);
-    state.fit(&frame);
-    state.handle(Key::Char('g'), &runs);
-    let target = match &detail.exchange {
-        ExchangeView::Loaded(exchange) => {
-            exchange::lines(exchange, 35)
-                .iter()
-                .position(|line| line.text.contains("message 0015"))
-                .unwrap()
-                + 1
-        }
-        _ => unreachable!(),
-    };
-    for _ in 0..target {
-        state.handle(Key::Down, &runs);
-    }
-    let frame = dash::render(&runs, &state, Some(&detail), 35, 10, Theme::PLAIN);
-    state.fit(&frame);
-    let held = plain(&frame)[2..9].to_vec();
-    let grown = window_detail(&recordings, 13, 213);
-    let changed = dash::render(&runs, &state, Some(&grown), 35, 10, Theme::PLAIN);
-    assert_eq!(plain(&changed)[2..9], held);
-}
-
-#[test]
-fn regression_held_offset_survives_resize_hidden_pane_and_eviction() {
-    let recordings = Recordings::new();
-    let detail = window_detail(&recordings, 10, 210);
-    let runs = vec![detail.row.clone()];
-    let mut state = DashState::default();
-    state.handle(Key::Enter, &runs);
-    state.handle(Key::Char('e'), &runs);
-    state.fit(&dash::render(
-        &runs,
-        &state,
-        Some(&detail),
-        35,
-        10,
-        Theme::PLAIN,
-    ));
-    state.handle(Key::Char('g'), &runs);
-    let target = match &detail.exchange {
-        ExchangeView::Loaded(exchange) => {
-            exchange::lines(exchange, 35)
-                .iter()
-                .position(|line| line.text.contains("message 0015"))
-                .unwrap()
-                + 1
-        }
-        _ => unreachable!(),
-    };
-    for _ in 0..target {
-        state.handle(Key::Down, &runs);
-    }
-    state.fit(&dash::render(
-        &runs,
-        &state,
-        Some(&detail),
-        35,
-        10,
-        Theme::PLAIN,
-    ));
-    let anchor = state.pane_anchors[0].clone().unwrap();
-    assert!(anchor.offset > 0);
-    state.handle(Key::Tab, &runs);
-    let grown = window_detail(&recordings, 13, 213);
-    state.fit(&dash::render(
-        &runs,
-        &state,
-        Some(&grown),
-        20,
-        10,
-        Theme::PLAIN,
-    ));
-    state.handle(Key::Tab, &runs);
-    let resized = dash::render(&runs, &state, Some(&grown), 20, 10, Theme::PLAIN);
-    let position = &resized.pane_positions[resized.pane_start];
-    assert_eq!(position.entry, anchor.entry);
-    assert_eq!(position.part, anchor.part);
-    assert!(position.offset <= anchor.offset);
-    assert!(resized.pane_positions[resized.pane_start + 1].offset > anchor.offset);
-    state.fit(&resized);
-    assert_eq!(state.pane_anchors[0].as_ref(), Some(&anchor));
-    let restored_width = dash::render(&runs, &state, Some(&grown), 35, 10, Theme::PLAIN);
-    assert_eq!(
-        &restored_width.pane_positions[restored_width.pane_start],
-        &anchor
-    );
-    let evicted = window_detail(&recordings, 20, 220);
-    let oldest = dash::render(&runs, &state, Some(&evicted), 20, 10, Theme::PLAIN);
-    assert_eq!(oldest.pane_start, 0);
-    assert_eq!(
-        state.mode,
-        Mode::Detail {
-            pane: Pane::Exchange,
-            scroll: Scroll::At(resized.pane_start)
-        }
-    );
-}
-
 #[test]
 fn regression_confirmation_quit_restores_terminal_in_pty() {
     let fixture = Fixture::new();
@@ -2327,848 +1771,6 @@ python3 -c 'import sys; open(sys.argv[1], "w").write("x" * 60000)' "$1"
 }
 
 #[test]
-fn regression_tab_then_scroll_uses_the_destination_viewport() {
-    let runs = rows();
-    let mut state = DashState::default();
-    state.handle(Key::Enter, &runs);
-    state.handle(Key::Char('e'), &runs);
-    state.pane_extent = (40, 10);
-    state.handle(Key::Char('g'), &runs);
-    for _ in 0..5 {
-        state.handle(Key::Down, &runs);
-    }
-    state.handle(Key::Tab, &runs);
-    state.pane_extent = (2, 10);
-    state.handle(Key::Tab, &runs);
-    state.handle(Key::Down, &runs);
-    assert_eq!(
-        state.mode,
-        Mode::Detail {
-            pane: Pane::Exchange,
-            scroll: Scroll::At(6)
-        }
-    );
-}
-
-#[test]
-fn regression_codex_code_mode_shows_one_command_with_its_result() {
-    let recordings = Recordings::new();
-    let path = recordings.root.join(
-        "codex/2026/01/01/rollout-2026-01-01T10-00-00-00000000-0000-0000-0000-000000000001.jsonl",
-    );
-    let mut text = CODEX_SESSION.lines().next().unwrap().to_owned() + "\n";
-    for payload in [
-        serde_json::json!({"type":"custom_tool_call", "name":"exec", "call_id":"wrapper-1", "input":"text(await tools.exec_command({cmd: \"printf owned-command\"}));"}),
-        serde_json::json!({"type":"item_completed", "item":{"type":"CommandExecution", "id":"command-1", "command":["/bin/zsh", "-lc", "printf owned-command"], "status":"completed", "aggregated_output":"owned-command", "exit_code":0}}),
-        serde_json::json!({"type":"custom_tool_call_output", "call_id":"wrapper-1", "output":"wrapper receipt"}),
-    ] {
-        let kind = if payload["type"] == "item_completed" {
-            "event_msg"
-        } else {
-            "response_item"
-        };
-        text.push_str(&(serde_json::json!({"timestamp":"2026-01-01T10:00:04Z", "type":kind, "payload":payload}).to_string() + "\n"));
-    }
-    fs::write(path, text).unwrap();
-    let exchange = recordings.read("codex", "00000000-0000-0000-0000-000000000001");
-    let commands: Vec<_> = exchange.entries.iter().filter_map(tool).collect();
-    assert_eq!(commands.len(), 1, "{commands:?}");
-    assert_eq!(commands[0].input, "printf owned-command");
-    assert_eq!(commands[0].name, "command");
-    assert!(!commands[0].input.contains("tools.exec_command"));
-    assert_eq!(commands[0].result.as_ref().unwrap().text, "owned-command");
-}
-
-fn shared_record(harness: &str, session: &str, index: usize, text: &str) -> String {
-    let timestamp = format!("2026-01-01T10:00:{:02}Z", index + 1);
-    let record = match harness {
-        "claude" => {
-            serde_json::json!({"type":"assistant","sessionId":session,"uuid":format!("entry-{index}"),"timestamp":timestamp,"cwd":"/fixtures/project","message":{"role":"assistant","content":[{"type":"text","text":text}]}})
-        }
-        "codex" => {
-            serde_json::json!({"type":"response_item","timestamp":timestamp,"payload":{"type":"message","id":format!("entry-{index}"),"role":"assistant","content":[{"type":"output_text","text":text}]}})
-        }
-        "pi" => {
-            serde_json::json!({"type":"message","id":format!("entry-{index}"),"timestamp":timestamp,"message":{"role":"assistant","content":[{"type":"text","text":text}],"stopReason":"stop"}})
-        }
-        _ => unreachable!(),
-    };
-    record.to_string() + "\n"
-}
-
-fn shared_session_runs(harness: &str) {
-    if rerun_with_owned_host() {
-        return;
-    }
-    let fixture = Fixture::new();
-    let first = fixture.launch("shared", None);
-    let second = fixture.launch("shared", None);
-    fixture.await_exit(&first, Instant::now() + EVENT_WAIT);
-    fixture.await_exit(&second, Instant::now() + EVENT_WAIT);
-    let root = fixture.root.join("recordings");
-    let session = if harness == "codex" {
-        "00000000-0000-0000-0000-000000000001"
-    } else {
-        "shared-session"
-    };
-    let path = root.join(match harness {
-        "claude" => "project/shared-session.jsonl",
-        "pi" => "project/2026-01-01T10-00-00_shared-session.jsonl",
-        "codex" => {
-            "2026/01/01/rollout-2026-01-01T10-00-00-00000000-0000-0000-0000-000000000001.jsonl"
-        }
-        _ => unreachable!(),
-    });
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let header = match harness {
-        "codex" => CODEX_SESSION.lines().next().unwrap().to_owned() + "\n",
-        "pi" => serde_json::json!({"type":"session","version":3,"id":session,"timestamp":"2026-01-01T10:00:00Z","cwd":"/fixtures/project"}).to_string() + "\n",
-        _ => String::new(),
-    };
-    let first_record = shared_record(harness, session, 0, "first run only");
-    let second_record = shared_record(harness, session, 1, "second run only");
-    let first_end = (header.len() + first_record.len()) as u64;
-    fs::write(&path, header.clone() + &first_record + &second_record).unwrap();
-    let stores = Stores::rooted(harness, &root).unwrap();
-    for (index, handle) in [&first, &second].iter().enumerate() {
-        let paths = fixture.paths(handle);
-        let mut meta = paths.read_meta().unwrap();
-        meta.backend = harness.into();
-        meta.session_id = Some(session.into());
-        meta.mode = agent_delegate::RunMode::Resume;
-        meta.start_timestamp = "2026-01-01T10:00:00Z"
-            .parse::<chrono::DateTime<Utc>>()
-            .unwrap()
-            + Span::seconds(index as i64);
-        paths.write_meta(&meta).unwrap();
-        fs::write(paths.dir.join("exchange-boundary.json"), serde_json::json!({
-            "schema":"agent-delegate-exchange-boundary/1", "backend":harness,"session_id":session,"path":path,
-            "offset":if index == 0 { header.len() as u64 } else { first_end },
-            "end":if index == 0 { first_end } else { fs::metadata(&path).unwrap().len() },
-        }).to_string()).unwrap();
-        // The run reader must apply this handle's boundary before its tail limit.
-        let exchange = stores.read_run(&paths, Limits::default()).unwrap();
-        let texts: Vec<_> = exchange
-            .entries
-            .iter()
-            .filter_map(message)
-            .map(|(_, text)| text)
-            .collect();
-        let expected = if index == 0 {
-            "first run only"
-        } else {
-            "second run only"
-        };
-        assert_eq!(texts, vec![expected], "{harness}, handle {index}");
-    }
-    let first_paths = fixture.paths(&first);
-    let boundary_path = first_paths.dir.join("exchange-boundary.json");
-    let mut boundary: serde_json::Value =
-        serde_json::from_slice(&fs::read(&boundary_path).unwrap()).unwrap();
-    boundary["end"] = serde_json::Value::Null;
-    fs::write(boundary_path, boundary.to_string()).unwrap();
-    fixture
-        .paths(&second)
-        .modify_meta(|meta| meta.start_timestamp -= Span::hours(1))
-        .unwrap();
-    let exchange = stores.read_run(&first_paths, Limits::default()).unwrap();
-    assert_eq!(
-        exchange
-            .entries
-            .iter()
-            .filter_map(message)
-            .map(|(_, text)| text)
-            .collect::<Vec<_>>(),
-        vec!["first run only"],
-        "next run's byte start must fence a pre-created follow-up"
-    );
-}
-
-#[test]
-fn regression_shared_claude_session_is_scoped_to_each_handle() {
-    shared_session_runs("claude");
-}
-#[test]
-fn regression_shared_pi_session_is_scoped_to_each_handle() {
-    shared_session_runs("pi");
-}
-#[test]
-fn regression_shared_codex_exec_session_is_scoped_to_each_handle() {
-    shared_session_runs("codex");
-}
-
-#[test]
-fn regression_shared_codex_app_server_uses_confirmed_turn_boundaries() {
-    let fixture = Fixture::new();
-    let first = fixture.launch("app", None);
-    let second = fixture.launch("app", None);
-    for handle in [&first, &second] {
-        fixture.await_exit(handle, Instant::now() + EVENT_WAIT);
-    }
-    let recordings = Recordings::new();
-    let session = "00000000-0000-0000-0000-000000000001";
-    let path = recordings.root.join(
-        "codex/2026/01/01/rollout-2026-01-01T10-00-00-00000000-0000-0000-0000-000000000001.jsonl",
-    );
-    let stores = Stores::rooted("codex", recordings.root.join("codex")).unwrap();
-    let header = CODEX_SESSION.lines().next().unwrap().to_owned() + "\n";
-    let marker = |kind: &str, id: &str| {
-        serde_json::json!({"timestamp":"2026-01-01T10:00:00Z","type":"event_msg","payload":{"type":kind,"turn_id":id}}).to_string() + "\n"
-    };
-    let a = marker("task_started", "turn-a")
-        + &shared_record("codex", session, 0, "first app turn")
-        + &marker("task_complete", "turn-a");
-    let b = marker("task_started", "turn-b")
-        + &shared_record("codex", session, 1, "second app turn")
-        + &marker("task_complete", "turn-b");
-    fs::write(&path, header.clone() + &a + &b).unwrap();
-    for (index, handle) in [&first, &second].iter().enumerate() {
-        let paths = fixture.paths(handle);
-        let mut meta = paths.read_meta().unwrap();
-        meta.backend = "codex".into();
-        meta.argv = vec!["app-server".into()];
-        meta.session_id = Some(session.into());
-        meta.start_timestamp = "2026-01-01T10:00:00Z"
-            .parse::<chrono::DateTime<Utc>>()
-            .unwrap()
-            + Span::seconds(index as i64);
-        paths.write_meta(&meta).unwrap();
-        fs::remove_file(paths.dir.join("exchange-boundary.json")).unwrap();
-        fs::write(
-            paths.dir.join("codex-activity-boundary.json"),
-            serde_json::json!({
-                "schema":"agent-delegate-codex-activity-boundary/1","thread_id":session,"path":path,
-                "offset":if index == 0 { header.len() } else { header.len() + a.len() },
-                "turn_id":if index == 0 { "turn-a" } else { "turn-b" }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let exchange = stores.read_run(&paths, Limits::default()).unwrap();
-        let texts: Vec<_> = exchange
-            .entries
-            .iter()
-            .filter_map(message)
-            .map(|(_, text)| text)
-            .collect();
-        assert_eq!(
-            texts,
-            vec![if index == 0 {
-                "first app turn"
-            } else {
-                "second app turn"
-            }]
-        );
-        paths
-            .modify_meta(|meta| meta.session_id = Some("requested-parent".into()))
-            .unwrap();
-        assert!(stores
-            .read_run(&paths, Limits::default())
-            .unwrap_err()
-            .to_string()
-            .contains("another executor"));
-    }
-}
-
-#[test]
-fn regression_recorded_start_and_end_exclude_history_and_later_runs() {
-    let fixture = Fixture::new();
-    let handle = fixture.launch("bound", None);
-    fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
-    let paths = fixture.paths(&handle);
-    let recordings = Recordings::new();
-    let path = recordings
-        .root
-        .join("claude/-fixtures-project/session-claude.jsonl");
-    let stores = Stores::rooted("claude", recordings.root.join("claude")).unwrap();
-    let mut meta = paths.read_meta().unwrap();
-    meta.mode = agent_delegate::RunMode::Resume;
-    meta.session_id = Some("session-claude".into());
-    paths.write_meta(&meta).unwrap();
-    stores.record_start(&paths).unwrap();
-    let own = shared_record("claude", "session-claude", 10, "owned span");
-    use std::io::Write;
-    fs::OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .unwrap()
-        .write_all(own.as_bytes())
-        .unwrap();
-    stores.record_end(&paths, Utc::now()).unwrap();
-    let later = (0..300)
-        .map(|index| shared_record("claude", "session-claude", index % 50, "later handle"))
-        .collect::<String>();
-    fs::OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .unwrap()
-        .write_all(later.as_bytes())
-        .unwrap();
-    let exchange = stores
-        .read_run(
-            &paths,
-            Limits {
-                tail: 1,
-                ..Limits::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(
-        exchange
-            .entries
-            .iter()
-            .filter_map(message)
-            .map(|(_, text)| text)
-            .collect::<Vec<_>>(),
-        vec!["owned span"]
-    );
-    fs::remove_file(paths.dir.join("exchange-boundary.json")).unwrap();
-    let recovered = stores.read_run(&paths, Limits::default()).unwrap();
-    assert!(!recovered.estimated);
-    assert!(recovered
-        .entries
-        .iter()
-        .filter_map(message)
-        .any(|(_, text)| text == "later handle"));
-}
-
-#[test]
-fn regression_copied_fork_history_is_not_the_forks_exchange() {
-    let fixture = Fixture::new();
-    let handle = fixture.launch("fork", None);
-    fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
-    let paths = fixture.paths(&handle);
-    let recordings = Recordings::new();
-    let stores = Stores::rooted("claude", recordings.root.join("claude")).unwrap();
-    let mut meta = paths.read_meta().unwrap();
-    meta.mode = agent_delegate::RunMode::Fork;
-    meta.session_id = None;
-    meta.argv = vec![
-        "--resume".into(),
-        "session-claude".into(),
-        "--fork-session".into(),
-    ];
-    paths.write_meta(&meta).unwrap();
-    stores.record_start(&paths).unwrap();
-    let forked = recordings
-        .root
-        .join("claude/-fixtures-project/forked-session.jsonl");
-    let inherited = CLAUDE_SESSION.replace("session-claude", "forked-session");
-    fs::write(
-        &forked,
-        inherited + &shared_record("claude", "forked-session", 20, "fork only"),
-    )
-    .unwrap();
-    paths
-        .modify_meta(|meta| meta.session_id = Some("forked-session".into()))
-        .unwrap();
-    stores.record_end(&paths, Utc::now()).unwrap();
-    let exchange = stores.read_run(&paths, Limits::default()).unwrap();
-    assert_eq!(
-        exchange
-            .entries
-            .iter()
-            .filter_map(message)
-            .map(|(_, text)| text)
-            .collect::<Vec<_>>(),
-        vec!["fork only"]
-    );
-}
-
-#[test]
-fn regression_codex_wrapper_folds_multiple_commands_and_empty_results() {
-    let recordings = Recordings::new();
-    let path = recordings.root.join(
-        "codex/2026/01/01/rollout-2026-01-01T10-00-00-00000000-0000-0000-0000-000000000001.jsonl",
-    );
-    let mut text = CODEX_SESSION.lines().next().unwrap().to_owned() + "\n";
-    for payload in [
-        serde_json::json!({"type":"custom_tool_call","name":"exec","call_id":"wrapper","input":"text(await tools.exec_command({cmd:'sleep 1'})); text(await tools.exec_command({cmd:'false'}));"}),
-        serde_json::json!({"type":"item_completed","item":{"type":"CommandExecution","id":"command-1","command":["sh","-c","sleep 1"],"status":"completed","aggregated_output":null,"exit_code":0}}),
-        serde_json::json!({"type":"item_completed","item":{"type":"CommandExecution","id":"command-2","command":["sh","-c","false"],"status":"completed","aggregated_output":"failed","exit_code":7}}),
-        serde_json::json!({"type":"custom_tool_call_output","call_id":"wrapper","output":"wrapper receipt"}),
-    ] {
-        text.push_str(&(serde_json::json!({"timestamp":"2026-01-01T10:00:01Z","type":if payload["type"] == "item_completed" { "event_msg" } else { "response_item" },"payload":payload}).to_string()+"\n"));
-    }
-    fs::write(path, text).unwrap();
-    let exchange = recordings.read("codex", "00000000-0000-0000-0000-000000000001");
-    let commands: Vec<_> = exchange.entries.iter().filter_map(tool).collect();
-    assert_eq!(commands.len(), 2);
-    assert_eq!(commands[0].input, "sleep 1");
-    assert_eq!(commands[0].result.as_ref().unwrap().text, "");
-    assert!(!commands[0].result.as_ref().unwrap().error);
-    assert_eq!(commands[1].input, "false");
-    assert!(commands[1].result.as_ref().unwrap().error);
-}
-
-#[test]
-fn regression_terminal_time_excludes_late_untracked_records() {
-    let fixture = Fixture::new();
-    let handle = fixture.launch("terminal", None);
-    fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
-    let paths = fixture.paths(&handle);
-    let recordings = Recordings::new();
-    let stores = Stores::rooted("claude", recordings.root.join("claude")).unwrap();
-    let path = recordings
-        .root
-        .join("claude/-fixtures-project/session-claude.jsonl");
-    fs::write(
-        &path,
-        shared_record("claude", "session-claude", 0, "own final")
-            + &shared_record("claude", "session-claude", 1, "late foreign"),
-    )
-    .unwrap();
-    paths
-        .modify_meta(|meta| meta.session_id = Some("session-claude".into()))
-        .unwrap();
-    let terminal = "2026-01-01T10:00:01Z"
-        .parse::<chrono::DateTime<Utc>>()
-        .unwrap();
-    fs::write(paths.dir.join("exchange-boundary.json"), serde_json::json!({
-        "schema":"agent-delegate-exchange-boundary/1","backend":"claude","session_id":"session-claude","path":path,"offset":0,"ended_at":terminal
-    }).to_string()).unwrap();
-    let exchange = stores.read_run(&paths, Limits::default()).unwrap();
-    assert_eq!(
-        exchange
-            .entries
-            .iter()
-            .filter_map(message)
-            .map(|(_, text)| text)
-            .collect::<Vec<_>>(),
-        vec!["own final"]
-    );
-}
-
-fn legacy_exchange_case(harness: &str, case: &str) {
-    if rerun_with_owned_host() {
-        return;
-    }
-    let fixture = Fixture::new();
-    let handle = fixture.launch("legacy", None);
-    fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
-    let paths = fixture.paths(&handle);
-    let recordings = Recordings::new();
-    let (session, root) = if harness == "codex" {
-        (
-            "00000000-0000-0000-0000-000000000001",
-            recordings.root.join("codex"),
-        )
-    } else {
-        ("session-claude", recordings.root.join("claude"))
-    };
-    let stores = Stores::rooted(harness, root).unwrap();
-    paths
-        .modify_meta(|meta| {
-            meta.backend = harness.into();
-            meta.session_id = Some(session.into());
-        })
-        .unwrap();
-    fs::remove_file(paths.dir.join("exchange-boundary.json")).unwrap();
-    if case == "corrupt" {
-        fs::write(paths.dir.join("exchange-boundary.json"), "{broken boundary").unwrap();
-    }
-    fs::write(&paths.report, "report remains available").unwrap();
-    if case == "shared" {
-        let other = fixture.launch("other", None);
-        fixture.await_exit(&other, Instant::now() + EVENT_WAIT);
-        fixture
-            .paths(&other)
-            .modify_meta(|meta| {
-                meta.backend = harness.into();
-                meta.session_id = Some(session.into());
-            })
-            .unwrap();
-        let start = if harness == "claude" {
-            "2026-01-01T10:00:03Z"
-        } else {
-            "2026-01-01T10:00:02Z"
-        }
-        .parse::<chrono::DateTime<Utc>>()
-        .unwrap();
-        let end = if harness == "claude" {
-            "2026-01-01T10:00:03Z"
-        } else {
-            "2026-01-01T10:00:05Z"
-        }
-        .parse::<chrono::DateTime<Utc>>()
-        .unwrap();
-        paths
-            .modify_meta(|meta| meta.start_timestamp = start - Span::hours(1))
-            .unwrap();
-        let mut events = events::read(&paths).unwrap();
-        for event in &mut events {
-            event.ts = if event.kind == "dispatched" {
-                start
-            } else {
-                end
-            };
-        }
-        fs::write(
-            &paths.events,
-            events
-                .iter()
-                .map(|event| serde_json::to_string(event).unwrap() + "\n")
-                .collect::<String>(),
-        )
-        .unwrap();
-        let mut exit = paths.read_exit().unwrap().unwrap();
-        exit.end_timestamp = end;
-        paths.write_exit(&exit).unwrap();
-    }
-    if case == "missing" {
-        paths
-            .modify_meta(|meta| meta.session_id = Some("missing-session".into()))
-            .unwrap();
-        let error = stores.read_run(&paths, Limits::default()).unwrap_err();
-        assert_eq!(error.to_string(), "no exchange recorded for this run yet");
-        let detail = Detail {
-            row: row(&handle, Indicator::Ready),
-            exchange: ExchangeView::Waiting(error.to_string()),
-            report: Some("report remains available".into()),
-        };
-        let rows = vec![detail.row.clone()];
-        let mut state = DashState::default();
-        state.handle(Key::Enter, &rows);
-        state.handle(Key::Char('e'), &rows);
-        let screen = plain(&dash::render(
-            &rows,
-            &state,
-            Some(&detail),
-            160,
-            12,
-            Theme::PLAIN,
-        ));
-        assert!(screen
-            .iter()
-            .any(|line| line == "no exchange recorded for this run yet"));
-        assert!(!screen.iter().any(|line| line.contains("os error")));
-        state.handle(Key::Tab, &rows);
-        let screen = plain(&dash::render(
-            &rows,
-            &state,
-            Some(&detail),
-            160,
-            12,
-            Theme::PLAIN,
-        ));
-        assert!(screen.iter().any(|line| line == "report remains available"));
-        return;
-    }
-    let exchange = stores.read_run(&paths, Limits::default()).unwrap();
-    let texts: Vec<_> = exchange
-        .entries
-        .iter()
-        .filter_map(message)
-        .map(|(_, text)| text)
-        .collect();
-    if case == "shared" {
-        let expected = if harness == "codex" {
-            "Inspect the fixture."
-        } else {
-            "Fixture inspected."
-        };
-        assert_eq!(texts, vec![expected]);
-    } else {
-        assert!(texts.contains(&"Inspect the fixture."));
-        assert!(texts.contains(&"Fixture inspected."));
-    }
-    let mut row = row(&handle, Indicator::Ready);
-    row.backend = harness.into();
-    let detail = Detail {
-        row: row.clone(),
-        exchange: ExchangeView::Loaded(exchange),
-        report: Some("report remains available".into()),
-    };
-    let rows = vec![row];
-    let mut state = DashState::default();
-    state.handle(Key::Enter, &rows);
-    state.handle(Key::Char('e'), &rows);
-    let frame = plain(&dash::render(
-        &rows,
-        &state,
-        Some(&detail),
-        160,
-        12,
-        Theme::PLAIN,
-    ));
-    assert_eq!(
-        frame[0].contains("estimated"),
-        case == "shared",
-        "{}",
-        frame[0]
-    );
-    state.handle(Key::Tab, &rows);
-    let report = plain(&dash::render(
-        &rows,
-        &state,
-        Some(&detail),
-        160,
-        12,
-        Theme::PLAIN,
-    ));
-    assert!(report
-        .iter()
-        .any(|line| line.contains("report remains available")));
-}
-
-#[test]
-fn regression_legacy_unshared_claude_exchange_is_available() {
-    legacy_exchange_case("claude", "unshared");
-}
-#[test]
-fn regression_legacy_shared_claude_exchange_is_estimated() {
-    legacy_exchange_case("claude", "shared");
-}
-/// Set in a copy of this test binary that owns its host harness stores.
-const OWNED_HOST: &str = "DASH_TEST_OWNED_HOST";
-
-/// Rerun the calling test in a copy of this binary whose host harness stores
-/// are empty scratch directories, and say whether the caller should return
-/// because that copy already ran it. A Claude exchange read that misses the
-/// observer's store falls back to the host's store, for a run's own
-/// recording and for a peer's session, and that lookup walks every host
-/// recording: against a host with live sessions, one that changes mid-walk
-/// leaves the answer unproven. A test whose reads reach that fallback gets
-/// the same answer every time only from a host store it owns.
-fn rerun_with_owned_host() -> bool {
-    if std::env::var_os(OWNED_HOST).is_some() {
-        return false;
-    }
-    let current = thread::current();
-    let test = current.name().expect("libtest names each test's thread");
-    let home = scratch("dash-host");
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([test, "--exact", "--test-threads=1", "--nocapture"])
-        .env(OWNED_HOST, "1")
-        .env("HOME", &home)
-        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
-        .env("CODEX_HOME", home.join(".codex"))
-        .env("PI_CODING_AGENT_DIR", home.join(".pi/agent"))
-        .env(
-            "PI_CODING_AGENT_SESSION_DIR",
-            home.join(".pi/agent/sessions"),
-        )
-        .output()
-        .unwrap();
-    let _ = fs::remove_dir_all(&home);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "{stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    true
-}
-
-#[test]
-fn regression_legacy_missing_claude_exchange_uses_plain_words() {
-    legacy_exchange_case("claude", "missing");
-}
-#[test]
-fn regression_legacy_unshared_codex_exchange_is_available() {
-    legacy_exchange_case("codex", "unshared");
-}
-#[test]
-fn regression_legacy_shared_codex_exchange_is_estimated() {
-    legacy_exchange_case("codex", "shared");
-}
-#[test]
-fn regression_legacy_missing_codex_exchange_uses_plain_words() {
-    legacy_exchange_case("codex", "missing");
-}
-
-#[test]
-fn regression_corrupt_claude_boundary_degrades_to_its_session() {
-    legacy_exchange_case("claude", "corrupt");
-}
-#[test]
-fn regression_corrupt_codex_boundary_degrades_to_its_session() {
-    legacy_exchange_case("codex", "corrupt");
-}
-
-#[test]
-fn regression_legacy_live_shared_exchange_uses_now_as_its_end() {
-    let fixture = Fixture::new();
-    let gate = fixture.root.join("gate");
-    let mut release = ReleaseGate(gate.clone(), None);
-    let handle = fixture.launch("live-legacy", Some(&gate));
-    let paths = fixture.paths(&handle);
-    release.1 = Some(paths.clone());
-    let other = fixture.launch("shared-peer", None);
-    fixture.await_exit(&other, Instant::now() + EVENT_WAIT);
-    for handle in [&handle, &other] {
-        fixture
-            .paths(handle)
-            .modify_meta(|meta| meta.session_id = Some("session-claude".into()))
-            .unwrap();
-    }
-    fs::remove_file(paths.dir.join("exchange-boundary.json")).unwrap();
-    let start = Utc::now() - Span::seconds(5);
-    let mut log = events::read(&paths).unwrap();
-    for event in &mut log {
-        if event.kind == "dispatched" {
-            event.ts = start;
-        }
-    }
-    fs::write(
-        &paths.events,
-        log.iter()
-            .map(|event| serde_json::to_string(event).unwrap() + "\n")
-            .collect::<String>(),
-    )
-    .unwrap();
-    let recordings = Recordings::new();
-    let mut own: serde_json::Value = serde_json::from_str(&shared_record(
-        "claude",
-        "session-claude",
-        0,
-        "live own message",
-    ))
-    .unwrap();
-    own["timestamp"] = serde_json::json!(Utc::now() - Span::seconds(1));
-    let mut future = own.clone();
-    future["uuid"] = "future".into();
-    future["timestamp"] = serde_json::json!(Utc::now() + Span::hours(1));
-    future["message"]["content"][0]["text"] = "future message".into();
-    fs::write(
-        recordings
-            .root
-            .join("claude/-fixtures-project/session-claude.jsonl"),
-        own.to_string() + "\n" + &future.to_string() + "\n",
-    )
-    .unwrap();
-    let stores = Stores::rooted("claude", recordings.root.join("claude")).unwrap();
-    let exchange = stores.read_run(&paths, Limits::default()).unwrap();
-    assert!(exchange.estimated);
-    assert_eq!(
-        exchange
-            .entries
-            .iter()
-            .filter_map(message)
-            .map(|(_, text)| text)
-            .collect::<Vec<_>>(),
-        vec!["live own message"]
-    );
-    assert!(paths.read_exit().unwrap().is_none());
-    drop(release);
-}
-
-#[test]
-fn regression_empty_recorded_span_uses_the_common_absence_wording() {
-    let fixture = Fixture::new();
-    let handle = fixture.launch("empty-span", None);
-    fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
-    let paths = fixture.paths(&handle);
-    let recordings = Recordings::new();
-    let stores = Stores::rooted("claude", recordings.root.join("claude")).unwrap();
-    paths
-        .modify_meta(|meta| {
-            meta.mode = agent_delegate::RunMode::Resume;
-            meta.session_id = Some("session-claude".into());
-        })
-        .unwrap();
-    stores.record_start(&paths).unwrap();
-    let result = stores.read_run(&paths, Limits::default());
-    assert!(
-        result.is_err(),
-        "empty captured span was returned as content: {result:?}"
-    );
-    assert_eq!(
-        result.unwrap_err().to_string(),
-        "no exchange recorded for this run yet"
-    );
-    let mut detail = detail(Indicator::Running);
-    if let ExchangeView::Loaded(exchange) = &mut detail.exchange {
-        exchange.entries.clear();
-        exchange.notes.clear();
-        exchange.omitted.clear();
-        exchange.earlier = 0;
-    }
-    detail.report = Some("report stays accessible".into());
-    let rows = vec![detail.row.clone()];
-    let mut state = DashState::default();
-    state.handle(Key::Enter, &rows);
-    state.handle(Key::Char('e'), &rows);
-    let screen = plain(&dash::render(
-        &rows,
-        &state,
-        Some(&detail),
-        100,
-        12,
-        Theme::PLAIN,
-    ));
-    assert!(screen
-        .iter()
-        .any(|line| line == "no exchange recorded for this run yet"));
-    state.handle(Key::Tab, &rows);
-    assert!(plain(&dash::render(
-        &rows,
-        &state,
-        Some(&detail),
-        100,
-        12,
-        Theme::PLAIN
-    ))
-    .iter()
-    .any(|line| line == "report stays accessible"));
-}
-
-#[test]
-fn regression_first_report_visit_batched_keys_use_its_prepared_viewport() {
-    let mut detail = detail(Indicator::Running);
-    detail.report = Some(
-        (0..40)
-            .map(|index| format!("report line {index:02}\n"))
-            .collect(),
-    );
-    let rows = vec![detail.row.clone()];
-    let mut state = DashState::default();
-    state.handle(Key::Enter, &rows);
-    state.handle(Key::Char('e'), &rows);
-    let frame = dash::render(&rows, &state, Some(&detail), 100, 12, Theme::PLAIN);
-    state.fit(&frame);
-    for key in [Key::Tab, Key::Char('g'), Key::Down, Key::Down, Key::Down] {
-        state.handle(key, &rows);
-    }
-    let screen = plain(&dash::render(
-        &rows,
-        &state,
-        Some(&detail),
-        100,
-        12,
-        Theme::PLAIN,
-    ));
-    assert_eq!(screen[2], "report line 03");
-}
-
-#[test]
-fn regression_first_report_visit_batches_navigation_in_the_loop() {
-    let fixture = Fixture::new();
-    let handle = fixture.launch("report-batch", None);
-    fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
-    let paths = fixture.paths(&handle);
-    fs::write(
-        &paths.report,
-        (0..40)
-            .map(|index| format!("report line {index:02}\n"))
-            .collect::<String>(),
-    )
-    .unwrap();
-    let mut pty = Pty::start(&fixture);
-    pty.wait_text("enter open");
-    pty.send(b"\re");
-    pty.wait_text("no exchange recorded for this run yet");
-    pty.send(b"\tgjjj");
-    pty.wait_text("report line 03");
-    let last = pty.output.rsplit("\x1b[H").next().unwrap();
-    let body: Vec<_> = last.split("\r\n").collect();
-    assert!(body[2].contains("report line 03"), "{last:?}");
-    pty.send(b"q");
-    assert!(pty.exited_within(EVENT_WAIT));
-    pty.assert_restored();
-}
-
-#[test]
 fn regression_live_control_changes_refresh_steer_availability() {
     let fixture = Fixture::new();
     let seed = fixture.launch("control-template", None);
@@ -3231,4 +1833,45 @@ fn regression_live_control_changes_refresh_steer_availability() {
             .clone();
         assert!(matches!(steer, SteerSupport::Blocked(_)));
     }
+}
+
+/// Claim: a queue retune updates the displayed reason/position and running
+/// state without keyboard refresh, and Q exposes the host cap. Rejects stale
+/// retained tickets and missing admission-ledger filesystem notifications.
+#[test]
+fn queued_launch_updates_to_running_in_the_dashboard_without_input() {
+    let fixture = Fixture::new();
+    fixture.run(&["admission", "caps", "backend", "claude", "0"]);
+    let gate = fixture.root.join("gate");
+    let handle = fixture.launch("queued-dashboard", Some(&gate));
+    let mut release = ReleaseGate(gate.clone(), Some(fixture.paths(&handle)));
+    let mut pty = Pty::start(&fixture);
+    pty.wait_text("queued #1");
+    pty.send(b"Q");
+    pty.wait_text("claude: 0");
+    pty.wait_text("Waiting launches");
+    pty.send(b"Q");
+    fixture.run(&["admission", "caps", "backend", "claude", "1"]);
+    let deadline = Instant::now() + EVENT_WAIT;
+    loop {
+        pty.read();
+        let frame = pty.output.rsplit("\x1b[H").next().unwrap_or("");
+        if frame.contains("1 running")
+            && !frame.contains("queued #1")
+            && !frame.contains("loading metadata")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "queue retune did not reach the dashboard"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    pty.send(b"q");
+    assert!(pty.exited_within(EVENT_WAIT));
+    pty.assert_restored();
+    fs::write(&gate, "").unwrap();
+    fixture.await_exit(&handle, Instant::now() + EVENT_WAIT);
+    release.1 = None;
 }

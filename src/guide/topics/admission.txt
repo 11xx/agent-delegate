@@ -67,3 +67,6 @@ retains its seat until liveness reconciliation records executor-lost; admission
 never reclassifies a started shared turn as launch-failed. steer rejects live input before admission; follow-up
 queues its brief for a resume after this run ends, entering admission itself.
 Queued runs cannot be rerouted; cancel and dispatch the desired route.
+
+The dashboard shows queued reason and position in each waiting row. Q opens
+the retained host caps and queued holds, with live filesystem updates.

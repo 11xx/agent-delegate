@@ -48,6 +48,7 @@ agent-delegate run --profile implement --backend codex \
 
 agent-delegate exchange HANDLE         # its prompts and messages so far
 agent-delegate exchange HANDLE --tools # with reasoning and tool calls
+agent-delegate dash                    # conversation, t tools, Q admission
 agent-delegate steer HANDLE --message "Cover the empty input too."
 agent-delegate reroute HANDLE --variant VARIANT   # another model or effort, same work
 agent-delegate wait HANDLE             # block until it ends, print its last message

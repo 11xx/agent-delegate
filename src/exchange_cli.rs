@@ -93,12 +93,12 @@ fn tool_name(item: &Item) -> String {
 
 /// Terminal text of items, naming each tool result after its call.
 #[derive(Default)]
-struct Text {
+pub(crate) struct Text {
     names: BTreeMap<String, String>,
 }
 
 impl Text {
-    fn render(&mut self, item: &Item) -> String {
+    pub(crate) fn render(&mut self, item: &Item) -> String {
         let named = item.tool.as_ref().and_then(|tool| tool.name.clone());
         match (&item.call_id, named) {
             (Some(call), Some(name)) if item.kind == "tool-call" => {

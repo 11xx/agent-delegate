@@ -2,8 +2,8 @@
 //!
 //! Rows, layout, rendering and key handling are pure; only [`run_interactive`]
 //! touches the terminal. The list shows one row per run, live runs first; a
-//! row opens into compact progress from its event log, with the exchange
-//! and report available on request. The dashboard reads the store, and
+//! row opens its timeline at the newest page. Lifecycle status is separate
+//! from the conversation. The dashboard reads the store, and
 //! between redraws keeps only what it read, re-reading a run when its files
 //! change.
 
@@ -21,26 +21,24 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::control::ControlOutcome;
 use crate::events::{self, RunEvent, COLLECT_CONSUMER};
-use crate::exchange::{self, cells, fit, Exchange, Limits, LineKind, Position, Speaker, Stores};
+use crate::exchange::{self, cells, fit, Position, Stores};
+use crate::timeline::{self, Item, Mark, Timeline, Unreadable, View};
+#[cfg(test)]
+mod acceptance;
+mod catalog;
 use crate::hosted::{HostedRun, HostedState};
 use crate::{RunMeta, RunPaths, RunStore};
+pub use catalog::RunList;
+use catalog::{admission_text, queue_text};
 
 /// Finished runs stay listed this long after their terminal event, matching
 /// the default `list` window.
 const WINDOW: chrono::Duration = chrono::Duration::hours(24);
 /// How long an outcome stays in the footer before the key hints return.
 pub const NOTICE_TTL: Duration = Duration::from_secs(6);
-/// The most of a report the detail view reads.
-const REPORT_BYTES: u64 = 256 * 1024;
 /// Admission expires even when a worker is stalled in filesystem IO.
 const ACTION_CHECK_WAIT: Duration = Duration::from_millis(500);
 const STATE_BUSY: &str = "run state is busy; try again";
-/// The exchange window the detail view reads.
-const EXCHANGE_LIMITS: Limits = Limits {
-    tail: 200,
-    message_chars: 2000,
-};
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
     Caller(String),
@@ -59,6 +57,7 @@ const RUNNING_FRAME_MS: i64 = 750;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Indicator {
     Running,
+    Queued,
     Stalled,
     Ready,
     Collected,
@@ -81,6 +80,7 @@ impl Indicator {
                 RUNNING_FRAMES[(now.timestamp_millis().div_euclid(RUNNING_FRAME_MS) as usize)
                     % RUNNING_FRAMES.len()]
             }
+            Self::Queued => "⌛",
             Self::Stalled => "!",
             Self::Ready => "✓",
             Self::Collected => "·",
@@ -101,6 +101,7 @@ impl Indicator {
     pub fn label(self) -> &'static str {
         match self {
             Self::Running => "running",
+            Self::Queued => "queued",
             Self::Stalled => "stalled",
             Self::Ready => "ready",
             Self::Collected => "collected",
@@ -116,14 +117,17 @@ impl Indicator {
     pub fn live(self) -> bool {
         match self {
             Self::Hosted(state) => !state.is_final(),
-            _ => matches!(self, Self::Running | Self::Stalled | Self::Unknown),
+            _ => matches!(
+                self,
+                Self::Running | Self::Queued | Self::Stalled | Self::Unknown
+            ),
         }
     }
 
     fn colour(self) -> &'static str {
         match self {
             Self::Running => CYAN,
-            Self::Stalled => YELLOW,
+            Self::Queued | Self::Stalled => YELLOW,
             Self::Ready => GREEN,
             Self::Failed => RED,
             Self::Hosted(HostedState::Uncertain) => YELLOW,
@@ -154,49 +158,6 @@ impl Indicator {
     }
 }
 
-/// A compact summary folded from the run's own event log.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Progress {
-    pub turns: u64,
-    pub tools: u64,
-    pub last_activity: Option<DateTime<Utc>>,
-    pub first_output: bool,
-    pub assistant: Option<String>,
-}
-
-impl Progress {
-    fn fold(events: &[RunEvent]) -> Self {
-        let mut progress = Self::default();
-        for event in events {
-            match event.kind.as_str() {
-                "first-output" => progress.first_output = true,
-                "activity" => {
-                    progress.last_activity = Some(event.ts);
-                    match event.data["type"].as_str() {
-                        Some("turn-end") => progress.turns = progress.turns.saturating_add(1),
-                        Some("tool-call") => {
-                            progress.tools = progress
-                                .tools
-                                .saturating_add(event.data["count"].as_u64().unwrap_or(1));
-                        }
-                        Some("message") => {
-                            if let Some(summary) = event.data["summary"].as_str() {
-                                let text = exchange::collapse(summary);
-                                if !text.is_empty() {
-                                    progress.assistant = Some(text.chars().take(200).collect());
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-        }
-        progress
-    }
-}
-
 /// Whether `steer` can reach the run, and why not when it cannot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SteerSupport {
@@ -206,6 +167,7 @@ pub enum SteerSupport {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
+    pub metadata_loaded: bool,
     pub handle: String,
     pub label: String,
     pub indicator: Indicator,
@@ -218,7 +180,6 @@ pub struct Row {
     pub ended: Option<DateTime<Utc>>,
     /// The latest activity while live; how the run ended once it has.
     pub activity: String,
-    pub progress: Progress,
     /// The backend session id, once the run has reported it.
     pub session: Option<String>,
     pub steer: SteerSupport,
@@ -271,6 +232,19 @@ fn indicator(events: &[RunEvent]) -> Indicator {
             None => Indicator::Collected,
         };
     }
+    if events
+        .iter()
+        .rev()
+        .find(|event| {
+            matches!(
+                event.kind.as_str(),
+                "admission-queued" | "admission-admitted" | "started"
+            )
+        })
+        .is_some_and(|event| event.kind == "admission-queued")
+    {
+        return Indicator::Queued;
+    }
     let stalled = events.iter().rposition(|event| event.kind == "stalled");
     let cleared = events
         .iter()
@@ -299,7 +273,8 @@ fn ending(terminal: &RunEvent, indicator: Indicator) -> String {
 fn live_activity(events: &[RunEvent]) -> String {
     let latest = events.iter().rev().find(|event| match event.kind.as_str() {
         "activity" => event.data["type"] != "usage",
-        "stalled" | "stall-cleared" | "started" | "dispatched" => true,
+        "stalled" | "stall-cleared" | "started" | "dispatched" | "admission-queued"
+        | "admission-admitted" => true,
         _ => false,
     });
     let Some(event) = latest else {
@@ -309,6 +284,9 @@ fn live_activity(events: &[RunEvent]) -> String {
     match event.kind.as_str() {
         "stalled" => format!("waiting on {}", tool()),
         "stall-cleared" => "resumed".into(),
+        "admission-queued" => serde_json::from_value::<crate::admission::Entry>(event.data.clone())
+            .map_or_else(|_| "queued".into(), |entry| queue_text(&entry)),
+        "admission-admitted" => "admitted".into(),
         "started" => "started".into(),
         "dispatched" => "dispatched".into(),
         _ => match event.data["type"].as_str().unwrap_or("activity") {
@@ -364,6 +342,7 @@ fn hosted_row(paths: &RunPaths, meta: &RunMeta, hosted: &HostedRun) -> Row {
         }
     }
     Row {
+        metadata_loaded: true,
         handle: paths.handle.clone(),
         label: Some(meta.label.clone())
             .filter(|label| !label.is_empty())
@@ -379,7 +358,6 @@ fn hosted_row(paths: &RunPaths, meta: &RunMeta, hosted: &HostedRun) -> Row {
             .is_final()
             .then(|| hosted.last_observed_at().unwrap_or(hosted.reserved_at)),
         activity,
-        progress: Progress::default(),
         session: None,
         steer: SteerSupport::Blocked("hosted run: steering a hosted session is not built".into()),
     }
@@ -407,6 +385,7 @@ fn row_with_events(paths: &RunPaths, events: Option<Vec<RunEvent>>) -> Row {
             .map(str::to_owned)
     };
     Row {
+        metadata_loaded: true,
         handle: paths.handle.clone(),
         label: meta
             .as_ref()
@@ -452,9 +431,6 @@ fn row_with_events(paths: &RunPaths, events: Option<Vec<RunEvent>>) -> Row {
             (Some(_), Some(terminal)) => ending(terminal, indicator),
             (Some(events), None) => live_activity(events),
         },
-        progress: events
-            .as_deref()
-            .map_or_else(Progress::default, Progress::fold),
         session: meta.as_ref().and_then(|meta| meta.session_id.clone()),
         steer: steer_support(paths, meta.as_ref(), terminal.is_some()),
     }
@@ -499,118 +475,68 @@ fn visible(rows: impl Iterator<Item = Row>, now: DateTime<Utc>) -> Vec<Row> {
     rows
 }
 
-/// The rows of every in-scope run, keyed by handle, so a redraw re-reads
-/// only the runs whose files changed.
-#[derive(Default, Clone)]
-struct RowCache {
-    rows: BTreeMap<String, Row>,
-}
-
-impl RowCache {
-    #[cfg(test)]
-    fn load(store: &RunStore, scope: &Scope) -> Self {
-        let mut cache = Self::default();
-        cache.rescan(store, scope);
-        cache
-    }
-
-    fn rescan(&mut self, store: &RunStore, scope: &Scope) -> RowChanges {
-        let Ok(paths) = store.list_paths() else {
-            return RowChanges {
-                rescan: true,
-                ..RowChanges::default()
-            };
-        };
-        let handles: BTreeSet<_> = paths.into_iter().map(|paths| paths.handle).collect();
-        self.rows.retain(|handle, _| handles.contains(handle));
-        let mut retry = RowChanges::default();
-        for handle in handles {
-            if !self.update(store, scope, &handle) {
-                retry.handles.insert(handle);
-            }
-        }
-        retry
-    }
-
-    fn update(&mut self, store: &RunStore, scope: &Scope, handle: &str) -> bool {
-        match store.paths(handle) {
-            Ok(paths) if paths.dir.is_dir() && in_scope(&paths, scope) => {
-                let deadline = Instant::now() + ACTION_CHECK_WAIT;
-                match events::read_until(&paths, deadline) {
-                    Ok(events) => {
-                        self.rows
-                            .insert(handle.to_owned(), row_with_events(&paths, Some(events)));
-                    }
-                    Err(_) if Instant::now() >= deadline => {
-                        self.rows
-                            .entry(handle.to_owned())
-                            .or_insert_with(|| row_with_events(&paths, None));
-                        return false;
-                    }
-                    Err(_) => {
-                        self.rows
-                            .insert(handle.to_owned(), row_with_events(&paths, None));
-                    }
-                }
-            }
-            _ => {
-                self.rows.remove(handle);
-            }
-        }
-        true
-    }
-
-    fn rows(&self) -> Vec<Row> {
-        visible(self.rows.values().cloned(), Utc::now())
-    }
-}
+type RowCache = RunList;
 
 #[derive(Default)]
-struct RowChanges {
+pub struct RowChanges {
     rescan: bool,
+    more: bool,
+    ledger: bool,
     handles: BTreeSet<String>,
+    visible: Option<Vec<String>>,
 }
 
 enum RowUpdate {
     Watch(PathBuf),
-    Loaded(RowCache, RowChanges),
+    Loaded(Box<RowCache>, RowChanges),
 }
 
-/// Store discovery and row reads run on one worker with coalesced requests.
-/// The UI keeps its previous rows while an owner lock or file read is busy.
 struct RowWorker {
     request: mpsc::SyncSender<RowChanges>,
     result: mpsc::Receiver<RowUpdate>,
     queued: RowChanges,
     pending: bool,
     loaded: bool,
+    visible: Vec<String>,
 }
 
 impl RowWorker {
-    fn new(store: RunStore, scope: Scope) -> Self {
+    fn new(store: RunStore, scope: Scope, initial: RowCache) -> Self {
         let (request, requests) = mpsc::sync_channel::<RowChanges>(1);
         let (results, result) = mpsc::channel();
         thread::spawn(move || {
-            let mut cache = RowCache::default();
+            let mut cache = initial;
+            let mut visible = Vec::new();
+            let mut watched = BTreeSet::new();
             while let Ok(changes) = requests.recv() {
-                let retry = if changes.rescan {
-                    for paths in store.list_paths().unwrap_or_default() {
-                        if results.send(RowUpdate::Watch(paths.dir)).is_err() {
-                            return;
-                        }
+                if changes.rescan {
+                    let _ = cache.discover(&store);
+                }
+                if changes.more {
+                    cache.older();
+                }
+                if changes.ledger || changes.rescan {
+                    if let Ok(ledger) = crate::admission::retained() {
+                        cache.admission(ledger, &store);
                     }
-                    cache.rescan(&store, &scope)
-                } else {
-                    let mut retry = RowChanges::default();
-                    for handle in changes.handles {
-                        if !cache.update(&store, &scope, &handle) {
-                            retry.handles.insert(handle);
-                        }
+                }
+                if let Some(handles) = changes.visible {
+                    visible = handles;
+                }
+                for handle in changes.handles {
+                    cache.invalidate(handle);
+                }
+                for handle in &visible {
+                    if !watched.insert(handle.clone()) {
+                        continue;
                     }
-                    retry
-                };
+                    if let Ok(paths) = store.paths(handle) {
+                        let _ = results.send(RowUpdate::Watch(paths.dir));
+                    }
+                }
+                let retry = cache.load_visible(&store, &scope, &visible);
                 if results
-                    .send(RowUpdate::Loaded(cache.clone(), retry))
+                    .send(RowUpdate::Loaded(Box::new(cache.clone()), retry))
                     .is_err()
                 {
                     break;
@@ -620,12 +546,10 @@ impl RowWorker {
         Self {
             request,
             result,
-            queued: RowChanges {
-                rescan: true,
-                ..RowChanges::default()
-            },
+            queued: RowChanges::default(),
             pending: false,
-            loaded: false,
+            loaded: true,
+            visible: Vec::new(),
         }
     }
 
@@ -633,12 +557,18 @@ impl RowWorker {
         self.queued.handles.insert(handle.to_owned());
     }
 
+    fn viewport(&mut self, handles: Vec<String>) {
+        if handles != self.visible {
+            self.visible = handles.clone();
+            self.queued.visible = Some(handles);
+        }
+    }
+
     fn receive(&mut self, monitor: &events::EventMonitor, cache: &mut RowCache) {
         while let Ok(update) = self.result.try_recv() {
             match update {
                 RowUpdate::Watch(directory) => {
                     let _ = monitor.watch(&directory);
-                    // Cover changes between discovery and watch registration.
                     if let Some(handle) = directory.file_name().and_then(|name| name.to_str()) {
                         self.update(handle);
                     }
@@ -646,13 +576,18 @@ impl RowWorker {
                 RowUpdate::Loaded(loaded, retry) => {
                     self.pending = false;
                     self.loaded = true;
-                    *cache = loaded;
-                    self.queued.rescan |= retry.rescan;
+                    *cache = *loaded;
                     self.queued.handles.extend(retry.handles);
                 }
             }
         }
-        if !self.pending && (self.queued.rescan || !self.queued.handles.is_empty()) {
+        if !self.pending
+            && (self.queued.rescan
+                || self.queued.more
+                || self.queued.ledger
+                || self.queued.visible.is_some()
+                || !self.queued.handles.is_empty())
+        {
             let changes = std::mem::take(&mut self.queued);
             match self.request.try_send(changes) {
                 Ok(()) => self.pending = true,
@@ -912,18 +847,11 @@ fn title_text(rows: &[Row]) -> String {
 /// Which detail pane is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
-    Progress,
-    Exchange,
-    Report,
+    Conversation,
 }
-
 impl Pane {
     fn index(self) -> usize {
-        match self {
-            Self::Exchange => 0,
-            Self::Report => 1,
-            Self::Progress => 2,
-        }
+        0
     }
 }
 
@@ -941,21 +869,22 @@ pub enum Mode {
     Detail { pane: Pane, scroll: Scroll },
 }
 
-/// What the detail view knows of the selected run's exchange.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ExchangeView {
-    Loaded(Exchange),
-    /// Nothing to show yet, and why.
-    Waiting(String),
-    Failed(String),
+/// The selected run's complete, position-addressed conversation items.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Conversation {
+    pub message_absent: bool,
+    pub items: Vec<Item>,
+    pub start: Option<Mark>,
+    pub end: Option<Mark>,
+    pub more_before: bool,
+    pub notes: Vec<String>,
+    pub unreadable: Option<Unreadable>,
 }
 
-/// The selected run as the detail view shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Detail {
     pub row: Row,
-    pub exchange: ExchangeView,
-    pub report: Option<String>,
+    pub conversation: Conversation,
 }
 
 /// An outcome shown in the footer until it expires or a key is pressed.
@@ -967,14 +896,20 @@ pub struct Notice {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DashState {
+    pub tools: bool,
+    pub older: u64,
+    pub more_before: bool,
+    pub admission: bool,
+    pub admission_text: String,
+    pub admission_scroll: usize,
     pub selected: usize,
     /// Stable selection and open detail identities; indices are layout only.
     pub selected_handle: Option<String>,
     pub detail_handle: Option<String>,
     /// Each pane retains its own held position or follow state.
-    pub pane_scroll: [Scroll; 3],
-    pub pane_anchors: [Option<Position>; 3],
-    pub pane_positions: [Arc<Vec<Position>>; 3],
+    pub pane_scroll: [Scroll; 1],
+    pub pane_anchors: [Option<Position>; 1],
+    pub pane_positions: [Arc<Vec<Position>>; 1],
     /// The first list row on screen.
     pub first: usize,
     pub mode: Mode,
@@ -988,17 +923,23 @@ pub struct DashState {
     /// Lines the detail pane holds and shows, from the last frame.
     pub pane_extent: (usize, usize),
     /// Per-pane viewports, restored before processing the next key.
-    pub pane_extents: [(usize, usize); 3],
+    pub pane_extents: [(usize, usize); 1],
 }
 
 impl Default for DashState {
     fn default() -> Self {
         Self {
+            tools: false,
+            older: 0,
+            more_before: false,
+            admission: false,
+            admission_text: String::new(),
+            admission_scroll: 0,
             selected: 0,
             selected_handle: None,
             detail_handle: None,
-            pane_scroll: [Scroll::Follow; 3],
-            pane_anchors: [None, None, None],
+            pane_scroll: [Scroll::Follow; 1],
+            pane_anchors: [None],
             pane_positions: std::array::from_fn(|_| Arc::new(Vec::new())),
             first: 0,
             mode: Mode::List,
@@ -1007,7 +948,7 @@ impl Default for DashState {
             progress: BTreeMap::new(),
             list_height: 1,
             pane_extent: (0, 1),
-            pane_extents: [(0, 1); 3],
+            pane_extents: [(0, 1); 1],
         }
     }
 }
@@ -1112,7 +1053,7 @@ impl DashState {
             if let Some(index) = rows.iter().position(|row| &row.handle == handle) {
                 self.selected = index;
             }
-        } else if let Some(row) = rows.get(self.selected) {
+        } else if let Some(row) = rows.get(self.selected).filter(|row| row.metadata_loaded) {
             self.selected_handle = Some(row.handle.clone());
         }
     }
@@ -1141,6 +1082,25 @@ impl DashState {
         if matches!(key, Key::Char('q') | Key::CtrlC) {
             return Some(Action::Quit);
         }
+        if key == Key::Char('Q') {
+            self.admission = !self.admission;
+            return None;
+        }
+        if self.admission {
+            match key {
+                Key::Esc | Key::Enter => self.admission = false,
+                Key::Down | Key::Char('j') => self.admission_scroll += 1,
+                Key::Up | Key::Char('k') => {
+                    self.admission_scroll = self.admission_scroll.saturating_sub(1)
+                }
+                Key::PageDown => self.admission_scroll += self.list_height,
+                Key::PageUp => {
+                    self.admission_scroll = self.admission_scroll.saturating_sub(self.list_height)
+                }
+                _ => {}
+            }
+            return None;
+        }
         if let Some(handle) = self.confirm.take() {
             if key == Key::Char('y') {
                 if !rows.iter().any(|row| row.handle == handle) {
@@ -1164,14 +1124,18 @@ impl DashState {
                 Key::Char('G') => self.select(usize::MAX, rows),
                 Key::Enter | Key::Char('l') | Key::Right => {
                     if let Some(row) = current {
+                        if !row.metadata_loaded {
+                            self.notify("loading run metadata…");
+                            return None;
+                        }
                         self.detail_handle = Some(row.handle.clone());
-                        self.pane_scroll = [Scroll::Follow; 3];
-                        self.pane_anchors = [None, None, None];
-                        self.pane_extents = [(0, 1); 3];
+                        self.pane_scroll = [Scroll::Follow; 1];
+                        self.pane_anchors = [None];
+                        self.pane_extents = [(0, 1); 1];
                         self.pane_extent = (0, 1);
                         self.pane_positions = std::array::from_fn(|_| Arc::new(Vec::new()));
                         self.mode = Mode::Detail {
-                            pane: Pane::Progress,
+                            pane: Pane::Conversation,
                             scroll: Scroll::Follow,
                         };
                     }
@@ -1182,35 +1146,24 @@ impl DashState {
                 Key::Esc | Key::Backspace | Key::Enter | Key::Char('h') | Key::Left => {
                     self.mode = Mode::List
                 }
-                Key::Tab | Key::Char('e' | 'p') => {
-                    self.pane_scroll[pane.index()] = scroll;
-                    self.pane_extents[pane.index()] = self.pane_extent;
-                    let pane = match key {
-                        Key::Char('e') => Pane::Exchange,
-                        Key::Char('p') => Pane::Progress,
-                        _ => match pane {
-                            Pane::Progress | Pane::Report => Pane::Exchange,
-                            Pane::Exchange => Pane::Report,
-                        },
+                Key::Char('t') => {
+                    self.tools = !self.tools;
+                    self.pane_anchors = [None];
+                    self.mode = Mode::Detail {
+                        pane,
+                        scroll: Scroll::Follow,
                     };
-                    self.pane_extent = self.pane_extents[pane.index()];
-                    let scroll = match (
-                        self.pane_scroll[pane.index()],
-                        &self.pane_anchors[pane.index()],
-                    ) {
-                        (Scroll::At(_), Some(anchor)) => Scroll::At(
-                            anchored_start(&self.pane_positions[pane.index()], anchor)
-                                .min(self.pane_extent.0.saturating_sub(self.pane_extent.1)),
-                        ),
-                        (scroll, _) => scroll,
-                    };
-                    self.mode = Mode::Detail { pane, scroll };
                 }
                 Key::Char('j') | Key::Down => self.scroll_by(1, pane, scroll),
                 Key::Char('k') | Key::Up => self.scroll_by(-1, pane, scroll),
                 Key::PageDown => self.scroll_by(self.pane_extent.1 as isize, pane, scroll),
                 Key::PageUp => self.scroll_by(-(self.pane_extent.1 as isize), pane, scroll),
-                Key::Char('g') => self.hold(pane, Scroll::At(0)),
+                Key::Char('g') => {
+                    if self.more_before {
+                        self.older = self.older.wrapping_add(1);
+                    }
+                    self.hold(pane, Scroll::At(0));
+                }
                 Key::Char('G') => self.hold(pane, Scroll::Follow),
                 other => return self.run_key(other, current),
             },
@@ -1229,6 +1182,10 @@ impl DashState {
             }
             return None;
         };
+        if matches!(key, Key::Char('c' | 'a' | 's' | 'f')) && !row.metadata_loaded {
+            self.notify("loading run metadata…");
+            return None;
+        }
         if matches!(key, Key::Char('c' | 'a' | 's' | 'f'))
             && self.progress.contains_key(&row.handle)
         {
@@ -1249,7 +1206,10 @@ impl DashState {
 
     fn select(&mut self, index: usize, rows: &[Row]) {
         self.selected = index.min(rows.len().saturating_sub(1));
-        self.selected_handle = rows.get(self.selected).map(|row| row.handle.clone());
+        self.selected_handle = rows
+            .get(self.selected)
+            .filter(|row| row.metadata_loaded)
+            .map(|row| row.handle.clone());
         if self.selected < self.first {
             self.first = self.selected;
         } else if self.selected >= self.first + self.list_height {
@@ -1264,6 +1224,9 @@ impl DashState {
             Scroll::Follow => bottom,
             Scroll::At(line) => line.min(bottom),
         };
+        if delta < 0 && current.saturating_add_signed(delta) == 0 && self.more_before {
+            self.older = self.older.wrapping_add(1);
+        }
         let line = current.saturating_add_signed(delta).min(bottom);
         self.hold(
             pane,
@@ -1278,7 +1241,16 @@ impl DashState {
     fn hold(&mut self, pane: Pane, scroll: Scroll) {
         self.pane_anchors[pane.index()] = match scroll {
             Scroll::Follow => None,
-            Scroll::At(line) => self.pane_positions[pane.index()].get(line).cloned(),
+            Scroll::At(line) => self.pane_positions[pane.index()]
+                .get(line)
+                .filter(|position| position.entry != "status")
+                .cloned()
+                .or_else(|| {
+                    self.pane_positions[pane.index()]
+                        .iter()
+                        .find(|position| position.entry != "status")
+                        .cloned()
+                }),
         };
         self.mode = Mode::Detail { pane, scroll };
     }
@@ -1320,26 +1292,15 @@ impl DashState {
                 return format!("run {handle} unavailable · j/k move q quit");
             }
         }
+        if self.current(rows).is_some_and(|row| !row.metadata_loaded) {
+            return "loading run metadata… Q admission q quit".into();
+        }
         let steer = self
             .current(rows)
             .is_some_and(|row| row.steer == SteerSupport::Ready);
         let mut hints: Vec<(&str, &str)> = match self.mode {
             Mode::List => vec![("j/k", "move"), ("enter", "open")],
-            Mode::Detail {
-                pane: Pane::Progress,
-                ..
-            } => vec![("esc", "back"), ("e", "exchange")],
-            Mode::Detail { pane, .. } => vec![
-                ("esc", "back"),
-                (
-                    "tab",
-                    match pane {
-                        Pane::Exchange => "report",
-                        Pane::Progress | Pane::Report => "exchange",
-                    },
-                ),
-                ("j/k", "scroll"),
-            ],
+            Mode::Detail { .. } => vec![("esc", "back"), ("t", "tools"), ("j/k", "scroll")],
         };
         hints.extend([("c", "cancel"), ("a", "collect")]);
         if steer {
@@ -1349,6 +1310,7 @@ impl DashState {
         if self.mode == Mode::List {
             hints.push(("r", "refresh"));
         }
+        hints.push(("Q", "admission"));
         hints.push(("q", "quit"));
         hint_line(&hints, width)
     }
@@ -1386,7 +1348,7 @@ pub struct Frame {
     pub pane_positions: Arc<Vec<Position>>,
     pub pane_start: usize,
     /// Prepared panes are available before a batch can switch views.
-    pub detail_panes: Option<[Arc<Vec<Position>>; 3]>,
+    pub detail_panes: Option<[Arc<Vec<Position>>; 1]>,
 }
 
 /// Draw the screen as exactly `height` lines, each at most `width` columns
@@ -1428,6 +1390,26 @@ fn render_cached_at(
     theme: Theme,
     now: DateTime<Utc>,
 ) -> Frame {
+    if state.admission {
+        let content = exchange::wrap(&state.admission_text, width);
+        let mut lines: Vec<_> = content
+            .into_iter()
+            .skip(state.admission_scroll)
+            .take(height.saturating_sub(1))
+            .collect();
+        lines.resize(height.saturating_sub(1), String::new());
+        if height > 0 {
+            lines.push(fit("j/k scroll · Q/esc back · q quit", width));
+        }
+        return Frame {
+            lines,
+            list_height: height.saturating_sub(1),
+            pane: (0, 0),
+            pane_positions: Arc::new(Vec::new()),
+            pane_start: 0,
+            detail_panes: None,
+        };
+    }
     let mut frame = match state.mode {
         Mode::List => render_list(rows, state, width, height, theme, now),
         Mode::Detail { pane, scroll } => render_detail(
@@ -1525,175 +1507,57 @@ fn render_list(
     }
 }
 
-/// The detail body, with source positions kept beside dashboard-owned styles.
-fn pane_lines(
-    detail: Option<&Detail>,
-    pane: Pane,
-    width: usize,
-    theme: Theme,
-) -> Vec<(String, Position)> {
-    let status = |text: String| {
-        vec![(
-            text,
-            Position {
-                entry: "status".into(),
-                part: 0,
-                offset: 0,
-            },
-        )]
-    };
-    let Some(detail) = detail else {
-        return status(theme.paint(DIM, "", "loading…"));
-    };
-    match pane {
-        Pane::Exchange => match &detail.exchange {
-            ExchangeView::Loaded(exchange) if exchange.entries.is_empty() => {
-                status(theme.paint(DIM, "", &fit(exchange::NO_EXCHANGE_RECORDED, width)))
-            }
-            ExchangeView::Loaded(exchange) => exchange::lines(exchange, width)
-                .into_iter()
-                .map(|line| {
-                    let (attrs, colour) = match line.kind {
-                        LineKind::Speaker(Speaker::Operator) => (BOLD, MAGENTA),
-                        LineKind::Speaker(Speaker::Assistant) => (BOLD, GREEN),
-                        LineKind::Text | LineKind::Blank => ("", ""),
-                        LineKind::Tool => (DIM, ""),
-                        LineKind::ToolPending => ("", CYAN),
-                        LineKind::ToolError => ("", RED),
-                        LineKind::Note => (DIM, BLUE),
-                    };
-                    (theme.paint(attrs, colour, &line.text), line.position)
-                })
-                .collect(),
-            ExchangeView::Waiting(reason) => {
-                let text = if reason == exchange::NO_EXCHANGE_RECORDED {
-                    reason.clone()
-                } else {
-                    format!("waiting: {reason}")
-                };
-                status(theme.paint(DIM, "", &fit(&text, width)))
-            }
-            ExchangeView::Failed(error) => status(theme.paint(
-                "",
-                RED,
-                &fit(&format!("exchange unavailable: {error}"), width),
-            )),
-        },
-        Pane::Progress => progress_lines(&detail.row, width, theme, Utc::now()),
-        Pane::Report => match &detail.report {
-            Some(report) => exchange::wrap_positions(report, width)
-                .into_iter()
-                .map(|(text, offset)| {
-                    (
-                        text,
-                        Position {
-                            entry: "report".into(),
-                            part: 0,
-                            offset,
-                        },
-                    )
-                })
-                .collect(),
-            None if detail.row.ended.is_none() => {
-                status(theme.paint(DIM, "", "no report yet; the run is still going"))
-            }
-            None => status(theme.paint(DIM, "", "no report")),
-        },
-    }
-}
-
-fn progress_lines(
-    row: &Row,
-    width: usize,
-    theme: Theme,
-    now: DateTime<Utc>,
-) -> Vec<(String, Position)> {
-    if let Indicator::Hosted(state) = row.indicator {
-        return [
-            theme.paint(BOLD, "", &fit(&row.activity, width)),
-            fit(state.meaning(), width),
-            theme.paint(
-                DIM,
-                "",
-                &fit(
-                    &format!(
-                        "no local process or event stream; agent-delegate status {}",
-                        row.handle
-                    ),
-                    width,
-                ),
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(part, text)| {
-            (
-                text,
+/// Wrapping preserves an item's identity and character offset across prepends.
+fn pane_lines(detail: Option<&Detail>, width: usize, theme: Theme) -> Vec<(String, Position)> {
+    let mut lines = Vec::new();
+    let mut push = |text: &str, entry: &str, attrs: &str, colour: &str| {
+        for (text, offset) in exchange::wrap_positions(text, width) {
+            lines.push((
+                theme.paint(attrs, colour, &text),
                 Position {
-                    entry: "progress".into(),
-                    part,
-                    offset: 0,
+                    entry: entry.into(),
+                    part: 0,
+                    offset,
                 },
-            )
-        })
-        .collect();
-    }
-    let progress = &row.progress;
-    let phase = if !row.indicator.live() || row.indicator == Indicator::Stalled {
-        row.activity.as_str()
-    } else {
-        match row.activity.as_str() {
-            "started" | "dispatched" if !progress.first_output => "waiting for first output",
-            "started" | "dispatched" => "output received",
-            "message" => "writing",
-            "tool result" => "working",
-            "turn ended" => "between turns",
-            activity if activity.starts_with("⚙ ") => "working",
-            activity => activity,
+            ));
         }
     };
-    let activity = progress.last_activity.map_or_else(
-        || {
-            if progress.first_output {
-                "output received"
-            } else {
-                "no activity yet"
+    match detail {
+        None => push("loading…", "status", DIM, ""),
+        Some(detail) => {
+            let conversation = &detail.conversation;
+            for note in &conversation.notes {
+                push(note, "status", DIM, BLUE);
             }
-            .into()
-        },
-        |time| format!("last activity {} ago", duration(now - time)),
-    );
-    [
-        theme.paint(BOLD, "", &fit(phase, width)),
-        theme.paint(
-            DIM,
-            "",
-            &fit(
-                &format!(
-                    "{} turns complete · {} tools · {activity}",
-                    progress.turns, progress.tools
-                ),
-                width,
-            ),
-        ),
-        match &progress.assistant {
-            Some(text) => fit(&format!("assistant: {}", exchange::collapse(text)), width),
-            None => theme.paint(DIM, "", &fit("no assistant line yet", width)),
-        },
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(part, text)| {
-        (
-            text,
-            Position {
-                entry: "progress".into(),
-                part,
-                offset: 0,
-            },
-        )
-    })
-    .collect()
+            if conversation.more_before {
+                push("↑ scroll up for earlier items", "status", DIM, "");
+            }
+            if let Some(state) = &conversation.unreadable {
+                push(&state.to_string(), "status", DIM, "");
+            }
+            if conversation.message_absent {
+                push(
+                    "no assistant message: the recording has none",
+                    "status",
+                    DIM,
+                    "",
+                );
+            } else if conversation.items.is_empty() && conversation.unreadable.is_none() {
+                push("no conversation items yet", "status", DIM, "");
+            }
+            let mut text = crate::exchange_cli::Text::default();
+            for item in &conversation.items {
+                let colour = match item.kind.as_str() {
+                    "user" => MAGENTA,
+                    "assistant" => GREEN,
+                    _ => BLUE,
+                };
+                push(&text.render(item), item.id.as_str(), "", colour);
+                push("", item.id.as_str(), "", "");
+            }
+        }
+    }
+    lines
 }
 
 struct PaneLayout {
@@ -1714,7 +1578,7 @@ impl PaneLayout {
 struct DetailLayout {
     width: usize,
     theme: Theme,
-    panes: [PaneLayout; 3],
+    panes: [PaneLayout; 1],
 }
 
 impl DetailLayout {
@@ -1726,11 +1590,7 @@ impl DetailLayout {
         Self {
             width,
             theme,
-            panes: [
-                PaneLayout::new(pane_lines(detail, Pane::Exchange, width, theme)),
-                PaneLayout::new(pane_lines(detail, Pane::Report, width, theme)),
-                PaneLayout::new(pane_lines(detail, Pane::Progress, width, theme)),
-            ],
+            panes: [PaneLayout::new(pane_lines(detail, width, theme))],
         }
     }
 }
@@ -1780,12 +1640,6 @@ fn render_detail(
         };
     };
     let detail = detail.filter(|detail| same_source(&detail.row, row));
-    let row = if pane == Pane::Progress {
-        row
-    } else {
-        detail.map_or(row, |detail| &detail.row)
-    };
-
     let status = match row.ended {
         Some(ended) => format!(
             "{} · {} · {} ago",
@@ -1795,10 +1649,7 @@ fn render_detail(
         ),
         None => format!("{} · {}", row.indicator.label(), row.elapsed(now)),
     };
-    let estimated = pane == Pane::Exchange && detail.is_some_and(
-        |detail| matches!(&detail.exchange, ExchangeView::Loaded(exchange) if exchange.estimated),
-    );
-    let label = if estimated { "[estimated] " } else { "" };
+    let label = "";
     let mut header = format!("{label}{}  {status}  {}", row.handle, row.route());
     if let Some(arc) = &row.arc {
         header.push_str(&format!("  {arc}"));
@@ -1812,23 +1663,23 @@ fn render_detail(
         ),
         theme.paint(BOLD, "", &fit(&header, width.saturating_sub(2)))
     ));
-    let tabs = height >= 4;
-    if tabs {
-        let tab = |name: &str, active: bool| {
-            if active {
-                theme.paint(BOLD, CYAN, &format!("▸ {name}"))
-            } else {
-                theme.paint(DIM, "", &format!("  {name}"))
-            }
-        };
-        lines.push(fit_styled(
-            &format!(
-                "{}   {}   {}",
-                tab("progress [p]", pane == Pane::Progress),
-                tab("exchange [e]", pane == Pane::Exchange),
-                tab("report", pane == Pane::Report)
+    if height >= 4 {
+        lines.push(theme.paint(
+            DIM,
+            "",
+            &fit(
+                &format!(
+                    "{} · {} · t tools {}",
+                    row.activity,
+                    if state.tools {
+                        "conversation + tools"
+                    } else {
+                        "conversation"
+                    },
+                    if state.tools { "on" } else { "off" }
+                ),
+                width,
             ),
-            width,
         ));
     }
     let body = height.saturating_sub(lines.len() + 1);
@@ -1840,13 +1691,7 @@ fn render_detail(
             &uncached
         }
     };
-    let progress;
-    let content = if pane == Pane::Progress {
-        progress = PaneLayout::new(progress_lines(row, width, theme, now));
-        &progress
-    } else {
-        &prepared.panes[pane.index()]
-    };
+    let content = &prepared.panes[0];
     let total = content.lines.len();
     let bottom = total.saturating_sub(body);
     let positions = content.positions.clone();
@@ -1864,15 +1709,7 @@ fn render_detail(
         pane: (total, body),
         pane_positions: positions.clone(),
         pane_start: start,
-        detail_panes: Some([
-            prepared.panes[0].positions.clone(),
-            prepared.panes[1].positions.clone(),
-            if pane == Pane::Progress {
-                positions.clone()
-            } else {
-                prepared.panes[2].positions.clone()
-            },
-        ]),
+        detail_panes: Some([positions.clone()]),
     }
 }
 
@@ -2469,49 +2306,6 @@ fn stamp(path: &std::path::Path) -> Stamp {
     Some((metadata.modified().ok()?, metadata.len()))
 }
 
-fn report_path(paths: &RunPaths, meta: Option<&RunMeta>) -> PathBuf {
-    meta.and_then(|meta| meta.report_path.clone())
-        .unwrap_or_else(|| paths.report.clone())
-}
-
-fn read_report(path: &std::path::Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut text = String::new();
-    file.take(REPORT_BYTES).read_to_string(&mut text).ok()?;
-    Some(text)
-}
-
-fn exchange_view(
-    stores: &Stores,
-    row: &Row,
-    paths: Option<&RunPaths>,
-    cursor: &mut exchange::RunCursor,
-) -> ExchangeView {
-    let Some(_session) = &row.session else {
-        return ExchangeView::Waiting(exchange::NO_EXCHANGE_RECORDED.into());
-    };
-    let result = paths
-        .ok_or_else(|| anyhow::anyhow!("run is unavailable"))
-        .and_then(
-            |paths| match stores.read_updates(paths, EXCHANGE_LIMITS, cursor) {
-                Err(error) if exchange::is_incremental_unsupported(&error) => {
-                    stores.read_run(paths, EXCHANGE_LIMITS)
-                }
-                result => result,
-            },
-        );
-    match result {
-        Ok(exchange) => ExchangeView::Loaded(exchange),
-        Err(error) if exchange::is_unrecorded(&error) => {
-            ExchangeView::Waiting(exchange::NO_EXCHANGE_RECORDED.into())
-        }
-        Err(error) if exchange::is_not_found(&error) => {
-            ExchangeView::Waiting("the agent has not written to its session yet".into())
-        }
-        Err(error) => ExchangeView::Failed(format!("{error:#}")),
-    }
-}
-
 const DETAIL_CHECK: Duration = Duration::from_millis(500);
 const DETAIL_REREAD: Duration = Duration::from_secs(2);
 
@@ -2519,15 +2313,16 @@ fn same_source(a: &Row, b: &Row) -> bool {
     a.handle == b.handle && a.backend == b.backend && a.session == b.session
 }
 
-/// Worker-owned file observations and parsed content for one run.
 struct DetailReader {
     loaded: Option<Detail>,
-    cursor: exchange::RunCursor,
-    session_file: Option<PathBuf>,
-    report_file: Option<PathBuf>,
-    session: Stamp,
+    reader: Option<Timeline>,
+    monitor: Option<events::EventMonitor>,
+    view: View,
+    older: u64,
+    observed: Stamp,
+    more_after: bool,
+    newest_requested: bool,
     boundary: (Stamp, Stamp, Stamp),
-    report: Stamp,
     read_at: Instant,
     revision: u64,
     layout_revision: u64,
@@ -2538,12 +2333,14 @@ impl DetailReader {
     fn new() -> Self {
         Self {
             loaded: None,
-            cursor: exchange::RunCursor::retaining(),
-            session_file: None,
-            report_file: None,
-            session: None,
+            reader: None,
+            monitor: None,
+            view: View::Prose,
+            older: 0,
+            observed: None,
+            more_after: false,
+            newest_requested: false,
             boundary: (None, None, None),
-            report: None,
             read_at: Instant::now() - DETAIL_REREAD,
             revision: 0,
             layout_revision: 0,
@@ -2556,88 +2353,120 @@ impl DetailReader {
         store: &RunStore,
         stores: &Stores,
         row: &Row,
-        pane: Pane,
+        view: View,
+        older: u64,
         now: Instant,
     ) -> &Detail {
-        let settled = self
+        let reset = self
             .loaded
             .as_ref()
-            .is_some_and(|detail| same_source(&detail.row, row));
-        if !settled {
-            self.session_file = None;
-            self.session = None;
-            self.boundary = (None, None, None);
-            self.cursor = exchange::RunCursor::retaining();
+            .is_none_or(|detail| !same_source(&detail.row, row))
+            || view != self.view;
+        if reset {
             self.loaded = Some(Detail {
                 row: row.clone(),
-                exchange: ExchangeView::Waiting("loading…".into()),
-                report: None,
+                conversation: Conversation::default(),
             });
-            self.revision = self.revision.wrapping_add(1);
+            self.reader = None;
+            self.observed = None;
+            self.more_after = false;
+            self.boundary = (None, None, None);
+            self.view = view;
+            self.older = older;
         }
-        let paths = store.paths(&row.handle).ok();
-        if pane == Pane::Exchange {
-            if self.session_file.as_deref().and_then(stamp).is_none() {
-                self.session_file = row
-                    .session
-                    .as_deref()
-                    .and_then(|session| stores.session_file(&row.backend, session));
-            }
-            let session = self.session_file.as_deref().and_then(stamp);
-            let boundary = paths.as_ref().map_or((None, None, None), |paths| {
-                (
-                    stamp(&paths.dir.join("exchange-boundary.json")),
-                    stamp(&paths.dir.join("codex-activity-boundary.json")),
-                    stamp(&paths.exit),
-                )
-            });
-            let changed = !settled
-                || session != self.session
-                || boundary != self.boundary
-                || (self.session_file.is_none()
-                    && row.ended.is_none()
-                    && now.duration_since(self.read_at) >= DETAIL_REREAD)
-                || matches!(&self.loaded.as_ref().unwrap().exchange, ExchangeView::Waiting(reason) if reason == "loading…");
-            if changed {
-                if boundary != self.boundary
-                    || session
-                        .zip(self.session)
-                        .is_some_and(|(new, old)| new.1 < old.1)
-                {
-                    self.cursor = exchange::RunCursor::retaining();
-                }
-                let exchange = exchange_view(stores, row, paths.as_ref(), &mut self.cursor);
-                let detail = self.loaded.as_mut().unwrap();
-                // An empty incremental batch does not erase retained content.
-                if !matches!(
-                    (&exchange, &detail.exchange),
-                    (ExchangeView::Waiting(_), ExchangeView::Loaded(_))
-                ) {
-                    detail.exchange = exchange;
-                }
-                self.session = session;
-                self.boundary = boundary;
-                self.read_at = now;
-                self.revision = self.revision.wrapping_add(1);
+        let paths = store.paths(&row.handle).expect("listed handle");
+        if reset {
+            self.monitor = crate::subscription::timeline_monitor(&paths).ok();
+        }
+        let mut scope_changed = false;
+        if let Some(monitor) = &self.monitor {
+            while let Ok(Some(changes)) = monitor.wait_until(Some(Instant::now())) {
+                scope_changed |= crate::subscription::scope_changed(monitor, &paths, changes);
             }
         }
-        let meta = paths.as_ref().and_then(|paths| paths.read_meta().ok());
-        let report_file = paths
+        let scope_changed =
+            scope_changed && self.reader.as_ref().is_none_or(|reader| !reader.closed());
+        let boundary = (
+            stamp(&paths.dir.join("exchange-boundary.json")),
+            stamp(&paths.dir.join("codex-activity-boundary.json")),
+            stamp(&paths.exit),
+        );
+        let observed = self
+            .reader
             .as_ref()
-            .map(|paths| report_path(paths, meta.as_ref()));
-        let report = report_file.as_deref().and_then(stamp);
-        let detail = self.loaded.as_mut().unwrap();
-        if !settled || report_file != self.report_file || report != self.report {
-            detail.report = report_file.as_deref().and_then(read_report);
-            self.report = report;
-            self.report_file = report_file;
+            .and_then(Timeline::growing_path)
+            .and_then(stamp);
+        let reopen = self.reader.is_none() || boundary != self.boundary || scope_changed;
+        let retry = self.reader.is_none()
+            && row.ended.is_none()
+            && now.duration_since(self.read_at) >= DETAIL_REREAD;
+        if reset
+            || self.newest_requested
+            || self.more_after
+            || scope_changed
+            || boundary != self.boundary
+            || observed != self.observed
+            || retry
+            || self.older != older
+            || (observed.is_none()
+                && self.reader.is_some()
+                && row.ended.is_none()
+                && now.duration_since(self.read_at) >= DETAIL_REREAD)
+        {
+            let result: std::result::Result<(), Unreadable> = (|| {
+                if reopen {
+                    self.reader = Some(Timeline::run(stores, &paths, view)?);
+                }
+                let reader = self.reader.as_ref().unwrap();
+                let conversation = &mut self.loaded.as_mut().unwrap().conversation;
+                conversation.notes = reader.notes().to_vec();
+                let page = if reset || conversation.end.is_none() {
+                    reader.newest(timeline::PAGE_ITEMS)
+                } else if self.older != older && conversation.more_before {
+                    reader.before(conversation.start.as_ref().unwrap(), timeline::PAGE_ITEMS)
+                } else {
+                    reader.after(conversation.end.as_ref(), timeline::PAGE_ITEMS)
+                }
+                .map_err(|error| Unreadable::of(&error))?;
+                self.more_after = page.more_after;
+                if reset || conversation.end.is_none() {
+                    conversation.start = Some(page.start);
+                    conversation.end = Some(page.end);
+                    conversation.more_before = page.more_before;
+                    conversation.items = page.items;
+                } else if self.older != older && conversation.more_before {
+                    conversation.start = Some(page.start);
+                    conversation.more_before = page.more_before;
+                    conversation.items.splice(..0, page.items);
+                } else {
+                    conversation.end = Some(page.end);
+                    conversation.items.extend(page.items);
+                }
+                conversation.message_absent = row.ended.is_some()
+                    && !conversation.more_before
+                    && !conversation.items.iter().any(Item::is_assistant);
+                conversation.unreadable = None;
+                Ok(())
+            })();
+            if let Err(state) = result {
+                self.loaded.as_mut().unwrap().conversation.unreadable = Some(state);
+            }
+            self.boundary = boundary;
+            self.observed = self
+                .reader
+                .as_ref()
+                .and_then(Timeline::growing_path)
+                .and_then(stamp);
+            self.read_at = now;
+            self.newest_requested = false;
+            self.older = older;
             self.revision = self.revision.wrapping_add(1);
         }
-        if detail.row != *row {
+        if self.loaded.as_ref().unwrap().row != *row {
             self.revision = self.revision.wrapping_add(1);
         }
-        detail.row = row.clone();
-        detail
+        self.loaded.as_mut().unwrap().row = row.clone();
+        self.loaded.as_ref().unwrap()
     }
 
     fn layout(&mut self, width: usize, theme: Theme) -> Arc<DetailLayout> {
@@ -2648,7 +2477,7 @@ impl DetailReader {
                 .is_none_or(|layout| layout.width != width || layout.theme != theme)
         {
             self.layout = Some(Arc::new(DetailLayout::new(
-                self.loaded.as_ref().expect("detail was read"),
+                self.loaded.as_ref().unwrap(),
                 width,
                 theme,
             )));
@@ -2659,8 +2488,10 @@ impl DetailReader {
 }
 
 struct DetailRequest {
+    newest: bool,
     row: Row,
-    pane: Pane,
+    view: View,
+    older: u64,
     width: usize,
     theme: Theme,
 }
@@ -2672,31 +2503,40 @@ struct LoadedDetail {
 /// A bounded worker queue keeps all discovery, file IO and parsing off the
 /// input thread. The last parsed detail stays visible while a read is pending.
 struct DetailCache {
+    newest: bool,
     request: mpsc::SyncSender<DetailRequest>,
     result: mpsc::Receiver<LoadedDetail>,
     loaded: Option<LoadedDetail>,
     pending: bool,
     checked: Instant,
-    requested_pane: Option<Pane>,
+    requested_view: Option<(View, u64)>,
 }
 
 impl DetailCache {
     fn new(store: RunStore) -> Self {
         Self::with_reader(move || {
             let mut stores = Stores::from_env();
-            let mut readers = BTreeMap::<String, DetailReader>::new();
+            let mut reader = DetailReader::new();
             move |request: DetailRequest| {
-                for (handle, reader) in &mut readers {
-                    if handle != &request.row.handle {
-                        reader.layout = None;
-                    }
-                }
                 stores.reopen();
-                let reader = readers
-                    .entry(request.row.handle.clone())
-                    .or_insert_with(DetailReader::new);
+                if request.newest {
+                    reader.newest_requested = true;
+                    if let Some(detail) = &mut reader.loaded {
+                        detail.conversation = Conversation::default();
+                    }
+                    reader.observed = None;
+                    reader.older = request.older;
+                    reader.more_after = false;
+                }
                 let detail = reader
-                    .get(&store, &stores, &request.row, request.pane, Instant::now())
+                    .get(
+                        &store,
+                        &stores,
+                        &request.row,
+                        request.view,
+                        request.older,
+                        Instant::now(),
+                    )
                     .clone();
                 LoadedDetail {
                     detail,
@@ -2722,26 +2562,25 @@ impl DetailCache {
             }
         });
         Self {
+            newest: true,
             request,
             result,
             loaded: None,
             pending: false,
             checked: Instant::now() - DETAIL_CHECK,
-            requested_pane: None,
+            requested_view: None,
         }
     }
 
     fn get(
         &mut self,
         row: &Row,
-        pane: Pane,
+        view: View,
+        older: u64,
         width: usize,
         theme: Theme,
         now: Instant,
     ) -> Option<&LoadedDetail> {
-        if pane == Pane::Progress {
-            return None;
-        }
         loop {
             match self.result.try_recv() {
                 Ok(detail) => {
@@ -2768,25 +2607,35 @@ impl DetailCache {
         });
         if !self.pending
             && (changed
-                || self.requested_pane != Some(pane)
+                || self.newest
+                || self.requested_view != Some((view, older))
                 || now.duration_since(self.checked) >= DETAIL_CHECK)
         {
             self.pending = self
                 .request
                 .try_send(DetailRequest {
+                    newest: self.newest,
                     row: row.clone(),
-                    pane,
+                    view,
+                    older,
                     width,
                     theme,
                 })
                 .is_ok();
+            if self.pending {
+                self.newest = false;
+            }
             self.checked = now;
-            self.requested_pane = Some(pane);
+            self.requested_view = Some((view, older));
             if !self.pending {
                 let detail = Detail {
                     row: row.clone(),
-                    exchange: ExchangeView::Failed("detail reader stopped".into()),
-                    report: None,
+                    conversation: Conversation {
+                        unreadable: Some(Unreadable::Failed {
+                            reason: "detail reader stopped".into(),
+                        }),
+                        ..Default::default()
+                    },
                 };
                 self.loaded = Some(LoadedDetail {
                     layout: Arc::new(DetailLayout::new(&detail, width, theme)),
@@ -2866,8 +2715,11 @@ fn dash_loop(
 ) -> Result<Option<libc::c_int>> {
     let theme = Theme::from_env();
     let mut state = DashState::default();
-    let mut cache = RowCache::default();
-    let mut row_worker = RowWorker::new(store.clone(), scope.clone());
+    let mut cache = RowCache::open(store, crate::admission::retained().unwrap_or_default())?;
+    let mut row_worker = RowWorker::new(store.clone(), scope.clone(), cache.clone());
+    if let Ok(directory) = crate::admission::directory() {
+        let _ = monitor.watch(&directory);
+    }
     let mut validations = Validations::new(store.clone());
     let mut detail = DetailCache::new(store.clone());
     let mut input = InputDecoder::default();
@@ -2884,14 +2736,24 @@ fn dash_loop(
         } else if initializing && row_worker.loaded {
             state.notice = None;
         }
-        let rows = cache.rows();
+        let mut rows = cache.rows();
+        if matches!(scope, Scope::Caller(_)) {
+            for row in rows.iter_mut().filter(|row| !row.metadata_loaded) {
+                row.label = "checking caller…".into();
+            }
+        }
         state.expire(Instant::now());
         state.reconcile(&rows);
         let (width, height) = terminal_size();
         let current = match (state.mode, state.current(&rows)) {
-            (Mode::Detail { pane, .. }, Some(row)) => {
-                detail.get(row, pane, width, theme, Instant::now())
-            }
+            (Mode::Detail { .. }, Some(row)) => detail.get(
+                row,
+                View::tools(state.tools),
+                state.older,
+                width,
+                theme,
+                Instant::now(),
+            ),
             _ => None,
         };
         let frame = render_cached_at(
@@ -2905,7 +2767,27 @@ fn dash_loop(
             Utc::now(),
         );
         state.fit(&frame);
+        state.more_before = current.is_some_and(|loaded| loaded.detail.conversation.more_before);
+        state.admission_text = admission_text(&cache.admission);
         draw(&frame.lines)?;
+        let first = list_window(state.first, state.selected, rows.len(), state.list_height);
+        let visible = if matches!(state.mode, Mode::Detail { .. }) {
+            state
+                .current(&rows)
+                .map(|row| vec![row.handle.clone()])
+                .unwrap_or_default()
+        } else {
+            rows.iter()
+                .skip(first)
+                .take(state.list_height)
+                .map(|row| row.handle.clone())
+                .collect()
+        };
+        row_worker.viewport(visible);
+        row_worker.receive(monitor, &mut cache);
+        if state.selected.saturating_add(state.list_height) >= rows.len() && cache.more() {
+            row_worker.queued.more = true;
+        }
         let mut descriptors = [
             libc::pollfd {
                 fd: libc::STDIN_FILENO,
@@ -2946,6 +2828,9 @@ fn dash_loop(
                     monitor.watch(&store.runs_dir())?;
                     row_worker.queued.rescan = true;
                 } else {
+                    if !changes.new_runs.is_empty() {
+                        row_worker.queued.rescan = true;
+                    }
                     for handle in &changes.new_runs {
                         if let Ok(paths) = store.paths(handle) {
                             let _ = monitor.watch(&paths.dir);
@@ -2954,7 +2839,13 @@ fn dash_loop(
                     }
                     for directory in &changes.directories {
                         if let Some(handle) = directory.file_name().and_then(|name| name.to_str()) {
-                            row_worker.update(handle);
+                            if crate::admission::directory().ok().as_deref()
+                                == Some(directory.as_path())
+                            {
+                                row_worker.queued.ledger = true;
+                            } else {
+                                row_worker.update(handle);
+                            }
                         }
                     }
                 }
@@ -2970,9 +2861,16 @@ fn dash_loop(
             keys.extend(input.feed(&buffer[..size], Instant::now()));
         }
         for key in keys {
-            if let Mode::Detail { pane, .. } = state.mode {
+            if let Mode::Detail { .. } = state.mode {
                 if let Some(row) = state.current(&rows) {
-                    if let Some(loaded) = detail.get(row, pane, width, theme, Instant::now()) {
+                    if let Some(loaded) = detail.get(
+                        row,
+                        View::tools(state.tools),
+                        state.older,
+                        width,
+                        theme,
+                        Instant::now(),
+                    ) {
                         let prepared = render_cached_at(
                             &rows,
                             &state,
@@ -2987,11 +2885,15 @@ fn dash_loop(
                     }
                 }
             }
+            let was_list = state.mode == Mode::List;
             match state.handle(key, &rows) {
                 Some(Action::Quit) => return Ok(None),
                 Some(Action::Refresh) => row_worker.queued.rescan = true,
                 Some(action) => validations.start(action, &mut state, Instant::now()),
                 None => {}
+            }
+            if was_list && matches!(state.mode, Mode::Detail { .. }) {
+                detail.newest = true;
             }
         }
         if let Some(signal) = signals.received() {
@@ -3159,6 +3061,7 @@ mod tests {
         let now = Utc::now();
         let ended = (!indicator.live()).then(|| now - chrono::Duration::seconds(30));
         Row {
+            metadata_loaded: true,
             handle: handle.into(),
             label: handle.split('-').next().unwrap_or(handle).into(),
             indicator,
@@ -3174,7 +3077,6 @@ mod tests {
                 "⚙ grep".into()
             },
             session: None,
-            progress: Progress::default(),
             steer: SteerSupport::Ready,
         }
     }
@@ -3288,152 +3190,6 @@ mod tests {
     }
 
     #[test]
-    fn progress_frames_do_not_request_native_reads_even_with_exchange_pending() {
-        let (started, receive_started) = mpsc::channel();
-        let (release, receive_release) = mpsc::channel();
-        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let observed = reads.clone();
-        let mut cache = DetailCache::with_reader(move || {
-            move |request: DetailRequest| {
-                observed.fetch_add(1, Ordering::Relaxed);
-                started.send(()).unwrap();
-                receive_release.recv().unwrap();
-                let detail = Detail {
-                    row: request.row,
-                    exchange: ExchangeView::Waiting("fixture".into()),
-                    report: None,
-                };
-                LoadedDetail {
-                    layout: Arc::new(DetailLayout::new(&detail, request.width, request.theme)),
-                    detail,
-                }
-            }
-        });
-        let mut rows: Vec<_> = (0..30)
-            .map(|index| sample(&format!("live-{index}"), Indicator::Running))
-            .collect();
-        for row in &mut rows {
-            row.session = Some("native-session".into());
-            row.progress = Progress {
-                turns: 2,
-                tools: 17,
-                first_output: true,
-                last_activity: Some(Utc::now()),
-                assistant: Some("Checking the narrow gate.".into()),
-            };
-        }
-        let began = Instant::now();
-        for row in &rows {
-            let mut state = DashState {
-                selected_handle: Some(row.handle.clone()),
-                ..DashState::default()
-            };
-            state.handle(Key::Enter, &rows);
-            assert!(matches!(
-                state.mode,
-                Mode::Detail {
-                    pane: Pane::Progress,
-                    ..
-                }
-            ));
-            assert!(cache
-                .get(row, Pane::Progress, 100, Theme::PLAIN, Instant::now())
-                .is_none());
-            let frame = render(&rows, &state, None, 100, 8, Theme::PLAIN);
-            let text = frame.lines.join("\n");
-            assert!(text.contains("2 turns complete · 17 tools"));
-            assert!(text.contains("assistant: Checking the narrow gate."));
-            assert!(!text.contains("loading…"));
-            assert!(!cache.pending);
-        }
-        assert!(began.elapsed() < Duration::from_secs(1));
-        assert_eq!(reads.load(Ordering::Relaxed), 0);
-        let mut state = DashState::default();
-        state.handle(Key::Enter, &rows);
-        state.handle(Key::Char('e'), &rows);
-        assert!(cache
-            .get(&rows[0], Pane::Exchange, 100, Theme::PLAIN, Instant::now())
-            .is_none());
-        receive_started
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap();
-        state.handle(Key::Char('p'), &rows);
-        rows[0].progress.tools = 18;
-        assert!(cache
-            .get(&rows[0], Pane::Progress, 100, Theme::PLAIN, Instant::now())
-            .is_none());
-        assert!(render(&rows, &state, None, 100, 8, Theme::PLAIN)
-            .lines
-            .join("\n")
-            .contains("18 tools"));
-        assert_eq!(state.handle(Key::CtrlC, &rows), Some(Action::Quit));
-        release.send(()).unwrap();
-    }
-
-    #[test]
-    fn progress_folds_events_without_exposing_tool_details() {
-        let now = Utc::now();
-        let events: Vec<_> = [
-            ("first-output", serde_json::json!({})),
-            ("activity", serde_json::json!({"type":"turn-start"})),
-            (
-                "activity",
-                serde_json::json!({"type":"tool-call","count":5,"input":"private arguments"}),
-            ),
-            (
-                "activity",
-                serde_json::json!({"type":"tool-result","output":"verbose output"}),
-            ),
-            (
-                "activity",
-                serde_json::json!({"type":"message","summary":"Checking\n\u{1b}[31mthe gate"}),
-            ),
-            ("activity", serde_json::json!({"type":"turn-end"})),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(index, (kind, data))| RunEvent {
-            schema: events::EVENT_SCHEMA.into(),
-            handle: "fixture".into(),
-            seq: index as u64 + 1,
-            id: format!("fixture#{}", index + 1),
-            ts: now,
-            attempt: 1,
-            kind: kind.into(),
-            caller: None,
-            data,
-            synthesized: false,
-        })
-        .collect();
-        let mut row = sample("fixture", Indicator::Running);
-        row.progress = Progress::fold(&events);
-        row.activity = live_activity(&events);
-        assert_eq!(row.progress.turns, 1);
-        assert_eq!(row.progress.tools, 5);
-        assert!(row.progress.first_output);
-        let lines = progress_lines(&row, 60, Theme::PLAIN, now);
-        assert_eq!(lines.len(), 3);
-        let text = lines
-            .iter()
-            .map(|(text, _)| text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("between turns"));
-        assert!(!text.contains("private arguments") && !text.contains("verbose output"));
-        assert!(!strip(&text).contains('\x1b'));
-        assert!(row
-            .progress
-            .assistant
-            .as_ref()
-            .is_some_and(|text| !text.contains('\x1b')));
-        row.indicator = Indicator::Stalled;
-        row.activity = "waiting on shell".into();
-        assert!(progress_lines(&row, 60, Theme::PLAIN, now)[0]
-            .0
-            .contains("waiting on shell"));
-    }
-
-    #[test]
     fn columns_drop_from_the_right_as_width_shrinks() {
         let rows = vec![sample("implement-1", Indicator::Running)];
         let now = Utc::now();
@@ -3503,7 +3259,7 @@ mod tests {
         assert_eq!(
             state.mode,
             Mode::Detail {
-                pane: Pane::Exchange,
+                pane: Pane::Conversation,
                 scroll: Scroll::At(19)
             }
         );
@@ -3511,7 +3267,7 @@ mod tests {
         assert_eq!(
             state.mode,
             Mode::Detail {
-                pane: Pane::Exchange,
+                pane: Pane::Conversation,
                 scroll: Scroll::At(9)
             }
         );
@@ -3519,7 +3275,7 @@ mod tests {
         assert_eq!(
             state.mode,
             Mode::Detail {
-                pane: Pane::Exchange,
+                pane: Pane::Conversation,
                 scroll: Scroll::At(0)
             }
         );
@@ -3528,7 +3284,7 @@ mod tests {
         assert_eq!(
             state.mode,
             Mode::Detail {
-                pane: Pane::Exchange,
+                pane: Pane::Conversation,
                 scroll: Scroll::Follow
             },
             "scrolling to the end resumes following it"
@@ -3551,31 +3307,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn row_cache_rereads_only_updated_runs() {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "target/dash-cache-tests-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let store = RunStore::new(&root);
-        let first = store.create_run(Some("first"), "claude").unwrap();
-        let mut cache = RowCache::load(&store, &Scope::All);
-        assert_eq!(cache.rows().len(), 1);
-
-        let second = store.create_run(Some("second"), "claude").unwrap();
-        assert_eq!(cache.rows().len(), 1, "an unannounced run is not re-read");
-        cache.update(&store, &Scope::All, &second.handle);
-        assert_eq!(cache.rows().len(), 2);
-
-        std::fs::remove_dir_all(&first.dir).unwrap();
-        cache.update(&store, &Scope::All, &first.handle);
-        let handles: Vec<_> = cache.rows().into_iter().map(|row| row.handle).collect();
-        assert_eq!(handles, vec![second.handle.clone()]);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3669,8 +3400,10 @@ mod tests {
                 }
                 let detail = Detail {
                     row: request.row,
-                    exchange: ExchangeView::Waiting(format!("frame {count}")),
-                    report: None,
+                    conversation: Conversation {
+                        notes: vec![format!("frame {count}")],
+                        ..Default::default()
+                    },
                 };
                 count += 1;
                 LoadedDetail {
@@ -3683,7 +3416,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if cache
-                .get(&row, Pane::Exchange, 80, Theme::PLAIN, Instant::now())
+                .get(&row, View::Prose, 0, 80, Theme::PLAIN, Instant::now())
                 .is_some()
             {
                 break;
@@ -3692,16 +3425,16 @@ mod tests {
             thread::yield_now();
         }
         row.activity = "new activity".into();
-        cache.get(&row, Pane::Exchange, 80, Theme::PLAIN, Instant::now());
+        cache.get(&row, View::Prose, 0, 80, Theme::PLAIN, Instant::now());
         receive_started
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
         let detail = cache
-            .get(&row, Pane::Exchange, 80, Theme::PLAIN, Instant::now())
+            .get(&row, View::Prose, 0, 80, Theme::PLAIN, Instant::now())
             .unwrap();
         assert_eq!(
-            detail.detail.exchange,
-            ExchangeView::Waiting("frame 0".into())
+            detail.detail.conversation.notes,
+            vec!["frame 0".to_string()]
         );
         let rows = vec![row];
         let mut state = DashState::default();
@@ -3711,176 +3444,6 @@ mod tests {
         assert!(frame.lines.iter().any(|line| line.contains("frame 0")));
         assert_eq!(state.handle(Key::CtrlC, &rows), Some(Action::Quit));
         release.send(()).unwrap();
-    }
-
-    #[test]
-    fn detail_reader_reuses_unchanged_exchange_for_activity_and_report_changes() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("target/dash-reader-tests-{}", std::process::id()));
-        let project = root.join("recordings/project");
-        std::fs::create_dir_all(&project).unwrap();
-        let recording = project.join("cached-session.jsonl");
-        let record = r#"{"type":"assistant","sessionId":"cached-session","uuid":"one","timestamp":"2026-01-01T10:00:00Z","cwd":"/fixtures/project","message":{"role":"assistant","content":[{"type":"text","text":"cached content"}]}}"#;
-        std::fs::write(&recording, format!("{record}\n")).unwrap();
-        let stores = Stores::rooted("claude", root.join("recordings")).unwrap();
-        let store = RunStore::new(root.join("state"));
-        let paths = store.create_run(Some("cached"), "claude").unwrap();
-        let mut row = sample(&paths.handle, Indicator::Running);
-        row.session = Some("cached-session".into());
-        let meta = serde_json::json!({
-            "route":{"backend":"claude","provider":"fixture","model":"fixture-model","effort":"low","profile":"implement","route_version":"fixture","stability":"stable"},
-            "backend":"claude","mode":"run","program":"claude","argv":[],"cwd":"/fixtures/project", "brief_path":paths.brief,"brief_source":"fixture",
-            "label":"cached","session_id":"cached-session", "start_timestamp":Utc::now(), "first_output_deadline":Utc::now()
-        });
-        std::fs::write(&paths.meta, meta.to_string()).unwrap();
-        std::fs::write(paths.dir.join("exchange-boundary.json"), serde_json::json!({
-            "schema":"agent-delegate-exchange-boundary/1","backend":"claude","session_id":"cached-session","path":recording,"offset":0
-        }).to_string()).unwrap();
-        let mut reader = DetailReader::new();
-        let now = Instant::now();
-        reader.get(&store, &stores, &row, Pane::Exchange, now);
-        let ExchangeView::Loaded(exchange) = &mut reader.loaded.as_mut().unwrap().exchange else {
-            panic!("fixture not loaded");
-        };
-        exchange.notes.push("cached witness".into());
-        row.activity = "new event".into();
-        std::fs::write(&paths.report, "report update").unwrap();
-        let detail = reader.get(&store, &stores, &row, Pane::Exchange, now + DETAIL_REREAD);
-        let ExchangeView::Loaded(exchange) = &detail.exchange else {
-            panic!("cached exchange lost");
-        };
-        assert!(
-            exchange.notes.contains(&"cached witness".into()),
-            "unchanged recording was parsed again"
-        );
-        assert_eq!(detail.report.as_deref(), Some("report update"));
-        assert_eq!(detail.row.activity, "new event");
-        std::fs::write(
-            &recording,
-            format!(
-                "{}\n{}\n",
-                record.replace("cached content", "edited content"),
-                record
-                    .replace("cached content", "appended content")
-                    .replace("\"one\"", "\"two\"")
-            ),
-        )
-        .unwrap();
-        let detail = reader.get(
-            &store,
-            &stores,
-            &row,
-            Pane::Exchange,
-            now + DETAIL_REREAD * 2,
-        );
-        let ExchangeView::Loaded(exchange) = &detail.exchange else {
-            panic!("refresh failed");
-        };
-        assert!(exchange.entries.iter().any(|entry| matches!(&entry.body, exchange::Body::Message(message) if message.text == "cached content")));
-        assert!(!exchange.entries.iter().any(|entry| matches!(&entry.body, exchange::Body::Message(message) if message.text == "edited content")));
-        assert!(exchange.entries.iter().any(|entry| matches!(&entry.body, exchange::Body::Message(message) if message.text == "appended content")));
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&recording)
-            .unwrap();
-        writeln!(file, "{}", serde_json::json!({"type":"assistant","sessionId":"cached-session","uuid":"call","timestamp":"2026-01-01T10:00:01Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"Read","input":{"path":"fixture"}}]}})).unwrap();
-        let detail = reader.get(
-            &store,
-            &stores,
-            &row,
-            Pane::Exchange,
-            now + DETAIL_REREAD * 3,
-        );
-        let ExchangeView::Loaded(exchange) = &detail.exchange else {
-            panic!("call not loaded");
-        };
-        assert!(exchange.entries.iter().any(|entry| matches!(&entry.body, exchange::Body::Tool(tool) if tool.name == "Read" && tool.result.is_none())));
-        writeln!(file, "{}", serde_json::json!({"type":"user","sessionId":"cached-session","uuid":"result","timestamp":"2026-01-01T10:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"Complete"}]}})).unwrap();
-        let detail = reader.get(
-            &store,
-            &stores,
-            &row,
-            Pane::Exchange,
-            now + DETAIL_REREAD * 4,
-        );
-        let ExchangeView::Loaded(exchange) = &detail.exchange else {
-            panic!("result not loaded");
-        };
-        let tools: Vec<_> = exchange
-            .entries
-            .iter()
-            .filter_map(|entry| match &entry.body {
-                exchange::Body::Tool(tool) => Some(tool),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].result.as_ref().unwrap().text, "Complete");
-        drop(file);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn prepared_layout_reuses_coordinates_for_narrow_redraws() {
-        let row = sample("prepared-run", Indicator::Running);
-        let entries = (0..200)
-            .map(|index| exchange::Entry {
-                id: format!("entry-{index}"),
-                ts: None,
-                details: None,
-                body: exchange::Body::Message(exchange::Message {
-                    speaker: Speaker::Assistant,
-                    text: "x".repeat(2000),
-                    omitted_chars: 0,
-                }),
-            })
-            .collect();
-        let detail = Detail {
-            row: row.clone(),
-            exchange: ExchangeView::Loaded(Exchange {
-                estimated: false,
-                harness: "claude".into(),
-                session: "prepared".into(),
-                model: None,
-                entries,
-                earlier: 0,
-                omitted: BTreeMap::new(),
-                notes: Vec::new(),
-            }),
-            report: None,
-        };
-        let layout = DetailLayout::new(&detail, 5, Theme::PLAIN);
-        let rows = vec![row];
-        let mut state = DashState::default();
-        state.handle(Key::Enter, &rows);
-        state.handle(Key::Char('e'), &rows);
-        let now = Utc::now();
-        let frame = render_cached_at(
-            &rows,
-            &state,
-            Some(&detail),
-            Some(&layout),
-            5,
-            10,
-            Theme::PLAIN,
-            now,
-        );
-        assert!(frame.pane.0 > 100_000);
-        assert!(Arc::ptr_eq(
-            &frame.pane_positions,
-            &layout.panes[0].positions
-        ));
-        state.fit(&frame);
-        assert!(Arc::ptr_eq(
-            &state.pane_positions[0],
-            &layout.panes[0].positions
-        ));
-        assert_eq!(
-            frame,
-            render_at(&rows, &state, Some(&detail), 5, 10, Theme::PLAIN, now)
-        );
-        assert_eq!(state.handle(Key::Char('q'), &rows), Some(Action::Quit));
     }
 
     #[test]
@@ -3895,8 +3458,10 @@ mod tests {
                 }
                 let detail = Detail {
                     row: request.row,
-                    exchange: ExchangeView::Waiting("cached".into()),
-                    report: None,
+                    conversation: Conversation {
+                        notes: vec!["cached".into()],
+                        ..Default::default()
+                    },
                 };
                 LoadedDetail {
                     layout: Arc::new(DetailLayout::new(&detail, request.width, request.theme)),
@@ -3908,26 +3473,26 @@ mod tests {
         let retired = sample("retired", Indicator::Running);
         let deadline = Instant::now() + Duration::from_secs(5);
         while cache
-            .get(&active, Pane::Exchange, 80, Theme::PLAIN, Instant::now())
+            .get(&active, View::Prose, 0, 80, Theme::PLAIN, Instant::now())
             .is_none()
         {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
         assert!(cache
-            .get(&retired, Pane::Exchange, 80, Theme::PLAIN, Instant::now())
+            .get(&retired, View::Prose, 0, 80, Theme::PLAIN, Instant::now())
             .is_none());
         receive_started
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
         assert!(cache
-            .get(&active, Pane::Exchange, 80, Theme::PLAIN, Instant::now())
+            .get(&active, View::Prose, 0, 80, Theme::PLAIN, Instant::now())
             .is_some());
         release.send(()).unwrap();
         loop {
             assert_eq!(
                 cache
-                    .get(&active, Pane::Exchange, 80, Theme::PLAIN, Instant::now())
+                    .get(&active, View::Prose, 0, 80, Theme::PLAIN, Instant::now())
                     .unwrap()
                     .detail
                     .row

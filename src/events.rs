@@ -1184,6 +1184,10 @@ impl EventMonitor {
                                 | b"state.json"
                                 | b"meta.json"
                                 | b"controls.json"
+                                | b"exchange-boundary.json"
+                                | b"codex-activity-boundary.json"
+                                | b"admission.json"
+                                | b"host-admission.json"
                         ) || name.starts_with(b".follow-"))
                             && event.mask
                                 & (libc::IN_CLOSE_WRITE

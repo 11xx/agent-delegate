@@ -38,6 +38,32 @@ use crate::RunPaths;
 const CURSOR_SCHEMA: &str = "agent-delegate-subscription-cursor/2";
 const INTERVAL: Duration = Duration::from_millis(250);
 
+/// Watch run creation and the boundaries new peers publish. Conversation
+/// content remains owned by Timeline; these notifications invalidate its span.
+pub(crate) fn timeline_monitor(paths: &RunPaths) -> Result<EventMonitor> {
+    let root = paths.dir.parent().unwrap_or(&paths.dir);
+    let monitor = EventMonitor::new(root)?;
+    monitor.watch(&paths.dir)?;
+    Ok(monitor)
+}
+
+pub(crate) fn scope_changed(
+    monitor: &EventMonitor,
+    paths: &RunPaths,
+    changes: events::EventChanges,
+) -> bool {
+    let root = paths.dir.parent().unwrap_or(&paths.dir);
+    for handle in &changes.new_runs {
+        let _ = monitor.watch(&root.join(handle));
+    }
+    changes.rescan
+        || !changes.new_runs.is_empty()
+        || changes
+            .directories
+            .iter()
+            .any(|directory| directory != &paths.dir && directory.parent() == Some(root))
+}
+
 /// What a subscription reads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Options {
@@ -272,7 +298,11 @@ impl Subscription {
                 options,
             },
         };
-        let monitor = EventMonitor::new(&paths.dir).ok();
+        let monitor = if cursor.options.timeline.is_some() {
+            timeline_monitor(&paths).ok()
+        } else {
+            EventMonitor::new(&paths.dir).ok()
+        };
         Ok(Self {
             visited: vec![paths.handle.clone()],
             paths,
@@ -340,8 +370,17 @@ impl Subscription {
             }
             let until = deadline.min(Instant::now() + INTERVAL);
             if let Some(monitor) = &self.monitor {
-                if let Err(error) = monitor.wait_until(Some(until)) {
-                    self.fail(format!("{error:#}"));
+                match monitor.wait_until(Some(until)) {
+                    Ok(Some(changes)) => {
+                        if scope_changed(monitor, &self.paths, changes)
+                            && self.cursor.options.timeline.is_some()
+                            && self.reader.as_ref().is_none_or(|reader| !reader.closed())
+                        {
+                            self.reader = None;
+                        }
+                    }
+                    Err(error) => self.fail(format!("{error:#}")),
+                    Ok(None) => {}
                 }
             } else {
                 std::thread::sleep(until.saturating_duration_since(Instant::now()));
@@ -358,6 +397,17 @@ impl Subscription {
     }
 
     fn observe(&mut self) -> Result<()> {
+        if self.cursor.options.timeline.is_some() {
+            if let Some(monitor) = &self.monitor {
+                while let Some(changes) = monitor.wait_until(Some(Instant::now()))? {
+                    if scope_changed(monitor, &self.paths, changes)
+                        && self.reader.as_ref().is_none_or(|reader| !reader.closed())
+                    {
+                        self.reader = None;
+                    }
+                }
+            }
+        }
         crate::admission::reconcile_run(&self.paths)?;
         let options = &self.cursor.options;
         let exit = self.paths.read_exit_unchecked()?;
@@ -477,7 +527,11 @@ impl Subscription {
             from,
             to: paths.handle.clone(),
         });
-        self.monitor = EventMonitor::new(&paths.dir).ok();
+        self.monitor = if self.cursor.options.timeline.is_some() {
+            timeline_monitor(&paths).ok()
+        } else {
+            EventMonitor::new(&paths.dir).ok()
+        };
         self.paths = paths;
         Ok(())
     }

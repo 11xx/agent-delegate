@@ -3328,136 +3328,66 @@ sessions launched before the marker existed.
 agent-delegate dash [--caller-session SESSION | --all] [--once]
 ```
 
-A terminal dashboard over delegated runs: the operator's side of delegation,
-for watching delegated agents the way a harness shows its own subagents. By
-default it shows the runs of the caller session captured from the
-environment, as `run` records it; with no captured caller, or with `--all`,
-it shows every run `list` shows under its default window.
+The terminal dashboard shows active runs first, then recent dispatches in
+pages of 100. Ordering uses the dispatch timestamp in directory names from
+one directory listing. The first frame opens no run file: placeholders use
+the names and the host admission ledger. Only rows on screen load metadata
+and lifecycle events, in a background worker. Scrolling near the end exposes
+the next page. Caller scope is checked as each row loads; unmatched rows are
+removed. `--caller-session` selects that caller, `--all` selects every caller,
+and the default uses the captured caller session when available.
 
-The list has one row per run, live runs first and then the most recently
-dispatched. A row carries a status mark, the label, `backend model#effort`,
-the Arc change, the elapsed time (from dispatch to the end of the run, or to
-now while it runs) and a short activity line: the latest tool call or message
-while the run is live, and how it ended and how long ago once it has. Columns
-align across rows; as the terminal narrows a long label gives way first, then
-the Arc change, the route and the activity drop in that order, so a narrow
-screen still names every run. Widths use terminal cells, including wide and
-combining characters. Run text renders as plain text: tabs expand to four-cell
-stops and terminal controls are shown visibly before dashboard styling. The list is bounded by the screen: a dim `… N
-more runs` line counts what it does not show, and the selection scrolls the
-window only as far as it must.
+Rows show status, label, route, Arc change, elapsed time and lifecycle
+activity. Queued launches show their reason and one-based queue position;
+admission and startup update them automatically. `Q` opens the host caps
+and the reasons holding queued launches, without leaving the dashboard.
+Backend and repository caps omitted from the ledger are unlimited.
 
-| Mark | Label | Meaning |
-| --- | --- | --- |
-| `⣿` | `running` | not terminal; cycles colour every 2.4 seconds, or alternates `⣯` and `⣟` every 0.75 seconds without truecolor |
-| `!` | `stalled` | the latest `stalled` has no later `stall-cleared` |
-| `✓` | `ready` | exited 0 and pending for `collect` |
-| `·` | `collected` | exited 0 and acknowledged by `collect` |
-| `✗` | `failed` | terminal with a non-zero status, not cancelled |
-| `⊘` | `cancelled` | cancelled |
-| `?` | `?` | the event log is unreadable |
+`Enter` opens one conversation pane at the newest 40 timeline items. Prose
+is the operator's prompts and the assistant's messages, complete. `t` toggles
+reasoning, tool calls and tool results with the same selection as
+`exchange --tools`. Scrolling to the top requests the preceding page;
+prepending it preserves the held item and text offset. Appends extend the
+conversation while `G` follows its end. The lifecycle line above the pane
+comes from retained events, independently of the conversation.
 
-`Enter` opens the selected run. The detail view names the run, its status,
-route and Arc change in a header. Its default **progress** pane uses only
-the run's event log: the current phase, completed turns and tool count, the
-age of the latest activity, and one trimmed assistant line. Events without
-an assistant preview show `no assistant line yet`. Runs with no activity show whether their first output has arrived. Opening a run does not
-read or discover its native session. `e` opens the **exchange**, and `p`
-returns to progress. `Tab` opens the exchange from progress and switches
-between exchange and report.
-
-The **exchange** is the handle's recorded span of its backend session, read
-through tapes from the session `status --json` names as
-`backend_session_file`: operator and assistant messages, including the intermediate and summary messages the
-agent writes while it works, and its tool calls paired with their results on
-one compact line each. Codex command rows use the native command and its
-result; code-mode wrappers and their receipts are folded into a count.
-Reasoning, harness commands and notices are also folded into a count. The exchange follows its end while the run is live and is
-loaded on request in a worker whenever the backend session file changes
-(every two seconds for a harness whose session leaves no file). File-backed
-sessions retain a window bounded by 200 normalized turns and 4 MiB, and read
-only appended records after their first load; tool results complete retained calls. Native
-record-boundary sources without incremental support use background snapshots.
-Wrapping and layout also run in
-the worker. Input and redraws continue with the last prepared content while a
-read or resize is pending; activity and report updates
-reuse an unchanged recording. Scrolling up holds an entry and its text offset
-until that entry leaves the bounded window; `G` resumes following. The
-**report** pane shows the run's report once it has written one.
-
-Session reuse does not merge runs' exchanges. A start position is retained
-before the brief is sent, and a terminal position or the next run's start
-bounds its end. Codex app-server runs also use their confirmed turn id;
-forks use an inherited record boundary when history moves to another file.
-A continued Codex thread whose recording cannot be looked up at start has an
-unavailable start position, so its exchange is estimated; the start is never
-refused and never assumed to be offset zero.
-The tail limit applies inside that span. Without a readable boundary, an
-exclusive session is shown whole. A shared session uses the run's dispatch
-and terminal times (or the current time while live), and the detail header
-marks that exchange as estimated. If no usable recording is available, the
-pane says `no exchange recorded for this run yet`; that wording also covers
-recorded spans awaiting their first message or tool. `Tab` still opens the
-report.
+Run spans, conversation/estimated attribution and unreadable states have
+the meaning [`exchange`](#exchange) defines. Native recording IO and wrapping
+run in the background; input remains responsive while a read or resize is
+pending. Unchanged recordings are not read again. Peer-boundary notifications
+reopen an open span through Timeline before reading its next items.
 
 Keys:
 
-- `j`/`k` or the arrows move; `PageUp`/`PageDown`, `g` and `G` jump. In the
-  detail view the same keys scroll the pane.
-- `Enter`, `l` or the right arrow opens the selected run; `Esc`,
-  `Backspace`, `Enter`, `h` or the left arrow return to the list with the
-  selection kept.
-- `e` opens the exchange; `p` opens progress. `Tab` opens the exchange from
-  progress, then switches between exchange and report. Each pane keeps its
-  scroll position and follow state; prepared viewports are available before
-  navigation keys are processed.
-- `c` cancels after a `y/N` confirmation; declining restores the screen
-  exactly. The selection, detail and confirmation stay tied to the run's
-  handle across sorting and refreshes; a missing run is shown as unavailable.
-  The cancel's grace wait and escalation run without blocking the
-  screen.
-- `a` acknowledges for `collect`.
-- `s` steers: it opens `$EDITOR` (default `vi`) on an empty message and
-  delivers what was written with `steer` into the running run. The key is
-  offered where the control layer supports the invocation, the supervisor
-  is alive and the input channel is open: Claude or Pi with live input enabled,
-  or a Codex app-server run with a live turn. Control-file changes refresh
-  the hint, and reachability is checked again before the editor opens.
-  Elsewhere it says why not. The message file is opened without waiting and
-  must stay a regular file; anything else left in its place is refused.
-- `f` queues a follow-up: the same editor, delivered with `follow-up`, which
-  resumes from the brief when the run ends, or at once for a run that has
-  ended. Leaving the editor with nothing written sends nothing.
-- `r` re-reads every run. `q` or Ctrl-C quits, waiting for a cancel, steer
-  or follow-up still in flight.
+- `j`/`k`, arrows, `PageUp`/`PageDown`, `g` and `G` move or scroll.
+- `Enter`, `l` or right opens a run; `Esc`, `Backspace`, `Enter`, `h` or
+  left returns to the list. `t` switches tools in the conversation.
+- `Q` opens or closes admission; `Esc` returns from it.
+- `c` cancels after a `y/N` confirmation; `a` acknowledges for `collect`.
+- `s` opens `$EDITOR` for live steering where the control channel permits it.
+  `f` opens it for a follow-up. Empty messages send nothing. Message files
+  must remain regular files, and every action rechecks current run state.
+- `r` refreshes directory order, admission and visible rows. `q` or Ctrl-C
+  quits, waiting for delivered actions still in flight.
 
-The footer is a one-line key hint for the current mode. Outcomes and errors
-take its place only briefly: they expire after a few seconds or on the next
-key, and an action in flight shows as `…` until it finishes. Each run accepts one
-action at a time; another action shows a notice before opening an editor.
-Action checks read current run state at submission; delivery also checks the
-state under its owner's rules. Admission checks run in the background and
-show as `checking …` while pending. If a check cannot finish within half a
-second, the action is refused with a notice; retrying starts a fresh check.
-Startup, refresh and event-driven row reads also run in the background,
-keeping the last rows visible during owner contention or slow file reads.
-Quit keys and external signals remain available while checks or reads are
-pending; quitting discards pending checks before restoring the terminal.
+Selection, open detail and confirmations retain their run identity through
+refreshes. Background action validation has a half-second deadline. Cached
+rows remain visible while owner locks are contended; timed-out reads retry.
+Notices expire after six seconds or the next key, and pending actions occupy
+the footer. Each run accepts one action at a time.
 
-Status colours use the terminal palette. Where `COLORTERM` is `truecolor` or
-`24bit`, the running mark follows an RGB colour cycle; otherwise it alternates
-two braille frames in the palette colour. Both follow the wall clock, so the
-redraw rate never changes their pace. `NO_COLOR`, or `TERM=dumb`, keeps only
-bold, dim and reverse. The screen redraws on
-run-event changes, several times a second while a run is live and once a
-second otherwise, re-reading only the runs whose files changed and new run
-directories; every frame rewrites the whole screen, so nothing stale
-remains, and it fits any size down to a few lines. SIGTERM, SIGHUP or SIGINT
-from outside restores the terminal before the process ends by that signal; a
-signal already ignored, as under `nohup`, stays ignored. It needs a terminal
-on stdin and stdout; `--once` instead prints one plain-text snapshot, one
-line per run as `label handle backend model#effort arc-change elapsed
-activity` with the text labels and no escapes, then exits 0.
+Status marks are `⣿` running, `⌛` queued, `!` stalled, `✓` ready,
+`·` collected, `✗` failed, `⊘` cancelled and `?` unknown. Running marks cycle
+colour on truecolor terminals and alternate braille frames elsewhere.
+`NO_COLOR` or `TERM=dumb` retains only attributes. Terminal controls in run
+text are made visible; widths and wrapping use display cells.
+
+Redraws use filesystem notifications, a steady animation cadence while
+running, and one-second elapsed-time updates otherwise. SIGTERM, SIGHUP and
+SIGINT restore the terminal before taking their default action; ignored
+signals stay ignored. stdin and stdout must be terminals. `--once` prints
+one plain-text snapshot of live runs and runs finished within 24 hours,
+with current metadata, then exits.
 
 ### Run subscriptions
 
