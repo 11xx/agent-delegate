@@ -268,7 +268,40 @@ impl Fixture {
         meta.prompt_on_stdin = false;
         paths.write_meta(&meta).unwrap();
         events::dispatch(&paths, &meta).unwrap();
+        // Shell lifecycle checks keep their requested limit and bypass host memory policy.
+        agent_delegate::admission::prepare(
+            &paths,
+            &agent_delegate::admission::Request {
+                priority: 0,
+                no_wait: false,
+                memory_overcommit: true,
+                budget: agent_delegate::memory::budget().unwrap(),
+            },
+        )
+        .unwrap();
         paths
+    }
+
+    fn start(&self, paths: &RunPaths) -> u32 {
+        let announced =
+            spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), paths)
+                .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(pid) = paths.read_meta().unwrap().child_pid {
+                assert!(pid > 0);
+                if announced != 0 {
+                    assert_eq!(pid, announced);
+                }
+                return pid;
+            }
+            assert!(
+                paths.read_exit().unwrap().is_none(),
+                "backend never started"
+            );
+            assert!(Instant::now() < deadline, "backend remained queued");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -844,9 +877,7 @@ fn caller_follow_discovers_a_later_run() {
 fn malformed_event_does_not_change_wait_status() {
     let fixture = Fixture::new();
     let paths = fixture.manual_run("exit 7", None);
-    let announced_pid =
-        spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
-            .unwrap();
+    let announced_pid = fixture.start(&paths);
     let deadline = Instant::now() + Duration::from_secs(5);
     while paths.read_exit().unwrap().is_none() {
         assert!(Instant::now() < deadline);
@@ -896,9 +927,7 @@ fn failed_started_append_still_announces_pid_and_finishes() {
         .unwrap()
         .write_all(b"{malformed}\n")
         .unwrap();
-    let announced_pid =
-        spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
-            .unwrap();
+    let announced_pid = fixture.start(&paths);
     let deadline = Instant::now() + Duration::from_secs(5);
     while paths.read_exit().unwrap().is_none() {
         assert!(Instant::now() < deadline);
@@ -1318,8 +1347,7 @@ fn live_tool_call_stalls_once_then_clears_on_result() {
         None,
     );
     paths.modify_meta(|meta| meta.stall_after_secs = 1).unwrap();
-    spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
-        .unwrap();
+    fixture.start(&paths);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !fixture
         .events(&paths.handle)
@@ -1422,8 +1450,7 @@ fn permanently_open_tool_call_waits_until_timeout() {
         None,
     );
     paths.modify_meta(|meta| meta.stall_after_secs = 1).unwrap();
-    spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
-        .unwrap();
+    fixture.start(&paths);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !fixture
         .events(&paths.handle)
@@ -1451,8 +1478,7 @@ fn permanently_open_tool_call_waits_until_timeout() {
 fn wait_reports_each_stall_episode_without_sampling_the_clear() {
     let fixture = Fixture::new();
     let paths = fixture.manual_run("sleep 5", None);
-    spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
-        .unwrap();
+    fixture.start(&paths);
     fixture.await_events(&paths.handle, 2);
     let since_anchor = Utc::now() - ChronoDuration::milliseconds(30_500);
     let first_since = since_anchor.to_rfc3339();
@@ -1529,8 +1555,7 @@ fn stalled_run_still_returns_typed_watch_refusal() {
         None,
     );
     paths.modify_meta(|meta| meta.stall_after_secs = 1).unwrap();
-    spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
-        .unwrap();
+    fixture.start(&paths);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let kinds: Vec<_> = fixture
@@ -1577,8 +1602,7 @@ fn stalled_run_still_returns_typed_watch_refusal() {
 fn wait_returns_a_childs_own_status_126() {
     let fixture = Fixture::new();
     let paths = fixture.manual_run("exit 126", None);
-    spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
-        .unwrap();
+    fixture.start(&paths);
 
     let wait = fixture
         .command()

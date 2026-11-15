@@ -176,6 +176,9 @@ impl Fixture {
             &bin.join("opencode2"),
             backend_script("opencode", "printf 'sessionID: ses_fixture\\n'"),
         );
+        let config = root.join("config/agent-delegate");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("config.json"), r#"{"memory_total":"64G"}"#).unwrap();
         let brief = root.join("brief.md");
         fs::write(&brief, BRIEF).unwrap();
         Self {
@@ -197,6 +200,7 @@ impl Fixture {
         command
             .env("PATH", path)
             .env("XDG_STATE_HOME", &self.state)
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_DATA_HOME", self.root.join("data"))
             .env("CLAUDE_CONFIG_DIR", self.state.join("claude"))
             .env("CODEX_HOME", self.state.join("codex"))
@@ -217,7 +221,15 @@ impl Fixture {
     fn run(&self, backend: &str) -> Command {
         let mut command = self.command();
         command
-            .args(["run", "--profile", "explore", "--backend", backend])
+            .args([
+                "run",
+                "--profile",
+                "explore",
+                "--backend",
+                backend,
+                "--memory-max",
+                "64M",
+            ])
             .arg("--repo")
             .arg(&self.task)
             .arg("--brief")
