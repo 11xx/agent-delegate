@@ -1078,6 +1078,16 @@ fn detached_supervisor_runs_a_local_command_and_records_exit() {
             assert!(log.contains("local-supervisor-ok"));
             let meta = paths.read_meta().unwrap();
             assert_eq!(meta.child_pid, Some(child_pid));
+            // The supervisor writes its closing records after the exit
+            // record, so the root is removed once it has ended.
+            let supervisor = meta.supervisor_pid.expect("a recorded supervisor");
+            for _ in 0..100 {
+                if !process_state::is_alive(supervisor) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!process_state::is_alive(supervisor), "the supervisor ended");
             fs::remove_dir_all(root).unwrap();
             return;
         }
