@@ -921,6 +921,60 @@ fn native_follow_live_json_timer_and_claim_exclusivity() {
     assert!(output.status.success());
 }
 
+/// Claim: a matching explicit consumer can discover its unacknowledged
+/// completion even when the run finishes before the adapter first attaches.
+/// Rejects losing a fast completion behind the discovery watermark, leaking
+/// another consumer's result, or replaying an acknowledged result.
+#[test]
+fn native_attach_retains_completed_runs_for_their_explicit_consumer() {
+    let fixture = Fixture::new();
+    let caller = [
+        "--caller-harness",
+        "codex",
+        "--caller-session",
+        "mine",
+        "--no-watch",
+    ];
+    let owned = fixture.launch(&[&caller[..], &["--consumer", "codex:mine"]].concat(), None);
+    fixture.finish(&owned);
+    let other = fixture.launch(
+        &[&caller[..], &["--consumer", "claude:mine"]].concat(),
+        None,
+    );
+    fixture.finish(&other);
+    let plain = fixture.launch(&caller, None);
+    fixture.finish(&plain);
+    let attach = [
+        "attach",
+        "--caller-harness",
+        "codex",
+        "--caller-session",
+        "mine",
+        "--consumer",
+        "rows",
+    ];
+    let output = run(&fixture, &attach);
+    assert!(output.status.success(), "{output:?}");
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        rows.len(),
+        1,
+        "the explicit consumer lost its completed run: {rows:?}"
+    );
+    assert_eq!(rows[0]["handle"], owned);
+    events::acknowledge(&fixture.paths(&owned), "rows").unwrap();
+    let output = run(&fixture, &attach);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        output.stdout.is_empty(),
+        "an acknowledged result was rediscovered: {output:?}"
+    );
+}
+
 #[test]
 fn native_attach_recovers_unacknowledged_terminal_runs_since_first_attach() {
     let fixture = Fixture::new();

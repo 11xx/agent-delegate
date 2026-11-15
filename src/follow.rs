@@ -762,7 +762,8 @@ fn hosted_summary(
     Ok(state.caller_status().unwrap_or(126))
 }
 
-/// Discover live runs and pending terminal results since the first attach,
+/// Discover live runs and pending terminal results assigned to this consumer
+/// or completed since its first attach,
 /// of the runs the caller `session` dispatched: of its `harness` when named,
 /// and with a consumer of record only when that consumer is the session in
 /// `harness`, or, unnamed, in the harness this process's environment names.
@@ -813,11 +814,12 @@ pub fn attach(
             let Some(event) = dispatch.as_ref().filter(|event| event.kind == "dispatched") else {
                 continue;
             };
+            let consumer_of_record = events::consumer_in(&event.data);
             let selected = event.caller.as_ref().is_some_and(|caller| {
                 caller.session == session
                     && harness.is_none_or(|harness| caller.harness == harness)
                     && events::delivers_as(
-                        events::consumer_in(&event.data).as_ref(),
+                        consumer_of_record.as_ref(),
                         harness.or(events::invoking_harness()),
                         session,
                     )
@@ -835,7 +837,7 @@ pub fn attach(
                         .any(|event| events::is_terminal(&event.kind))
                     && events::pending(paths, consumer)?.is_none();
                 let settled = hosted.last_observed_at().unwrap_or(hosted.reserved_at);
-                if acknowledged || settled < watermark {
+                if acknowledged || (consumer_of_record.is_none() && settled < watermark) {
                     continue;
                 }
             } else if paths.exit.exists() {
@@ -845,7 +847,7 @@ pub fn attach(
                 let Some(exit) = paths.read_exit()? else {
                     continue;
                 };
-                if exit.end_timestamp < watermark {
+                if consumer_of_record.is_none() && exit.end_timestamp < watermark {
                     continue;
                 }
             }

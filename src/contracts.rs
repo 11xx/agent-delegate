@@ -895,11 +895,12 @@ Harness adapters surface runs with native tasks:
   agent-delegate attach --caller-session SESSION [--caller-harness HARNESS] --consumer NAME [--follow]
   agent-delegate follow HANDLE [--consumer NAME] [--json]
 attach emits agent-delegate-attach/1 JSON lines for live runs and unacknowledged
-terminal runs whose retained completion time is at or after the consumer's
-first attach, without a held follow claim
-for that consumer, once per handle per invocation. The first attach records
-a persistent per-consumer watermark; earlier terminal results are excluded. Each row has a
-native task title and exact follow argv. --follow watches new dispatches.
+terminal runs assigned to the matching explicit consumer, regardless of completion
+time. Terminal runs without an explicit consumer must have completed at or after
+that adapter consumer's first attach, recorded by a persistent watermark.
+A held follow claim excludes the run for that adapter consumer. Each handle is
+emitted once per invocation with a native task title and exact follow argv.
+--follow watches new dispatches.
 follow interleaves the run's assistant messages with compact lifecycle
 progress. The shared exchange reader applies captured spans or its legacy
 attribution and advances through complete records without reparsing session

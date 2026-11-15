@@ -204,7 +204,7 @@ enum Command {
     Follow(NativeFollowArgs),
     /// Discover live and pending terminal runs needing native harness tasks.
     #[command(
-        after_help = "Harness adapters discover runs with attach and register each follow argv as a native task. agent-delegate-attach/1 JSON lines select live runs and unacknowledged terminal runs since the consumer's first attach, without a follower claim for this consumer, once per handle."
+        after_help = "Harness adapters discover runs with attach and register each follow argv as a native task. agent-delegate-attach/1 JSON lines select live runs and unacknowledged terminal runs assigned to the matching explicit consumer, regardless of completion time; runs without an explicit consumer must have completed since this adapter consumer's first attach. A held follower claim excludes the run for this consumer. Each handle appears once per invocation."
     )]
     Attach(AttachArgs),
     /// Print ordered run events as JSON lines.

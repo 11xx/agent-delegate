@@ -3645,10 +3645,12 @@ session without a held follower claim for that consumer, limited to runs
 dispatched by that session of `--caller-harness HARNESS` when the adapter
 names its harness, and skipping a run whose consumer of record is not that
 harness's session (see [`events`](#events)): live runs, plus
-unacknowledged terminal runs whose retained completion time is at or after
-that consumer's first attach. A persistent
-per-consumer watermark excludes earlier terminal results. Live runs are
-always eligible, including those dispatched before the first attach. Each row has
+unacknowledged terminal runs assigned to that session as their explicit
+consumer, regardless of completion time. Terminal runs without an explicit
+consumer are eligible when their retained completion time is at or after
+that adapter consumer's first attach; a persistent per-consumer watermark
+excludes earlier terminal results. Live runs are always eligible, including
+those dispatched before the first attach. Each row has
 `handle`, `label`, `model`, `effort`, `backend`, `arc_change`, a ready `title`,
 and the exact `argv` array for the follower. The title combines the label,
 `model#effort` and any Arc change. Without `--follow`, discovery exits after
