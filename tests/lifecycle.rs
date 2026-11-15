@@ -1666,7 +1666,22 @@ fn assert_terminal_callers(fixture: &StoreFixture, paths: &RunPaths, expected: i
             }
             let output = caller.output().unwrap();
             if json {
-                let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                let value: serde_json::Value = if command == "follow" {
+                    let rows: Vec<serde_json::Value> = std::str::from_utf8(&output.stdout)
+                        .unwrap()
+                        .lines()
+                        .map(|line| serde_json::from_str(line).unwrap())
+                        .collect();
+                    assert_eq!(
+                        rows.iter().filter(|row| row["kind"] == "summary").count(),
+                        1
+                    );
+                    let value = rows.last().unwrap().clone();
+                    assert_eq!(value["kind"], "summary");
+                    value
+                } else {
+                    serde_json::from_slice(&output.stdout).unwrap()
+                };
                 assert_eq!(value["terminal"], terminal, "{command}");
                 assert_eq!(value["status"], retained.status, "{command}");
                 assert_eq!(value["reason"], serde_json::json!(retained.reason));
