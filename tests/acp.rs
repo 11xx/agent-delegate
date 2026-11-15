@@ -868,24 +868,60 @@ fn a_probe_answers_and_leaves_the_state_directory_byte_identical() {
 }
 
 /// Claim: the model option offers exactly routing's routes on a backend
-/// this build launches, less any routing lists as prohibited, and a second
-/// probe reads them from the cache without calling routing again. Rejects a
-/// catalog that passes routes through unfiltered, or that calls routing on
-/// every probe.
+/// this build launches, less any routing lists as prohibited. Rejects a
+/// catalog that passes routes through unfiltered.
 #[test]
 fn the_model_option_lists_exactly_the_launchable_routes() {
     let fixture = Fixture::new();
+    let mut front = fixture.start(&[]);
+    let created = front.result(
+        "session/new",
+        json!({"cwd": fixture.cwd(), "mcpServers": []}),
+    );
+    assert_eq!(model_values(&created["configOptions"]), LAUNCHABLE);
+    assert_eq!(created["configOptions"][0]["currentValue"], "");
+    front.close();
+}
+
+/// The fixture's routes with one more launchable route, `pi/extra`.
+fn routes_with_extra() -> String {
+    ROUTES
+        .replace(r#""prohibited":"#, r#""extra":0,"prohibited":"#)
+        .replace(
+            r#"  {"profile":"slow""#,
+            r#"  {"profile":"extra","variant":null,"backend":"pi","provider":"lab-a","model":"invented-alpha","effort":"low","stability":"stable","default":true},
+  {"profile":"slow""#,
+        )
+}
+
+/// Claim: a route routing gains is offered by the next session that opens,
+/// in the front that was running and in one started after, while the cache
+/// written moments before still lacks it. Rejects a session answered from
+/// the cached list while routing answers with a newer one.
+#[test]
+fn a_route_added_in_routing_is_offered_by_the_next_session() {
+    let fixture = Fixture::new();
+    let mut front = fixture.start(&[]);
+    let before = front.result(
+        "session/new",
+        json!({"cwd": fixture.cwd(), "mcpServers": []}),
+    );
+    assert_eq!(model_values(&before["configOptions"]), LAUNCHABLE);
+    fs::write(fixture.root.join("routes.json"), routes_with_extra()).unwrap();
     for _ in 0..2 {
-        let mut front = fixture.start(&[]);
         let created = front.result(
             "session/new",
             json!({"cwd": fixture.cwd(), "mcpServers": []}),
         );
-        assert_eq!(model_values(&created["configOptions"]), LAUNCHABLE);
-        assert_eq!(created["configOptions"][0]["currentValue"], "");
+        assert!(
+            model_values(&created["configOptions"]).contains(&"pi/extra".to_owned()),
+            "{created}"
+        );
         front.close();
+        front = fixture.start(&[]);
     }
-    assert_eq!(fixture.routes_calls(), 1);
+    front.close();
+    assert_eq!(fixture.routes_calls(), 3);
 }
 
 /// Claim: T3's wrapped first prompt yields the `<user_request>` task, its
@@ -1320,10 +1356,6 @@ fn without_routing_or_a_cache_a_new_session_fails_naming_the_cause() {
     let mut front = fixture.start(&[]);
     front.new_session(&fixture.cwd());
     front.close();
-    let cache = fixture.cache.join("agent-delegate/acp/routes.json");
-    let mut cached: Value = serde_json::from_str(&fs::read_to_string(&cache).unwrap()).unwrap();
-    cached["fetched_at"] = json!("2000-01-01T00:00:00Z");
-    fs::write(&cache, cached.to_string()).unwrap();
     fs::write(fixture.root.join("routes.json"), "not routing output").unwrap();
     let mut front = fixture.start(&[]);
     let created = front.result(
@@ -1680,39 +1712,28 @@ fn a_panicking_turn_answers_an_internal_error_and_frees_its_session() {
     front.close();
 }
 
-/// Claim: with an expired cache and slow routing,
-/// `session/new` answers from the cache at once and a background refresh
-/// serves the next call; with no cache it waits for routing only up to its
-/// deadline. Rejects a probe that waits on routing while a cache exists.
+/// Claim: with a cache and routing slower than the short wait,
+/// `session/new` answers from the cache once that wait is over and a
+/// background refresh serves a later call; with no cache it waits for
+/// routing only up to its deadline. Rejects a probe held for as long as
+/// routing takes while a cache exists.
 #[test]
-fn a_probe_with_an_expired_cache_answers_without_waiting_for_routing() {
+fn a_probe_with_a_cache_waits_for_slow_routing_only_briefly() {
     let fixture = Fixture::new();
     let mut front = fixture.start(&[]);
     front.new_session(&fixture.cwd());
     front.close();
     let cache = fixture.cache.join("agent-delegate/acp/routes.json");
-    let mut cached: Value = serde_json::from_str(&fs::read_to_string(&cache).unwrap()).unwrap();
-    cached["fetched_at"] = json!("2000-01-01T00:00:00Z");
-    fs::write(&cache, cached.to_string()).unwrap();
-    let extended = ROUTES.replace(
-        r#""prohibited":"#,
-        r#""extra":0,"prohibited":"#,
-    )
-    .replace(
-        r#"  {"profile":"slow""#,
-        r#"  {"profile":"extra","variant":null,"backend":"pi","provider":"lab-a","model":"invented-alpha","effort":"low","stability":"stable","default":true},
-  {"profile":"slow""#,
-    );
-    fs::write(fixture.root.join("routes.json"), extended).unwrap();
+    fs::write(fixture.root.join("routes.json"), routes_with_extra()).unwrap();
 
-    let mut front = fixture.start(&[("ROUTES_DELAY", "2")]);
+    let mut front = fixture.start(&[("ROUTES_DELAY", "5")]);
     let started = Instant::now();
     let created = front.result(
         "session/new",
         json!({"cwd": fixture.cwd(), "mcpServers": []}),
     );
     assert!(
-        started.elapsed() < Duration::from_secs(1),
+        started.elapsed() < Duration::from_secs(4),
         "{:?}",
         started.elapsed()
     );

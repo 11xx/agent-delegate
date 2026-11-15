@@ -34,7 +34,9 @@ ACP FRONT (T3 CODE)
   session (acp:SESSION) as consumer of record and no caller unless a
   directive names one, and closing the front stops none of them
   except through a pending cancel. The model selector lists the launchable
-  routes of agent-routing routes --json, cached and refreshed hourly; unrouted,
+  routes of agent-routing routes --json, asked as each session opens, so a
+  route routing gains is offered by the next session; the cached list answers
+  only when routing fails or takes more than two seconds. Unrouted,
   it lists each installed backend as BACKEND/implement running its default,
   reads and writes no route cache and never runs agent-routing. A first
   prompt launches the selected route with the text as brief, --repo

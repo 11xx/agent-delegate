@@ -11,17 +11,21 @@
 //! resolved path of the routing program and the repository it answers from,
 //! as `agent-routing root` prints it. A front uses a cache only when that
 //! source is its own; a cache another source wrote, a fixture routing a probe
-//! ran, say, is ignored as if there were none. A session is answered from a
-//! cache of its own source whenever one exists, however old, without waiting
-//! on routing. A cache an hour old or older, or one whose `route_version`
-//! differs from what a prompt's route resolution reports, is refreshed from
-//! routing in the background, bounded by a minute, and the refreshed list
-//! serves the next session. A refresh still running when the process ends is
-//! abandoned, and the cache is only ever replaced whole. Identifying the
-//! routing source, once per front, and fetching the list each wait up to
-//! five seconds, so with no usable cache a session waits for routing up to
-//! ten seconds and fails with the cause after that, or when routing fails.
-//! A route a client selects, or a loaded session records, that the cached
+//! ran, say, is ignored as if there were none.
+//!
+//! Every session asks routing for its list as it opens, so a route routing
+//! lists is offered by the next session that opens. The cache is what a
+//! session falls back on: when routing fails, or has not answered within two
+//! seconds, the session is answered from a cache of its own source, however
+//! old, and the list is fetched again in the background, bounded by a
+//! minute, for the next session. A cache whose `route_version` differs from
+//! what a prompt's route resolution reports is refreshed the same way. A
+//! refresh still running when the process ends is abandoned, and the cache
+//! is only ever replaced whole. Identifying the routing source, once per
+//! front, and fetching the list with no usable cache each wait up to five
+//! seconds, so with no usable cache a session waits for routing up to ten
+//! seconds and fails with the cause after that, or when routing fails.
+//! A route a client selects, or a loaded session records, that the session's
 //! list lacks is looked up in routing's list first, within the same bound,
 //! and is refused only when routing does not list it either, naming the
 //! `route_version` the list came from.
@@ -32,7 +36,7 @@
 //! reads and writes no cache and never runs the routing program.
 
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -47,8 +51,8 @@ use super::subprocess::{self, Stopped};
 
 pub const ROUTES_SCHEMA: &str = "agent-routing-routes/1";
 const CACHE_SCHEMA: &str = "agent-delegate-acp-routes/1";
-/// The age at which a cached catalog is refreshed in the background.
-const CACHE_REFRESH_AGE_MINUTES: i64 = 60;
+/// How long a session with a cache to fall back on waits for routing.
+const CURRENT_DEADLINE: Duration = Duration::from_secs(2);
 /// How long a session with no cache waits for routing.
 const UNCACHED_DEADLINE: Duration = Duration::from_secs(5);
 /// How long a background refresh waits for routing.
@@ -374,23 +378,25 @@ impl CatalogSource {
         Self::new("agent-routing", default_cache_path())
     }
 
-    /// The catalog a new or loaded session offers: the cache when there is
-    /// one, refreshed behind it when it is old; otherwise routing's answer.
-    /// Unrouted, the installed backends, and no cache is read or written.
+    /// The catalog a new or loaded session offers: routing's answer now, or,
+    /// when routing fails or is slower than the short wait, the cache, with
+    /// the list fetched again behind it. Unrouted, the installed backends,
+    /// and no cache is read or written.
     pub fn load(&self) -> Result<Catalog> {
         if let crate::Routing::Unrouted(cause) = self.routing()? {
             return Ok(Catalog::installed_backends(cause));
         }
-        if let Some(cache) = self.read_cache() {
-            let age = Utc::now() - cache.fetched_at;
-            if age < ChronoDuration::zero()
-                || age >= ChronoDuration::minutes(CACHE_REFRESH_AGE_MINUTES)
-            {
-                self.refresh_in_background();
-            }
-            return Ok(cache.catalog);
-        }
-        self.fetch(UNCACHED_DEADLINE)
+        let Some(cache) = self.read_cache() else {
+            return self.fetch(UNCACHED_DEADLINE);
+        };
+        self.fetch(CURRENT_DEADLINE).or_else(|error| {
+            subprocess::diagnostic(&format!(
+                "route catalog served from the cache of route_version {}: {error:#}",
+                cache.catalog.route_version
+            ));
+            self.refresh_in_background();
+            Ok(cache.catalog)
+        })
     }
 
     /// Refresh the cache in the background when it holds another

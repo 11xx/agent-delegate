@@ -1004,13 +1004,17 @@ cached in `${XDG_CACHE_HOME:-~/.cache}/agent-delegate/acp/routes.json` with
 the routing source that produced it: the resolved path of the routing
 program and the repository `agent-routing root` names. A front uses the
 cache only when that source is its own, and ignores one another routing
-wrote. It answers from its own source's cache however old it is, refreshed
-in the background once it is an hour old or when a launch resolves a newer
-routing version. Asking routing has two steps, each given five seconds:
-identifying the routing source, which a front does once, and fetching the
-list. So with no usable cache a new session waits at most ten seconds for
-routing and then fails naming the cause. A route a client selects, or a
-loaded session records, that the cached list lacks is looked up in
+wrote. Every session asks routing for the list as it opens, so a route
+routing gains is offered by the next session that opens. The cache is the
+fallback: when routing fails, or has not answered within two seconds, the
+session is answered from its own source's cache however old it is, and the
+list is fetched again in the background for the next session, as it is when
+a launch resolves a newer routing version. With no usable cache, asking
+routing has two steps, each given five seconds: identifying the routing
+source, which a front does once, and fetching the list. So a new session
+then waits at most ten seconds for routing and fails naming the cause. A
+route a client selects, or a loaded session records, that the session's
+list lacks is looked up in
 routing's list first, within the same bound, and is refused only when
 routing does not list it either; the refusal names the route and the
 `route_version` the list came from.

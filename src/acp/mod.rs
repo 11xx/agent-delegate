@@ -28,13 +28,14 @@
 //!   authentication, filesystem, terminal or MCP transport capability.
 //! - `session/new`: a new session id and the config options. It records
 //!   nothing under the state directory and starts nothing, so a client may
-//!   call `initialize` and `session/new` as a health probe. It answers from
-//!   the route catalog's cache whenever one its own routing source wrote
-//!   exists, however old, without waiting on routing; with no such cache it
-//!   waits for routing up to ten seconds, five to identify the routing
-//!   source and five for its list, and fails with the cause after that
-//!   ([`catalog`]). A selected or recorded route the cached list lacks
-//!   is looked up in routing's list before it is refused.
+//!   call `initialize` and `session/new` as a health probe. It asks routing
+//!   for the route list, and when routing fails or takes more than two
+//!   seconds it answers from the route catalog's cache its own routing
+//!   source wrote, however old; with no such cache it waits for routing up
+//!   to ten seconds, five to identify the routing source and five for its
+//!   list, and fails with the cause after that ([`catalog`]). A selected or
+//!   recorded route the session's list lacks is looked up in routing's list
+//!   before it is refused.
 //! - Config options: a select `id: "model"`, `category: "model"`, whose
 //!   values are the launchable routes routing allows, with current value
 //!   `""` until the session selects a route; and a select `id: "tools"`,
