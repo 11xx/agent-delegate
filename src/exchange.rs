@@ -267,7 +267,7 @@ impl Stores {
     }
 
     // Boundary locations need identity and a locator, not normalized turns.
-    fn boundary_session(
+    pub(crate) fn boundary_session(
         &self,
         harness: &str,
         query: &str,
@@ -293,6 +293,36 @@ impl Stores {
             session.id().to_owned(),
             session.locator().map(PathBuf::from),
         ))
+    }
+
+    /// The native stores of `harness` these stores read, as discovery names
+    /// them.
+    pub(crate) fn native_stores(&self, harness: &str) -> Vec<agent_tapes_discovery::NativeStore> {
+        self.native_stores
+            .iter()
+            .filter(|store| store.harness().as_str() == harness)
+            .cloned()
+            .collect()
+    }
+
+    /// The recording of a run without a usable boundary, and whether another
+    /// run may share it: one whose session is the same or whose own session
+    /// cannot be established.
+    pub(crate) fn unbounded_session(
+        &self,
+        paths: &crate::RunPaths,
+        meta: &crate::RunMeta,
+    ) -> Result<(PathBuf, bool)> {
+        let located = locate_run_session(self.run_backends(meta)?, meta)?;
+        let path = located
+            .session
+            .source
+            .location
+            .as_ref()
+            .map(|location| PathBuf::from(&location.locator))
+            .ok_or_else(|| anyhow!("the run's session has no recording file"))?;
+        let scan = self.session_peers(paths, meta, &located, None)?;
+        Ok((path, !scan.runs.is_empty() || scan.unknown.is_some()))
     }
 
     /// The accounting bases tapes' readers of `harness` can attach to a
@@ -677,6 +707,11 @@ impl std::fmt::Display for ExecutorMismatch {
 }
 impl std::error::Error for ExecutorMismatch {}
 
+/// The boundary a run's files hold belongs to another executor's turn.
+pub(crate) fn is_executor_mismatch(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ExecutorMismatch>().is_some()
+}
+
 /// A session's usage and, when spans were asked for, the same read divided
 /// into them. A span read that fails leaves the session's figure standing.
 pub struct SessionRead {
@@ -829,30 +864,30 @@ fn locate_run_session(backends: &[Box<dyn Backend>], meta: &crate::RunMeta) -> R
 /// A fork can relocate inherited records, so its last inherited record id
 /// complements the byte position in the parent recording.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct RunBoundary {
-    schema: String,
-    backend: String,
-    session_id: Option<String>,
-    path: Option<PathBuf>,
-    offset: u64,
+pub(crate) struct RunBoundary {
+    pub(crate) schema: String,
+    pub(crate) backend: String,
+    pub(crate) session_id: Option<String>,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) offset: u64,
     #[serde(default)]
-    after_record: Option<String>,
+    pub(crate) after_record: Option<String>,
     #[serde(default)]
-    record_mode: bool,
+    pub(crate) record_mode: bool,
     #[serde(default)]
-    end_record: Option<String>,
+    pub(crate) end_record: Option<String>,
     #[serde(default)]
-    started_at: Option<DateTime<Utc>>,
+    pub(crate) started_at: Option<DateTime<Utc>>,
     #[serde(default)]
-    unavailable: Option<String>,
+    pub(crate) unavailable: Option<String>,
     #[serde(default)]
-    turn_id: Option<String>,
+    pub(crate) turn_id: Option<String>,
     #[serde(default)]
-    end: Option<u64>,
+    pub(crate) end: Option<u64>,
     #[serde(default)]
-    end_path: Option<PathBuf>,
+    pub(crate) end_path: Option<PathBuf>,
     #[serde(default)]
-    ended_at: Option<DateTime<Utc>>,
+    pub(crate) ended_at: Option<DateTime<Utc>>,
 }
 
 const BOUNDARY_SCHEMA: &str = "agent-delegate-exchange-boundary/1";
@@ -885,7 +920,7 @@ fn read_stamped(
     Ok((bytes, (name, stamp)))
 }
 
-fn run_boundary(paths: &crate::RunPaths, meta: &crate::RunMeta) -> Result<RunBoundary> {
+pub(crate) fn run_boundary(paths: &crate::RunPaths, meta: &crate::RunMeta) -> Result<RunBoundary> {
     read_boundary(paths, meta).map(|(boundary, _)| boundary)
 }
 
@@ -955,7 +990,7 @@ impl std::fmt::Display for BoundaryAbsent {
 }
 impl std::error::Error for BoundaryAbsent {}
 
-fn is_boundary_absent(error: &anyhow::Error) -> bool {
+pub(crate) fn is_boundary_absent(error: &anyhow::Error) -> bool {
     error.downcast_ref::<BoundaryAbsent>().is_some()
         || error.chain().any(|cause| {
             cause
@@ -1075,7 +1110,7 @@ fn store_of(paths: &crate::RunPaths) -> Result<crate::RunStore> {
     ))
 }
 
-fn record_id(value: &Value) -> Option<&str> {
+pub(crate) fn record_id(value: &Value) -> Option<&str> {
     [
         value.get("uuid"),
         value.get("id"),

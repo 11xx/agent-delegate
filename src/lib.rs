@@ -42,6 +42,7 @@ mod store;
 pub mod subscription;
 pub mod swarm;
 mod terminal;
+pub mod timeline;
 pub mod usage;
 pub mod user_unit;
 mod watch;
