@@ -1821,3 +1821,46 @@ fn pending_json_refuses_an_unreadable_log() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty(), "{output:?}");
 }
+
+/// A matching completion watch does not refuse wait while admission is queued.
+/// Rejects treating the absence of a queued backend as an observed first artifact.
+#[test]
+fn queued_wait_keeps_waiting_with_a_matching_completion_watch() {
+    let fixture = Fixture::new();
+    let cap = fixture
+        .command()
+        .args(["admission", "caps", "backend", "claude", "0"])
+        .output()
+        .unwrap();
+    assert!(cap.status.success(), "{cap:?}");
+    let handle = fixture.launch(&[], None);
+    let paths = fixture.paths(&handle);
+    let mut watcher = fixture.arm_live_watch(&paths, "watch-queued");
+    let wait = fixture
+        .command()
+        .env("CODEX_THREAD_ID", "watch-queued")
+        .args(["wait", &handle, "--timeout", "1", "--json"])
+        .output()
+        .unwrap();
+    let cap = fixture
+        .command()
+        .args(["admission", "caps", "backend", "claude", "1"])
+        .output()
+        .unwrap();
+    assert!(cap.status.success(), "{cap:?}");
+    fixture.finish(&handle);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while watcher.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "queued completion watcher did not finish"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        wait.status.code(),
+        Some(124),
+        "{}",
+        String::from_utf8_lossy(&wait.stderr)
+    );
+}

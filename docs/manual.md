@@ -251,8 +251,9 @@ The ledger is `host-admission.json` under
 `${XDG_STATE_HOME:-$HOME/.local/state}/agent-delegate/pools`, or the directory
 named by `AGENT_DELEGATE_ADMISSION_DIR`. Separate state stores on the host must
 name that same admission directory to share caps and memory accounting.
-Each waiting supervisor owns a ticket identified by PID and process start
-time. A reader of the queue concludes a dead waiter as `launch-failed`, removes
+Each waiting supervisor owns a ticket identified by kernel boot, PID and process
+start time. New tickets require a readable `/proc/sys/kernel/random/boot_id`. A boot change concludes queued tickets even when PID/start ticks
+are reused; unconcluded previously admitted runs end as `executor-lost`. A reader of the queue concludes a dead waiter as `launch-failed`, removes
 its place and starts no replacement. A per-run owner lock prevents duplicate
 supervisors, and the backend's launch fence protects startup and reroute
 reconciliation. Exit, enqueue and retune events wake waiters; memory counters

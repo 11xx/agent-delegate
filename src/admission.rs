@@ -51,6 +51,8 @@ pub struct Entry {
     pub position: Option<usize>,
     pub waiter_pid: u32,
     pub waiter_start_time_ticks: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiter_boot_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -84,6 +86,16 @@ pub fn directory() -> Result<PathBuf> {
                 .join(".local/state"),
         );
     Ok(state.join("agent-delegate/pools"))
+}
+
+fn boot_id() -> Result<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .context("read kernel boot identity")?;
+    let id = id.trim();
+    if id.is_empty() {
+        bail!("kernel boot identity is unavailable");
+    }
+    Ok(id.to_owned())
 }
 
 fn lock(path: &Path, nonblocking: bool) -> Result<File> {
@@ -150,11 +162,43 @@ fn ordered(ledger: &Ledger) -> Vec<usize> {
 }
 
 fn reconcile(ledger: &mut Ledger) -> Result<()> {
+    let boot = boot_id()?;
     for entry in &mut ledger.entries {
         if !matches!(entry.phase, Phase::Queued | Phase::Admitted) {
             continue;
         }
         let run = paths(entry)?;
+        if entry.waiter_boot_id.as_deref().is_some_and(|id| id != boot) {
+            let queued = entry.phase == Phase::Queued;
+            match run.try_launch_fence() {
+                Ok(Some(_fence)) => {
+                    if let Err(error) = terminal(
+                        &run,
+                        if queued {
+                            "launch-failed"
+                        } else {
+                            "executor-lost"
+                        },
+                        "recorded owner belongs to a previous host boot",
+                    ) {
+                        if entry.dir.try_exists()? {
+                            return Err(error);
+                        }
+                    }
+                }
+                Ok(None) => continue,
+                Err(error) if entry.dir.try_exists()? => return Err(error),
+                Err(_) => {}
+            }
+            entry.phase = if queued {
+                Phase::WaiterLost
+            } else {
+                Phase::Finished
+            };
+            entry.reason = "recorded owner belongs to a previous host boot".into();
+            entry.position = None;
+            continue;
+        }
         if entry.phase == Phase::Queued && !entry.dir.try_exists()? {
             entry.phase = Phase::WaiterLost;
             entry.reason = "queued run directory disappeared".into();
@@ -366,6 +410,7 @@ pub fn enroll(paths: &RunPaths) -> Result<()> {
             waiter_pid: pid,
             waiter_start_time_ticks: crate::process::process_start_time_ticks(pid)
                 .context("read admission owner start time")?,
+            waiter_boot_id: Some(boot_id()?),
         };
         ledger.next_sequence = ledger
             .next_sequence
@@ -459,6 +504,7 @@ pub fn acquire(paths: &RunPaths, mut announce: impl FnMut(&str)) -> Result<Permi
         }
         let pid = std::process::id();
         entry.waiter_pid = pid;
+        entry.waiter_boot_id = Some(boot_id()?);
         entry.waiter_start_time_ticks =
             crate::process::process_start_time_ticks(pid).context("read waiter start time")?;
         Ok(())
@@ -676,6 +722,7 @@ pub fn preflight(
                 position: None,
                 waiter_pid: 0,
                 waiter_start_time_ticks: 0,
+                waiter_boot_id: None,
             };
             if let Some(reason) = cap_reason(ledger, &entry) {
                 bail!("{reason}");
@@ -706,7 +753,9 @@ pub fn preflight(
 /// A scope helper belongs to a live admitted supervisor and executes only once.
 pub(crate) fn scope_owner(paths: &RunPaths) -> Result<File> {
     let entry = local(paths)?.context("scope helper has no admission ticket")?;
+    let boot = boot_id()?;
     if entry.phase != Phase::Admitted
+        || entry.waiter_boot_id.as_deref().is_some_and(|id| id != boot)
         || !crate::process::recorded_process_alive(entry.waiter_pid, entry.waiter_start_time_ticks)
         || paths.read_exit_unchecked()?.is_some()
     {

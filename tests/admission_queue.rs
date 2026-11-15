@@ -642,3 +642,47 @@ fn a_missing_dead_waiter_directory_does_not_block_the_host_queue() {
     q.finish(&next);
     assert_eq!(q.started(), ["next"]);
 }
+
+/// A stale kernel boot cannot lend its queue place to a reused live PID.
+/// Rejects accepting PID/start ticks without the retained boot identity.
+#[test]
+fn a_waiter_from_a_previous_boot_cannot_hold_a_queue_place() {
+    use std::os::fd::AsRawFd;
+    let q = Queue::new();
+    q.cap("backend", "pi", "0");
+    let old = q.run("previous-boot", "success", &[]);
+    let dir = q.0.root.join("state/agent-delegate/pools");
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("host-admission.lock"))
+        .unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let file = dir.join("host-admission.json");
+    let mut ledger: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let entry = ledger["entries"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["handle"] == old)
+        .unwrap();
+    entry["waiter_boot_id"] = json!("invented-prior-boot");
+    fs::write(file, serde_json::to_vec(&ledger).unwrap()).unwrap();
+    drop(lock);
+    let ledger = q.good(&["admission"]);
+    let entry = ledger["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["handle"] == old)
+        .unwrap();
+    assert_eq!(
+        entry["phase"], "waiter-lost",
+        "a waiter from another boot retained its place: {entry}"
+    );
+    let exit: Value = serde_json::from_slice(&fs::read(q.dir(&old).join("exit")).unwrap()).unwrap();
+    assert_eq!(exit["kind"], "launch-failed");
+    q.cap("backend", "pi", "1");
+    let next = q.run("next", "success", &[]);
+    q.finish(&next);
+    assert_eq!(q.started(), ["next"]);
+}

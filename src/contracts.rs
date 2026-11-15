@@ -231,7 +231,8 @@ next_sequence (monotonically increasing), and entries. Each entry has dir
 (absolute run directory), handle, backend, repository (canonical path), priority
 (signed integer), sequence, enqueued_at (UTC), phase (queued, admitted,
 cancelled, waiter-lost, finished), reason, position (one-based among queued
-entries, null otherwise), waiter_pid and waiter_start_time_ticks. A run's
+entries, null otherwise), waiter_pid, waiter_start_time_ticks and optional
+waiter_boot_id (the kernel boot identity; absent in unrecorded tickets). A run's
 admission.json projects its entry; admission-request.json records priority,
 no_wait, memory_overcommit and budget (the selected memory Budget). A plain
 admission-warning file retains a memory-registration warning for the launcher. The host
@@ -241,7 +242,9 @@ A queued Arc launch is dispatched; known native session IDs bind only after
 backend startup. Cancellation or waiter loss before startup binds no executor.
 Queued supervisors hold no resource lease. A dead waiter is concluded
 launch-failed by the next queue reader, without restarting its backend; its
-place is removed. One owner lock per run prevents duplicate supervision and
+place is removed. A recorded kernel boot change retires queued waiters even
+when PID and start ticks are reused; unconcluded admitted runs end executor-lost.
+One owner lock per run prevents duplicate supervision and
 the backend launch fence protects startup. A scope helper verifies its live
 admitted supervisor and holds .scope-owner.lock through execution. Waiters wake on retained filesystem
 events and recheck memory counters and process death within a second. Read
