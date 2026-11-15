@@ -202,9 +202,9 @@ enum Command {
         after_help = "Harness adapters discover runs with attach and run follow as a native task. follow reads the newest 40 Timeline items and then the subscription's new items: operator prompts and assistant messages by default, complete and terminal-safe. --tools adds reasoning, tool calls and results, exactly as exchange --tools selects them. Lifecycle observations retain log order separately from recording order. Queued events include reason and position. Unchanged recordings are not read again. Failed recordings produce a typed availability notice while lifecycle completion remains authoritative. The final timeline drain precedes the summary, queued automatic follow-up outcomes and acknowledgement. --json emits agent-delegate-follow/2 lines with typed item data. It exits with the child's status for terminal kind exited (including legacy kindless records), or 126 for every other terminal kind, including cancelled, executor-lost and launch-failed. Summary and JSON status remain the child's status. Hosted runs use provider observations every --poll-seconds, returning 0 for turn-ended, 1 for turn-failed, 126 for archived/refused/not-created and 69 for unobservable."
     )]
     Follow(NativeFollowArgs),
-    /// Discover live and pending terminal runs needing native harness tasks.
+    /// Discover runs needing native harness tasks, or their ended results.
     #[command(
-        after_help = "Harness adapters discover runs with attach and register each follow argv as a native task. agent-delegate-attach/1 JSON lines select live runs and unacknowledged terminal runs assigned to the matching explicit consumer, regardless of completion time; runs without an explicit consumer must have completed since this adapter consumer's first attach. A held follower claim excludes the run for this consumer. Each handle appears once per invocation."
+        after_help = "Harness adapters discover runs with attach and register each follow argv as a native task. agent-delegate-attach/1 JSON lines select live runs and unacknowledged terminal runs assigned to the matching explicit consumer, regardless of completion time; runs without an explicit consumer must have completed since this adapter consumer's first attach. A held follower claim excludes the run for this consumer. Each handle appears once per invocation. A terminal result still pending 24 hours after its run ended is settled for the consumer as expired and named in one agent-delegate-attach-expired/1 line. --results emits agent-delegate-result/1 lines carrying each ended run's follow summary and acknowledges each result as it offers it, so a result is offered once; a result wait already took is settled as collected."
     )]
     Attach(AttachArgs),
     /// Print ordered run events as JSON lines.
@@ -1118,9 +1118,14 @@ struct AttachArgs {
     /// Native task consumer whose live follower claims suppress rows.
     #[arg(long, value_name = "NAME")]
     consumer: String,
-    /// Keep emitting new native task rows until stopped, once per handle.
+    /// Keep emitting until stopped, once per handle.
     #[arg(long)]
     follow: bool,
+    /// Offer each ended run's terminal summary as an agent-delegate-result/1
+    /// line instead of a row, acknowledging it for the consumer: a live run
+    /// is offered when it ends, and a hosted run never.
+    #[arg(long)]
+    results: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1827,6 +1832,11 @@ fn run_cli() -> Result<Option<i32>> {
                 args.caller_harness.as_deref(),
                 &args.caller_session,
                 &args.consumer,
+                if args.results {
+                    agent_delegate::follow::Offer::Results
+                } else {
+                    agent_delegate::follow::Offer::Rows
+                },
                 args.follow,
                 &mut CliStdout::lock(),
             )?;

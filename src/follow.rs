@@ -17,6 +17,22 @@ use crate::{RunMeta, RunPaths, RunStore};
 
 pub const FOLLOW_SCHEMA: &str = "agent-delegate-follow/2";
 pub const ATTACH_SCHEMA: &str = "agent-delegate-attach/1";
+pub const RESULT_SCHEMA: &str = "agent-delegate-result/1";
+pub const EXPIRED_SCHEMA: &str = "agent-delegate-attach-expired/1";
+/// How long after a run ends its unacknowledged result is still offered.
+pub const OFFER_WINDOW_HOURS: i64 = 24;
+
+/// What `attach` offers a consumer for each run it selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    /// A `follow` argv for each live run and each pending terminal one, to
+    /// register as a native task.
+    Rows,
+    /// The terminal summary of each ended run, to hand to the session as one
+    /// message. A live run is offered when it ends. Offering a result
+    /// acknowledges it for the consumer, so it is offered once.
+    Results,
+}
 const TOOL_INTERVAL: Duration = Duration::from_secs(10);
 
 fn claim_path(paths: &RunPaths, consumer: &str) -> std::path::PathBuf {
@@ -755,21 +771,32 @@ fn hosted_summary(
 /// of the runs the caller `session` dispatched: of its `harness` when named,
 /// and with a consumer of record only when that consumer is the session in
 /// `harness`, or, unnamed, in the harness this process's environment names.
+///
+/// A terminal result still pending [`OFFER_WINDOW_HOURS`] after its run ended
+/// is not offered: it is settled for the consumer as `expired`, and each scan
+/// that settles any names them in one [`EXPIRED_SCHEMA`] line. Under
+/// [`Offer::Results`] offering a result acknowledges it for the consumer, a
+/// result `wait` or explicit collection already took is settled as
+/// `collected` and not offered, a live run is offered once it ends, and a
+/// hosted run never is.
 pub fn attach(
     store: &RunStore,
     harness: Option<&str>,
     session: &str,
     consumer: &str,
+    offer: Offer,
     keep_following: bool,
     out: &mut impl Write,
 ) -> Result<()> {
     fs::create_dir_all(store.runs_dir())?;
     let watermark = events::attach_watermark(store, consumer)?;
     let monitor = EventMonitor::new(&store.runs_dir())?;
+    let stores = Stores::from_env();
     let mut candidates: BTreeMap<String, (RunPaths, Cursor, Option<RunEvent>)> = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut pending = store.list_paths()?;
     loop {
+        let mut expired = Vec::new();
         for paths in pending.drain(..) {
             if seen.contains(&paths.handle) || candidates.contains_key(&paths.handle) {
                 continue;
@@ -815,6 +842,11 @@ pub fn attach(
             if !selected || is_followed(paths, consumer)? {
                 continue;
             }
+            let mut result = None;
+            if hosted.is_some() && offer == Offer::Results {
+                seen.insert(handle.clone());
+                continue;
+            }
             if let Some(hosted) = hosted
                 .as_ref()
                 .filter(|hosted| hosted.effective().state.is_final())
@@ -829,7 +861,7 @@ pub fn attach(
                     continue;
                 }
             } else if paths.exit.exists() {
-                let Some(_) = events::pending(paths, consumer)? else {
+                let Some(terminal) = events::pending(paths, consumer)? else {
                     continue;
                 };
                 let Some(exit) = paths.read_exit()? else {
@@ -838,6 +870,46 @@ pub fn attach(
                 if consumer_of_record.is_none() && exit.end_timestamp < watermark {
                     continue;
                 }
+                let age = chrono::Utc::now() - exit.end_timestamp;
+                if age > chrono::Duration::hours(OFFER_WINDOW_HOURS) {
+                    if events::settle(paths, consumer, "expired")? {
+                        expired.push(handle.clone());
+                    }
+                    seen.insert(handle.clone());
+                    continue;
+                }
+                if offer == Offer::Results {
+                    if matches!(
+                        events::delivery(paths, events::COLLECT_CONSUMER)?,
+                        events::Delivery::Acknowledged(_)
+                    ) {
+                        events::settle(paths, consumer, "collected")?;
+                        seen.insert(handle.clone());
+                        continue;
+                    }
+                    let mut text = Vec::new();
+                    summary(
+                        &mut text,
+                        &stores,
+                        paths,
+                        &paths.read_meta()?,
+                        &terminal,
+                        &Progress::default(),
+                        false,
+                    )?;
+                    // The acknowledgement is the claim on the result: of
+                    // concurrent invocations exactly one offers it.
+                    if crate::delivery::take(paths, consumer, "attach --results")?.is_none() {
+                        seen.insert(handle.clone());
+                        continue;
+                    }
+                    result = Some((
+                        String::from_utf8_lossy(&text).trim_end().to_owned(),
+                        exit.end_timestamp,
+                    ));
+                }
+            } else if offer == Offer::Results {
+                continue;
             }
             let data = &event.data;
             let label = data["label"].as_str().unwrap_or(handle);
@@ -851,15 +923,30 @@ pub fn attach(
                 arc.as_str()
                     .map_or(String::new(), |arc| format!(" · {arc}"))
             );
+            let line = match result {
+                Some((summary, ended_at)) => {
+                    json!({"schema": RESULT_SCHEMA, "handle": handle, "label": label,
+                    "model": model, "effort": effort, "backend": data["backend"], "arc_change": arc, "title": title,
+                    "ended_at": ended_at, "summary": summary})
+                }
+                None => {
+                    json!({"schema": ATTACH_SCHEMA, "handle": handle, "label": label, "model": model, "effort": effort,
+                    "backend": data["backend"], "arc_change": arc, "title": title,
+                    "argv": ["agent-delegate", "follow", handle, "--consumer", consumer]})
+                }
+            };
+            writeln!(out, "{line}")?;
+            out.flush()?;
+            seen.insert(handle.clone());
+        }
+        if !expired.is_empty() {
             writeln!(
                 out,
                 "{}",
-                json!({"schema": ATTACH_SCHEMA, "handle": handle, "label": label, "model": model, "effort": effort,
-                "backend": data["backend"], "arc_change": arc, "title": title,
-                "argv": ["agent-delegate", "follow", handle, "--consumer", consumer]})
+                json!({"schema": EXPIRED_SCHEMA, "consumer": consumer, "count": expired.len(),
+                    "window_hours": OFFER_WINDOW_HOURS, "handles": expired})
             )?;
             out.flush()?;
-            seen.insert(handle.clone());
         }
         candidates.retain(|handle, (_, _, dispatch)| {
             !seen.contains(handle)

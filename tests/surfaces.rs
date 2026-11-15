@@ -1037,6 +1037,136 @@ fn native_attach_recovers_unacknowledged_terminal_runs_since_first_attach() {
     .is_empty());
 }
 
+/// The JSON lines an `attach` invocation printed.
+fn attach_lines(fixture: &Fixture, consumer: &str, extra: &[&str]) -> Vec<Value> {
+    let mut args = vec!["attach", "--caller-session", "mine", "--consumer", consumer];
+    args.extend_from_slice(extra);
+    let output = run(fixture, &args);
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// Claim: `attach --results` offers a run only once it has ended, as the
+/// summary `follow` prints, and offering it acknowledges the consumer, so no
+/// later invocation offers it again. Rejects a live run offered as a result,
+/// and a result every attach offers again.
+#[test]
+fn attach_results_offer_an_ended_run_exactly_once() {
+    let fixture = Fixture::new();
+    let args = ["--caller-harness", "claude", "--caller-session", "mine"];
+    assert!(attach_lines(&fixture, "lead", &["--results"]).is_empty());
+    let gate = fixture.root.join("attach-gate");
+    let handle = fixture.launch(&args, Some(&gate));
+    assert!(
+        attach_lines(&fixture, "lead", &["--results"]).is_empty(),
+        "a live run was offered as a result"
+    );
+    assert_eq!(
+        attach_lines(&fixture, "lead", &[])[0]["schema"],
+        "agent-delegate-attach/1"
+    );
+    fs::write(&gate, "").unwrap();
+    fixture.await_terminal(&handle);
+    stage_writers::settle(&fixture.paths(&handle).dir);
+    let lines = attach_lines(&fixture, "lead", &["--results"]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["schema"], "agent-delegate-result/1");
+    assert_eq!(lines[0]["handle"], handle.as_str());
+    let summary = lines[0]["summary"].as_str().unwrap();
+    assert!(summary.starts_with("exited · status: 0 · "), "{summary}");
+    assert!(summary.contains("\nresult: done\n"), "{summary}");
+    assert!(lines[0].get("argv").is_none());
+    assert!(matches!(
+        events::delivery(&fixture.paths(&handle), "lead").unwrap(),
+        events::Delivery::Acknowledged(_)
+    ));
+    assert!(attach_lines(&fixture, "lead", &["--results"]).is_empty());
+    assert!(attach_lines(&fixture, "lead", &[]).is_empty());
+}
+
+/// Claim: a result `wait` already took is settled for the consumer as
+/// `collected` and never offered. Rejects a second delivery of a result the
+/// lead collected itself.
+#[test]
+fn attach_results_settle_a_collected_result_without_offering_it() {
+    let fixture = Fixture::new();
+    let args = ["--caller-harness", "claude", "--caller-session", "mine"];
+    assert!(attach_lines(&fixture, "lead", &["--results"]).is_empty());
+    let handle = fixture.launch(&args, None);
+    fixture.finish(&handle);
+    assert!(attach_lines(&fixture, "lead", &["--results"]).is_empty());
+    let events::Delivery::Acknowledged(event) =
+        events::delivery(&fixture.paths(&handle), "lead").unwrap()
+    else {
+        panic!("the collected result stayed pending for the consumer");
+    };
+    assert_eq!(event.data["reason"], "collected");
+}
+
+/// Claim: a result still pending a day after its run ended is settled as
+/// `expired`, named once in an `agent-delegate-attach-expired/1` line, and
+/// offered neither as a row nor as a result, then or later. Rejects an old
+/// result offered again by every attach.
+#[test]
+fn attach_expires_a_result_pending_past_the_offer_window() {
+    for extra in [&[][..], &["--results"][..]] {
+        let fixture = Fixture::new();
+        let args = ["--caller-harness", "claude", "--caller-session", "mine"];
+        assert!(attach_lines(&fixture, "lead", extra).is_empty());
+        let old = fixture.launch(&args, None);
+        fixture.await_terminal(&old);
+        let fresh = fixture.launch(&args, None);
+        fixture.await_terminal(&fresh);
+        for handle in [&old, &fresh] {
+            stage_writers::settle(&fixture.paths(handle).dir);
+        }
+        let backdate = |path: &Path, field: &str, hours: i64| {
+            let mut value: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            value[field] = json!(chrono::Utc::now() - chrono::Duration::hours(hours));
+            fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+        };
+        backdate(&fixture.paths(&old).exit, "end_timestamp", 25);
+        let watermark = fs::read_dir(fixture.state.join("agent-delegate"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                name.starts_with(".attach-") && name.ends_with(".json")
+            })
+            .unwrap();
+        backdate(&watermark, "timestamp", 48);
+        let lines = attach_lines(&fixture, "lead", extra);
+        let expired: Vec<_> = lines
+            .iter()
+            .filter(|line| line["schema"] == "agent-delegate-attach-expired/1")
+            .collect();
+        assert_eq!(expired.len(), 1, "{lines:?}");
+        assert_eq!(expired[0]["count"], 1);
+        assert_eq!(expired[0]["handles"], json!([old]));
+        let offered: Vec<_> = lines
+            .iter()
+            .filter(|line| line["schema"] != "agent-delegate-attach-expired/1")
+            .map(|line| line["handle"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(offered, std::slice::from_ref(&fresh), "{lines:?}");
+        let events::Delivery::Acknowledged(event) =
+            events::delivery(&fixture.paths(&old), "lead").unwrap()
+        else {
+            panic!("the expired result stayed pending");
+        };
+        assert_eq!(event.data["reason"], "expired");
+        let again = attach_lines(&fixture, "lead", extra);
+        assert!(
+            again.iter().all(|line| line["handle"] == fresh.as_str()),
+            "{again:?}"
+        );
+    }
+}
+
 #[test]
 fn attach_recovered_terminal_uses_retained_completion_time() {
     let fixture = Fixture::new();

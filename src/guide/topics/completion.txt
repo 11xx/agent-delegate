@@ -12,11 +12,15 @@ The completion-friendly order is:
      terminal-kind mapping.
      Inspect retained observations with agent-delegate status HANDLE.
 
-Claude Code runs follow as a backgrounded Bash call per run. Codex, pi and
-OpenCode adapters register the same process through their native task or
-extension mechanism. The task lifecycle belongs to the harness; follow owns
-the event stream, consumer acknowledgement and liveness claim. Native task
-registration does not launch another backend.
+Codex, pi and OpenCode adapters register that process through their native
+task or extension mechanism. The task lifecycle belongs to the harness; follow
+owns the event stream, consumer acknowledgement and liveness claim. Native
+task registration does not launch another backend.
+
+Claude Code's adapter registers no task. It reads attach --results --follow,
+which acknowledges the session's consumer as it offers each ended run, and
+submits the run's summary to the session as a message. The run's progress
+and scrollback stay with agent-delegate: status, follow and exchange HANDLE.
 
 A local run dispatched from a Codex thread notifies that thread through the Codex
 queue. run, resume, fork and rerun arm the recorded Codex caller's completion

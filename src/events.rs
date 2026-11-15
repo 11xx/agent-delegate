@@ -1489,6 +1489,9 @@ impl Delivery {
             Self::Pending(terminal) => answer["terminal"] = json!(terminal),
             Self::Acknowledged(event) => {
                 answer["acknowledged"] = json!({"seq": event.seq, "ts": event.ts});
+                if let Some(reason) = event.data.get("reason") {
+                    answer["acknowledged"]["reason"] = reason.clone();
+                }
             }
             Self::Forwarded(handle) => answer["forwarded_to"] = json!(handle),
             Self::NoLog | Self::NoTerminal => {}
@@ -1575,16 +1578,43 @@ pub fn acknowledge(paths: &RunPaths, consumer: &str) -> Result<Option<RunEvent>>
     if !logged {
         return Ok(None);
     }
-    let claimed = claim(paths, consumer, None)?;
+    let claimed = claim(paths, consumer, None, None)?;
     if claimed.is_some() && consumer == COLLECT_CONSUMER {
         crate::daemon::archive_collected(paths)?;
     }
     Ok(claimed)
 }
 
+/// Settle `consumer`'s pending result without the consumer having taken it,
+/// recording why: `expired` for one too old to offer, `collected` for one
+/// `wait` or explicit collection already took. Returns whether this call
+/// settled it.
+pub fn settle(paths: &RunPaths, consumer: &str, reason: &str) -> Result<bool> {
+    let logged = paths
+        .events
+        .try_exists()
+        .with_context(|| format!("look up {}", paths.events.display()))?;
+    Ok(logged && claim(paths, consumer, Some(reason), None)?.is_some())
+}
+
+/// The data of an `acknowledged` event. A `reason` marks a result settled
+/// for the consumer without the consumer taking it.
+fn acknowledgement(consumer: &str, through_seq: u64, reason: Option<&str>) -> Value {
+    let mut data = json!({"consumer": consumer, "through_seq": through_seq});
+    if let Some(reason) = reason {
+        data["reason"] = json!(reason);
+    }
+    data
+}
+
 /// Check that `consumer` is pending and append its acknowledgement under one
 /// hold of the lifecycle lock, so of concurrent claims exactly one appends.
-fn claim(paths: &RunPaths, consumer: &str, deadline: Option<Instant>) -> Result<Option<RunEvent>> {
+fn claim(
+    paths: &RunPaths,
+    consumer: &str,
+    reason: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<Option<RunEvent>> {
     let _lifecycle = lock(&paths.dir.join(".lifecycle.lock"), deadline)?;
     let events = transition(paths, None, false, deadline, Fold::Whole)?.0;
     let Some(terminal) = pending_in(&events, consumer) else {
@@ -1596,7 +1626,7 @@ fn claim(paths: &RunPaths, consumer: &str, deadline: Option<Instant>) -> Result<
         paths,
         Some((
             "acknowledged",
-            json!({"consumer": consumer, "through_seq": terminal.seq}),
+            acknowledgement(consumer, terminal.seq, reason),
         )),
         false,
         deadline,
@@ -1621,7 +1651,7 @@ pub fn acknowledge_best_effort(paths: &RunPaths, consumer: &str) -> bool {
     }
     let mut claimed = false;
     best_effort(paths, || {
-        claimed = claim(paths, consumer, Some(Instant::now() + LOCK_WAIT))?.is_some();
+        claimed = claim(paths, consumer, None, Some(Instant::now() + LOCK_WAIT))?.is_some();
         Ok(())
     });
     claimed

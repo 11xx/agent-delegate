@@ -9,6 +9,16 @@ that adapter consumer's first attach, recorded by a persistent watermark.
 A held follow claim excludes the run for that adapter consumer. Each handle is
 emitted once per invocation with a native task title and exact follow argv.
 --follow watches new dispatches.
+A terminal result still pending 24 hours after its run ended is not offered:
+attach settles it for the consumer as expired, and a scan that settles any
+prints one agent-delegate-attach-expired/1 line with their count and handles.
+attach --results serves an adapter that hands results to its session itself
+and registers no task. It emits one agent-delegate-result/1 line per ended
+run, carrying the summary follow prints. Offering a result acknowledges it
+for the consumer: of every invocation, concurrent or later, exactly one is
+offered a given result, and the adapter that reads the line owns handing it
+on. A live run is offered when it ends, a hosted run never, and a result wait
+or explicit collection took is settled as collected without being offered.
 follow opens the newest 40 Timeline items and follows the subscription's
 items from there. Prose is the default: operator prompts and assistant
 messages, complete and terminal-safe. follow --tools adds reasoning, tool calls

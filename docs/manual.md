@@ -454,8 +454,9 @@ mention a text, and `guide --all` prints every topic. Harness adapters use
 `attach --caller-session SESSION --consumer NAME --follow` to discover live and pending terminal
 runs and register each emitted `follow` argv as a native background or
 extension task. The task exposes compact progress and a terminal summary,
-acknowledges its consumer and exits with the run's status. The guide is the
-point-of-use contract for this workflow.
+acknowledges its consumer and exits with the run's status. An adapter that
+delivers results as messages reads `attach --results` instead. The guide is
+the point-of-use contract for this workflow.
 
 ## Completion watch
 
@@ -3620,6 +3621,23 @@ and the exact `argv` array for the follower. The title combines the label,
 one snapshot. With it, discovery watches new dispatches until stopped. One
 invocation emits each handle at most once and uses its own event-log cursors;
 retained activity from past runs does not need replaying.
+
+A terminal result still pending 24 hours after its run ended is not offered.
+`attach` settles it for the consumer with an `acknowledged` event whose
+`reason` is `expired`, and each scan that settles any prints one
+`agent-delegate-attach-expired/1` object with `consumer`, `count`,
+`window_hours` and `handles`.
+
+`attach --results` serves an adapter that hands results to its session itself
+and registers no task, as Claude Code's does. It emits one
+`agent-delegate-result/1` object per ended run, with the row's fields, the
+run's `ended_at`, and `summary`, the text block `follow` prints, in place of
+`argv`. Offering a result acknowledges it for the consumer, so of every
+invocation, concurrent or later, exactly one is offered a given result; the
+adapter that reads the object owns handing it on, and the result stays
+readable with `status` and `wait`. A live run is offered when it ends and a
+hosted run never. A result `wait` or explicit collection already took is
+settled with reason `collected` and not offered.
 
 `follow HANDLE [--consumer NAME] [--tools] [--json]` holds a per-run, per-consumer flock
 for its lifetime. A retained lock file alone is not a live claim. Two followers

@@ -17,8 +17,8 @@ START A RUN, THEN YIELD
   agent-delegate wait HANDLE --timeout 1800
                                  blocks to the end; prints the run's last
                                  assistant message, or says why there is none
-  Yield your turn once the run is followed: the native task carries its
-  progress and its result. Do not poll it.
+  Yield your turn once the run is followed, or at once in Claude Code, whose
+  adapter hands each result to the session as a message. Do not poll it.
   Topics: completion follow
 
 CHOOSE THE ROUTE
