@@ -1,4 +1,6 @@
 //! The timeline reader over synthetic, isolated native recordings.
+#[path = "common/slice_guard.rs"]
+mod slice_guard;
 use agent_delegate::exchange::Stores;
 use agent_delegate::timeline::{Item, Mark, Timeline, Unreadable, View};
 use agent_delegate::RunStore;
@@ -535,9 +537,10 @@ fn existing_boundary_records_read_as_their_spans() {
     );
 }
 
-/// Claim: a recording that is gone reads as missing and one replaced under
-/// a recorded position as replaced, never as an empty run. Rejects a reader
-/// that shows nothing, or another file's items, for either.
+/// Claim: a recording that is gone reads as missing, one replaced under a
+/// recorded position as replaced, and one rewritten under a stored position
+/// as changed, never as an empty run. Rejects a reader that shows nothing,
+/// or another file's items, for any of them.
 #[test]
 fn missing_and_replaced_recordings_read_as_those_states() {
     let fixture = Fixture::new("claude");
@@ -552,6 +555,7 @@ fn missing_and_replaced_recordings_read_as_those_states() {
     let stores = fixture.stores();
     let timeline = Timeline::run(&stores, &fixture.paths("run"), View::Prose).unwrap();
     let first = timeline.newest(1).unwrap();
+    let original = fs::read_to_string(&fixture.recording).unwrap();
     // Replaced by a shorter file: the recorded end is past its end.
     fs::write(&fixture.recording, fixture.message("z", "user", "other")).unwrap();
     match Timeline::run(&stores, &fixture.paths("run"), View::Prose) {
@@ -561,6 +565,13 @@ fn missing_and_replaced_recordings_read_as_those_states() {
     // A stored position in the replaced file reads as replaced too.
     let error = timeline.before(&first.start, 1).unwrap_err();
     assert_eq!(Unreadable::of(&error).state(), "replaced", "{error:#}");
+    // Rewritten in place, the same length: a stored position's record changed.
+    fs::write(&fixture.recording, &original).unwrap();
+    let timeline = Timeline::run(&stores, &fixture.paths("run"), View::Prose).unwrap();
+    let last = timeline.newest(1).unwrap();
+    fs::write(&fixture.recording, original.replace("a prompt", "A prompt")).unwrap();
+    let error = timeline.after(Some(&last.start), 1).unwrap_err();
+    assert_eq!(Unreadable::of(&error).state(), "changed", "{error:#}");
     fs::remove_file(&fixture.recording).unwrap();
     match Timeline::run(&stores, &fixture.paths("run"), View::Prose) {
         Err(Unreadable::Missing { .. }) => {}

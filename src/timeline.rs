@@ -197,7 +197,10 @@ impl Unreadable {
                         Self::Replaced { reason }
                     }
                     Refusal::InvalidCoordinate { .. } => Self::Changed { reason },
-                    _ => continue,
+                    Refusal::Unavailable { reason } if not_found_reason(reason) => Self::Missing {
+                        reason: reason.clone(),
+                    },
+                    _ => Self::Failed { reason },
                 };
             }
             if let Some(io) = cause.downcast_ref::<std::io::Error>() {
@@ -208,6 +211,11 @@ impl Unreadable {
         }
         Self::failed(error)
     }
+}
+
+/// Whether a store's reason says the recording file is not there.
+fn not_found_reason(reason: &str) -> bool {
+    reason.contains("No such file or directory") || reason.contains("disappeared")
 }
 
 impl std::fmt::Display for Unreadable {
@@ -569,15 +577,30 @@ impl Timeline {
         self.forwards(mark, items)
     }
 
-    /// The timeline's last assistant message, read backwards in prose.
+    /// The run's last assistant message, read from its span in prose.
+    pub fn run_message(stores: &Stores, paths: &RunPaths) -> Result<Option<Message>, Unreadable> {
+        Self::run(stores, paths, View::Prose)?
+            .last_message()
+            .map_err(|error| Unreadable::of(&error))
+    }
+
+    /// The timeline's last assistant message, read backwards in prose: its
+    /// trailing assistant items of one native message, joined. A record
+    /// before them that cannot be read ends the message there.
     pub fn last_message(&self) -> Result<Option<Message>> {
         let prose = self.with_view(View::Prose);
         let mut at: Option<Mark> = None;
         let mut parts: Vec<Item> = Vec::new();
         loop {
             let page = match &at {
-                None => prose.newest(PAGE_ITEMS)?,
-                Some(mark) => prose.before(mark, PAGE_ITEMS)?,
+                None => prose.newest(PAGE_ITEMS),
+                Some(mark) => prose.before(mark, PAGE_ITEMS),
+            };
+            // A record before the message that cannot be read ends it.
+            let page = match page {
+                Ok(page) => page,
+                Err(_) if !parts.is_empty() => return Ok(Some(joined(parts))),
+                Err(error) => return Err(error),
             };
             for item in page.items.iter().rev() {
                 match parts.last() {
@@ -666,7 +689,7 @@ impl Timeline {
         let mut items: Vec<Item> = Vec::new();
         let mut end: Option<Mark> = None;
         let mut pending = false;
-        let mut start;
+        let mut start: Option<Mark> = None;
         let more_before;
         loop {
             let segment = &self.segments[index];
@@ -675,12 +698,21 @@ impl Timeline {
                 (None, Some(end)) => Direction::Before(end),
                 (None, None) => Direction::Tail,
             };
-            let page = self.page(segment, direction, wanted - items.len())?;
+            let page = match self.page(segment, direction, wanted - items.len()) {
+                Ok(page) => page,
+                // A record that cannot be read ends the page before it; the
+                // next page before this one meets it again.
+                Err(_) if !items.is_empty() => {
+                    more_before = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
             if end.is_none() {
                 end = Some(Mark::new(index, &page.end));
                 pending = page.pending_bytes > 0 || page.pending.is_some();
             }
-            start = Mark::new(index, &page.start);
+            start = Some(Mark::new(index, &page.start));
             let mut older = false;
             let mut taken: Vec<Item> = Vec::new();
             for item in page.items.into_iter().rev() {
@@ -725,11 +757,11 @@ impl Timeline {
             at = Some(page.start);
         }
         if let Some(first) = items.first() {
-            start = first.id.clone();
+            start = Some(first.id.clone());
         }
         Ok(Page {
             items,
-            start,
+            start: start.expect("a page was read"),
             end: end.expect("a page was read"),
             more_before,
             more_after: false,
@@ -974,7 +1006,7 @@ fn line_floor(path: &Path, offset: u64) -> Result<u64, Unreadable> {
     if offset > length {
         return Err(Unreadable::Replaced {
             reason: format!(
-                "{} is {length} bytes, shorter than the run's recorded position {offset}",
+                "the recording is {length} bytes, shorter than the run's recorded position {offset} ({})",
                 path.display()
             ),
         });
