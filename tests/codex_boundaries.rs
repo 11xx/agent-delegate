@@ -294,7 +294,6 @@ impl Fixture {
                 rerouted_to: None,
                 stall_reason: None,
                 prompt_on_stdin: true,
-                report_path: None,
                 arc: None,
                 lifecycle: None,
                 hosted: None,

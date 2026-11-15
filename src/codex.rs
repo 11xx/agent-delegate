@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{ChildStdin, ChildStdout};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -138,7 +138,6 @@ fn steer_request(turn: Option<&LiveTurn>, id: &str, text: &str) -> Result<Value>
 struct TurnState {
     thread_id: Option<String>,
     live: Option<LiveTurn>,
-    final_message: Option<String>,
 }
 
 impl TurnState {
@@ -154,18 +153,6 @@ impl TurnState {
                         thread_id: self.thread_id.clone()?,
                         turn_id: id.into(),
                     });
-                    self.final_message = None;
-                }
-            }
-            Some("item/completed")
-                if self
-                    .live
-                    .as_ref()
-                    .is_some_and(|live| params["turnId"].as_str() == Some(&live.turn_id)) =>
-            {
-                let item = &params["item"];
-                if item["type"] == "agentMessage" && item["phase"] != "commentary" {
-                    self.final_message = item["text"].as_str().map(str::to_owned);
                 }
             }
             Some("turn/completed")
@@ -174,15 +161,6 @@ impl TurnState {
                     .as_ref()
                     .is_some_and(|live| params["turn"]["id"].as_str() == Some(&live.turn_id)) =>
             {
-                if self.final_message.is_none() {
-                    self.final_message = params["turn"]["items"].as_array().and_then(|items| {
-                        items.iter().rev().find_map(|item| {
-                            (item["type"] == "agentMessage" && item["phase"] != "commentary")
-                                .then(|| item["text"].as_str().map(str::to_owned))
-                                .flatten()
-                        })
-                    });
-                }
                 self.live = None;
                 return Some(if params["turn"]["status"] == "completed" {
                     Ok(())
@@ -406,9 +384,6 @@ fn drive(
                     crate::control::set_codex_live_turn(paths, state.live.clone())?;
                 }
                 if let Some(result) = finished {
-                    if let Some(text) = &state.final_message {
-                        fs::write(&paths.report, text)?;
-                    }
                     return result;
                 }
             }
@@ -499,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn recorded_notifications_track_turn_and_final_message() {
+    fn recorded_notifications_track_turn_completion() {
         let mut state = TurnState {
             thread_id: Some("thread-1".into()),
             ..Default::default()
@@ -518,12 +493,10 @@ mod tests {
         for record in &records[1..records.len() - 1] {
             assert!(state.observe(record).is_none());
         }
-        assert_eq!(state.final_message.as_deref(), Some("STEERED"));
         assert!(state.observe(records.last().unwrap()).unwrap().is_ok());
         assert!(steer_request(state.live.as_ref(), "update-2", "later").is_err());
         state.observe(&records[0]);
         assert!(state.observe(records.last().unwrap()).unwrap().is_ok());
-        assert_eq!(state.final_message.as_deref(), Some("STEERED"));
     }
 
     #[test]
@@ -561,7 +534,7 @@ mod request_tests {
         )
         .create_run(Some("protocol"), "codex")
         .unwrap();
-        fs::write(&paths.meta, serde_json::to_vec(&json!({
+        std::fs::write(&paths.meta, serde_json::to_vec(&json!({
             "route":{"backend":"codex","effort":"low","model":"fixture-model","profile":"extract",
                 "provider":"fixture","route_version":"fixture","stability":"stable"},
             "backend":"codex","mode":"run","program":"codex",

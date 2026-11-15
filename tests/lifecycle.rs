@@ -713,15 +713,9 @@ fn linked_worktree_codex_write_invocations_have_one_canonical_git_root() {
         ),
     ];
     for (mode, operation, prompt) in operations {
-        let invocation = build_codex_invocation(
-            &route,
-            &repo,
-            CodexSandbox::WorkspaceWrite,
-            mode,
-            None,
-            prompt,
-        )
-        .unwrap();
+        let invocation =
+            build_codex_invocation(&route, &repo, CodexSandbox::WorkspaceWrite, mode, prompt)
+                .unwrap();
         assert_codex_invocation(
             &invocation,
             expected_codex_args(
@@ -750,7 +744,6 @@ fn linked_worktree_codex_write_invocations_have_one_canonical_git_root() {
         relative_repo,
         CodexSandbox::WorkspaceWrite,
         CodexMode::Fresh,
-        None,
         "relative brief",
     )
     .unwrap();
@@ -784,8 +777,7 @@ fn linked_worktree_codex_write_invocations_have_one_canonical_git_root() {
         ),
     ] {
         let invocation =
-            build_codex_invocation(&route, &repo, CodexSandbox::ReadOnly, mode, None, prompt)
-                .unwrap();
+            build_codex_invocation(&route, &repo, CodexSandbox::ReadOnly, mode, prompt).unwrap();
         assert_codex_invocation(
             &invocation,
             expected_codex_args(&route, &repo, CodexSandbox::ReadOnly, None, &operation),
@@ -800,7 +792,6 @@ fn linked_worktree_codex_write_invocations_have_one_canonical_git_root() {
         &ordinary,
         CodexSandbox::WorkspaceWrite,
         CodexMode::Fresh,
-        None,
         "ordinary brief",
     )
     .unwrap();
@@ -827,7 +818,6 @@ fn linked_worktree_codex_write_invocations_have_one_canonical_git_root() {
         &bare,
         CodexSandbox::WorkspaceWrite,
         CodexMode::Fresh,
-        None,
         "bare brief",
     )
     .unwrap();
@@ -877,7 +867,6 @@ fn non_repository_directory_gets_no_additional_root() {
         &repo,
         CodexSandbox::WorkspaceWrite,
         CodexMode::Fresh,
-        None,
         "non-repo brief",
     )
     .unwrap();
@@ -900,7 +889,6 @@ fn stored_codex_metadata_preserves_the_linked_worktree_root_for_followups() {
         &repo,
         CodexSandbox::WorkspaceWrite,
         CodexMode::Fresh,
-        None,
         "initial brief",
     )
     .unwrap();
@@ -947,7 +935,6 @@ fn stored_codex_metadata_preserves_the_linked_worktree_root_for_followups() {
             rerouted_to: None,
             stall_reason: None,
             prompt_on_stdin: true,
-            report_path: None,
             arc: None,
             lifecycle: None,
             hosted: None,
@@ -987,7 +974,6 @@ fn stored_codex_metadata_preserves_the_linked_worktree_root_for_followups() {
             &stored.repo,
             CodexSandbox::WorkspaceWrite,
             mode,
-            None,
             prompt,
         )
         .unwrap();
@@ -1059,7 +1045,6 @@ fn detached_supervisor_runs_a_local_command_and_records_exit() {
             rerouted_to: None,
             stall_reason: None,
             prompt_on_stdin: false,
-            report_path: None,
             arc: None,
             lifecycle: None,
             hosted: None,
@@ -1166,7 +1151,6 @@ impl StoreFixture {
                 rerouted_to: None,
                 stall_reason: None,
                 prompt_on_stdin: false,
-                report_path: None,
                 arc: None,
                 lifecycle: None,
                 hosted: None,
@@ -1691,7 +1675,7 @@ fn assert_terminal_callers(fixture: &StoreFixture, paths: &RunPaths, expected: i
                 assert_eq!(
                     value["schema"],
                     if command == "follow" {
-                        "agent-delegate-follow/1"
+                        "agent-delegate-follow/2"
                     } else {
                         "agent-delegate-wait/3"
                     }

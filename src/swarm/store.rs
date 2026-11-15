@@ -371,7 +371,7 @@ pub fn read_events_after(dir: &Path, after: u64) -> Result<Vec<SwarmEvent>> {
 
 pub fn event(kind: &str, lane: Option<&str>, data: serde_json::Value) -> SwarmEvent {
     SwarmEvent {
-        schema: "agent-delegate-swarm-event/1".into(),
+        schema: "agent-delegate-swarm-event/2".into(),
         sequence: 0,
         at: Utc::now(),
         kind: kind.into(),

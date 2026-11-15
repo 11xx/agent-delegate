@@ -25,7 +25,7 @@ use crate::store::{
     WorkerTerminationReason,
 };
 use crate::terminal::detect_backend_terminal_error;
-use crate::{extract_claude_result, extract_claude_session_id, extract_codex_session_id};
+use crate::{extract_claude_session_id, extract_codex_session_id};
 use chrono::Utc;
 use serde_json::json;
 
@@ -2410,24 +2410,10 @@ fn finish_run_locked(
     })?;
 
     crate::exchange::finish_run(paths, observed_at)?;
-    if meta.backend == "claude" {
-        if let (Some(report_path), Some(report)) = (
-            meta.report_path.as_deref(),
-            extract_claude_result(&log_output),
-        ) {
-            fs::write(report_path, report)
-                .with_context(|| format!("write claude report {}", report_path.display()))?;
-        }
-    }
-
-    let report_output = meta
-        .report_path
-        .as_deref()
-        .and_then(|path| fs::read(path).ok())
-        .map(|output| String::from_utf8_lossy(&output).into_owned())
-        .unwrap_or_default();
+    let result = crate::timeline::RunResult::read(&crate::exchange::Stores::from_env(), paths);
+    let message_output = result.message.as_deref().unwrap_or_default();
     if meta.lifecycle.is_some() {
-        return finish_computer_use_round(paths, &meta, status, &log_output, &report_output);
+        return finish_computer_use_round(paths, &meta, status, &log_output, &result);
     }
     let reason = memory_oom_reason(&meta, exit_status_code(status))
         .or_else(|| meta.stall_reason.clone())
@@ -2436,7 +2422,7 @@ fn finish_run_locked(
                 &meta.backend,
                 exit_status_code(status),
                 &log_output,
-                &report_output,
+                message_output,
             )
             .map(|error| format!("terminal backend error: {}", error.reason()))
         });
@@ -2613,8 +2599,9 @@ fn finish_computer_use_round(
     meta: &RunMeta,
     status: ExitStatus,
     log_output: &str,
-    report_output: &str,
+    result: &crate::timeline::RunResult,
 ) -> Result<()> {
+    let message_output = result.message.as_deref().unwrap_or_default();
     if paths.read_exit()?.is_some() {
         return Ok(());
     }
@@ -2638,10 +2625,10 @@ fn finish_computer_use_round(
         status_code,
         reason,
         !log_output.is_empty(),
-        !report_output.is_empty(),
+        !message_output.is_empty(),
     );
     let terminal_error =
-        detect_backend_terminal_error(&meta.backend, status_code, log_output, report_output);
+        detect_backend_terminal_error(&meta.backend, status_code, log_output, message_output);
     let exit_reason = memory_oom_reason(meta, status_code).or_else(|| {
         reason.map(|reason| {
             computer_use_reason_text(
@@ -2680,7 +2667,8 @@ fn finish_computer_use_round(
             lifecycle.termination_reason = reason;
             lifecycle.outcome = Some(outcome);
             lifecycle.observed_output_bytes = log_output.len() as u64;
-            lifecycle.observed_report_bytes = Some(report_output.len() as u64);
+            lifecycle.observed_message_bytes =
+                result.message.as_ref().map(|message| message.len() as u64);
             if lifecycle.cleanup != WorkerCleanupState::Uncertain {
                 lifecycle.cleanup = cleanup;
             }
@@ -3978,12 +3966,12 @@ fn computer_use_outcome(
     status: i32,
     reason: Option<WorkerTerminationReason>,
     has_output: bool,
-    has_report: bool,
+    has_message: bool,
 ) -> WorkerOutcome {
     if status == 0 && reason.is_none() {
         return WorkerOutcome::Complete;
     }
-    if !has_output && !has_report {
+    if !has_output && !has_message {
         return WorkerOutcome::None;
     }
     match reason {
@@ -4409,7 +4397,6 @@ mod tests {
             rerouted_to: None,
             stall_reason: None,
             prompt_on_stdin: false,
-            report_path: None,
             arc: None,
             lifecycle: Some(lifecycle),
             hosted: None,
@@ -4614,7 +4601,6 @@ mod tests {
                 rerouted_to: None,
                 stall_reason: None,
                 prompt_on_stdin: false,
-                report_path: None,
                 arc: None,
                 lifecycle: Some(lifecycle),
                 hosted: None,
@@ -4709,7 +4695,6 @@ mod tests {
                 rerouted_to: None,
                 stall_reason: None,
                 prompt_on_stdin: false,
-                report_path: None,
                 arc: None,
                 lifecycle: Some(child_lifecycle),
                 hosted: None,

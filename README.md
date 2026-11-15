@@ -53,6 +53,7 @@ agent-delegate dash                    # conversation, t tools, Q admission
 agent-delegate steer HANDLE --message "Cover the empty input too."
 agent-delegate reroute HANDLE --variant VARIANT   # another model or effort, same work
 agent-delegate wait HANDLE             # block until it ends, print its last message
+agent-delegate status HANDLE --json    # inspect message/typed absence without collecting
 agent-delegate resume --brief next.md HANDLE   # continue the same backend session
 ```
 
@@ -91,3 +92,8 @@ Session recordings are read through [tapes](https://github.com/11xx/tapes).
 ## License
 
 Public domain, under the [Unlicense](UNLICENSE).
+
+A run's result is its last assistant message in the backend's native recording.
+`status --json`, `follow`, completion hooks and swarm reports read it through
+Timeline; an unavailable recording carries a typed reason beside the backend's
+outcome. `status` leaves the result pending for its consumers.

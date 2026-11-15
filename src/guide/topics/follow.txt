@@ -26,10 +26,10 @@ while lifecycle completion stays authoritative. An already terminal run
 replays its newest page or states the recording's absence before its summary.
 The final drain precedes the summary and consumer acknowledgement. Collection
 waits for queued automatic follow-up launch attempts. The summary carries
-status, duration, report path, warnings, pending background work, follow-up
+status, duration, last assistant message or typed absence, warnings, pending background work, follow-up
 outcomes and usage. Terminal kind exited returns the child's status; every
 other terminal kind returns 126. A kindless legacy exit uses exited.
---json emits agent-delegate-follow/1 lines. Conversation rows carry id,
+--json emits agent-delegate-follow/2 lines. Conversation rows carry id,
 time (RFC 3339 or null), role, complete sanitized text and item (the typed
 Timeline item, including complete tool arguments/output). Kinds are message,
 thought, tool-call, tool-result and any additional kind Timeline names.
@@ -52,7 +52,7 @@ its files; it reads any other run's files and records the keys they settle.
 exit-annotated carries a later exit record and updates the snapshot;
 rerouted names the replacement on the original run, while dispatched carries
 rerouted_from on the replacement. Both relationships fold into state.json.
-state.json uses agent-delegate-run-state/3 and folds events.jsonl. Missing
+state.json uses agent-delegate-run-state/4 and folds events.jsonl. Missing
 snapshots are rebuilt; incomplete final lines are ignored until a writer
 truncates them. Writers resume the fold from .events-fold.json and read only
 lines after the final line it names, so an append costs the same at any log

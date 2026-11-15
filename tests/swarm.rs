@@ -108,7 +108,7 @@ fn allowance_threshold_preserves_queued_handoffs_and_reports_them() {
     let output = f.invoke(&["swarm", "report", "fixture"]);
     assert!(output.status.success());
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["schema"], "agent-delegate-swarm-report/1");
+    assert_eq!(report["schema"], "agent-delegate-swarm-report/2");
     assert_eq!(report["all_runs_exited_zero"], false);
     assert_eq!(report["lanes"][0]["handoff_required"], true);
     assert_eq!(report["lanes"][0]["subject"]["change"], "fixture-a");

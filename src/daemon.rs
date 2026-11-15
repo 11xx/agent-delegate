@@ -5,7 +5,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin};
@@ -236,7 +236,6 @@ fn run(paths: &RunPaths, connection: &mut Connection) -> Result<String> {
     })?;
     let mut turn_id: Option<String> = None;
     let mut first_output = false;
-    let mut report = String::new();
     let mut sent = BTreeSet::new();
     let mut confirmed = false;
     loop {
@@ -325,9 +324,6 @@ fn run(paths: &RunPaths, connection: &mut Connection) -> Result<String> {
                 }
                 if matching && record["method"] == "item/completed" {
                     let item = &params["item"];
-                    if item["type"] == "agentMessage" && item["phase"] != "commentary" {
-                        report = item["text"].as_str().unwrap_or("").into();
-                    }
                     crate::events::append(
                         paths,
                         "activity",
@@ -343,20 +339,6 @@ fn run(paths: &RunPaths, connection: &mut Connection) -> Result<String> {
                     if !matches!(status, "completed" | "failed" | "interrupted") {
                         bail!("unrecognized daemon turn outcome");
                     }
-                    if report.is_empty() {
-                        if let Some(items) = params["turn"]["items"].as_array() {
-                            report = items
-                                .iter()
-                                .rev()
-                                .find(|item| {
-                                    item["type"] == "agentMessage" && item["phase"] != "commentary"
-                                })
-                                .and_then(|item| item["text"].as_str())
-                                .unwrap_or("")
-                                .into();
-                        }
-                    }
-                    fs::write(&paths.report, report)?;
                     paths.modify_meta(|meta| {
                         meta.codex_daemon.as_mut().unwrap().turn_status = Some(status.into());
                     })?;

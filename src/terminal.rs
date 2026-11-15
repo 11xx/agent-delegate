@@ -168,17 +168,16 @@ pub fn detect_backend_terminal_error(
     backend: &str,
     status: i32,
     log_output: &str,
-    report_output: &str,
+    message_output: &str,
 ) -> Option<TerminalError> {
     if status == 0 {
         return None;
     }
 
     let output = match backend {
-        // Codex supplies a final-message report and its own error lines in the
-        // merged log. Keep the report and the log tail, but still require an
-        // error-shaped line in addition to the failed exit.
-        "codex" => format!("{report_output}\n{}", trailing_output(log_output)),
+        // Codex error evidence is its Timeline message and merged log tail.
+        // An error-shaped line and a failed exit are both required.
+        "codex" => format!("{message_output}\n{}", trailing_output(log_output)),
         // Claude, Pi, and OpenCode merge stdout and stderr in this store. Their
         // non-interactive commands report failure with a non-zero exit and put
         // the terminal error at the end of that stream.

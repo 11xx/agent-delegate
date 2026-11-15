@@ -89,7 +89,6 @@ pub struct RunPaths {
     pub context: PathBuf,
     pub follow_up: PathBuf,
     pub queue: PathBuf,
-    pub report: PathBuf,
     pub exit: PathBuf,
     pub events: PathBuf,
     pub state: PathBuf,
@@ -853,7 +852,7 @@ pub struct ComputerUseLifecycle {
     #[serde(default)]
     pub observed_output_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub observed_report_bytes: Option<u64>,
+    pub observed_message_bytes: Option<u64>,
     pub cleanup: WorkerCleanupState,
 }
 
@@ -883,7 +882,7 @@ impl ComputerUseLifecycle {
             termination_reason: None,
             outcome: None,
             observed_output_bytes: 0,
-            observed_report_bytes: None,
+            observed_message_bytes: None,
             cleanup: WorkerCleanupState::Pending,
         }
     }
@@ -983,8 +982,6 @@ pub struct RunMeta {
     /// Whether the retained brief must be written to child stdin.
     #[serde(default)]
     pub prompt_on_stdin: bool,
-    #[serde(default)]
-    pub report_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arc: Option<ArcMeta>,
     /// Present only for the separately bounded computer-use lifecycle.
@@ -1065,8 +1062,6 @@ struct RunMetaJson {
     #[serde(default)]
     prompt_on_stdin: bool,
     #[serde(default)]
-    report_path: Option<PathBuf>,
-    #[serde(default)]
     arc: Option<ArcMeta>,
     #[serde(default)]
     lifecycle: Option<ComputerUseLifecycle>,
@@ -1114,7 +1109,6 @@ impl From<RunMetaJson> for RunMeta {
             rerouted_to: meta.rerouted_to,
             stall_reason: meta.stall_reason,
             prompt_on_stdin: meta.prompt_on_stdin,
-            report_path: meta.report_path,
             arc: meta.arc,
             lifecycle: meta.lifecycle,
             hosted: meta.hosted,
@@ -1380,7 +1374,6 @@ impl RunPaths {
             context: dir.join("context.json"),
             follow_up: dir.join("follow-up.json"),
             queue: dir.join("queue.json"),
-            report: dir.join("report"),
             exit: dir.join("exit"),
             events: dir.join("events.jsonl"),
             state: dir.join("state.json"),
@@ -2334,7 +2327,6 @@ mod tests {
         assert_eq!(paths.context.file_name().unwrap(), "context.json");
         assert_eq!(paths.follow_up.file_name().unwrap(), "follow-up.json");
         assert_eq!(paths.queue.file_name().unwrap(), "queue.json");
-        assert_eq!(paths.report.file_name().unwrap(), "report");
         assert_eq!(paths.exit.file_name().unwrap(), "exit");
         assert_eq!(paths.completion_watch.file_name().unwrap(), "watch.json");
 
@@ -2385,7 +2377,6 @@ mod tests {
             rerouted_to: None,
             stall_reason: None,
             prompt_on_stdin: false,
-            report_path: None,
             arc: None,
             lifecycle: None,
             hosted: None,
@@ -2441,7 +2432,6 @@ mod tests {
             rerouted_to: None,
             stall_reason: None,
             prompt_on_stdin: false,
-            report_path: None,
             arc: None,
             lifecycle: None,
             hosted: None,

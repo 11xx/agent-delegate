@@ -63,6 +63,10 @@ tool call reads only the runs listed under callers/<session>/ beside runs/,
 which dispatch and each prompt scan write, so a run missing there waits for
 the next prompt, and a tool call with nothing to carry makes no backend
 call.
+Hook results come from Timeline: the run's last assistant message or its typed
+availability state, independently of backend completion. status HANDLE --json
+reads an ended run's message/message_unreadable without acknowledging any
+consumer or holding a follow claim.
 Hook run blocks fit within 6000 UTF-8 bytes with explicit context elision and
 their full-result collection command, and all blocks within 8000 bytes, inside
 Codex's default 2500-token hook context limit; an N more finished runs line

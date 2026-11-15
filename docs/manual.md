@@ -855,7 +855,7 @@ it. Two watchers of one run never count an event twice: each answer counts
 only the events above the cursor recorded when it is applied.
 
 `follow` prints a header, a line per kept answer, then the terminal summary.
-`events --run HANDLE` prints the run's `agent-delegate-run-event/3` log:
+`events --run HANDLE` prints the run's `agent-delegate-run-event/4` log:
 `dispatched`, an `activity` event per kept answer (`type:
 hosted-observation`) carrying the counts and cursor, `needs-input` when the
 session starts requiring action, and exactly one terminal kind at the final
@@ -1420,7 +1420,7 @@ Steering delivers one message to a running run's enabled input channel. Codex us
 RPC input. Codex rejects steering without a live turn, including between
 turns. Its thread retains the selected model, effort, cwd, sandbox and
 `approvalPolicy=never` unless automatic approval review was selected; native rollout files provide session and activity
-evidence, the final agent message supplies the report, and memory limits and
+evidence, the Timeline reader supplies the last assistant message, and memory limits and
 cancellation apply to the app-server process. Runs with `--no-steerable` or `--attach` use
 `codex exec`. Requested context is retained separately from the executor
 identity confirmed by the thread response. Startup has a 30-second budget
@@ -1770,7 +1770,7 @@ the change when one range would hold commits from both sides.
 several runs with repeated `--run`, or select runs by exact
 `--caller-session SESSION`, adding `--caller-harness HARNESS` to keep only
 that harness's session; with neither, all retained runs match. Each event
-uses `agent-delegate-run-event/3` and carries `schema`, `handle`, `seq`, `id`
+uses `agent-delegate-run-event/4` and carries `schema`, `handle`, `seq`, `id`
 (`HANDLE#SEQ`), UTC `ts`, CU `attempt` (1 otherwise), `kind`, `caller`, and an
 object `data`. Dispatch records the route including selection kind and
 `route_version`, backend, mode, parent, label, repo, caller, `t3_thread`, and
@@ -1948,7 +1948,7 @@ run-scoped follow ends after all selected runs' terminal events are printed.
 Caller-scoped and unfiltered follows include newly dispatched runs and remain
 open; `--until-terminal` fixes their scope to the matching runs at startup and
 ends when those runs are terminal. `state.json` uses
-`agent-delegate-run-state/3` and folds the ordered log. An `exit` file stores
+`agent-delegate-run-state/4` and folds the ordered log. An `exit` file stores
 the terminal kind; a missing terminal event is backfilled with that kind.
 Older exit records without a kind backfill as `exited`. When status, reason or
 end timestamp in `exit` differs from the folded terminal record, the next
@@ -2112,7 +2112,7 @@ collected with `wait` is not reported. For each, oldest terminal `ts` first, it
 emits one JSON object with `hookSpecificOutput.hookEventName` set to the
 event it answers and `hookSpecificOutput.additionalContext` containing a
 block naming the handle, terminal kind, status, the first 300 characters of
-the reason, the report path, the first 1500 characters of the report, and the
+the reason, the last assistant message from Timeline or its typed absence, and the
 `wait` command that collects the full result. Follow-up notices use the same
 2000-byte bound as watcher notifications. Each run block fits within 6000 UTF-8
 bytes, marks elided context and retains its full-result collection command.
@@ -2728,7 +2728,7 @@ authority answered without this session. The status line identifies whether
 the backend reports, does not report, or has an unknown reporting expectation.
 
 `status HANDLE --json` prints one object with schema
-`agent-delegate-status/5`, the same observations under `signals`, the
+`agent-delegate-status/6`, the same observations under `signals`, the
 backend session file under `backend_session_file`, retained follow-up outcomes
 under `signals.follow_up`, the supervisor's `unit`, `cgroup` or
 `shared_reason` under `signals.supervisor_unit`, each helper sharing its
@@ -2746,6 +2746,16 @@ the record established neither.
 with the `expected` path, `unavailable` with a `detail`, or `not-applicable`.
 Read the path from this object; the `signals` strings are rendered prose. A run without an event log folds its
 synthesized events. `--json` requires a handle; `list` is the plural form.
+
+An ended local run also carries `message`, its complete last assistant message
+read through Timeline, and `message_unreadable`, null or the reader's
+`{state, reason}`. A readable recording without assistant prose yields `missing`.
+An active run omits both fields. Reading status acknowledges no consumer and
+holds no follow claim. The fields have the shapes used by `wait --json`;
+`wait/3` keeps both null when a readable recording contains no assistant message.
+Hosted status uses `agent-delegate-hosted-status/1`; final hosted runs carry
+`message: null` and typed `unsupported` availability because the provider keeps
+their conversation. Recording availability never changes the retained outcome.
 
 A finished run's object also carries `usage`: what its backend session
 recorded, read whole through tapes. It is `null` while the run is live.
@@ -3637,7 +3647,7 @@ read. Pending recordings remain pending; a failed recording emits a typed
 A terminal run replays its newest page or states why its recording is
 unavailable, then prints its summary. The final subscription drain precedes
 that summary and the acknowledgement. The summary includes status, duration,
-report path, Arc change, warnings, pending background work, retained automatic
+last assistant message or typed absence, Arc change, warnings, pending background work, retained automatic
 follow-up outcomes and usage. Collection waits for queued follow-up launch
 attempts to finish.
 
@@ -3647,7 +3657,7 @@ child's status. A reroute yields `forwarded` with `to`; the follower claims
 and follows that continuation. Stopping the follower releases its claims
 without cancelling or acknowledging unfinished work.
 
-`--json` emits `agent-delegate-follow/1` lines. Every row has `schema`, `kind`
+`--json` emits `agent-delegate-follow/2` lines. Every row has `schema`, `kind`
 and `handle`. Conversation kinds are `message` (operator or assistant),
 `thought`, `tool-call`, `tool-result` and any additional kind Timeline names.
 They carry `id`, nullable `time`, `role`, complete terminal-safe `text`, and
@@ -3656,7 +3666,7 @@ They carry `id`, nullable `time`, `role`, complete terminal-safe `text`, and
 `timestamp`, `turn` and retained event `data`. `note` carries text;
 `exchange-unavailable` carries typed `state`, `reason` and `text`.
 `tools` carries per-turn counts. `summary` carries `terminal`, `status`,
-`signal`, `reason`, `duration_secs`, `report_path`, `arc_change`, `warnings`,
+`signal`, `reason`, `duration_secs`, `message`, `message_unreadable`, `arc_change`, `warnings`,
 `pending_background_work`, `remaining_tool_calls`, `follow_up`, `usage` and
 any abandoned-reroute notice.
 
@@ -3731,7 +3741,6 @@ queue.json               # parent-owned ordered follow-up entries
 controls.json            # steer and automatic follow-up command outcomes
 follow-up-keepers.json   # automatic follow-up keeper identities by command ID
 control-follow-up-N.md   # retained automatic follow-up brief, when queued
-report                 # optional Codex report
 watch.json             # durable completion notification state, when armed
 route.json             # route changes, forwarding links and a handoff's reservation
 .route.lock            # route-record write lock
@@ -3769,9 +3778,28 @@ of one dispatch record cannot both reserve it.
   answer that settled a final state, and the `watch` object; `program` and
   `argv` are the adapter's create invocation. A hosted run's `events.jsonl`
   is created by its first `wait`, `follow` or `events --run`.
-- `events.jsonl` carries `agent-delegate-run-event/3` objects with per-run
+The result is the run's last assistant message in its native recording, read
+through Timeline by status, wait, follow, the Codex hook and swarm readers.
+Retained report files are left untouched and never read. Metadata accepts
+obsolete `report_path` and `observed_report_bytes` as unknown fields.
+Computer-use lifecycle records carry `observed_message_bytes` only when a
+Timeline message was read; successful completion and failed/partial/uncertain
+outcomes still follow exit, termination and output evidence.
+Terminal `agent-delegate-run-event/4` data and `agent-delegate-run-state/4`
+`exit` contain `message`/`message_unreadable`, without `report_path`.
+`agent-delegate-follow/2` summaries use the same fields.
+`agent-delegate-swarm-event/2` lane-outcome data uses
+`agent-delegate-swarm-outcome/2`, with those fields instead of `report`;
+`agent-delegate-swarm-report/2` lanes read their latest run through Timeline.
+A lane with no run has typed `missing` availability. Swarm state, status,
+manifest, transaction and handoff records use version 1.
+Run-event versions 1, 2 and 3 remain readable; the version 4 fold omits legacy
+`report_path`. The internal `agent-delegate-run-fold/3` checkpoint is rebuilt
+when incompatible.
+
+- `events.jsonl` carries `agent-delegate-run-event/4` objects with per-run
   sequence numbers starting at 1. `state.json` carries the
-  `agent-delegate-run-state/3` fold and is rebuilt from complete event lines
+  `agent-delegate-run-state/4` fold and is rebuilt from complete event lines
   when missing or behind. Terminal snapshots fill missing child PID, executor
   ID, first artifact and reroute target fields from `meta.json`. The transition
   writer truncates an incomplete final line before appending. Writers resume
@@ -3838,7 +3866,7 @@ OpenCode and computer-use rounds use plain input; Codex `--attach` uses exec.
 | Backend | Fresh invocation | Repository and isolation | Follow-up and session facts |
 | --- | --- | --- | --- |
 | `codex --no-steerable` or `--attach` | `codex exec -s <sandbox> -C <repo> [--add-dir <git-common-dir>] -m <model> -c model_reasoning_effort="<effort>" [-o <report>] -` | The sandbox defaults to `danger-full-access`, the same unfenced user access every Claude and Pi run has, and a full-access run requires `--repo`; `--sandbox read-only`, `workspace-write` or `approve-for-me` narrows it. All exec runs pass `--skip-git-repo-check`, so task directories need not be Git work trees, including under `workspace-write`. The brief is on stdin through the final `-`. A workspace-write linked worktree automatically receives exactly one canonical Git common directory through `--add-dir` so Git objects, refs, and the Arc store remain writable, while read-only runs and ordinary repositories whose Git directory is inside the workspace receive no additional root. Under workspace-write, Codex keeps every writable root's `.git` read-only, and for a linked worktree it also keeps the per-worktree Git directory that the `.git` pointer resolves to, which holds the index and HEAD. The executor therefore cannot stage or commit; the caller commits its changes. | Global flags precede `resume` or `fork`; resume accepts an ID or `--last`, fork accepts an ID; the same root rule applies to fresh, raw-session, and stored-handle follow-ups; the session ID is printed in a `session id:` header. |
-| `codex` | `codex app-server` with stdio JSON-RPC | `initialize`, `thread/start`, and `turn/start` carry the brief and recorded settings; approval policy is `never`, or `on-request` with `approvalsReviewer=auto_review` for `approve-for-me`. The sandbox and linked-worktree writable roots match exec. `turn/steer` requires the live turn ID and a server receipt. The returned thread establishes activity identity; its advertised rollout path supplies the pre-brief position without a history scan, with bounded discovery when the path is omitted. Its pre-brief rollout position and the confirmed turn's matching native start/end records bound activity independently of timestamps. A persistent native rollout provides session and activity evidence; the final agent message supplies the report. The run supervisor owns memory limits and cancellation. | `thread/resume` and `thread/fork` select the recorded thread; a run without a live turn rejects steering. |
+| `codex` | `codex app-server` with stdio JSON-RPC | `initialize`, `thread/start`, and `turn/start` carry the brief and recorded settings; approval policy is `never`, or `on-request` with `approvalsReviewer=auto_review` for `approve-for-me`. The sandbox and linked-worktree writable roots match exec. `turn/steer` requires the live turn ID and a server receipt. The returned thread establishes activity identity; its advertised rollout path supplies the pre-brief position without a history scan, with bounded discovery when the path is omitted. Its pre-brief rollout position and the confirmed turn's matching native start/end records bound activity independently of timestamps. A persistent native rollout provides session and activity evidence; the Timeline reader supplies the last assistant message. The run supervisor owns memory limits and cancellation. | `thread/resume` and `thread/fork` select the recorded thread; a run without a live turn rejects steering. |
 | `claude` | `claude -p --model <model> --effort <effort> --output-format stream-json --verbose --disable-slash-commands --no-chrome --disallowedTools Agent --permission-mode bypassPermissions --append-system-prompt <headless-notice>[ <read-only-instruction>] --settings <bash-timeout-settings> --input-format stream-json` | The brief is a stream-json user message on stdin. `--no-steerable` and computer-use rounds use plain stdin with the trailing `--` marker. The child cwd is the explicit repository. Every run uses `bypassPermissions` and has unfenced user access. A read-only profile, or an explicit `--sandbox read-only`, appends the read-only instruction to the system prompt; `implement`, `execute`, and `computer-use` omit it and require `--repo`. Slash commands, Chrome, and the Agent tool are disabled; `bypassPermissions` still leaves Bash. The appended system prompt says the session is non-interactive and ends with its turn, so commands run in the foreground and a turn never ends on background work; every launch and follow-up carries it. A record carrying Claude's `plan` permission mode reads as read-only, and its follow-ups launch with `bypassPermissions` and the instruction. | Resume uses `--resume <id>`; fork adds `--fork-session`; stream-json supplies the session ID and final report, while the native session file and agent-status provide liveness evidence. |
 | `claude --hosted` | `<hosted-adapter> session create --dispatch <run>/dispatch.json --request-id agent-delegate-<handle> --checkout <repo>` | No local backend process: the adapter runs from an argv in the checkout with stdin closed, in its own process group, under `--hosted-timeout`. The run record is reserved and synced, then the attempt, before it runs. See [Hosted runs](#hosted-runs). | No resume, fork, follow-up, steering or cancellation; `reconcile` runs `session find --request-id <id>` and never creates; `wait`, `follow` and `events --run` run `session observe --session-id <id> --after <cursor>`. |
 | `pi` | `pi --mode rpc --provider <provider> --model <model> --thinking <effort> --session-id <caller-minted-id> [isolation flags] [--append-system-prompt <read-only-instruction>]` | `--no-steerable` and computer-use rounds select `-p` with plain stdin. The child cwd is the repository because Pi has no `-C`. Every run keeps Pi's default tools and has full user access. When `--sandbox` is omitted, `implement`, `execute`, and `computer-use` use write mode and every other profile passes the read-only instruction with `--append-system-prompt`; an explicit `--sandbox` override wins and a profile mismatch is warned before launch. Every invocation excludes the `subagent` tool with `--exclude-tools subagent` while retaining default extensions for registry reporting. Write mode requires an explicit `--repo`; clean-room mode adds `--no-extensions`, `--no-skills`, and `--no-context-files`. A record carrying a tool allowlist drawn only from `read`, `grep`, `find` and `ls` reads as read-only, and its follow-ups launch with the instruction and no allowlist. | Resume uses `--session`; fork uses `--fork`; the provider is always explicit. |

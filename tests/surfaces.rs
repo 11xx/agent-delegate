@@ -239,7 +239,7 @@ fn status_json_reports_signals_and_folded_state() {
     let output = run(&fixture, &["status", &handle, "--json"]);
     assert!(output.status.success());
     let object = json_out(&output);
-    assert_eq!(object["schema"], "agent-delegate-status/5");
+    assert_eq!(object["schema"], "agent-delegate-status/6");
     assert!(object["capacity"].is_object(), "{object}");
     assert!(object["admission"].is_object(), "{object}");
     assert!(
@@ -298,8 +298,8 @@ fn claude_background_warning_reaches_terminal_events_and_status() {
             String::from_utf8_lossy(&output.stderr)
         );
         let status = json_out(&output);
-        assert_eq!(status["schema"], "agent-delegate-status/5");
-        assert_eq!(status["state"]["schema"], "agent-delegate-run-state/3");
+        assert_eq!(status["schema"], "agent-delegate-status/6");
+        assert_eq!(status["state"]["schema"], "agent-delegate-run-state/4");
         assert_eq!(status["state"]["terminal"], "exited");
         assert_eq!(status["state"]["exit"]["status"], 0);
         assert_eq!(
@@ -327,7 +327,7 @@ fn claude_background_warning_reaches_terminal_events_and_status() {
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .find(|event| event["kind"] == "exited")
             .unwrap();
-        assert_eq!(terminal["schema"], "agent-delegate-run-event/3");
+        assert_eq!(terminal["schema"], "agent-delegate-run-event/4");
         assert_eq!(terminal["data"], status["state"]["exit"]);
         let mut old = fixture.events(&handle);
         for schema in ["agent-delegate-run-event/1", "agent-delegate-run-event/2"] {
@@ -680,7 +680,7 @@ fn native_follow_progress_status_and_collection() {
         "exited",
         "status: 7",
         "duration:",
-        "report:",
+        "result: message unavailable",
         "warnings:",
         "pending background work:",
     ] {
@@ -716,7 +716,6 @@ fn native_follow_terminal_json_is_immediate_and_versioned() {
     let paths = fixture.paths(&handle);
     paths
         .modify_meta(|meta| {
-            meta.report_path = Some(paths.report.clone());
             meta.arc = Some(agent_delegate::ArcMeta {
                 change: Some("fixture-change".into()),
                 end_recorded: true,
@@ -742,14 +741,13 @@ fn native_follow_terminal_json_is_immediate_and_versioned() {
         .filter(|row| row["kind"] == "summary")
         .collect();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["schema"], "agent-delegate-follow/1");
+    assert_eq!(rows[0]["schema"], "agent-delegate-follow/2");
     assert_eq!(rows[0]["kind"], "summary");
     assert_eq!(rows[0]["terminal"], "exited");
     assert_eq!(rows[0]["arc_change"], "fixture-change");
-    assert_eq!(
-        rows[0]["report_path"],
-        paths.report.to_string_lossy().as_ref()
-    );
+    assert!(rows[0].get("report_path").is_none());
+    assert!(rows[0]["message"].is_null());
+    assert_eq!(rows[0]["message_unreadable"]["state"], "missing");
     assert_eq!(rows[0]["warnings"], json!(["background-work-pending"]));
     assert_eq!(
         rows[0]["pending_background_work"][0]["tool_use_id"],
@@ -922,7 +920,7 @@ fn native_follow_live_json_timer_and_claim_exclusivity() {
         .collect();
     assert!(rows
         .iter()
-        .all(|row| row["schema"] == "agent-delegate-follow/1"));
+        .all(|row| row["schema"] == "agent-delegate-follow/2"));
     let tools: Vec<_> = rows.iter().filter(|row| row["kind"] == "tools").collect();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["turns"]["1"]["exec"], 41);
@@ -1312,7 +1310,7 @@ fn native_follow_recorded_messages_are_ordered_sanitized_complete_and_scoped() {
                 let messages: Vec<_> = rows.iter().filter(|row| row["kind"] == "message").collect();
                 assert_eq!(messages.len(), 3);
                 for row in messages {
-                    assert_eq!(row["schema"], "agent-delegate-follow/1");
+                    assert_eq!(row["schema"], "agent-delegate-follow/2");
                     assert_eq!(row["role"], "assistant");
                     assert!(row["time"].is_string());
                     assert!(!row["text"].as_str().unwrap().contains("[message elided]"));
@@ -1386,7 +1384,7 @@ fn native_follow_unavailable_exchange_notice_is_once() {
                 .collect();
             assert_eq!(notices.len(), 1);
             assert_eq!(notices[0]["state"], "replaced");
-            assert_eq!(notices[0]["schema"], "agent-delegate-follow/1");
+            assert_eq!(notices[0]["schema"], "agent-delegate-follow/2");
         }
     }
 }
@@ -1957,4 +1955,214 @@ fn terminal_excerpt_is_byte_bounded_for_multibyte_text() {
     )
     .unwrap();
     assert!(agent_delegate::log_excerpt(&log).unwrap().is_empty());
+}
+
+/// Claim: status exposes a complete native result only after exit and leaves
+/// consumers pending. Rejects report-file fallback, clipped prose, live results
+/// and a polling read that acknowledges or claims collection.
+#[test]
+fn status_reads_the_complete_timeline_result_without_collecting() {
+    let fixture = Fixture::new();
+    let gate = fixture.root.join("status-gate");
+    let handle = fixture.launch(&[], Some(&gate));
+    let live = json_out(&run(&fixture, &["status", &handle, "--json"]));
+    assert!(live.get("message").is_none(), "{live}");
+    assert!(live.get("message_unreadable").is_none(), "{live}");
+    fs::write(&gate, "").unwrap();
+    fixture.await_terminal(&handle);
+    let paths = fixture.paths(&handle);
+    assert!(!paths.dir.join("report").exists());
+    let recording = fixture
+        .state
+        .join("claude/projects/fixture/00000000-0000-4000-8000-000000000001.jsonl");
+    let complete = "native result 界\n".repeat(1800);
+    let bytes = fs::read_to_string(&recording)
+        .unwrap()
+        .replace("done", &complete.replace('\n', "\\n"));
+    fs::write(&recording, bytes).unwrap();
+    let mut boundary: Value =
+        serde_json::from_slice(&fs::read(paths.dir.join("exchange-boundary.json")).unwrap())
+            .unwrap();
+    boundary["end"] = fs::metadata(&recording).unwrap().len().into();
+    fs::write(
+        paths.dir.join("exchange-boundary.json"),
+        boundary.to_string(),
+    )
+    .unwrap();
+    fs::write(paths.dir.join("report"), "wrong artifact result").unwrap();
+    let before = events::read(&paths).unwrap();
+    for _ in 0..2 {
+        let output = run(&fixture, &["status", &handle, "--json"]);
+        assert!(output.status.success(), "{output:?}");
+        let result = json_out(&output);
+        assert_eq!(result["message"], complete, "{result}");
+        assert!(result["message_unreadable"].is_null());
+        assert!(result["state"]["exit"].get("report_path").is_none());
+    }
+    assert!(events::pending(&paths, "collect").unwrap().is_some());
+    assert!(events::pending(&paths, "polling-adapter")
+        .unwrap()
+        .is_some());
+    assert!(!fs::read_dir(&paths.dir).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".follow-")));
+    assert_eq!(events::read(&paths).unwrap(), before);
+}
+
+/// Claim: a native recording with no assistant prose yields typed missing in
+/// status/follow while its real exit is retained. Rejects a null/null result
+/// and stdout capture presented as the assistant's message.
+#[test]
+fn status_and_follow_name_no_assistant_message_without_changing_the_exit() {
+    let fixture = Fixture::new();
+    let source = fs::read_to_string(fixture.bin.join("claude")).unwrap();
+    let source = source
+        .lines()
+        .filter(|line| !line.contains("\\\"type\\\":\\\"assistant"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\nexit 7\n";
+    executable::write_executable(&fixture.bin.join("claude"), source);
+    let handle = fixture.launch(&[], None);
+    fixture.await_terminal(&handle);
+    let result = json_out(&run(&fixture, &["status", &handle, "--json"]));
+    assert_eq!(result["state"]["exit"]["status"], 7);
+    assert!(result["message"].is_null());
+    assert_eq!(result["message_unreadable"]["state"], "missing", "{result}");
+    assert_eq!(
+        result["message_unreadable"]["reason"], "the run has no assistant message",
+        "{result}"
+    );
+    let output = run(&fixture, &["follow", &handle, "--json"]);
+    assert_eq!(output.status.code(), Some(7));
+    let rows: Vec<Value> = stdout(&output)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let summary = rows.iter().find(|row| row["kind"] == "summary").unwrap();
+    assert!(summary["message"].is_null());
+    assert_eq!(summary["message_unreadable"]["state"], "missing");
+    assert_eq!(
+        fixture.paths(&handle).read_exit().unwrap().unwrap().status,
+        7
+    );
+}
+
+/// Claim: old metadata, snapshots and /3 event logs remain readable while the
+/// result comes solely from Timeline. Rejects trusting an old report path,
+/// exposing that path under a /4 fold, or deleting the historical artifact.
+#[test]
+fn old_run_records_read_the_timeline_and_leave_the_report_untouched() {
+    let fixture = Fixture::new();
+    let handle = fixture.launch(&[], None);
+    fixture.await_terminal(&handle);
+    let paths = fixture.paths(&handle);
+    let report = paths.dir.join("report");
+    fs::write(&report, "wrong legacy result").unwrap();
+    let mut meta: Value = serde_json::from_slice(&fs::read(&paths.meta).unwrap()).unwrap();
+    meta["report_path"] = json!(report);
+    fs::write(&paths.meta, meta.to_string()).unwrap();
+    let mut rows = fixture.events(&handle);
+    for row in &mut rows {
+        row.schema = "agent-delegate-run-event/3".into();
+        if events::is_terminal(&row.kind) {
+            let data = row.data.as_object_mut().unwrap();
+            data.remove("message");
+            data.remove("message_unreadable");
+            data.insert("report_path".into(), json!(report));
+        }
+    }
+    fs::write(
+        &paths.events,
+        rows.iter()
+            .map(|row| serde_json::to_string(row).unwrap() + "\n")
+            .collect::<String>(),
+    )
+    .unwrap();
+    let mut snapshot =
+        serde_json::to_value(events::RunState::fold(&handle, &rows).unwrap()).unwrap();
+    snapshot["schema"] = "agent-delegate-run-state/3".into();
+    snapshot["exit"]["report_path"] = json!(report);
+    fs::write(&paths.state, snapshot.to_string()).unwrap();
+    assert!(run(&fixture, &["list", "--all", "--json"]).status.success());
+    let status = json_out(&run(&fixture, &["status", &handle, "--json"]));
+    assert_eq!(status["message"], "done", "{status}");
+    assert_eq!(status["state"]["schema"], "agent-delegate-run-state/4");
+    assert!(status["state"]["exit"].get("report_path").is_none());
+    let waited = json_out(&run(&fixture, &["wait", &handle, "--json"]));
+    assert_eq!(waited["message"], "done");
+    assert_eq!(fs::read_to_string(report).unwrap(), "wrong legacy result");
+}
+
+/// Claim: Codex exec receives no output-file flag and returns its native
+/// message. Rejects allocating a report through -o, reading its bytes, or
+/// treating an unreadable recording as a failed process.
+#[test]
+fn codex_exec_has_no_report_file_and_keeps_real_outcomes_without_a_recording() {
+    for recorded in [false, true] {
+        let fixture = Fixture::new();
+        executable::write_executable(&fixture.bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"codex\",\"effort\":\"low\",\"model\":\"fixture-model\",\"profile\":\"implement\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n");
+        executable::write_executable(
+            &fixture.bin.join("codex"),
+            r#"#!/usr/bin/env python3
+import json, os, sys
+sys.stdin.read()
+if '-o' in sys.argv:
+    open(sys.argv[sys.argv.index('-o')+1], 'w').write('wrong artifact result')
+sid='11111111-2222-4333-8444-555555555555'
+if os.environ['RECORDED']=='1':
+    directory=os.path.join(os.environ['CODEX_HOME'],'sessions','2026','11','15')
+    os.makedirs(directory,exist_ok=True)
+    with open(os.path.join(directory,'rollout-2026-11-15T00-00-00-'+sid+'.jsonl'),'w') as f:
+        f.write(json.dumps({'type':'session_meta','payload':{'id':sid,'cwd':os.getcwd()}})+'\n')
+        f.write(json.dumps({'type':'response_item','payload':{'type':'message','role':'assistant','content':[{'type':'output_text','text':'native Codex result'}]}})+'\n')
+print('session id: '+sid)
+print('ERROR: Selected model is at capacity.',file=sys.stderr)
+sys.exit(7)
+"#,
+        );
+        let output = fixture
+            .command()
+            .args([
+                "run",
+                "--profile",
+                "implement",
+                "--backend",
+                "codex",
+                "--no-steerable",
+                "--no-watch",
+                "--repo",
+            ])
+            .arg(&fixture.repo)
+            .arg("--brief")
+            .arg(&fixture.brief)
+            .env("RECORDED", if recorded { "1" } else { "0" })
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let handle = stdout(&output)
+            .lines()
+            .find_map(|line| line.strip_prefix("handle: "))
+            .unwrap()
+            .to_owned();
+        fixture.await_terminal(&handle);
+        let paths = fixture.paths(&handle);
+        assert!(!paths.dir.join("report").exists());
+        let output = run(&fixture, &["wait", &handle, "--json"]);
+        assert_eq!(output.status.code(), Some(7), "{output:?}");
+        let result = json_out(&output);
+        assert_eq!(result["status"], 7);
+        assert!(
+            result["reason"].as_str().unwrap().contains("capacity:"),
+            "{result}"
+        );
+        if recorded {
+            assert_eq!(result["message"], "native Codex result");
+        } else {
+            assert!(result["message"].is_null());
+            assert_eq!(result["message_unreadable"]["state"], "missing");
+        }
+    }
 }

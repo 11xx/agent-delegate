@@ -199,7 +199,7 @@ enum Command {
     Exchange(ExchangeArgs),
     /// Surface one run as a native task with progress and assistant messages.
     #[command(
-        after_help = "Harness adapters discover runs with attach and run follow as a native task. follow reads the newest 40 Timeline items and then the subscription's new items: operator prompts and assistant messages by default, complete and terminal-safe. --tools adds reasoning, tool calls and results, exactly as exchange --tools selects them. Lifecycle observations retain log order separately from recording order. Queued events include reason and position. Unchanged recordings are not read again. Failed recordings produce a typed availability notice while lifecycle completion remains authoritative. The final timeline drain precedes the summary, queued automatic follow-up outcomes and acknowledgement. --json emits agent-delegate-follow/1 lines with typed item data. It exits with the child's status for terminal kind exited (including legacy kindless records), or 126 for every other terminal kind, including cancelled, executor-lost and launch-failed. Summary and JSON status remain the child's status. Hosted runs use provider observations every --poll-seconds, returning 0 for turn-ended, 1 for turn-failed, 126 for archived/refused/not-created and 69 for unobservable."
+        after_help = "Harness adapters discover runs with attach and run follow as a native task. follow reads the newest 40 Timeline items and then the subscription's new items: operator prompts and assistant messages by default, complete and terminal-safe. --tools adds reasoning, tool calls and results, exactly as exchange --tools selects them. Lifecycle observations retain log order separately from recording order. Queued events include reason and position. Unchanged recordings are not read again. Failed recordings produce a typed availability notice while lifecycle completion remains authoritative. The final timeline drain precedes the summary, queued automatic follow-up outcomes and acknowledgement. --json emits agent-delegate-follow/2 lines with typed item data. It exits with the child's status for terminal kind exited (including legacy kindless records), or 126 for every other terminal kind, including cancelled, executor-lost and launch-failed. Summary and JSON status remain the child's status. Hosted runs use provider observations every --poll-seconds, returning 0 for turn-ended, 1 for turn-failed, 126 for archived/refused/not-created and 69 for unobservable."
     )]
     Follow(NativeFollowArgs),
     /// Discover live and pending terminal runs needing native harness tasks.
@@ -730,7 +730,7 @@ struct StatusArgs {
     /// Print retained follow-up outcomes, including rejection reasons, and the
     /// run's signals, its structured backend session file, its
     /// folded event state and, once it has finished, the usage its backend
-    /// session recorded as one agent-delegate-status/5 JSON object.
+    /// session recorded as one agent-delegate-status/6 JSON object.
     /// usage.measurement is the session's figure; a run sharing its session
     /// with other runs also carries run_span, its own requests from its start
     /// to its terminal record, and split, every run's span and the remainder
@@ -1059,7 +1059,7 @@ struct NativeFollowArgs {
     /// Native task consumer; terminal results are acknowledged for this name.
     #[arg(long, default_value = "collect")]
     consumer: String,
-    /// Emit agent-delegate-follow/1 JSON lines instead of compact text.
+    /// Emit agent-delegate-follow/2 JSON lines instead of compact text.
     #[arg(long)]
     json: bool,
     /// Include reasoning, tool calls and tool results.
@@ -2783,17 +2783,10 @@ fn start_plan(
         None => brief,
     };
     let brief = agent_delegate::launch_parent::with_marker(&brief, plan.caller.as_ref());
-    let report_path =
-        matches!(plan.backend, Backend::Claude | Backend::Codex).then(|| paths.report.clone());
     let fresh_session_id = (plan.backend == Backend::Pi
         && matches!(plan.operation, OperationPlan::Fresh))
     .then(|| paths.handle.clone());
-    let mut invocation = build_invocation(
-        &plan,
-        report_path.as_deref(),
-        &brief,
-        fresh_session_id.as_deref(),
-    )?;
+    let mut invocation = build_invocation(&plan, &brief, fresh_session_id.as_deref())?;
     if !plan.attachments.is_empty() {
         agent_delegate::attach_codex_images(&mut invocation, &plan.attachments);
     }
@@ -2900,7 +2893,6 @@ fn start_plan(
             invocation.stdin,
             StdinSource::Prompt(_) | StdinSource::StreamPrompt(_)
         ),
-        report_path,
         arc: plan.arc.as_ref().map(|options| ArcMeta {
             change: options.change.clone(),
             journal: options.journal.clone(),
@@ -3134,7 +3126,6 @@ fn arm_dispatch_watch(
 
 fn build_invocation(
     plan: &LaunchPlan,
-    report_path: Option<&Path>,
     brief: &str,
     fresh_session_id: Option<&str>,
 ) -> Result<Invocation> {
@@ -3166,7 +3157,7 @@ fn build_invocation(
             if plan.steerable {
                 build_codex_steerable_invocation(&plan.route, &plan.repo, sandbox, mode, brief)
             } else {
-                build_codex_invocation(&plan.route, &plan.repo, sandbox, mode, report_path, brief)
+                build_codex_invocation(&plan.route, &plan.repo, sandbox, mode, brief)
             }
         }
         Backend::Claude => {
@@ -3182,7 +3173,6 @@ fn build_invocation(
                     session_id: session_id.clone(),
                 },
             };
-            let _ = report_path;
             build_claude_invocation_with_steering(
                 &plan.route,
                 &plan.repo,
@@ -3211,7 +3201,6 @@ fn build_invocation(
                     session_id: session_id.to_owned(),
                 },
             };
-            let _ = report_path;
             build_pi_invocation_with_steering(
                 &plan.route,
                 &plan.repo,
@@ -3231,7 +3220,6 @@ fn build_invocation(
                     session_id: session_id.clone(),
                 },
             };
-            let _ = report_path;
             build_opencode_invocation(&plan.route, &plan.repo, mode, brief)
         }
     }
@@ -3463,10 +3451,20 @@ fn command_status(args: StatusArgs) -> Result<()> {
         let handle = args.handle.context("status --json requires a handle")?;
         let paths = forwarded_paths(&store, &handle, "status")?;
         if let Some(meta) = hosted_meta(&paths) {
-            outln!(
-                "{}",
-                serde_json::to_string(&agent_delegate::hosted::status_json(&paths.handle, &meta))?
-            );
+            let mut object = agent_delegate::hosted::status_json(&paths.handle, &meta);
+            if meta
+                .hosted
+                .as_ref()
+                .is_some_and(|hosted| hosted.effective().state.is_final())
+            {
+                let result = agent_delegate::timeline::RunResult::read(
+                    &agent_delegate::exchange::Stores::from_env(),
+                    &paths,
+                );
+                object["message"] = serde_json::json!(result.message);
+                object["message_unreadable"] = serde_json::json!(result.message_unreadable);
+            }
+            outln!("{}", serde_json::to_string(&object)?);
             return Ok(());
         }
         let signals = inspect_status(&store, &paths.handle)?;
@@ -3493,8 +3491,8 @@ fn command_status(args: StatusArgs) -> Result<()> {
             "unreadable": admission.unreadable,
             "host": host,
         });
-        let object = serde_json::json!({
-            "schema": "agent-delegate-status/5",
+        let mut object = serde_json::json!({
+            "schema": "agent-delegate-status/6",
             "capacity": capacity,
             "admission": admission,
             "queue": agent_delegate::admission::local(&paths)?,
@@ -3505,6 +3503,14 @@ fn command_status(args: StatusArgs) -> Result<()> {
             "usage": usage,
             "route": route_status(&paths, &paths.read_meta()?),
         });
+        if paths.read_exit_stored()?.is_some() {
+            let result = agent_delegate::timeline::RunResult::read(
+                &agent_delegate::exchange::Stores::from_env(),
+                &paths,
+            );
+            object["message"] = serde_json::json!(result.message);
+            object["message_unreadable"] = serde_json::json!(result.message_unreadable);
+        }
         outln!("{}", serde_json::to_string(&object)?);
         return Ok(());
     }
@@ -4119,7 +4125,7 @@ fn reroute_once(
     // the run it replaces.
     let session_id = continuation_session(paths, &meta)?;
     let (plan, brief) = continuation_plan(paths, &meta, &reservation, &route, &session_id)?;
-    build_invocation(&plan, None, &brief, None)?;
+    build_invocation(&plan, &brief, None)?;
     check_continuation_admission(store, &plan)?;
     reservation.reason = match agent_delegate::control::live_reroute_unavailable(paths)? {
         None => match reroute_live(
@@ -5957,27 +5963,21 @@ fn codex_hook_block(
             || "none".to_owned(),
             |reason| reason.chars().take(300).collect(),
         );
-    let report_path = terminal
-        .data
-        .get("report_path")
-        .and_then(serde_json::Value::as_str)
-        .map_or_else(|| paths.report.clone(), PathBuf::from);
     let mut block = format!(
-        "[agent-delegate] run {} {} status {status}\nreason: {reason}\nreport: {}\n",
-        paths.handle,
-        terminal.kind,
-        report_path.display()
+        "[agent-delegate] run {} {} status {status}\nreason: {reason}\n",
+        paths.handle, terminal.kind
     );
     block.push_str(&agent_delegate::control::render_follow_up_notice(
         paths, outcomes,
     ));
-    if let Ok(report) = fs::read_to_string(&report_path) {
-        let excerpt: String = report.chars().take(1500).collect();
-        if !excerpt.is_empty() {
-            block.push_str(excerpt.trim_end());
-            block.push('\n');
-        }
-    }
+    block.push_str(
+        &agent_delegate::timeline::RunResult::read(
+            &agent_delegate::exchange::Stores::from_env(),
+            paths,
+        )
+        .render(),
+    );
+    block.push('\n');
     let collection = format!(
         "collect the full result with: agent-delegate wait {}\n",
         paths.handle
@@ -8460,7 +8460,6 @@ mod tests {
             rerouted_to: None,
             stall_reason: None,
             prompt_on_stdin: false,
-            report_path: None,
             arc: None,
             lifecycle: None,
             hosted: None,
@@ -8731,7 +8730,6 @@ mod tests {
             rerouted_to: None,
             stall_reason: None,
             prompt_on_stdin: false,
-            report_path: None,
             arc: None,
             lifecycle: None,
             hosted: None,

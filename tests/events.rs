@@ -264,7 +264,6 @@ impl Fixture {
         meta.rerouted_to = None;
         meta.start_timestamp = Utc::now();
         meta.first_output_deadline = meta.start_timestamp + ChronoDuration::seconds(90);
-        meta.report_path = None;
         meta.prompt_on_stdin = false;
         paths.write_meta(&meta).unwrap();
         events::dispatch(&paths, &meta).unwrap();

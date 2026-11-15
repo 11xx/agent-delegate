@@ -244,15 +244,30 @@ pub(crate) fn front_events(dir: &Path, after: u64) -> Result<Vec<SwarmEvent>> {
 pub(crate) fn report(dir: &Path) -> Result<serde_json::Value> {
     let state = store::read_state(dir)?;
     let manifest = store::read_manifest(dir)?;
-    let lanes: Vec<_> = manifest.lanes.iter().map(|lane| {
+    let run_store = crate::RunStore::new(
+        dir.parent()
+            .context("swarm directory has no parent")?
+            .parent()
+            .context("swarm root has no parent")?,
+    );
+    let stores = crate::exchange::Stores::from_env();
+    let lanes = manifest.lanes.iter().map(|lane| {
         let retained = &state.lanes[&lane.id];
-        serde_json::json!({"id":lane.id,"repo":lane.repo,"brief":retained.replacement_brief.as_ref().unwrap_or(&lane.brief),
+        let result = match retained.handle.as_deref() {
+            Some(handle) => crate::timeline::RunResult::read(&stores, &run_store.paths(handle)?),
+            None => crate::timeline::RunResult {
+                message: None,
+                message_unreadable: Some(crate::timeline::Unreadable::Missing { reason: "the lane has no run".into() }),
+            },
+        };
+        Ok(serde_json::json!({"id":lane.id,"repo":lane.repo,"brief":retained.replacement_brief.as_ref().unwrap_or(&lane.brief),
             "subject":lane.subject,"phase":retained.phase,"handles":retained.handles,
             "attempts":retained.attempt,"reason":retained.reason,"finished_at":retained.finished_at,
-            "handoff_required":retained.phase!=LanePhase::Succeeded})
-    }).collect();
+            "handoff_required":retained.phase!=LanePhase::Succeeded,
+            "message":result.message,"message_unreadable":result.message_unreadable}))
+    }).collect::<Result<Vec<_>>>()?;
     Ok(
-        serde_json::json!({"schema":"agent-delegate-swarm-report/1","id":state.id,
+        serde_json::json!({"schema":"agent-delegate-swarm-report/2","id":state.id,
         "terminal":state.terminal(),"all_runs_exited_zero":state.lanes.values().all(|lane|lane.phase==LanePhase::Succeeded),
         "paused":state.paused,"quota_stop":state.quota_stop,"lanes":lanes}),
     )

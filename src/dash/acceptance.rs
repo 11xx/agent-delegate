@@ -418,7 +418,7 @@ fn conversation_without_a_recording_shows_its_typed_state() {
             .join("recordings/project/fixture-session.jsonl"),
     )
     .unwrap();
-    fs::write(&paths.report, "unrelated captured report").unwrap();
+    fs::write(paths.dir.join("report"), "unrelated captured report").unwrap();
     paths
         .write_exit(&crate::ExitRecord {
             kind: Some("exited".into()),

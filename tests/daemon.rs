@@ -177,7 +177,11 @@ fn completion_uses_turn_evidence_and_archives_only_at_collection() {
     let terminal = log.iter().find(|e| e.kind == "exited").unwrap();
     assert_eq!(terminal.data["status_source"], "codex-turn");
     assert!(terminal.data["native_exit_status"].is_null());
-    assert_eq!(fs::read_to_string(&paths.report).unwrap(), "fixture report");
+    assert!(!paths.dir.join("report").exists());
+    let result: Value = serde_json::from_slice(&waited.stdout).unwrap();
+    assert!(result["message"].is_null());
+    assert_eq!(result["message_unreadable"]["state"], "missing");
+    assert_eq!(result["status"], 0);
     assert_eq!(
         fixture
             .requests()

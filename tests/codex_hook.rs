@@ -160,6 +160,32 @@ impl Fixture {
         });
     }
 
+    fn message(&self, handle: &str, text: &str) {
+        let paths = self.paths(handle);
+        let session = format!(
+            "00000000-0000-4000-8000-{:012x}",
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let project = self.state.join("claude/projects/fixture");
+        fs::create_dir_all(&project).unwrap();
+        let path = project.join(format!("{session}.jsonl"));
+        let record = serde_json::json!({"type":"assistant","uuid":"a1","sessionId":session,
+            "message":{"id":"m1","role":"assistant","content":[{"type":"text","text":text}]}});
+        fs::write(&path, format!("{record}\n")).unwrap();
+        paths
+            .modify_meta(|meta| meta.session_id = Some(session.clone()))
+            .unwrap();
+        fs::write(
+            paths.dir.join("exchange-boundary.json"),
+            serde_json::json!({
+                "schema":"agent-delegate-exchange-boundary/1", "backend":"claude", "session_id":session, "path":path, "offset":0,
+                "end_path":path, "end":fs::metadata(&path).unwrap().len()
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
     fn hook(&self, stdin: &str) -> Output {
         let mut child = self
             .command()
@@ -329,8 +355,7 @@ fn hook_context(stdout: &[u8]) -> String {
 fn pending_result_uses_codex_user_prompt_json_context() {
     let fixture = Fixture::new();
     let handle = fixture.finished_run("T1");
-    let report = fixture.paths(&handle).report;
-    fs::write(report, "A quoted \"result\"\nand another line.\n").unwrap();
+    fixture.message(&handle, "A quoted \"result\"\nand another line.\n");
     let output = fixture.hook("{\"session_id\":\"T1\"}");
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
@@ -384,7 +409,7 @@ fn reports_once_oldest_first() {
         "collect the full result with: agent-delegate wait {first}"
     )));
     assert!(output.contains("reason: "));
-    assert!(output.contains("report: "));
+    assert!(output.contains("message unavailable (missing)"));
     assert_eq!(fixture.hook_stdout("T1"), "");
 }
 
@@ -426,13 +451,7 @@ fn bounded_output_leaves_the_rest_pending() {
     let mut handles = Vec::new();
     for _ in 0..12 {
         let handle = fixture.finished_run("T1");
-        let paths = fixture.paths(&handle);
-        let report = paths
-            .read_meta()
-            .unwrap()
-            .report_path
-            .unwrap_or_else(|| paths.report.clone());
-        fs::write(report, "x".repeat(2048)).unwrap();
+        fixture.message(&handle, &"x".repeat(2048));
         handles.push(handle);
     }
     let first = fixture.hook_stdout("T1");
@@ -538,7 +557,7 @@ fn oversized_follow_up_outcomes_do_not_starve_later_completions() {
     }
     let controls = serde_json::json!({"follow_up": outcomes}).to_string();
     fs::write(paths.dir.join("controls.json"), &controls).unwrap();
-    fs::write(&paths.report, "界".repeat(1500)).unwrap();
+    fixture.message(&first, &"界".repeat(1500));
     let later = fixture.finished_run("T1");
     let context = fixture.hook_stdout("T1");
     assert_eq!(block_handles(&context), vec![first.clone(), later]);
@@ -883,7 +902,7 @@ fn post_tool_use_carries_a_finished_result_into_the_turn() {
     let fixture = Fixture::new();
     let handle = fixture.finished_run("T1");
     let paths = fixture.paths(&handle);
-    fs::write(&paths.report, "Carried while the lead was busy.\n").unwrap();
+    fixture.message(&handle, "Carried while the lead was busy.\n");
     let before = events::read(&paths).unwrap();
     let context = fixture.carried("T1");
     assert_eq!(block_handles(&context), vec![handle.clone()]);
@@ -974,7 +993,7 @@ fn post_tool_use_bounds_its_context_and_leaves_the_rest_pending() {
     let mut handles = Vec::new();
     for _ in 0..12 {
         let handle = fixture.finished_run("T1");
-        fs::write(fixture.paths(&handle).report, "x".repeat(2048)).unwrap();
+        fixture.message(&handle, &"x".repeat(2048));
         handles.push(handle);
     }
     let first = fixture.carried("T1");

@@ -281,7 +281,6 @@ pub fn build_codex_invocation(
     repo: &Path,
     sandbox: CodexSandbox,
     mode: CodexMode,
-    report_path: Option<&Path>,
     prompt: impl Into<String>,
 ) -> Result<Invocation> {
     ensure_backend(route, Backend::Codex)?;
@@ -313,10 +312,6 @@ pub fn build_codex_invocation(
             "-c".to_owned(),
             format!("model_reasoning_effort=\"{effort}\""),
         ]);
-    }
-
-    if let Some(report_path) = report_path {
-        args.extend(["-o".to_owned(), path_argument(report_path)]);
     }
 
     match mode {
@@ -430,7 +425,7 @@ pub fn build_codex_steerable_invocation(
     prompt: impl Into<String>,
 ) -> Result<Invocation> {
     let prompt = prompt.into();
-    let exec = build_codex_invocation(route, repo, sandbox, mode, None, prompt.clone())?;
+    let exec = build_codex_invocation(route, repo, sandbox, mode, prompt.clone())?;
     let mut args = vec![
         "app-server".into(),
         "-c".into(),
@@ -489,15 +484,6 @@ pub fn extract_claude_session_id(output: &str) -> Option<String> {
         }
         let value = record.get("session_id")?.as_str()?;
         is_session_id(value).then(|| value.to_owned())
-    })
-}
-
-/// Extract Claude's final assistant text from its terminal stream-json record.
-pub fn extract_claude_result(output: &str) -> Option<String> {
-    output.lines().rev().find_map(|line| {
-        let record: serde_json::Value = serde_json::from_str(line).ok()?;
-        (record.get("type")?.as_str()? == "result")
-            .then(|| record.get("result")?.as_str().map(str::to_owned))?
     })
 }
 
@@ -955,7 +941,6 @@ mod tests {
             repo,
             CodexSandbox::ReadOnly,
             CodexMode::Fresh,
-            None,
             "x",
         )
         .unwrap();
@@ -1094,7 +1079,6 @@ mod tests {
                 Path::new("/task"),
                 CodexSandbox::AutoReview,
                 mode.clone(),
-                None,
                 "brief",
             )
             .unwrap();
@@ -1151,7 +1135,6 @@ mod tests {
                     Path::new("/task"),
                     sandbox,
                     mode.clone(),
-                    None,
                     "test",
                 )
                 .unwrap();
@@ -1167,7 +1150,6 @@ mod tests {
             Path::new("/task"),
             CodexSandbox::WorkspaceWrite,
             CodexMode::Fresh,
-            None,
             "test",
         )
         .unwrap();
@@ -1185,7 +1167,6 @@ mod tests {
                 Path::new("/repo"),
                 sandbox,
                 CodexMode::Fresh,
-                None,
                 "brief",
             )
             .unwrap();
@@ -1211,13 +1192,12 @@ mod tests {
     }
 
     #[test]
-    fn codex_report_path_is_optional_and_precedes_prompt_marker() {
+    fn codex_exec_keeps_its_result_in_the_recording() {
         let invocation = build_codex_invocation(
             &route("codex"),
             Path::new("/repo"),
             CodexSandbox::ReadOnly,
             CodexMode::Fresh,
-            Some(Path::new("/home/user/report.txt")),
             "brief",
         )
         .unwrap();
@@ -1235,8 +1215,6 @@ mod tests {
                 "example-model-1",
                 "-c",
                 "model_reasoning_effort=\"high\"",
-                "-o",
-                "/home/user/report.txt",
                 "-"
             ]
         );
@@ -1252,7 +1230,6 @@ mod tests {
             CodexMode::Resume {
                 session: CodexSession::Id("session-123".to_owned()),
             },
-            None,
             "follow-up",
         )
         .unwrap();
@@ -1273,7 +1250,6 @@ mod tests {
             CodexMode::Resume {
                 session: CodexSession::Last,
             },
-            None,
             "last follow-up",
         )
         .unwrap();
@@ -1290,7 +1266,6 @@ mod tests {
             CodexMode::Fork {
                 session_id: "session-456".to_owned(),
             },
-            None,
             "fork brief",
         )
         .unwrap();
@@ -1490,17 +1465,6 @@ mod tests {
         let child = "00000000-0000-4000-8000-000000000002";
         let output = format!("{{\"type\":\"result\",\"is_error\":true,\"session_id\":\"{parent}\"}}\n{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{child}\"}}\n{{\"type\":\"result\",\"session_id\":\"{parent}\"}}\n");
         assert_eq!(extract_claude_session_id(&output), Some(child.into()));
-    }
-
-    #[test]
-    fn claude_final_result_comes_from_the_last_result_record() {
-        let output = concat!(
-            "{\"type\":\"result\",\"result\":\"first\"}\n",
-            "{\"type\":\"assistant\",\"message\":{}}\n",
-            "{\"type\":\"result\",\"result\":\"finished\"}\n"
-        );
-        assert_eq!(extract_claude_result(output), Some("finished".to_owned()));
-        assert_eq!(extract_claude_result("not json\n"), None);
     }
 
     #[test]

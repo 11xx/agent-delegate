@@ -15,7 +15,7 @@ use crate::subscription::{Item as Observation, Options, Outcome, Subscription};
 use crate::timeline::{self, Timeline, View};
 use crate::{RunMeta, RunPaths, RunStore};
 
-pub const FOLLOW_SCHEMA: &str = "agent-delegate-follow/1";
+pub const FOLLOW_SCHEMA: &str = "agent-delegate-follow/2";
 pub const ATTACH_SCHEMA: &str = "agent-delegate-attach/1";
 const TOOL_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -90,7 +90,10 @@ impl Cursor {
             || event.id != format!("{}#{}", paths.handle, event.seq)
             || !matches!(
                 event.schema.as_str(),
-                events::EVENT_SCHEMA | "agent-delegate-run-event/1"
+                events::EVENT_SCHEMA
+                    | "agent-delegate-run-event/3"
+                    | "agent-delegate-run-event/2"
+                    | "agent-delegate-run-event/1"
             )
             || !event.data.is_object()
         {
@@ -339,18 +342,14 @@ fn summary(
         .max(0) as f64
         / 1000.0;
     let arc = meta.arc.as_ref().and_then(|arc| arc.change.as_deref());
-    let report = data
-        .get("report_path")
-        .filter(|value| !value.is_null())
-        .cloned()
-        .unwrap_or_else(|| json!(meta.report_path));
+    let result = crate::timeline::RunResult::read(stores, paths);
     let warnings = data.get("warnings").cloned().unwrap_or_else(|| json!([]));
     let pending = data
         .get("pending_background_work")
         .cloned()
         .unwrap_or_else(|| json!([]));
-    let mut text = format!("{} · status: {} · duration: {:.1}s\nreport: {}\nArc change: {}\nwarnings: {}\npending background work: {}{}",
-        terminal.kind, exit.status, duration, report.as_str().unwrap_or("none"), arc.unwrap_or("none"), warnings, pending,
+    let mut text = format!("{} · status: {} · duration: {:.1}s\nresult: {}\nArc change: {}\nwarnings: {}\npending background work: {}{}",
+        terminal.kind, exit.status, duration, result.render(), arc.unwrap_or("none"), warnings, pending,
         if progress.calls.is_empty() { String::new() } else { format!("\ntool calls: {}", json!(progress.calls)) });
     if !follow_up.is_empty() {
         text.push('\n');
@@ -372,7 +371,7 @@ fn summary(
         "summary",
         &paths.handle,
         json!({"terminal": terminal.kind, "status": exit.status, "signal": exit.signal, "reason": exit.reason, "duration_secs": duration,
-            "report_path": report, "arc_change": arc, "warnings": warnings, "pending_background_work": pending, "remaining_tool_calls": progress.calls, "follow_up": follow_up,
+            "message": result.message, "message_unreadable": result.message_unreadable, "arc_change": arc, "warnings": warnings, "pending_background_work": pending, "remaining_tool_calls": progress.calls, "follow_up": follow_up,
             "usage": usage, "abandoned_reroute": abandoned.as_ref().map(|notice| notice.json())}),
         &text,
     )?;
@@ -705,6 +704,7 @@ fn hosted_summary(
     let hosted = meta.hosted.as_ref().context("the run is not hosted")?;
     let watch = hosted.watch.as_ref();
     let status = &terminal.data["status"];
+    let result = crate::timeline::RunResult::read(&Stores::from_env(), paths);
     let mut text = format!(
         "{} · status: {} · hosted {}\n{}",
         terminal.kind,
@@ -726,6 +726,7 @@ fn hosted_summary(
     if let Some(reason) = terminal.data["reason"].as_str() {
         text.push_str(&format!("\nreason: {reason}"));
     }
+    text.push_str(&format!("\n{}", result.render()));
     text.push_str(&format!(
         "\nnext: {}",
         crate::hosted::next_action(&paths.handle, hosted.effective())
@@ -735,7 +736,7 @@ fn hosted_summary(
         json_output,
         "summary",
         &paths.handle,
-        json!({"terminal": terminal.kind, "status": status, "signal": null, "reason": terminal.data["reason"],
+        json!({"message":result.message,"message_unreadable":result.message_unreadable,"terminal": terminal.kind, "status": status, "signal": null, "reason": terminal.data["reason"],
             "execution": "hosted", "hosted_state": state.as_str(), "provider_session_id": hosted.session_id,
             "session_status": watch.and_then(|watch| watch.session_status.clone()),
             "result": watch.and_then(|watch| watch.result.clone()),

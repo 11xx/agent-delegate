@@ -1273,7 +1273,6 @@ mod tests {
                 rerouted_to: None,
                 stall_reason: None,
                 prompt_on_stdin: false,
-                report_path: None,
                 arc: None,
                 lifecycle: None,
                 hosted: None,

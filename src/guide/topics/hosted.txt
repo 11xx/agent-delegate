@@ -80,7 +80,7 @@ counts by kind. An answer that adds events or changes the state or whether
 input is needed is kept as RUN/hosted-observe-N.json; the rest are counted,
 not kept. The observe answer that settles a final state is named as its
 observation. follow prints a line per kept answer; events --run prints
-agent-delegate-run-event/3 lines: dispatched, an activity event per kept
+agent-delegate-run-event/4 lines: dispatched, an activity event per kept
 answer (type hosted-observation) with the counts and cursor, needs-input
 when the session starts requiring action, and exactly one terminal kind at
 the final state. events --follow polls the named hosted runs as follow does.

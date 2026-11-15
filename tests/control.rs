@@ -204,6 +204,7 @@ for line in sys.stdin:
             emit({'method':'item/completed','params':{'threadId':r['params']['threadId'],'turnId':tid,'item':{'type':'userMessage','clientId':r['params']['clientUserMessageId'],'content':r['params']['input']}}})
         if scenario == 'activity-drain':
             for n in range(600): native('event_msg', {'type':'task_started','turn_id':tid})
+        native('response_item', {'type':'message','id':'message-1','role':'assistant','content':[{'type':'output_text','text':'steered report'}]})
         native('event_msg', {'type':'task_complete','turn_id':tid})
         emit({'method':'item/completed','params':{'threadId':r['params']['threadId'],'turnId':tid,'item':{'type':'agentMessage','id':'message-1','text':'steered report','phase':'final_answer'}}})
         emit({'method':'turn/completed','params':{'threadId':r['params']['threadId'],'turn':{'id':tid,'status':'failed' if scenario == 'failed' else 'completed','error':{'message':'fixture failed'} if scenario == 'failed' else None}}})
@@ -1323,7 +1324,7 @@ fn terminal_follow_up_resumes_now_and_deduplicates() {
 }
 
 #[test]
-fn fake_codex_app_server_delivers_mid_turn_and_retains_report() {
+fn fake_codex_app_server_delivers_mid_turn_and_reads_its_native_result() {
     let fixture = Fixture::new("codex");
     let handle = fixture.run("codex", true);
     fixture.wait_for(|| {
@@ -1361,7 +1362,14 @@ fn fake_codex_app_server_delivers_mid_turn_and_retains_report() {
         .unwrap();
     fixture.wait_for(|| paths.read_exit().unwrap().is_some());
     assert_eq!(paths.read_exit().unwrap().unwrap().status, 0);
-    assert_eq!(fs::read_to_string(&paths.report).unwrap(), "steered report");
+    assert!(!paths.dir.join("report").exists());
+    let output = fixture
+        .command()
+        .args(["status", &handle, "--json"])
+        .output()
+        .unwrap();
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["message"], "steered report", "{result}");
     assert_eq!(
         paths.read_meta().unwrap().session_id.as_deref(),
         Some("00000000-0000-4000-8000-000000000002")
@@ -1483,7 +1491,14 @@ fn codex_startup_uses_the_confirmed_rollout_path() {
         .unwrap()
         .iter()
         .any(|event| event.kind == "activity" && event.data["type"] == "turn-start"));
-    assert_eq!(fs::read_to_string(paths.report).unwrap(), "steered report");
+    assert!(!paths.dir.join("report").exists());
+    let output = fixture
+        .command()
+        .args(["status", &handle, "--json"])
+        .output()
+        .unwrap();
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["message"], "steered report", "{result}");
 }
 
 // Claim: a failure before the first turn is a retained startup failure with its phase.

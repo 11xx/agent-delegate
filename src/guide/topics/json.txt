@@ -1,7 +1,7 @@
 JSON FOR ADAPTERS, USAGE AND THE DASHBOARD
 Harness adapters read JSON: status HANDLE --json, wait --json, watch --json,
 list --caller-session SESSION, and list --summary [--consumer NAME] --json for
-running, ready and stalled counts. status --json (agent-delegate-status/5)
+running, ready and stalled counts. status --json (agent-delegate-status/6)
 carries route, the route in force with its change history and forwarding
 links, retained automatic follow-up outcomes under signals.follow_up, including
 rejection reasons, and backend_session_file {state, path, age_secs} beside the rendered
@@ -127,3 +127,33 @@ state. Queued rows show reason and position; Q opens the seats in use, the
 host caps and queued holds inside the dashboard. Native IO and layout stay in background workers;
 action checks have a half-second deadline and pending work keeps quit live.
 --once prints a current snapshot of live and recently finished runs.
+
+RUN RESULTS
+The run result is its last assistant message, read through Timeline from the
+backend's native recording. Run directories contain no separate result file.
+Ended local status/6 objects carry message (the complete string or null) and
+message_unreadable (null or {state, reason}). A readable recording with no
+assistant message yields state missing. The other states are pending,
+replaced, changed, unsupported and failed, as Timeline names them. Active
+status objects omit both fields. status acknowledges no consumer and holds no
+follow claim. wait/3 uses the same field shapes; a readable recording without
+an assistant message has both null in wait/3.
+Terminal run-event/4 data and run-state/4 exit carry message and
+message_unreadable, without report_path. follow/2 summary carries the same
+fields. swarm-event/2 lane-outcome data is swarm-outcome/2, with message and
+message_unreadable, without report. swarm-report/2 lanes read their latest
+run through Timeline and carry those result fields as well. A lane with no
+run has missing result availability. Other swarm record versions stay /1.
+The internal run-fold/3 checkpoint is rebuilt when unavailable or incompatible.
+Metadata accepts obsolete report_path and observed_report_bytes as unknown
+fields. Retained run-event/1, /2 and /3 logs stay readable; a run-state/4 fold
+omits legacy report_path. Old report files are untouched and never read.
+Hosted status uses agent-delegate-hosted-status/1; ended objects and hosted
+terminal/follow summaries carry message null and message_unreadable with
+state unsupported because the conversation is kept by the provider. Provider
+lifecycle observations and result metadata determine hosted outcomes.
+A missing recording does not change any backend's exit status or terminal
+kind. Local errors use the failed exit and backend error channel; Codex also
+uses a readable Timeline message. Computer-use outcomes use exit/termination
+facts, log-output presence and Timeline-message presence; lifecycle
+observed_message_bytes is absent when no message could be read.

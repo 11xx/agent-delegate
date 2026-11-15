@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use crate::{ExitRecord, RunMeta, RunPaths};
 
-pub const EVENT_SCHEMA: &str = "agent-delegate-run-event/3";
-pub const STATE_SCHEMA: &str = "agent-delegate-run-state/3";
+pub const EVENT_SCHEMA: &str = "agent-delegate-run-event/4";
+pub const STATE_SCHEMA: &str = "agent-delegate-run-state/4";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static REPORTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 /// How long this process holds the run's locks after each event's fsync.
@@ -360,7 +360,10 @@ impl RunState {
         let state = self;
         if !matches!(
             event.schema.as_str(),
-            EVENT_SCHEMA | "agent-delegate-run-event/2" | "agent-delegate-run-event/1"
+            EVENT_SCHEMA
+                | "agent-delegate-run-event/3"
+                | "agent-delegate-run-event/2"
+                | "agent-delegate-run-event/1"
         ) || event.handle != state.handle
             || event.seq != state.last_seq + 1
             || event.id != format!("{}#{}", state.handle, event.seq)
@@ -426,8 +429,11 @@ impl RunState {
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             }
-            "exit-annotated" => state.exit = Some(event.data.clone()),
-            kind if is_terminal(kind) => state.exit = Some(event.data.clone()),
+            kind if kind == "exit-annotated" || is_terminal(kind) => {
+                let mut data = event.data.clone();
+                data.as_object_mut().unwrap().remove("report_path");
+                state.exit = Some(data);
+            }
             _ => {}
         }
         if is_terminal(&event.kind) {
@@ -501,7 +507,7 @@ pub(crate) fn lock(path: &Path, deadline: Option<Instant>) -> Result<File> {
     Ok(file)
 }
 
-const CHECKPOINT_SCHEMA: &str = "agent-delegate-run-fold/2";
+const CHECKPOINT_SCHEMA: &str = "agent-delegate-run-fold/3";
 
 /// The fold of every complete line of `events.jsonl`, and where those lines end.
 ///
@@ -833,8 +839,9 @@ pub fn append(paths: &RunPaths, kind: &str, data: Value) -> Result<Option<RunEve
 }
 
 fn exit_data(paths: &RunPaths, exit: &ExitRecord) -> Value {
+    let result = crate::timeline::RunResult::read(&crate::exchange::Stores::from_env(), paths);
     let meta = paths.read_meta().ok();
-    let mut data = json!({"status": exit.status, "signal": exit.signal, "reason": exit.reason, "end_timestamp": exit.end_timestamp, "report_path": meta.as_ref().and_then(|meta| meta.report_path.as_ref())});
+    let mut data = json!({"status": exit.status, "signal": exit.signal, "reason": exit.reason, "end_timestamp": exit.end_timestamp, "message": result.message, "message_unreadable": result.message_unreadable});
     if let Some(daemon) = meta.as_ref().and_then(|meta| meta.codex_daemon.as_ref()) {
         data["status_source"] = json!("codex-turn");
         data["native_exit_status"] = Value::Null;
@@ -1317,17 +1324,8 @@ impl RecordedCursor {
             .get_or_insert_with(|| RunState::empty(&paths.handle));
         let mut rows = Vec::new();
         loop {
-            let before = self.partial.len();
-            let remaining = (4 * 1024 * 1024 + 1usize).saturating_sub(before);
-            let count = reader
-                .by_ref()
-                .take(remaining as u64)
-                .read_until(b'\n', &mut self.partial)?;
+            let count = reader.read_until(b'\n', &mut self.partial)?;
             self.offset += count as u64;
-            anyhow::ensure!(
-                self.partial.len() <= 4 * 1024 * 1024,
-                "event record exceeds its read bound"
-            );
             if self.partial.last() != Some(&b'\n') {
                 break;
             }

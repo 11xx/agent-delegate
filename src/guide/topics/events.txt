@@ -1,7 +1,7 @@
 EVENTS, TERMINAL KINDS AND DELIVERY RECORDS
 events [--run HANDLE...] [--caller-session SESSION [--caller-harness HARNESS]] [--after HANDLE#SEQ] [--cursor FILE]
        [--follow] [--until-terminal]
-prints JSON lines from agent-delegate-run-event/3. Each event has handle,
+prints JSON lines from agent-delegate-run-event/4. Each event has handle,
 monotonic seq, HANDLE#SEQ id, UTC ts, attempt, kind, caller and object data.
 Dispatch includes the route and its selection kind and route_version, backend,
 mode, parent, label, repo, caller, t3_thread, Arc change and any consumer of

@@ -10,7 +10,10 @@ MANAGED SWARMS
   before the first launch and again at dispatch.
   swarm status ID reports retained state and controller liveness.
   swarm report ID joins lane outcomes, subjects and handoffs; zero exit
-  statuses describe process outcomes, not acceptance or approval.
+  statuses describe process outcomes, not acceptance or approval. Each lane's
+  message/message_unreadable comes from its latest run through Timeline;
+  unreadable recordings preserve the lane's outcome. Lane-outcome events
+  carry those fields in agent-delegate-swarm-outcome/2, without a file path.
   swarm events ID --follow --until-terminal follows one central event feed.
   --attention limits the feed to failures, holds, quota stops and handoffs.
   pause stops admission; resume recovers a stopped controller. freeze/thaw
@@ -40,6 +43,6 @@ MANAGED SWARMS
   A quota-burn manifest also requires start --allow-quota-burn.
   Structured surfaces are agent-delegate-swarm/1 (manifest),
   agent-delegate-swarm-validation/1, agent-delegate-swarm-state/1,
-  agent-delegate-swarm-status/1, agent-delegate-swarm-event/1,
-  agent-delegate-swarm-outcome/1, agent-delegate-swarm-handoff/1 and
-  agent-delegate-swarm-report/1.
+  agent-delegate-swarm-status/1, agent-delegate-swarm-event/2,
+  agent-delegate-swarm-outcome/2, agent-delegate-swarm-handoff/1 and
+  agent-delegate-swarm-report/2.

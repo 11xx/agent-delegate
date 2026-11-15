@@ -1589,7 +1589,7 @@ fn isolated_subscription_append_reads() {
         let paths = fixture.paths("run");
         for seq in 2..=records {
             fs::OpenOptions::new().append(true).open(&paths.events).unwrap().write_all(line(json!({
-                "schema":"agent-delegate-run-event/3", "handle":"run", "id":format!("run#{seq}"), "seq":seq,
+                "schema":"agent-delegate-run-event/4", "handle":"run", "id":format!("run#{seq}"), "seq":seq,
                 "ts":TIME, "attempt":1, "kind":"activity", "caller":null, "data":{"text":"fixture"}
             })).as_bytes()).unwrap();
         }
@@ -1604,7 +1604,7 @@ fn isolated_subscription_append_reads() {
         let before = bytes_read();
         let seq = records + 1;
         fs::OpenOptions::new().append(true).open(&paths.events).unwrap().write_all(line(json!({
-            "schema":"agent-delegate-run-event/3", "handle":"run", "id":format!("run#{seq}"), "seq":seq,
+            "schema":"agent-delegate-run-event/4", "handle":"run", "id":format!("run#{seq}"), "seq":seq,
             "ts":TIME, "attempt":1, "kind":"activity", "caller":null, "data":{"text":"appended"}
         })).as_bytes()).unwrap();
         let next = drain(&mut subscription);
@@ -1960,7 +1960,7 @@ fn subscription_terminal_outcome_includes_retained_annotations() {
         (3, "exit-annotated", amended.clone()),
     ] {
         fs::OpenOptions::new().append(true).open(&paths.events).unwrap().write_all(line(json!({
-            "schema":"agent-delegate-run-event/3","handle":"run","seq":seq,"id":format!("run#{seq}"),
+            "schema":"agent-delegate-run-event/4","handle":"run","seq":seq,"id":format!("run#{seq}"),
             "ts":TIME,"attempt":1,"kind":kind,"caller":null,"data":data
         })).as_bytes()).unwrap();
     }

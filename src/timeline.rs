@@ -411,6 +411,44 @@ pub struct Message {
     pub ts: Option<DateTime<Utc>>,
 }
 
+/// A run's complete last assistant message or the reader's typed absence.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunResult {
+    pub message: Option<String>,
+    pub message_unreadable: Option<Unreadable>,
+}
+
+impl RunResult {
+    pub fn read(stores: &Stores, paths: &RunPaths) -> Self {
+        match Timeline::run_message(stores, paths) {
+            Ok(Some(message)) => Self {
+                message: Some(message.text),
+                message_unreadable: None,
+            },
+            Ok(None) => Self {
+                message: None,
+                message_unreadable: Some(Unreadable::missing("the run has no assistant message")),
+            },
+            Err(state) => Self {
+                message: None,
+                message_unreadable: Some(state),
+            },
+        }
+    }
+
+    pub fn render(&self) -> String {
+        match (&self.message, &self.message_unreadable) {
+            (Some(message), _) => crate::exchange::sanitize(message),
+            (_, Some(state)) => format!(
+                "message unavailable ({}): {}",
+                state.state(),
+                crate::exchange::sanitize(state.reason())
+            ),
+            _ => String::new(),
+        }
+    }
+}
+
 /// One file's part of a timeline.
 #[derive(Clone, Debug)]
 struct Segment {
@@ -1369,7 +1407,11 @@ fn unbounded(
         notes: Vec::new(),
     };
     if shared {
-        let events = crate::events::read_recorded(paths).ok();
+        let events = paths
+            .events
+            .exists()
+            .then(|| crate::events::read_recorded(paths).ok())
+            .flatten();
         timeline.from = Some(
             events
                 .as_ref()
