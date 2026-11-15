@@ -323,6 +323,41 @@ fn a_late_run_in_a_resumed_conversation_reads_only_its_span() {
     }
 }
 
+/// Claim: a run whose end was recorded after a later run began in the same
+/// recording reads up to that run's start. Rejects a reader that takes the
+/// recorded end alone and gives the later run's reply as this run's last
+/// message.
+#[test]
+fn a_recorded_end_past_a_later_run_stops_at_that_run() {
+    for harness in ["claude", "codex", "pi"] {
+        let fixture = Fixture::new(harness);
+        fixture.append(&fixture.message("mine-u", "user", "my prompt"));
+        fixture.append(&fixture.message("mine-a", "assistant", "my reply"));
+        let later = fixture.len();
+        fixture.append(&fixture.message("later-u", "user", "the later run's prompt"));
+        fixture.append(&fixture.message("later-a", "assistant", "the later run's reply"));
+        let end = fixture.len();
+        fixture.add_run(
+            "mine",
+            json!({"path":fixture.recording,"offset":0,"end":end,"end_path":fixture.recording}),
+        );
+        fixture.add_run("later", json!({"path":fixture.recording,"offset":later}));
+        fixture.end("mine");
+        let timeline =
+            Timeline::run(&fixture.stores(), &fixture.paths("mine"), View::Prose).unwrap();
+        assert_eq!(
+            texts(&all(&timeline)),
+            ["my prompt", "my reply"],
+            "{harness}"
+        );
+        assert_eq!(
+            timeline.last_message().unwrap().unwrap().text,
+            "my reply",
+            "{harness}"
+        );
+    }
+}
+
 /// Claim: a span that starts in one file and continues in another reads the
 /// first file's part the second copied, then the second after that copy.
 /// Rejects a join that repeats the copied records, leaves a gap, or takes

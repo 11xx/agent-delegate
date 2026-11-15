@@ -1135,13 +1135,13 @@ fn span(
     let mut until = None;
     if started_in == current {
         let mut start = line_ceiling(&current, boundary.offset)?;
-        let mut end = match captured_end {
-            Some(end) => Some(line_floor(&current, end)?),
-            None => crate::exchange::activity_end(paths, &current)
-                .map_err(|error| Unreadable::failed(&error))?
-                .map(|end| line_floor(&current, end))
-                .transpose()?,
-        };
+        // The recorded end is the recording's length when the run ended, which
+        // lies past a run that began there meanwhile; that run's start bounds
+        // the span as well.
+        let mut end = crate::exchange::activity_end(paths, &current)
+            .map_err(|error| Unreadable::failed(&error))?
+            .map(|end| line_floor(&current, end))
+            .transpose()?;
         if let (Some(turn), None) = (&boundary.turn_id, captured_end) {
             let (turn_start, turn_end) = codex_turn(&current, start, end, turn)?;
             match turn_start {
