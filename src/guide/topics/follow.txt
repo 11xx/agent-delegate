@@ -11,8 +11,8 @@ emitted once per invocation with a native task title and exact follow argv.
 --follow watches new dispatches.
 follow opens the newest 40 Timeline items and follows the subscription's
 items from there. Prose is the default: operator prompts and assistant
-messages, complete and terminal-safe. --tools adds reasoning, tool calls and
-results, exactly as exchange --tools selects them. It accepts the same
+messages, complete and terminal-safe. follow --tools adds reasoning, tool calls
+and results, exactly as exchange --tools selects them. It accepts the same
 captured, whole-conversation and estimated spans as exchange.
 Lifecycle observations retain log order and source timestamps, separately
 from recording order. Queue events carry reason and position. The streams

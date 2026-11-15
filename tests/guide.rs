@@ -217,10 +217,12 @@ fn the_guide_and_help_state_read_only_as_an_instruction_not_a_fence() {
     }
     let backends = stdout_of(&["backends"]);
     for text in [&guide, &backends] {
-        // exchange's --tools is a view of a recording, not a backend fence.
+        // Recording views accept --tools; backend fences do not.
         let fences = text
             .replace("exchange HANDLE [--tools]", "")
-            .replace("exchange --tools", "");
+            .replace("exchange --tools", "")
+            .replace("follow HANDLE [--consumer NAME] [--tools]", "")
+            .replace("follow --tools", "");
         assert!(!fences.contains("--tools"), "{text}");
         assert!(!text.contains("plan mode"), "{text}");
         assert!(!text.contains("<plan|"), "{text}");
