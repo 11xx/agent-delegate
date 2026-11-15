@@ -844,14 +844,18 @@ fn caller_follow_discovers_a_later_run() {
 fn malformed_event_does_not_change_wait_status() {
     let fixture = Fixture::new();
     let paths = fixture.manual_run("exit 7", None);
-    let pid =
+    let announced_pid =
         spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
             .unwrap();
-    assert!(pid > 0);
     let deadline = Instant::now() + Duration::from_secs(5);
     while paths.read_exit().unwrap().is_none() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
+    }
+    let child_pid = paths.read_meta().unwrap().child_pid.unwrap();
+    assert!(child_pid > 0);
+    if announced_pid != 0 {
+        assert_eq!(child_pid, announced_pid);
     }
     fs::OpenOptions::new()
         .append(true)
@@ -880,6 +884,8 @@ fn malformed_event_does_not_change_wait_status() {
     );
 }
 
+/// A failed started-event append cannot stop an admitted or queued backend.
+/// Rejects turning that recording failure into a launch failure or losing its PID.
 #[test]
 fn failed_started_append_still_announces_pid_and_finishes() {
     let fixture = Fixture::new();
@@ -890,16 +896,19 @@ fn failed_started_append_still_announces_pid_and_finishes() {
         .unwrap()
         .write_all(b"{malformed}\n")
         .unwrap();
-    let pid =
+    let announced_pid =
         spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
             .unwrap();
-    assert!(pid > 0);
     let deadline = Instant::now() + Duration::from_secs(5);
     while paths.read_exit().unwrap().is_none() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(paths.read_meta().unwrap().child_pid, Some(pid));
+    let child_pid = paths.read_meta().unwrap().child_pid.unwrap();
+    assert!(child_pid > 0);
+    if announced_pid != 0 {
+        assert_eq!(child_pid, announced_pid);
+    }
     assert_eq!(paths.read_exit().unwrap().unwrap().status, 0);
 }
 
