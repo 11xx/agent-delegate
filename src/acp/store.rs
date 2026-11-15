@@ -632,6 +632,13 @@ mod tests {
         let held = store.claim_launch("acp-2").unwrap().expect("a free lock");
         assert!(store.launch_is_live("acp-2").unwrap());
         drop(held);
+        // A child that another test's thread is starting holds a copy of the
+        // lock's descriptor from its fork until its exec closes it, so the
+        // lock can outlast its holder by that long.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while store.launch_is_live("acp-2").unwrap() && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(!store.launch_is_live("acp-2").unwrap());
         let _ = fs::remove_dir_all(root);
     }
