@@ -4340,13 +4340,21 @@ fn release_and_await_exit(child: &mut std::process::Child, bound: Duration) -> b
 }
 
 #[test]
-fn no_argument_cli_teaches_the_completion_workflow() {
+fn the_map_and_the_completion_topic_teach_the_completion_workflow() {
+    let map = Command::new(env!("CARGO_BIN_EXE_agent-delegate"))
+        .output()
+        .unwrap();
+    assert!(map.status.success());
+    let map = String::from_utf8(map.stdout).unwrap();
+    assert!(map.contains("agent-delegate follow HANDLE --consumer NAME"));
+    assert!(map.contains("Yield your turn"));
+    assert!(map.contains("Topics: completion follow"));
     let output = Command::new(env!("CARGO_BIN_EXE_agent-delegate"))
+        .args(["guide", "completion"])
         .output()
         .unwrap();
     assert!(output.status.success());
     let guide = String::from_utf8(output.stdout).unwrap();
-    assert!(guide.contains("agent-delegate workflow guide"));
     assert!(guide.contains("agent-delegate watch <HANDLE> --notify <SESSION-ID>"));
     assert!(guide.contains("Yield the supervising turn"));
     assert!(guide.contains("agent-delegate wait <HANDLE>"));

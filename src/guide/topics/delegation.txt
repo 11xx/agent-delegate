@@ -1,0 +1,58 @@
+REVIEW DISPATCH, DIRECTED ROUTES AND SESSION LIVENESS
+
+Independent review dispatch uses run --profile review --author '<model>#<effort>'.
+Review variants accept the same author flag. The resolver checks the author's
+family and tier; an independence refusal stops dispatch before launch. Without
+--author, review dispatch works with review.independence: "unverified". The
+supplied author and the resolver's full review result are retained in the route
+metadata and shown by status (under signals in JSON).
+
+resume and fork accept --author for raw review sessions and retained review
+handles. follow-up accepts it for a retained review handle, checks before
+queuing, and checks again through resume at launch. A retained handle's tuple
+must remain the same; a different eligible tuple requires a fresh run. Commands
+batched into one follow-up must name the same author; --supersedes replaces a
+pending command. Omitting --author retains the recorded review result.
+--author cannot accompany a directed tuple. --reason belongs to the complete
+--model/--effort/--provider/--reason tuple, not to resolved review dispatch.
+
+agent-delegate owns dispatch mechanics; agent-routing, when installed, owns
+route policy (see `agent-delegate guide routing` for an unrouted run). The
+caller picks the profile, and the resolver names the model, unless the caller
+names one directly. Directed mode keeps --profile and --backend as the
+execution shape and adds --model, --effort, --provider and a --reason
+together; --variant is refused with them. Resolution is skipped and
+validation is not, so a prohibited tier, an unknown model, an unsupported
+provider/backend pair and unknown pool membership still refuse before launch.
+The run records the named tuple with the selection_kind validation reports:
+operator-escalation for a stable tier that ranks above the profile's own
+route and that the profile or its escalation sources seat, which needs no
+--allow-experimental, and operator-directed otherwise, beside the direction
+and baseline routing compared it with. A tier routing does not seat needs one
+of two exclusive opt-ins: --allow-experimental runs it as an experiment, and
+--operator-named says the operator named this exact tuple, recorded as
+operator_named: true. Neither waives a ban or pool support, and a stability
+refusal names only the opt-ins the refused command accepts. A resume or fork
+revalidates that tuple, repeating its recorded opt-in, instead of resolving a
+different model.
+Raw-session follow-ups can name the complete tuple, while stored handles keep
+their recorded selection unless a complete tuple explicitly reselects it and
+passes validation again, or --variant (or --profile naming the run's own
+profile) resolves another route of the run's profile on its backend. A stored handle refuses --allow-experimental and
+--allow-cross-pool without such a tuple, since the recorded route never
+reaches the policy they opt into. resume, fork and rerun of a directed handle
+accept --operator-named for its recorded tuple; a resolved route, or a rerun
+that reroutes with --backend or --profile, refuses it.
+
+A follow-up has three shapes: resume in place while the cache is warm, fork
+when two directions must run from one prefix, or pick up from the recordings
+once the session cannot itself be resumed (cold, dead, another harness or
+another agent's). A cold resume re-sends the whole history at full input
+price; warmth is inactivity, with an hour the horizon to plan against.
+
+agent-status is the authority on session liveness; tapes reads its
+transcript. Never infer liveness from a process listing: an idling
+network-bound harness burns no CPU, and a live process proves nothing about
+progress. Registry absence is evidence only for a harness known to report;
+Claude, Codex, and Pi report their non-interactive runs, and other backends
+have unknown reporting.

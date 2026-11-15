@@ -1,0 +1,78 @@
+agent-delegate starts a bounded task on another agent backend (Claude Code,
+Codex, Pi, OpenCode) and keeps it as a run. You choose the profile, the
+backend and the follow-up shape; the handle a launch prints is the authority
+for that run from then on.
+
+This map is complete in under 80 lines: read all of it. Depth comes one topic
+at a time. `agent-delegate guide` lists the topics; `agent-delegate <command>
+--help` is a command's full contract.
+
+START A RUN, THEN YIELD
+  agent-delegate run --profile <profile> --backend <backend> --brief FILE
+                                 prints the handle; keep it
+  agent-delegate attach --caller-session SESSION --consumer NAME --follow
+  agent-delegate follow HANDLE --consumer NAME
+                                 the run as a native task of your harness:
+                                 progress, the result, the acknowledgement
+  agent-delegate wait HANDLE --timeout 1800
+                                 blocks to the end; prints the run's last
+                                 assistant message, or says why there is none
+  Yield your turn once the run is followed: the native task carries its
+  progress and its result. Do not poll it.
+  Topics: completion follow
+
+CHOOSE THE ROUTE
+  --profile names the shape of the work and agent-routing resolves the model.
+  To name one yourself, give --model, --effort, --provider and --reason
+  together. A prohibited tier is refused either way. Without agent-routing on
+  PATH a run is unrouted and its record says so.
+  A review is `run --profile review --author '<model>#<effort>'`.
+  Topics: routing delegation
+
+READ A RUN
+  agent-delegate status HANDLE   liveness and what was last observed
+  agent-delegate exchange HANDLE prompts and assistant messages, complete;
+                                 exchange --tools adds reasoning and tool calls
+  agent-delegate list            retained runs; --usage sums what they spent
+  agent-delegate events --follow ordered lifecycle events as JSON lines
+  agent-delegate dash            a terminal dashboard for an operator
+  A live process says nothing about progress, and a missing artifact is
+  reported as missing, never guessed. Adapters read --json.
+  Topics: exchange events json
+
+CHANGE A RUN
+  agent-delegate steer HANDLE --message TEXT      input to a live run
+  agent-delegate follow-up HANDLE --brief FILE    resume it when it ends
+  agent-delegate reroute HANDLE --variant NAME    another effort or model
+  agent-delegate cancel HANDLE                    stop it, with a terminal record
+  A follow-up has three shapes: resume while the session is warm, fork when
+  two directions start from one prefix, pick up from the recordings once the
+  session cannot be resumed. A cold resume re-sends the whole history.
+  Topics: steer reroute
+
+WHEN A LAUNCH WAITS
+  A launch that does not fit the host's memory or caps is queued. It still
+  returns its handle, reads as queued with its reason and position, and starts
+  in priority then arrival order. --no-wait refuses instead.
+  agent-delegate admission       the queue and the host caps
+  Topics: admission memory
+
+PICK UP A SESSION THAT CANNOT BE RESUMED
+  agent-delegate pickup --latest --here --harness <h> --backend <scout backend>
+                                 freezes it, fans read-only scouts over it and
+                                 keeps only the facts it can verify
+  A short cold session is `tapes brief` instead.
+  Topics: pickup
+
+MORE THAN ONE RUN, AND OTHER FRONTS
+  agent-delegate swarm           a durable queue of lanes under shared guards
+  agent-delegate acp             runs as threads of an ACP client such as T3 Code
+  --arc records the dispatch, the executor and the outcome on an Arc change.
+  Topics: swarm t3 arc lineage hosted cos
+
+GO DEEPER
+  agent-delegate guide               every topic with a one-line description
+  agent-delegate guide <topic>       one topic
+  agent-delegate guide --search TEXT the topics and command helps that mention TEXT
+  agent-delegate guide --all         every topic at once: long, only when asked for
+  agent-delegate backends            the invocation contract of every backend

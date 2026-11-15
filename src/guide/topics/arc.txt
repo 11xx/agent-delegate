@@ -1,0 +1,24 @@
+ARC BINDING
+run, resume and fork accept --arc [--change CHANGE | --journal FILE]
+[--on-behalf-of PRINCIPAL]. An Arc-enabled run records arc run dispatch with
+its subject before backend startup, retaining the event ID before spawning
+the backend. This ordering covers run, resume, fork, rerun and automatic
+follow-ups, including queued launches. A failed dispatch warns and the backend
+still launches. Then arc run bind DISPATCH --executor-harness BACKEND
+--executor-session SESSION --handle HANDLE [--forked-from SESSION] once its
+executor is identified; an ID known in advance binds after startup. A fork
+passes its recorded origin session in the same harness as --forked-from; an unknown origin omits the field and keeps the
+usage's forked flag. Repeating identical binding values records nothing;
+different values refuse.
+A follow-up of an Arc-enabled handle, automatic follow-ups and reruns
+included, is its own dispatch and bind and inherits the parent's subject. Arc
+calls are best effort: a failure warns and never fails the run. Binding waits
+for metadata and cancellation locks to be released.
+Bind failures are retained and surfaced as fixed categories; Arc diagnostics
+and terminal notes omit raw errors and private locators.
+The supervisor records arc run end as it writes the exit record, so no
+observer is needed; status, wait and cancel record it for an exit nobody else
+did. Arc runs in the run's repository while it exists, else in the repository's
+main checkout recorded at dispatch, since arc integrate removes a change's
+worktree. A bind or end that fails keeps no claim and is attempted again by the
+next observer; a run counts as bound or ended only once arc succeeded.

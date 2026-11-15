@@ -1,0 +1,122 @@
+JSON FOR ADAPTERS, USAGE AND THE DASHBOARD
+Harness adapters read JSON: status HANDLE --json, wait --json, watch --json,
+list --caller-session SESSION, and list --summary [--consumer NAME] --json for
+running, ready and stalled counts. status --json (agent-delegate-status/5)
+carries route, the route in force with its change history and forwarding
+links, retained automatic follow-up outcomes under signals.follow_up, including
+rejection reasons, and backend_session_file {state, path, age_secs} beside the rendered
+signals; read the session path there, never from signal prose. It also carries
+capacity (the discovered mechanism, its rejected stronger mechanisms, pool,
+memory and CPU facts), admission (the pool with its capacity, reserve and
+budget, the runs' holds, the working set and the host headroom) and
+enforcement (the run's verified applied state and mechanism, and separately
+the pool's per-run capability). A finished
+run's status --json, wait --json and follow summary carry usage: the backend
+session's tapes measurement with its accounting basis and coverage, token
+categories, served models and frontier; observation final, partial (a live,
+cancelled or lost run in the session) or unavailable; and its scope, the runs
+sharing that session. A resumed run shares its parent's scope, and the figures
+are the session's, never one run's own: usage.measurement stays the session's.
+A run of a shared session also carries run_span, its own figure (the session's
+requests from its start to its terminal record, with from, to and requests),
+and split, the session read once into every run's span and the remainder no
+span holds; split.spans and split.remainder conserve split.session, the whole
+session in the spans' accounting basis (a Claude span sums requests, since a
+cost-state total covers no span). A run whose span is unestablished keeps only
+the session figure with run_span_reason (run-end-unestablished,
+run-boundaries-inverted, run-spans-overlap, session-spans-unreadable); a peer
+without one is named in split.unsplit and its consumption stays in the
+remainder. status --prices FILE, then TAPES_PRICES, then tapes' default
+price table add list_price_estimate (tapes' list-price-estimate) beside the
+session, each span, the remainder and each served model, never in place of
+harness money.
+Peer read failures preserve the named session's measurement and qualify its
+membership/lifecycle separately: scope.unmeasured names handles and fixed
+reasons, membership_incomplete marks unknown peers, and scope.notes reports
+peer-store-unreadable. Known unrelated peers do not qualify it. A failed
+recording candidate does not prevent reading another exact-session candidate.
+A harness dollar figure
+carries the kind tapes names (harness-calculated-estimate) with unknown pricing
+basis, and cost_coverage, tapes' pricing coverage, beside the session and each
+served model; money is complete only when that coverage is, and a priced total
+beside a zero written beside usage is a known subtotal. Without a harness
+figure, money is absent, never zero. Session and model
+money_status is measured, unmeasured or unpriced. An absent amount or a
+harness-written zero without usage evidence is unmeasured; zero beside positive
+usage is unpriced. Both withhold the amount. A zero estimate requires a counted
+request usage observation and every normalized session/component counter explicitly zero;
+served-model money uses its own request evidence. Positive model usage or price prevents
+an unknown session zero from becoming a zero estimate. Each model retains its
+own price observation. Fleet/group money_missing_sessions counts figures
+without a usable amount, one per span of a shared session;
+money_unpriced_sessions is its unpriced subset. Fleet/group money is
+one total per kind and currency, never added across kinds, with the sessions'
+cost_coverage combined. Each token
+category carries its own complete, counted, missing and known_subtotal or
+bounds. Source bounds, read gaps, unrecognized usage (a record carrying usage-shaped
+fields no counter read, noted source-unrecognized-usage; records carrying no
+usage do not count) and accounting notes withhold completeness. A Pi recording reports tapes' typed consumption across
+every retained branch (summed-requests, retained-branches), with
+consumption_events naming the active and other branches; served models stay the
+active branch's. Each counter's completeness is tapes' own: measurement.incomplete
+names, per counter, the fixed reasons tapes records against it (missing-counter,
+missing-price, unpriced, stopped-attempt, unreadable-record, unrecognized-usage,
+read-window, since-reset, unestablished-scope, incomplete-attribution,
+undetermined), and a
+counter absent there is completely measured. A reason no single counter
+carries, such as an unreadable record or a stopped request, is
+source-consumption-incomplete. A counter or cost some counted events did not
+record is a known subtotal per category, never complete. A Claude or Pi sum
+counts requests, a Codex or OpenCode total is one event, and a Claude
+cost-state total counts its models.
+Served-model attribution is incomplete and never added to session figures.
+Recording paths and raw reader errors are replaced by fixed reason categories.
+list --usage [--label LABEL] [--change CHANGE | --journal FILE] [--by label|change]
+totals the selected runs' consumption as agent-delegate-usage/3: each backend
+session counted once, an unshared one whole and a shared one by its selected
+runs' own spans (sessions[].split, with the unselected remainder reported;
+split_reason when a selected run's span is unestablished and the session counts
+whole); totals carry figures and spans beside sessions, and, when a price
+table is found (--prices as status takes it), a list_price_estimate total
+beside harness money, whose upper bound sums the figures' own, including
+those priced between rates. Totals are partitioned by
+harness and accounting basis; raw input
+is never summed across harnesses, and token_totals (overall and per group, one
+per basis) add them through tapes' disjoint categories uncached_input,
+cache_read, cache_write, output, reasoning and total, naming each harness's
+convention and each category's own completeness. Unshared selected
+sessions count whole, including history outside --since. Sessions tapes
+relates (a declared fork origin or parent, a shared fork source, a shared
+request id or message uuid) form overlap groups within a total: it withholds
+exact amounts and summed subtotals, preserves individual observations, and
+reports bounds from the largest member of each group, plus every unrelated
+session, to the sum, naming each group in overlap.related. Sessions no
+evidence relates add as disjoint, and overlap.disjointness says that is
+inferred from absent, or sampled, copy evidence.
+Missing counters or source gaps leave upper bounds unestablished. A selected
+run no measurement reached (no session id, unreadable exit record) is counted
+in unmeasured_runs of the token totals holding its harness and of every other
+token total whose basis tapes says its harness can produce (every total when
+tapes declares none), withholding their amounts and upper bounds. Each
+category has independent completeness; absent money stays unmeasured.
+Unreadable metadata, exit records and disappearing selected runs remain as
+unmeasured rows with handles and fixed reasons. selection.possibly_incomplete
+is true because unreadable records cannot be matched reliably to filters.
+Readable sessions and comparable known subtotals remain visible; affected fleet
+and group totals withhold complete amounts and finite upper bounds. Readable
+metadata confines an exit failure to matching selections, harnesses and groups;
+known unrelated failures do not qualify healthy figures. Only an
+unlistable store refuses the fleet read. Named status/wait fail with exit 1
+and no JSON result when that run's metadata or exit record is unreadable. Groups use the same partitions and are never
+added to overall totals. ack --consumer NAME and events --pending
+--consumer NAME [--ack] consume each finished run once. To collect whichever
+run finishes next:
+  agent-delegate wait-any (--run HANDLE... | --caller-session SESSION)
+      [--consumer NAME] [--timeout SECS] [--json]
+It blocks until a selected run is pending, acknowledges the earliest finished
+one, prints it, and exits using the terminal-kind mapping (124 on timeout).
+dash [--caller-session SESSION | --all] [--once] shows runs live for an operator,
+opening each run's exchange and report, with background reads and independent
+pane scroll positions. Missing spans use an exclusive session or an estimated
+window of recorded run times. Action checks run in the background with a
+half-second deadline; pending reads and checks keep quit keys and signals live.

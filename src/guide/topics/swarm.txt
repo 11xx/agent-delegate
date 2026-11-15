@@ -1,0 +1,45 @@
+MANAGED SWARMS
+  swarm validate MANIFEST validates routes, dependencies, item ownership and
+  Arc subjects without dispatching. swarm start MANIFEST retains a versioned
+  agent-delegate-swarm/1 JSON manifest and starts a durable controller;
+  --foreground keeps it in the invoking process. A manifest names its id,
+  guards and lanes. Each lane names id, repo, brief, profile, backend and
+  subject (exactly one change or journal), with optional items, depends_on,
+  priority, builds, memory_max and directed route selection. Relative paths
+  resolve against the manifest directory. Routing validates every selection
+  before the first launch and again at dispatch.
+  swarm status ID reports retained state and controller liveness.
+  swarm report ID joins lane outcomes, subjects and handoffs; zero exit
+  statuses describe process outcomes, not acceptance or approval.
+  swarm events ID --follow --until-terminal follows one central event feed.
+  --attention limits the feed to failures, holds, quota stops and handoffs.
+  pause stops admission; resume recovers a stopped controller. freeze/thaw
+  controls owned lane scopes. caps replaces live guards from JSON. cancel
+  stops a lane or the swarm while retaining outcomes. requeue resumes the
+  lane's retained session while warm; --fresh --brief FILE --reason TEXT
+  requires a self-contained reconstruction brief. Quota stops require an
+  explicit resume --clear-quota; quota exhaustion is never retried. Capacity
+  retries resume the same session with bounded backoff while warm.
+  Guards default to four running lanes, one build slot, two build jobs,
+  200% CPU quota per lane, no host-memory floor, and 20 GiB free disk for
+  builders. A declared memory floor holds a lane before anything launches;
+  an omitted one leaves host headroom to the run's own admission, which
+  holds it to the reserve of the pool its mechanism names. Frozen lanes
+  return running seats while retaining their memory and build leases. CPU
+  quotas bind before backend work. The default swarm quota is best effort:
+  without a verified scope the lane launches and records it unenforced,
+  while a quota stated in the manifest, caps or
+  AGENT_DELEGATE_CPU_QUOTA_PERCENT refuses an unenforceable launch.
+  Replacing CPU or build-job caps governs subsequent launches.
+  The controller persists dependencies, launch intent, handles, resource
+  leases and structured outcomes. Launch uncertainty holds a lane instead
+  of duplicating it. Item ownership and admission are serialized across the
+  store. Controller and lane supervisors use their own user units where a
+  manager is available. Scheduling consumes filesystem events and deadlines;
+  the lead plans lanes and integration, and reads the feed for decisions.
+  A quota-burn manifest also requires start --allow-quota-burn.
+  Structured surfaces are agent-delegate-swarm/1 (manifest),
+  agent-delegate-swarm-validation/1, agent-delegate-swarm-state/1,
+  agent-delegate-swarm-status/1, agent-delegate-swarm-event/1,
+  agent-delegate-swarm-outcome/1, agent-delegate-swarm-handoff/1 and
+  agent-delegate-swarm-report/1.

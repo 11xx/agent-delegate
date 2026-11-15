@@ -1,0 +1,92 @@
+ACP FRONT (T3 CODE)
+  agent-delegate: swarm ID fronts the retained swarm's central event feed,
+  nests its lane runs, ends with swarm report ID when the swarm is terminal,
+  and maps Stop to swarm cancel ID. Messages reattach to the same swarm.
+  A live run's descendants are runs whose recorded caller matches its
+  executor's harness and session. Their existing handles are projected once
+  as nested T3 threads, recursively, without changing their caller or
+  completion consumer and without acknowledging their caller's completion.
+  A run with t3_thread is already shown and is not projected again.
+  The bridge inherits this front's provider instance, calls delegate_task
+  in wait mode, and alone receives T3's MCP credential. Its calls outlive
+  the parent's turn, which ends with its run. T3 holds back the parent task's
+  completion: a delegated run's completion reaches the lead when the run and
+  every run it started through agent-delegate have ended. A late notice for
+  a projected task repeats the parent's own final message verbatim, with no
+  start, resume or steer. Unowned task notices are ordinary messages.
+  T3 Stop cancels projected threads child first; their fronts cancel their
+  runs, and interrupted threads stay visible. cancel HANDLE acts on one run
+  and its reroute continuation, leaving independent descendants running.
+  acp/projections/HANDLE.json is agent-delegate-acp-projection/1: handle,
+  parent_thread, request_id, state (pending, created, failed), task_id and
+  child_thread. A per-run lock and durable pending reservation prevent
+  duplicate projection across fronts, load, replay and restart. An
+  unanswered reservation is retained since the task may exist remotely.
+  Known failures retry on a later turn and explain the missing view once
+  per turn without failing or cancelling the run. The session record also
+  retains its optional swarm id and final_message for late notices.
+  agent-delegate acp serves ACP v1 as newline-delimited JSON-RPC on stdin and
+  stdout; agent-delegate acp t3-provider prints the T3 Code provider-instance
+  entry that starts it ({driver: acpRegistry, config: {source: local,
+  commandPath, commandArgs: [acp]}}) and writes nothing. It is a front, not a
+  supervisor: runs are ordinary runs launched by this executable's run and
+  resume --receipt, with the T3 thread (--consumer t3:THREAD) or the ACP
+  session (acp:SESSION) as consumer of record and no caller unless a
+  directive names one, and closing the front stops none of them
+  except through a pending cancel. The model selector lists the launchable
+  routes of agent-routing routes --json, cached and refreshed hourly; unrouted,
+  it lists each installed backend as BACKEND/implement running its default,
+  reads and writes no route cache and never runs agent-routing. A first
+  prompt launches the selected route with the text as brief, --repo
+  defaulting to the session's cwd (T3's diff view follows the thread's
+  workspace, not --repo); a first line `agent-delegate: run <flags>` adds
+  run's flags, refusing route and brief flags (unrouted, --model, --effort,
+  --provider and --reason are taken as given), and `agent-delegate: handle
+  HANDLE` fronts an existing run. Refusals are agent messages. Later prompts
+  go to the latest run: a steer while it is live and accepts it, a queued
+  resume once it ended; text a live run cannot take or refuses is held by the
+  turn, which follows the run to its end and then resumes it with the text
+  unless that end is a cancellation, and is lost if a Stop comes first or the
+  front dies. A model selection changed while the session's run is alive
+  reroutes it, saying in the thread whether its backend took the route live or
+  its turn was interrupted and its session resumed as a new run, which the
+  session binds and follows like any run it launched; a route of another
+  backend or profile is refused in the thread and the selection kept. Once
+  the run has ended, the selection is the route the next prompt's resume runs
+  under. Every launch, run or resume, is reserved under a label unique
+  to it, and the run or resume command holds the reservation until it exits,
+  so after a front dies mid-launch the next prompt on the thread waits, then
+  binds the run carrying the label instead of launching another. A turn follows one run's
+  timeline to its end, prose by default: assistant messages, complete and
+  sent once each. The session config option tools (off|on, default off)
+  adds thought and tool updates, the items exchange --tools shows, from the
+  next turn or replay. A run that exited 0 adds nothing after its last
+  message; another end adds an outcome message. A run of which no message
+  was shown ends with its last assistant message from its recording, or a
+  message saying there is none, with the recording's state and log HANDLE;
+  a live run whose recording cannot be read is followed by its lifecycle to
+  its end after one message saying why. session/cancel answers at once and
+  records a pending cancel on the session before it answers the prompt
+  cancelled. A Stop belongs to the conversation: every recorded Stop
+  advances the session's stop generation once, and a turn in any front that
+  started before it launches and resumes nothing, dropping text it holds with
+  a message that the conversation was stopped. The cancel names the
+  conversation's current launch, the run a
+  reserved, unbound launch produces, else the latest run, and its window ends
+  after AGENT_DELEGATE_ACP_CANCEL_WINDOW_MS (1500): a prompt read inside the
+  window, by any front on the thread, withdraws it once the run takes the
+  prompt; otherwise the run is cancelled when the window ends. A cancel that
+  cannot be recorded is carried out before the answer, or reported in the
+  thread; that direct cancel is all it guarantees: another front serving the
+  conversation is not told, and text it holds for the run is still delivered
+  if the run ended on its own before the cancel reached it. A front that ends carries out its pending cancels first; a cancel
+  that fails stays pending and is retried, one still failing at exit is
+  reported in the thread, and the next prompt carries it out. No front holds
+  a thread's update lock while it awaits a cancel, a run or a timer; a prompt
+  reaching another front waits for an in-progress cancel, not the lock. Sessions (agent-delegate-acp-session/1) live under the run
+  store's acp/ directory; session/list adds unfronted runs in the cwd as
+  run.HANDLE, and session/load replays each conversation the session's runs
+  recorded into, in order, from its session file through the same reader and
+  in the session's view, then each run's outcome. Structured surfaces
+  are agent-delegate-acp-session/1, agent-delegate-acp-routes/1 (the route
+  cache), agent-delegate-acp-projection/1 and agent-delegate-launch-receipt/1.

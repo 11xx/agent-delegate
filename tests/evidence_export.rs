@@ -683,6 +683,7 @@ fn an_export_never_writes_the_run_store() {
 #[test]
 fn the_guide_readme_and_help_document_the_export() {
     let output = Command::new(env!("CARGO_BIN_EXE_agent-delegate"))
+        .args(["guide", "--all"])
         .output()
         .unwrap();
     let guide = String::from_utf8(output.stdout).unwrap();

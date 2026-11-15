@@ -1,0 +1,101 @@
+NATIVE TASKS: ATTACH AND FOLLOW
+Harness adapters surface runs with native tasks:
+  agent-delegate attach --caller-session SESSION [--caller-harness HARNESS] --consumer NAME [--follow]
+  agent-delegate follow HANDLE [--consumer NAME] [--json]
+attach emits agent-delegate-attach/1 JSON lines for live runs and unacknowledged
+terminal runs assigned to the matching explicit consumer, regardless of completion
+time. Terminal runs without an explicit consumer must have completed at or after
+that adapter consumer's first attach, recorded by a persistent watermark.
+A held follow claim excludes the run for that adapter consumer. Each handle is
+emitted once per invocation with a native task title and exact follow argv.
+--follow watches new dispatches.
+follow interleaves the run's assistant messages with compact lifecycle
+progress. The shared exchange reader applies captured spans or its legacy
+attribution and advances through complete records without reparsing session
+history on each update. An update reads nothing while the recording's length
+and modification time are unchanged, and each other run of the store is
+checked for a shared session once per reader, again only when its meta.json
+changes. Sharing is settled from the run's recorded session id and captured
+boundary; only an abbreviated id that its boundary leaves open is resolved
+through the session stores, again on every update, since a recording added
+later can make it ambiguous. The store's session-keys/<handle> symlink names
+the backend and session id of the meta.json version it was taken from; a run
+whose current key cannot name the session is ruled out without reading its
+meta.json, and a reader records the key of any run whose key is missing or
+out of date. Claude recording lookup falls back to the file status
+locates when the observer's configured store cannot locate the run's session.
+Messages are sanitized, carry a time and role header,
+and retain at most 12 text lines or 2000 characters plus an elision marker.
+Legacy live sessions keep streaming through exclusive or estimated attribution.
+Missing sessions and pending confirmed turns print no failure notice. A failed
+exchange prints one sanitized, bounded reason; lifecycle progress continues.
+Terminal absence is reported when no messages were recorded. Lifecycle lines
+use source timestamps when present, and the event log drains after exchange
+reads before messages print. First output appears once before the first
+assistant message or when output activity is observed.
+Tool calls are coalesced at most once per 10 seconds. Counts flush before
+turn end when permitted; throttled counts for closed turns stay in the summary. Its header carries
+label, model#effort, backend, Arc change
+and repo. Observing termination drains the final exchange before the summary
+and consumer acknowledgement. The terminal summary carries status, duration, report, warnings
+and pending background work, plus retained automatic follow-up outcomes and
+rejection reasons. Terminal collection waits for queued automatic follow-up
+launch attempts. It acknowledges the named consumer (default
+collect) and exits using the terminal-kind mapping. An already terminal run
+prints only the summary. --json emits agent-delegate-follow/1 JSON lines; message rows
+carry kind=message, time, role and sanitized bounded text. The time is an
+RFC 3339 timestamp or null when unrecorded. Exchange absence has
+kind=exchange-unavailable with reason and text. A rerouted run has
+kind=forwarded with to, the run follow continues on. Lifecycle timestamp uses
+source time when present; first output derived from a message has seq=null. A per-run,
+per-consumer flock is held for the process lifetime; a stale file is not a
+live claim. Each adapter runs follow as its harness's native background task
+or extension task, with one agent-delegate process beneath that task.
+activity records turn starts and ends, tool calls and results, messages and
+coalesced usage with bounded metadata; raw content stays in backend files.
+The oldest unanswered tool call, paired with results by call_id, emits stalled
+with its tool, since and age; its result or the end of its turn emits
+stall-cleared. Computer-use rounds are not tailed. A Codex or Pi run's tail
+stops at the start of the first later run in its recording. A tail pass rules
+out a run whose current session key names another backend, and a run of the
+same backend that has no boundary file or whose boundary-keys/<handle> symlink
+names another recording for the boundary file it holds now, without reading
+its files; it reads any other run's files and records the keys they settle.
+exit-annotated carries a later exit record and updates the snapshot;
+rerouted names the replacement on the original run, while dispatched carries
+rerouted_from on the replacement. Both relationships fold into state.json.
+state.json uses agent-delegate-run-state/3 and folds events.jsonl. Missing
+snapshots are rebuilt; incomplete final lines are ignored until a writer
+truncates them. Writers resume the fold from .events-fold.json and read only
+lines after the final line it names, so an append costs the same at any log
+length. The checkpoint holds only while the log keeps the inode, length and
+modification and change times it was saved with; a missing or mismatched
+checkpoint, or a log written since by anything else, folds the whole log, as
+readers always do. An exit records its terminal kind, which a reader uses to
+backfill a missing event; older exit records without a kind use exited.
+An exit whose status, reason or end timestamp differs from the folded record
+gains one exit-annotated event. Active runs recover missing child PID, executor
+ID, first artifact and reroute target events from meta with recovered: true.
+After terminal, the snapshot fills those missing fields from meta without
+late lifecycle events. Repeated readers add no duplicates.
+Legacy runs yield synthesized events without writes. --cursor FILE is a
+{handle: seq} map saved atomically after each printed line; --after supplies
+a lower bound for one handle. A run-scoped follow ends when each run is
+terminal. Caller-scoped and unfiltered follows include future runs and remain
+open; --until-terminal fixes them to runs matching at startup.
+Lifecycle commands take their outcome from exit even when event recording
+fails; emission waits up to five seconds for the lifecycle and event locks,
+then reports once in the run log. events itself reports malformed
+or unreadable logs as errors.
+started carries the child PID, process group, start-time ticks and supervisor
+PID. cancel-requested carries command_id, requester and reason. cancelled
+carries command_id and confirmed_by with its exit fields. executor-lost
+carries the recorded supervisor and child identities as evidence.
+run, resume and fork --receipt FILE write one agent-delegate-launch-receipt/1
+JSON object, replaced atomically: {schema, outcome: launched, handle, route,
+arc_dispatch_event, warnings} once the run is live, whatever fails after the
+backend started (warnings lists it), or {schema, outcome: refused, kind,
+message, refusal} when none started. A receipt that cannot be written after
+the start fails the command, naming the run, and no refusal is written. kind is routing (refusal is routing's
+own agent-routing-refusal/1 object), memory-admission, invalid-arguments or
+launch-failed; refusal is null for every kind but routing.

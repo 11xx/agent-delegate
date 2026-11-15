@@ -1,0 +1,23 @@
+ROUTING
+  With agent-routing on PATH a profile resolves the model, a named
+  --model/--effort/--provider/--reason tuple is validated, and prohibited
+  tiers and the pool guard refuse. Without it a run is unrouted: --model,
+  --effort and --provider, any of them, go to the backend as given, each
+  one left out is the backend's own default, --profile still sets the
+  sandbox and lifecycle, and a variant is refused. Follow-ups, rerun,
+  reroute and swarm lanes follow the same rule, keeping a run's own values
+  unless new ones are named; a follow-up of an unrouted run is refused once
+  routing is on PATH unless it names a route. The routing setting is
+  --routing auto|required|off, then AGENT_DELEGATE_ROUTING, then "routing"
+  in config.json, then auto: auto routes when agent-routing is on PATH,
+  required refuses without it, naming the setting, off never runs it. The
+  flag reaches every agent-delegate process the command starts and no
+  backend. Only absence switches: an agent-routing on PATH that fails, does
+  not answer in time or answers what does not parse refuses. An unrouted
+  run's route records selection_kind unrouted, unrouted {cause: absent|off,
+  backend_default: [...]} and only the values named, with no route_version
+  or stability; the launch line, status, list, the receipt, the dispatched
+  event and the Arc dispatch (unrouted <model>#<effort> via <backend>,
+  backend-default for a value left out) say unrouted. An unrouted review
+  records review.independence unassessed with its reason, and no
+  independence claim.

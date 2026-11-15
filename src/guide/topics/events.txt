@@ -1,0 +1,147 @@
+EVENTS, TERMINAL KINDS AND DELIVERY RECORDS
+events [--run HANDLE...] [--caller-session SESSION [--caller-harness HARNESS]] [--after HANDLE#SEQ] [--cursor FILE]
+       [--follow] [--until-terminal]
+prints JSON lines from agent-delegate-run-event/3. Each event has handle,
+monotonic seq, HANDLE#SEQ id, UTC ts, attempt, kind, caller and object data.
+Dispatch includes the route and its selection kind and route_version, backend,
+mode, parent, label, repo, caller, t3_thread, Arc change and any consumer of
+record. Dispatch flags --caller-harness and --caller-session override harness
+variables; ambiguous variables keep candidates and leave caller null. A Claude
+caller records its messaging socket as inbox only when its environment session
+matches. The caller is the session that dispatched the run, read by the
+launch-parent marker, evidence, attach and delivery attribution. run
+--consumer KIND:ID records who is told when the run ends apart from it, shown
+by status and the dispatch event as {kind, id}, matched by kind and id both:
+every completion adapter (Codex watch and hook, attach, events and ack by
+--caller-session) whose harness and session are not the consumer's skips such
+a run, and no dispatch watch is armed for it. attach, events and ack take
+--caller-harness for the adapter's harness, else the harness the invoking
+process's environment names, as caller capture detects it; naming none or
+several selects no run with a consumer of record. resume, fork
+and rerun take --consumer too; a continuation without it, and a queued
+follow-up's resume, has no consumer of record. A run without one is
+delivered by its caller's adapters. t3_thread is the T3 Code
+thread the run is shown in: a t3 consumer's id, else T3CODE_THREAD_ID; it is
+recorded beside the caller and never in the launch-parent marker. An ACP
+view of an existing run may fill t3_thread without changing its caller,
+consumer or dispatched event. Lifecycle kinds are dispatched, started,
+executor-identified, first-output, stalled, cancel-requested, exited,
+cancelled, launch-failed and executor-lost. Exactly one terminal kind (exited,
+cancelled, launch-failed or executor-lost) may occur; only non-lifecycle kinds
+follow it. activity, stall-cleared, needs-input, steer and follow-up are
+reserved, and readers accept unknown future kinds.
+Terminal data includes warnings and pending_background_work [{tool_use_id,
+task_id}], with null for IDs the stream does not supply. Claude's structural
+background launch and task lifecycle records produce background-work-pending
+until completion is observed. Background launch tool results and partial Read
+output do not establish completion. Prose is ignored; status and terminal kind
+are preserved. Human status prints the warning and IDs; JSON exposes them in
+state.exit. Codex human exec output and pi stock Bash supply no equivalent
+background-task lifecycle signal. Readers accept stored version 1 events;
+new events and folded state use version 2.
+first-output and activity have no guaranteed relative order; seq records
+append order.
+
+follow, wait-any and wait use the retained terminal kind for their process exit:
+exited returns the child's status; every other terminal kind, including
+cancelled, executor-lost and launch-failed, returns 126. Legacy exit records
+without a kind use exited. Retained records, event data, JSON status and
+summaries preserve the child's status and signal. JSON status is the retained
+child status, not the caller exit. A child can itself exit 124, 125 or 126;
+read terminal/outcome and status to distinguish the results.
+A command whose stdout reader closes ends by SIGPIPE with nothing on stderr,
+as cat does; a shell reports status 141. hook codex instead exits 0, reports
+the failed write on stderr and leaves the results pending.
+
+acknowledged {consumer, through_seq} records that a consumer took a run's
+terminal result; a run is pending for a consumer until then. Checking pending
+and appending happen under one lock, so of concurrent acknowledgements for one
+consumer exactly one writes. hook codex is the exception: it checks pending in
+its scan and acknowledges codex-hook after its answer, under a separate hold,
+so two hooks running at once for one thread can both report a result. wait
+records consumer collect when it returns a terminal result. Runs without an
+event log are never pending. events --pending --json --consumer NAME --run HANDLE...
+[--ack] prints one agent-delegate-pending/1 line per named run: {schema, run,
+consumer, state}, state pending with terminal (the terminal event),
+acknowledged with acknowledged {seq, ts} of the consumer's acknowledgement,
+no-terminal, no-log, or forwarded with forwarded_to, the run a reroute
+continued the work in, whose state is the one to read. With --ack it reports
+the state the acknowledgement left. An unreadable event log exits 1 with no answer for that run.
+
+notified {consumer, stage, adapter, caller, detail, at} records one stage of a
+run's result on its way to caller {harness, session}, the session the stage
+concerns (null when unknown), which need not be the dispatching caller. stage
+is released (the adapter decided to deliver), transport-accepted (the
+transport took the wake), context-emitted (the result was placed in the
+caller's context), suppressed (a wake was withheld or could not be sent) or
+collected (a command printed the result for the consumer and acknowledged
+it). No stage says a model read or understood a result. adapter is
+codex-watch, codex-hook, claude-plugin, pi-extension, wait or acp; detail is a
+reason of at most 200 characters, or null; at is when the adapter observed
+the stage. notified is not a lifecycle kind: it may follow the terminal event
+and is never rewritten. Recording a stage is best effort and never fails or
+delays the delivery it describes: agent-delegate's own adapters hand their
+stages, once the delivery is done, to a detached writer holding no stdio, so
+no answer, queue command or acknowledgement waits on the event log's lock or
+fsync; the event's ts is when that writer appended it.
+The Codex completion watcher records released, observed when it decides to
+notify, then transport-accepted when codex queue succeeds or suppressed with
+the queue or refusal error, for consumer codex-hook, once the queue command
+has returned. hook codex records context-emitted on each run whose result it
+printed as context, after its answer is written and the result acknowledged;
+a rejected stale wake records suppressed, after the block, detail stale-wake,
+on one run: of the runs
+already taken, the one whose watch queued to the thread last, else the one
+that finished last. A scan with no taken run records nothing. wait, wait-any,
+follow and events --pending --ack record collected (adapter wait, detail the
+command) when their acknowledgement claims a pending result, with the session
+their environment names as caller; one that takes nothing records nothing, so
+concurrent commands taking one result record it once.
+Adapters outside agent-delegate record their stages with
+  notified --run HANDLE --consumer NAME --stage STAGE --adapter ADAPTER
+           [--caller-harness HARNESS --caller-session SESSION] [--detail TEXT]
+which prints the recorded event as one JSON line. An unknown stage or adapter
+refuses with status 2 and records nothing, the caller defaults to the run's
+recorded caller, and a run without an event log refuses with status 1.
+
+A delivery log that cannot be read, or whose presence cannot be established,
+is listed in unreadable; a log established absent is omitted.
+delivery [--caller-session SESSION] [--since DURATION] [--json] reports, per
+caller and run, the recorded stages and when each was observed, and the lead
+provider requests delegated delivery cost; --json prints one
+agent-delegate-delivery/1 document. --since shows the stages observed within
+the duration and the wake turns of every submission group with a submission
+accepted within it: a group straddling the cutoff keeps all its turns, and a
+group of several runs' submissions still owns none. Turns are matched over
+every recorded stage, so a cutoff never changes which run owns a turn. It only reads. Requests are counted, not
+turns. For a Codex caller each transport-accepted wake claims a turn of the
+caller's rollout with turn_attribution.turn_trigger queue that started after
+the wake's released stage and is not another sender's queued message (a turn
+recording user messages, none of them the wake line). A wake's submission
+runs from its released to its transport-accepted; in release order, wakes
+whose submissions overlap form a group claiming that many of the first
+unclaimed such turns. One run's group owns its turns. Several runs' group
+cannot, since a later release may queue first and the rollout carries no
+identity for the queue item: its turns count toward the caller with run null
+and ambiguous_among naming the runs, each of which reads ambiguous. A turn's
+requests are the distinct response ids of its
+token_usage_records, a remote compaction's included, and the token_count
+events mirroring them add none; a rollout without usage records counts each
+token_count that moved the cumulative total, which a compaction never does.
+request_basis (usage-records or token-count-advances) names the basis. A
+turn's outcome is context-emitted or suppressed when hook codex recorded that
+stage between the turn's start and the next turn's, else nothing. requests
+sums the wake turns and carrying_nothing_new those whose outcome is not
+context-emitted. A stale wake the hook blocked counts zero below Codex's
+compaction threshold; a wake turn opening above it compacts before the hook
+runs, and that compaction is counted. The rollout is found through the native
+Codex store with every earlier rollout of the thread beside it, a resumed
+thread continuing in a newer file, and read from the end of the newest back,
+16 MiB in all, a turn or response repeated in a later rollout read once.
+When earlier history is left unread, a wake released before the first record
+read reads outside-recording-window; one with no matching turn reads
+wake-turn-not-found. A caller reads as not attributed, never zero, when its
+rollout is missing (recording-missing) or unreadable (recording-unreadable),
+when it is a Claude caller, since no stage names the transcript turn its
+admitted prompt opened (turn-correlation-unrecorded), for another harness
+(harness-unsupported) and for stages naming no caller (caller-unknown).

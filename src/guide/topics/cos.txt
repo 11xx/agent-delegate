@@ -1,0 +1,14 @@
+OPTIONAL CHAT ON STEROIDS WORKERS
+  agent-delegate cos health
+  agent-delegate cos delegate --request-file job.json
+  agent-delegate cos agents --request-file owner.json
+  agent-delegate cos reports --request-file owner.json
+  agent-delegate cos ack --request-file receipts.json
+  cos delegates through the installed cos-bridge CLI and CoS's local worker
+  broker. It never installs the CLI. Its worker identities, reports and
+  acknowledgements belong to CoS, not to run/swarm handles or Arc dispatches.
+  A worker spawn checks the recently observed ChatGPT model picker and the
+  CoS worker defaults: first non-Pro model offering xhigh, and xhigh effort.
+  If CoS does not match, it refuses before spawning. CoS Settings owns those
+  defaults; its external worker API cannot override them per task. Refresh
+  models when they change. See skills/cos-bridge/SKILL.md.

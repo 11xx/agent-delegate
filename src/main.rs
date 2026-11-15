@@ -279,6 +279,22 @@ enum Command {
     /// Harness hook entry points; they always exit 0.
     #[command(subcommand)]
     Hook(HookCommand),
+    /// Print the guide's topic index, or one topic. Bare `agent-delegate`
+    /// prints the map that names the topics. Reads no run and no store.
+    Guide {
+        /// The topic to print. Without one, the index of topics.
+        #[arg(value_parser = clap::builder::PossibleValuesParser::new(agent_delegate::guide::topic_names()), conflicts_with_all = ["all", "search"])]
+        topic: Option<String>,
+        /// Print every topic at once. The result is long: ask for it only
+        /// when one topic at a time will not do.
+        #[arg(long, conflicts_with = "search")]
+        all: bool,
+        /// List the topics and command helps that mention TEXT, each with
+        /// its first matching lines. The match is literal and ignores case,
+        /// and TEXT may look like a flag.
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+        search: Option<String>,
+    },
     /// Show the invocation contract for every backend.
     Backends,
     /// Explain experimental desktop worker setup, context and follow-ups.
@@ -1605,7 +1621,7 @@ fn run_cli() -> Result<Option<i32>> {
         std::env::set_var(agent_delegate::ROUTING_VARIABLE, setting.as_str());
     }
     let Some(command) = cli.command else {
-        out!("{}", agent_delegate::cli_guide());
+        out!("{}", agent_delegate::guide::MAP);
         return Ok(None);
     };
     match command {
@@ -1645,6 +1661,14 @@ fn run_cli() -> Result<Option<i32>> {
         }
         Command::Backends => {
             out!("{}", backend_contracts());
+            Ok(None)
+        }
+        Command::Guide { topic, all, search } => {
+            let root = <Cli as clap::CommandFactory>::command();
+            out!(
+                "{}",
+                agent_delegate::guide::answer(&root, topic.as_deref(), all, search.as_deref())?
+            );
             Ok(None)
         }
         Command::Swarm(args) => {

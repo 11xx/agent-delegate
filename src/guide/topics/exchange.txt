@@ -1,0 +1,82 @@
+EXCHANGE AND THE TIMELINE
+exchange HANDLE [--tools] [--items N] [--before MARK | --after MARK] [--follow]
+[--json | --page] reads the run's timeline: its span of the backend's session
+file, as typed items in recording order. A run is a span from the boundary it
+recorded when it started (byte offsets in exchange-boundary.json) to the end
+it recorded when it stopped, or open-ended while it runs; a span relocated or
+forked into another file joins the first file's part the second copied to the
+second file after that copy, without a gap or a repeat. Prose, the default,
+is the operator's prompts and the assistant's messages; exchange --tools adds
+reasoning, tool calls and tool results, selected in the reader. Text is
+complete and never clipped; content is sanitized, including terminal and
+bidirectional controls. A run whose span cannot be established reads as the
+whole conversation it recorded into, with one note saying so: OpenCode, and a
+run without a boundary whose session no other run shares. A run without a
+boundary whose session another run shares reads the items its recorded times
+enclose, and its attribution is estimated.
+Pages are by position. The newest page is shown by default; --before MARK
+pages backwards from a mark, --after MARK reads forwards from one, and
+--follow reads forwards from the page until the run ends, then exits 0.
+--items N bounds a page (default 40, range 1-10000; --tail is an alias).
+Text output names the command for the earlier page. A mark is an opaque
+string; pass it unchanged. It never acknowledges a consumer, holds a follow
+claim, repairs lifecycle artifacts or changes run state. A retained exit is
+authoritative for completion even when the lifecycle log is unreadable.
+A recording that cannot be read is one typed state: pending (awaiting
+admission or not yet written), missing, replaced (replaced or truncated under a recorded
+position), changed (the content under a position changed), unsupported or
+failed. Pending and missing exit 0; the others exit 1, independently of the
+backend's status.
+--page prints agent-delegate-timeline/1 objects: schema, handle, view
+(prose|tools), scope (run|conversation|estimated), notes, unreadable
+(null|{state,reason}), terminal, items, start, end, more_before and
+more_after. A queued run includes admission with its retained queue entry;
+its pending reason starts with queued and names the admission reason.
+Each item has id (the mark before it), end (the mark after it),
+kind (user|assistant|reasoning|tool-call|tool-result or another kind Tapes
+names), complete text, and when recorded ts, message_id, call_id and tool
+{name, arguments, output, status}. Following prints one object per batch with
+schema, handle, view, unreadable, terminal and items.
+--json prints agent-delegate-exchange/1 lines, one rendering of the same
+items. Every record has schema, kind, handle and sanitized rendered text.
+metadata carries backend, availability (available|pending|absent|failed),
+estimated (boolean|null), scope, view, terminal, tail (the page's item
+bound), more_before, start, end, and reader (page|incremental); message_chars
+is null, message_tail false and earlier null. Queued metadata includes
+admission and renders its reason without opening a backend recording.
+absence carries state and
+reason; note carries text. message carries stable opaque id, nullable RFC 3339
+timestamp, role (operator|assistant), complete text, elided=false and
+omitted_chars=0. thought carries reasoning the same way. tool carries an id
+its call and result share, timestamp, name, input (a one-line label of the
+arguments), arguments (the structured value, every string sanitized) and
+result=null|{text,error,elided=false}; a result arriving later repeats the
+row under the same id, so callers upsert by id. Names, inputs, notes and
+reasons retain at most 240 characters plus an elision marker. A terminal
+follow ends with a metadata row whose terminal is true, and a reroute that
+was abandoned or held adds its notice row.
+Library readers open timeline::Timeline::run(stores, paths, view) or
+Timeline::conversation(stores, harness, session, view) and page with
+newest(n), before(mark, n) and after(mark, n); last_message() is the
+trailing assistant items of one native message, joined. Errors are
+timeline::Unreadable.
+Library followers use subscription::Subscription::open(RunPaths,
+exchange::Stores, Options::timeline(view), saved_cursor), then next(timeout).
+Items are lifecycle events, timeline items, notes (once each), unreadable
+states (once per change), Forwarded and one terminal outcome. Each wake
+checks the recording's length and modification time and reads only records
+past the subscription's mark. A timeline replaced or changed under that mark,
+or one that cannot be read once the run has ended, ends it with a Failed
+terminal. Options::from_mark(mark) starts after a mark; exit_authoritative()
+takes the retained exit as the end without reading events after it.
+A run a reroute interrupted has no terminal item: the subscription yields
+Forwarded {from, to} and continues on the run doing the work; a chain that
+returns to a run it passed, or passes 64 hops, ends with a Failed terminal.
+cursor() returns a private serde checkpoint including queued items and the
+timeline mark, using the structured surface
+agent-delegate-subscription-cursor/2. Its opaque JSON payload string
+preserves positions and argument numbers through double-number JSON
+consumers; forward it unchanged. Resume with the same run, stores and options.
+Options::events(after_sequence) selects events only. Options::event_log also
+repairs state and backfills retained facts; read_events() supports plural log
+viewers that keep reading delivery annotations after a terminal event.

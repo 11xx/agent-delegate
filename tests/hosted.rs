@@ -918,7 +918,7 @@ fn arc_and_local_process_options_refuse_a_hosted_launch() {
     assert_eq!(fixture.calls("create"), 0);
 }
 
-/// Claim: the no-argument guide, the backend contracts and the manual state
+/// Claim: the guide's hosted topic, the backend contracts and the manual state
 /// the hosted backend's contract: its states and their meanings,
 /// reconciliation, watching, its exit statuses including the
 /// cannot-be-observed one, and what still refuses and why. Rejects a guide
@@ -933,6 +933,7 @@ fn the_guide_states_the_hosted_contract() {
     };
     let guide = single(
         &Command::new(env!("CARGO_BIN_EXE_agent-delegate"))
+            .args(["guide", "hosted"])
             .output()
             .unwrap()
             .stdout,

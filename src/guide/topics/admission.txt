@@ -1,0 +1,68 @@
+HOST ADMISSION
+  admission                            host ledger as agent-delegate-admission/1 JSON
+  admission caps backend pi 2         limit admitted turns for one backend
+  admission caps repository /path/to/repository 1
+  admission caps backend pi unlimited remove a cap; zero pauses admissions
+
+Every local launch, including resumes, forks, reruns, automatic follow-ups,
+reroute continuations, computer-use rounds, shared-daemon turns, swarm lanes,
+pickup scouts and ACP launches, enters the host ledger before its backend starts. Hosted
+provider sessions have no local backend. --no-wait opts into immediate refusal;
+--priority N puts larger priorities first, then ledger enqueue sequence breaks
+ties. Only the first queued entry may enter, so its blocked resource can delay
+unrelated routes. There is no preemption or caller sharing. Backend and
+repository caps count admitted turns across stores sharing the ledger;
+--memory-overcommit bypasses only memory guards. A swarm may tighten host
+backend/repository caps; validation refuses an explicit loosening. Frozen
+lanes retain host seats and memory/build leases. Host pool/model caps and
+freeze lease re-acquisition are not controls of this queue.
+
+The host ledger is pools/host-admission.json beneath the state store, or under
+AGENT_DELEGATE_ADMISSION_DIR. Its host-admission.lock serializes enqueue,
+admission, reaping and live retunes. Separate stores name the same directory.
+The record has schema (agent-delegate-admission/1), caps (backend and repository
+maps from canonical key to seat count; missing is unlimited, zero pauses),
+next_sequence (monotonically increasing), and entries. Each entry has dir
+(absolute run directory), handle, backend, repository (canonical path), priority
+(signed integer), sequence, enqueued_at (UTC), phase (queued, admitted,
+cancelled, waiter-lost, finished), reason, position (one-based among queued
+entries, null otherwise), waiter_pid, waiter_start_time_ticks and optional
+waiter_boot_id (the kernel boot identity; absent in unrecorded tickets). A run's
+admission.json projects its entry; admission-request.json records priority,
+no_wait, memory_overcommit and budget (the selected memory Budget). A plain
+admission-warning file retains a memory-registration warning for the launcher. The host
+ledger owns decisions; clients use the verb to retune, never edit its files.
+
+A queued Arc launch is dispatched; known native session IDs bind only after
+backend startup. Cancellation or waiter loss before startup binds no executor.
+Queued supervisors hold no resource lease. A dead waiter is concluded
+launch-failed by the next queue reader, without restarting its backend; its
+place is removed. A recorded kernel boot change retires queued waiters even
+when PID and start ticks are reused; unconcluded admitted runs end executor-lost.
+One owner lock per run prevents duplicate supervision and
+the backend launch fence protects startup. A scope helper verifies its live
+admitted supervisor and holds .scope-owner.lock through execution. Waiters wake on retained filesystem
+events and recheck memory counters and process death within a second. Read
+commands can reconcile and write terminal records for dead waiters. A queued
+ticket whose run directory has disappeared loses its place without recreating
+the removed run. Projection repair tolerates directories removed concurrently.
+
+status HANDLE --json carries queue, and signals.admission carries that entry;
+list --json carries admission and a queued state. Text status and launch output
+say queued with reason and position. The event kinds admission-queued,
+admission-admitted and admission-cancelled carry an entry; run-state/3's
+optional admission field folds the latest such event. Event positions describe
+that event's decision; current positions come from admission/status/list.
+Subscriptions keep following queued handles and ACP says queued: <reason>
+without ending the turn. exchange reports queued runs as pending, never as
+an earlier resume's recording. Queued exchange metadata includes admission
+(the queue entry), and its rendered line includes the queue reason. wait's overall timeout includes admission;
+its first-artifact deadline begins at admission. cancel concludes a queued
+handle as cancelled, fences an admitted launch before backend registration,
+and retains the accepted cancel command ID. Waiting for a launch fence holds
+no host admission lock. Unreadable admitted run metadata retains its cap seat
+until the evidence can be read. An unconcluded shared-daemon supervisor loss
+retains its seat until liveness reconciliation records executor-lost; admission
+never reclassifies a started shared turn as launch-failed. steer rejects live input before admission; follow-up
+queues its brief for a resume after this run ends, entering admission itself.
+Queued runs cannot be rerouted; cancel and dispatch the desired route.

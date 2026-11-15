@@ -1,0 +1,33 @@
+CALLER MARKERS AND LAUNCH EVIDENCE
+A run whose dispatch records a caller hands its backend a prompt whose
+first line is tapes' launch-parent marker naming that caller, with the brief
+after it:
+  tapes-parent: <harness>:<session-id>
+This holds for every backend and launch shape: run, resume, fork, rerun,
+follow-up batches, steerable stream input and the shared Codex daemon's turn.
+A resume or fork names the session that dispatched it, and a rerun names its
+own caller in place of the original's. A null caller, or one whose harness is
+not claude, codex, pi or opencode or whose id is not 1 to 128 ASCII letters,
+digits, -, _ or ., leaves the prompt the brief as written. tapes reads the
+marker from a session's first prompt only and ranks a recorded fork origin
+above it, so a resumed session stays under its first launcher.
+
+evidence [--all | --since DURATION] [--caller-session SESSION] [--label LABEL]
+[--change CHANGE | --journal FILE] writes the launches the run records hold as
+tapes-attribution-evidence/1: UTF-8 JSON Lines, a header line (schema, producer
+agent-delegate/VERSION, written_at), then one lineage record per distinct
+(caller session, executor session) pair among the selected runs, with parent
+{harness, id} the caller, child {harness, id} the run's backend and executor
+session, tier bound, and at (the run's start, to the nanosecond), label and
+subject (the Arc change, else the journal artifact) from the pair's earliest
+selected run. A resumed run keeps its executor session and repeats no pair. Records are sorted by at, parent and
+child, so exports of an unchanged store differ only in written_at. The
+selection is list's, but evidence only reads: it never reconciles, repairs or
+acknowledges a run. A run with no caller, no executor session, an executor that
+is its caller, a caller harness other than claude, codex, pi or opencode, or an
+unreadable record writes nothing. When different parents claim one child
+session, both records are written and the conflict is reported. stderr carries
+the summary: runs selected, records written, runs skipped by reason and
+conflicts. tapes reads the file, which covers launches that carry no marker:
+  tapes usage SESSION --family --evidence FILE
+  tapes usage --range A..B --evidence FILE

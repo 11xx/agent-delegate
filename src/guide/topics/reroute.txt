@@ -1,0 +1,145 @@
+REROUTE
+reroute HANDLE [--variant VARIANT | --model M --effort E --provider P --reason TEXT]
+        [--message TEXT | --brief FILE] [--on-behalf-of COORDINATE] [--command-id ID] [--json]
+changes the route of a live run: its effort, and its model within the run's
+backend and provider. The route is named as run names it, a variant of the
+run's own profile or a directed tuple with the same opt-ins, and resolved or
+validated by agent-routing as a dispatch's is; unrouted, a named model or
+effort replaces the run's own as given and a variant is refused. A prohibited tier, an effort
+the backend cannot run, another backend (--backend may only name the run's
+own), another provider and the route the run already has are refused before
+the run is touched. Route changes of one run happen one at a time: each holds
+the run's route lock from its request through the backend's confirmation to
+the record, and is built on the route the one before it confirmed.
+A Claude stream-json run is asked to switch on its live session with one
+apply_flag_settings control request, then get_settings; a Pi RPC run with
+set_model when the model changes, set_thinking_level and get_state, each
+sent once the one before it is answered; a refused request is followed by
+the read-back alone. The change is applied live only when the state read
+back is the whole route asked for; the run keeps its handle, process and
+turn, and the route applies from its next model request (applied: live). A
+switch the backend refuses, does not answer, or answers with another route
+in force (Claude may step a model down and still acknowledge; Pi clamps a
+level the model does not offer) is not applied, and the reroute falls back
+to interrupting the run; a read-back naming another route than the run
+records is recorded as the route in force (applied: partial, with the route
+requested and the reason). Everything the fallback needs, the session, the
+sandbox, the backend's effort and the memory pool's admission, which the
+continuation takes over, is established before the first command that can
+change the backend, and a reroute missing one is refused with the run and
+its backend untouched.
+Every other run, Codex app-server included, whose turn/start route applies
+only to later turns, is interrupted and its backend session resumed under the
+whole route as one new run, inheriting repository, sandbox, memory cap, Arc
+subject, caller, consumer and the exact completion watch target, with a brief
+saying the route changed and to continue from the state on disk and in the
+conversation (applied: resumed, with the reason it was not live). The
+reroute reserves the handoff on the run: route.json's reservation names the
+command, the continuation's label, the interrupt's command id and everything
+the launch needs. One detached handoff process, inheriting the run's route
+lock and holding it until the forward is published, interrupts the run,
+launches the continuation under that label and binds it; a continuation
+that cannot start under the route asked for resumes the session under the
+run's own route instead, and the answer names the route requested. A
+launch completes when its supervisor and backend child are both recorded.
+The route lock excludes the handoff, not the continuation's supervisor,
+which starts in its own unit; the continuation's launch fence (.launch.lock)
+does: the supervisor holds it from its last check that the run has not
+ended until it records its child, and a process concluding the reservation
+decides under it whether the launch completed and otherwise ends the run
+launch-failed, so the supervisor either records its child or finds the run
+ended and starts no backend, and the reservation stays pending while the
+fence is held. A direct backend started but not yet recorded dies with its
+supervisor; a scoped one's unit and control group are recorded before it
+starts, and its helper records the scope generation's identity
+(scope-identity: the control group directory's device and inode) before
+starting it. A launch is concluded launch-failed only on cgroup-tree
+evidence that no process of that generation is left: with an identity, the
+directory is opened and checked against it, a missing directory or another
+identity counts as gone, and a populated one is killed through the open
+directory (cgroup.kill or cgroup.procs), never through the user manager;
+with none, the scope holds at most the helper, nothing is signalled, and
+the path must show no process. A
+scope that cannot be emptied holds the reservation (route.reservation.held:
+run, unit, cgroup, failure, at): nothing is forwarded or abandoned, the next
+concluding command retries, and status (route.held_reroute), a timed-out
+wait (stderr and held_reroute in --json), a run subscription's terminal
+item (data.held_reroute), exchange --follow (a held-reroute row) and the ACP
+front (which ends the turn refusal) name the unit, what failed and how to
+empty it. The reservation outlives the reroute command. Once its handoff is gone, wait,
+events --follow, log --follow, follow, events --pending, cancel, reroute,
+follow-up, the completion watch and the ACP front conclude it, never
+starting a continuation: a run under the label whose launch completed is
+bound (forwarded); otherwise every run under the label whose launch did not
+complete ends launch-failed and the reservation is withdrawn (abandoned),
+recorded in route.json's abandoned list with its reason, whether the
+reroute's interrupt had ended the run, and the resume command that continues
+the kept session under the route asked for, with the brief its continuation
+would have had (reroute-resume-brief.md in the run directory) and, for a run
+bound to Arc, its subject and the --on-behalf-of coordinate the continuation
+would have been recorded under. A run whose
+end was the interrupt of an abandoned reroute keeps its cancelled outcome,
+and every terminal view adds the abandonment: a paragraph naming the
+reroute, its reason and the resume command, and the JSON abandoned_reroute
+{command_id, at, reason, resume, message}, on wait (stderr and --json),
+follow --json's summary, status (route.abandoned_reroute), a run
+subscription's terminal item (data), exchange (an abandoned-reroute row) and
+the ACP front, which shows the paragraph and ends the turn refusal: the work
+stopped short of what was asked, which end_turn would hide and cancelled
+would blame on the client. The raw streams stay raw: events --follow shows
+the forward-abandoned event and log --follow ends with the run's own log,
+neither with the paragraph or the resume command. A run the reroute signalled that has not ended keeps the
+reservation pending; status shows it (route.reservation with stage
+not-interrupted, interrupting, interrupted or overtaken, and handoff running
+or gone), cancel stops the work, and repeating the reroute with the same
+--command-id withdraws it, leaving the run its route. Repeating a settled
+reroute answers what it did.
+--message or --brief text is added to the brief, or steered to a
+live-switched run. The answer names applied, the route before and after,
+and the run doing the work.
+A cancel of the run during a reroute is a cancel of the work, recorded on
+the reservation: the handoff counts the run's end as its interrupt only when
+its own command signalled it and launches no continuation after a cancel.
+Publishing the forward moves the cancel the reservation holds onto the old
+run's record (cancel), from which the handoff or the next reader of the
+forward cancels the continuation, whether or not the cancel's command is
+still running. cancel, from any front, reaches the continuation; one whose
+wait for the handoff ends first says the cancel is recorded on the reroute,
+and an ACP Stop records it there before waiting and stays pending until the
+reroute settles. Refused, each naming what
+to do instead: an ended run (resume HANDLE --variant VARIANT), a hosted run,
+a computer-use round, a shared-daemon Codex turn and a run with a queued
+follow-up; follow-up in turn refuses a run being rerouted or forwarded.
+A resumed reroute's old handle forwards: wait, wait-any, status, log,
+exchange, events, follow, steer and cancel given it act on the run doing the
+work, through every hop of a chain of reroutes (at most 64), saying so once
+on stderr. wait, follow, events --follow and log --follow already running on
+the old run keep going through the interrupt and end when the work ends,
+with the continuation's outcome; follow emits a forwarded item, and the old
+run's completion watch yields only once the continuation is watched for the
+same session. events --pending reports the old run as forwarded.
+Every run keeps its route history in route.json,
+agent-delegate-route-record/1: {schema, changes, forwarded_to,
+forwarded_from, reservation, cancel, abandoned}, each change {at,
+command_id, requester (the caller as a dispatch records it), from, to,
+applied (live, resumed or partial), run, continued_by, on_behalf_of, reason,
+requested} with from, to and requested {profile, backend, provider, model,
+effort, selection_kind}; reservation {command_id, since, label, interrupt,
+route, requester, reason, on_behalf_of, trailer, message, cancel {command_id,
+at}, selection (the route arguments, repeated by the resume command)};
+abandoned [{command_id, at, reason, interrupted, interrupt, resume}]. A continuation's
+history is written before the old run links to it, so status on either
+handle shows the route in force and every change (JSON: route {in_force,
+changes, forwarded_from, forwarded_to, reservation, abandoned}). Events mark
+it: route-changed on the run the route applies to, forward-pending
+{command_id, label} when the handoff is reserved, forwarded {to,
+command_id} once the continuation is bound, and forward-abandoned
+{command_id, reason, interrupted} when the reservation is withdrawn; the old
+handle then stays the run's own.
+On an Arc-bound run the dispatch in force ends at the change (outcome
+stopped) and a dispatch under the new coordinate takes over, bound to the
+same executor session: --on-behalf-of's model#effort is rewritten to the new
+route unless --on-behalf-of names it, and the brief or steer tells the
+executor its Implemented-by coordinate. Commits on each side match their own
+dispatch; Arc keeps one coordinate per executor session within a snapshot
+range, so snapshot at the change when commits fall on both sides of it.

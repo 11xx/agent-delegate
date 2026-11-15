@@ -443,7 +443,11 @@ mechanism it fell back to, the stronger mechanisms it rejected and its
 enclosing limit, with the reason; launch or first collection warns once on
 stderr, naming that mechanism.
 
-With no arguments, the CLI prints the workflow guide. Harness adapters use
+With no arguments, the CLI prints a map of at most 80 lines and 6,144 bytes:
+the order the commands are used in and the name of every guide topic.
+`agent-delegate guide` lists the topics, `guide <topic>` prints one of at most
+16,384 bytes, `guide --search TEXT` lists the topics and command helps that
+mention a text, and `guide --all` prints every topic. Harness adapters use
 `attach --caller-session SESSION --consumer NAME --follow` to discover live and pending terminal
 runs and register each emitted `follow` argv as a native background or
 extension task. The task exposes compact progress and a terminal summary,

@@ -1,0 +1,74 @@
+PICK UP A SESSION
+
+Use pickup for a long session, or one with relatives, executors or delegated
+runs; use tapes brief for a short cold session; resume in place while the
+session is warm. One command selects the session the way tapes does, freezes
+it, runs read-only scouts over it and verifies what they report:
+
+  agent-delegate pickup --latest --here --harness codex --backend <scout backend> --reconcile
+
+The scout backend is whatever the caller's routing instructions name for
+scouts; agent-routing resolve explore --backend <b> shows what each backend
+resolves to. SESSION (an id, a prefix or self) replaces --latest; --exclude
+self, --project PATH and --global select as in tapes. The bundle defaults to
+${XDG_CACHE_HOME:-$HOME/.cache}/agent-delegate/pickup/<harness>-<session>, so
+picking up the same session again resumes it; --bundle DIR overrides it.
+
+Afterwards, pickup prints a next block with absolute paths. The lead:
+1. Every operator-direction, side-effect, debt and question fact, and every
+   claim of completion, approval or exposure, is reread at its reference with
+   tapes locate --text-bytes before it enters the account. The next block
+   prints, per kind and count, a shell-quoted command over
+   pickup/reread/<kind>.jsonl: one {"ref","lane"} object per line, split into
+   <kind>-<n>.jsonl files under locate's reference limit. Claims have their
+   own file; reread the ones of completion, approval or exposure you rely on.
+2. Other kinds are reread when contradicted or cited.
+3. Join the facts with current state: arc catchup and arc resume, plus
+   pickup/reconcile.verified.jsonl when present; the next block says when no
+   joins are current for these inputs.
+4. Write the account or handoff.
+pickup does not resume implementation, approve, close a topic or discharge
+review debt.
+Recovery persists attempt identity before launch and binds only one exact
+retained run. Missing or ambiguous receipts refuse another launch.
+It classifies retained terminal outcomes before new launches, including
+quota stops. Unreadable retained state refuses recovery. A dry run preserves
+prior generated reread references when verified fact input cannot be read.
+
+Progress goes to stderr, one line as each lane launches and finishes and as
+verification and reconciliation run. A lane's count_mismatch means its scout
+miscounted its own lines; it changes nothing, since pickup keeps the counted
+lines. One pickup at a time uses a bundle, and a bundle frozen for another
+session is refused.
+
+Exit 2 marks a partial result: a lane not covered, a quota stop, a failed
+reconciliation lane, a failed tapes locate, or a stale workset or a source
+locate reports changed or unreadable. pickup/coverage.json says which lanes
+and sources and why, and pickup/facts.unresolved.jsonl holds facts with a ref,
+supersedes refs included, that did not resolve. A rerun on the same bundle,
+interrupted or not, collects scouts still running, launches only the lanes not
+covered and keeps the runs behind each output; a stale workset needs a new
+bundle.
+
+  agent-delegate pickup [SESSION | --latest] [selectors] [--bundle DIR] --backend B
+      [--lanes N] [--lane-bytes N] [--arc [--change C | --journal F]]
+      [--reconcile [--max-commits N]] [--dry-run]
+
+Mechanics: tapes workset freezes the session and its relatives into lanes,
+once per bundle. Each lane gets a read-only brief and runs as an explore run,
+at most --lanes (default 16) at once: read-only on Claude and Pi, and
+workspace-write on Codex, whose OS sandbox confines a Codex scout to the
+bundle; opencode is refused. Each lane asks for --memory-max 1G; blocked handles
+stay queued in host admission and count toward the lane window until collection.
+Progress reports the queue reason. An immediate memory refusal waits for a
+running lane. A failed lane, or one with more than half its
+facts unresolved, runs once more, fresh; the first usage-limit refusal stops
+launching. Scouts write pickup-fact/1 lines ending in a pickup-coverage/1
+record, and tapes locate verifies every cited ref in batches.
+--dry-run stops there and launches nothing, after writing the briefs and
+pickup/plan.json. --reconcile collects machine facts before any lane launches
+(Arc changes, owed debt, journal artifacts and Git commits, with unreadable
+sources recorded as absences), then one reconciliation lane, `reconcile`, reads only the
+verified facts and machine facts and writes pickup-join/1 joins, each checked
+mechanically against both; joins are reused only while both inputs hash the
+same. --reconcile stays off by default.

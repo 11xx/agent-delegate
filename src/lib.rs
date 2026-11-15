@@ -20,6 +20,7 @@ pub mod evidence;
 pub mod exchange;
 pub mod exchange_cli;
 pub mod follow;
+pub mod guide;
 pub mod hosted;
 pub mod hosted_watch;
 mod invocation;
@@ -53,9 +54,7 @@ pub use arc::{
     build_arc_end_args, main_checkout, parse_dispatch_event_id, record_arc_end, record_bind,
     record_dispatch, record_end, report_bind_failure, ArcOptions, ArcOutcome,
 };
-pub use contracts::{
-    backend_contracts, cli_guide, computer_use_brief_template, computer_use_contract,
-};
+pub use contracts::{backend_contracts, computer_use_brief_template, computer_use_contract};
 pub use invocation::{
     attach_codex_images, build_claude_invocation, build_claude_invocation_with_steering,
     build_codex_invocation, build_codex_steerable_invocation, build_opencode_invocation,

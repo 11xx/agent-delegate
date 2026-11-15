@@ -1,0 +1,118 @@
+ACCESS, TIMEOUTS AND MEMORY LIMITS
+Default runs use unfenced access: Claude runs use bypassPermissions, Pi runs
+keep their default tools and Codex runs default to danger-full-access.
+Read-only on Claude and Pi is an instruction. A Claude or Pi run on any profile other than
+implement, execute and computer-use carries the read-only instruction: change
+no repository or configuration file; journal entries (arc journal ...), the
+run's own scratch directory, its report and build and test output stay
+writable. --sandbox overrides the profile's shape: read-only adds the
+instruction on Claude and Pi and workspace-write omits it; on Codex it selects
+the OS sandbox, which no profile chooses.
+
+Claude launches set BASH_DEFAULT_TIMEOUT_MS=1800000 (30 minutes) and
+BASH_MAX_TIMEOUT_MS=7200000 (two hours), in both the child environment and
+the --settings env block. Every launch shape carries the headless instruction
+with these budgets. meta.json and status expose claude_bash_timeouts
+{default_ms, max_ms}; older records omit it. Claude's stall threshold is at
+least the maximum Bash timeout, including for follow-ups.
+
+run, resume, fork and rerun accept --memory-max SIZE (bytes, K, M or G);
+without it, resume and fork, and so a queued follow-up, keep the parent's
+requested limit.
+
+Under the systemd mechanism, each backend runs in a user scope with MemoryMax
+(default 6G, or the pool's budget when that is smaller), MemorySwapMax=0 and
+OOMPolicy=continue. agent-delegate.slice bounds all runs in it together, and
+its MemoryMax is the pool's capacity: memory_total, by default 16 GiB. Its
+MemoryHigh, memory_high as a size or a percentage of the capacity (default
+90%), makes the kernel reclaim the runs' memory under pressure before it
+kills one; reclaim throttles, and guarantees neither that no run is
+OOM-killed nor that the desktop never stalls. A memory_high at or above the
+capacity gives way to the default share: MemoryMax wins. Every scoped launch
+sets both at runtime, replacing values set on the slice by hand. Bare status
+names the mechanism that would bound a launch, the capacity, clamped to every
+visible enclosing memory.max, and its source, the budget, the working set,
+what live runs hold, the pressure and whether a per-run mechanism is
+available, then the host's headroom.
+Admission counts use, not requests. It is against the pool the mechanism
+names: the slice under systemd, the enclosing cgroup under accounting, and
+nothing measured under the ledger. The budget is the pool's capacity less
+memory_reserve, clamped to the pool's own memory.high where the host owns it:
+memory_reserve defaults to max(1 GiB, 10% of the capacity) for an enclosing
+cgroup and to zero elsewhere, since a pool agent-delegate throttles is
+budgeted at its own capacity. A run starts only while the pool's working set,
+memory.current less the reclaimable inactive_file (the whole current while
+memory.stat leaves it unread), plus the runs' holds, plus the new run's
+--memory-max fit the budget. A hold is min(request, 1 GiB): charged beyond its
+scope's memory.current under systemd, wholly under accounting, which has no
+per-run counter, and as its full request under the ledger, which measures
+nothing. A counter that cannot be read is never zero: an unrecorded or
+unreadable scope charges the whole hold, and a pool whose use cannot be read
+refuses the run, naming the failure, unless --memory-overcommit is given. A
+slice no scope has created yet counts as empty. A hold allows for runs that
+have not grown yet; it does not reserve memory against later simultaneous
+growth. With --no-wait, a preflight refusal records no run and names the figures: pass
+a smaller --memory-max, wait for a run to finish, or pass --memory-overcommit
+to start it with a warning, still under the limits the kernel enforces on the
+pool. A run is also refused while the pool's own memory.pressure full avg10 is
+at or above memory_pressure_full (default 1%): the brake holds new runs and
+kills nothing, and host-wide pressure never brakes. A run is also refused
+while the host's MemAvailable (from /proc/meminfo) is below
+memory_host_reserve, 6 GiB by default where the pool is not itself a limit and
+1 GiB where it is an enclosing cgroup, whose limit already protects the host
+outside it: pressure outside the pool, from the desktop, browsers and lead
+harnesses, is what pool accounting cannot see. That refusal names MemAvailable
+and the reserve; free memory, wait for a run, lower the reserve or pass
+--memory-overcommit, which overrides the budget, the headroom and the brake.
+An unreadable MemAvailable refuses nothing. Runs wait with a retained handle
+unless --no-wait requests refusal. Memory accounting is
+serialized per pool rather than per store: a launch holds the pool's lock
+while it reads what admission charges and writes a reservation, which charges
+the run's hold from admission until the run is registered, and a launch that
+fails before its run starts retires it. The lock and the reservations live
+under the user's state home (AGENT_DELEGATE_ADMISSION_DIR names another
+directory), so separate stores on one host share one ledger per pool. A
+started run is registered under the pool, for every store to charge, and
+retiring its reservation takes the same lock, so a launch reading the pool
+meets each starting run as a reservation or as a live run, and meets one run
+while both records exist: the registration takes that charge over. A
+registration that cannot be written leaves the reservation charging the live
+run, and the launch warns pool-run-unregistered beside the run that started.
+A run of any store stays charged while its scope or its own process group
+holds a process, and while its supervisor runs before the run records an
+exit. A reservation whose launch recorded no process and whose launching
+process is gone is stale and charges nothing. Codex daemon runs and queued
+computer-use follow-ups skip admission. Supervisor scopes sit outside the
+slice, as does a backend whose memory scope could not start.
+Memory scopes and their start probes are agent-delegate-<handle> and
+agent-delegate-probe-<handle>, bounded like helper units, with the helper's
+arguments verbatim; systemd collects them once they end, failed or not. The
+manager query, slice update and probe share the 10-second launch deadline.
+AGENT_DELEGATE_SLICE names another slice, such as agent-delegate-test.slice,
+which systemd nests inside agent-delegate.slice; its scopes are then named
+after it (agent-delegate-test-<handle>). The repository's cargo
+configuration forces it on every process cargo starts, tests included, sets
+AGENT_DELEGATE_TESTING, under which agent-delegate.slice is refused and the
+run starts without a memory scope, and points AGENT_DELEGATE_MEMINFO at a
+fixture with ample MemAvailable and AGENT_DELEGATE_CGROUP_ROOT at a tree that
+carries no limit, so a cargo-run test is admitted against the ledger rather
+than against whatever scope it runs in. AGENT_DELEGATE_CGROUP_ROOT and
+AGENT_DELEGATE_PROC_SELF_CGROUP name the cgroup root and this process's
+cgroup in tests, and AGENT_DELEGATE_ADMISSION_DIR the directory holding the
+pools' locks and reservations.
+The scope's helper is the supervisor's own executable,
+so another agent-delegate on PATH never rewrites the run record. Backend
+processes start with oom_score_adj=1000, so the kernel kills them, here or in
+a host-wide OOM, before the helper that records the kill. The helper lowers a
+positive score it inherits to 0, so a run launched from inside another run's
+backend keeps that order.
+Defaults come from ${XDG_CONFIG_HOME:-$HOME/.config}/agent-delegate/config.json:
+  {"memory_max":"6G","memory_total":"16G","memory_high":"90%","memory_host_reserve":"6G",
+   "memory_reserve":"1G","memory_pressure_full":"1%"}
+Without a verified per-run mechanism, the backend has no per-run limit.
+The run record names the mechanism it fell back to, the stronger mechanisms
+it rejected and its enclosing limit, with the reason; launch or first
+collection warns once on stderr, naming that mechanism. A rising scope
+memory.events oom_kill count ends the run with exit status 137, the
+memory-limit reason and the count, whether the kernel killed the backend or a
+descendant.

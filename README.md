@@ -78,7 +78,8 @@ its checkout, memory limit and arc change.
 
 ## Where the rest is
 
-`agent-delegate` with no arguments prints the workflow guide, and every
+`agent-delegate` with no arguments prints a one-screen map of what it does.
+`agent-delegate guide <topic>` goes into one subject at a time, and every
 command has `--help`. [docs/manual.md](docs/manual.md) is the reference: run
 lifetime, memory admission, managed swarms of lanes (`swarm`), the terminal
 dashboard (`dash`), the T3 front and the run store.

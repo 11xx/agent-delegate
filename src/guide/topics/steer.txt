@@ -1,0 +1,43 @@
+STEER AND FOLLOW-UP
+steer HANDLE (--message TEXT | --brief FILE) [--command-id ID] [--json]
+delivers to a running run with live input enabled. Ordinary local Codex,
+Claude and Pi runs enable live input by default; --no-steerable selects plain
+input and Codex --attach selects exec. OpenCode, hosted and computer-use runs
+keep their own launch paths without live input. The default applies to run,
+resume, fork, rerun and automatic follow-ups. Explicit --steerable and
+--no-steerable conflict. Dispatch receipts and status report steering
+enabled/disabled and current availability with a reason; status JSON carries
+signals.steering {enabled, available, reason}. A disabled run can queue a
+brief with follow-up. A terminal run
+rejects it and names resume.
+follow-up HANDLE --brief FILE [--command-id ID] [--supersedes COMMAND-ID] [--json]
+retains queued briefs in submission order while a run is active. After the run
+ends and host cleanup finishes, one resumed child receives all pending briefs,
+each labeled with its command id. The keeper and the resume it launches run
+the accepting agent-delegate's own executable image, so a reinstall still
+delivers and another agent-delegate on PATH never writes the resumed record.
+Claude batches use stream-json input, Pi batches use RPC input and OpenCode
+batches use plain-text stdin, all without a prompt argument. On a terminal run it dispatches immediately,
+including any still-pending briefs. --supersedes replaces only its named queued
+command under that parent; an unknown, dispatched or terminal command is rejected.
+The replacement takes its own submission position in the queue.
+Both commands dedupe by command id and record outcomes as run events. Retrying
+an id returns its retained outcome without another delivery or replacement.
+For follow-up, accepted means queued or dispatching; applied means the brief
+was delivered to a launched resume, with new_handle and the ordered command_ids
+of every brief that child received. It does not confirm the worker acted on them.
+notification and rearm carry that resume's own watch: and rearm: lines, so a
+child whose watch failed to arm stays applied and names its recovery command.
+Dispatch output escapes control characters in every printed value, so each
+field is one line; resume output that repeats a field is rejected.
+Each command has its own queue, dispatch and delivery events. A rejected command
+names the failure; an explicitly superseded command has outcome superseded and
+superseded_by. Pending launches retain the keeper's Linux process ID, boot ID
+and process start time. Observing an exited keeper records rejection; a death
+during dispatch marks delivery unverified, so inspect retained results before
+retrying. Terminal pending commands without keeper identity are rejected as
+unavailable. follow-up-keepers.json retains ownership independently of control
+writers that omit the inline identity. Such a batch stays pending while any
+recorded keeper is live. Cancelling the parent ends its run; queued briefs still resume
+after exit and cleanup. This command-id queue is distinct from computer-use
+resume/fork --supersedes, which names a queued round's handle.

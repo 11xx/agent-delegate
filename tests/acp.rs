@@ -2517,7 +2517,7 @@ fn a_directive_caller_is_the_origin_and_the_thread_the_consumer() {
 
 /// Claim: `acp t3-provider` prints the T3 provider-instance entry that
 /// starts this executable as a local ACP command, writes nothing, and the
-/// no-argument guide names it beside the front. Rejects an entry naming
+/// guide's `t3` topic names it beside the front. Rejects an entry naming
 /// another program or arguments, and a verb that records anything.
 #[test]
 fn the_provider_entry_names_this_executable_and_writes_nothing() {
@@ -2537,7 +2537,7 @@ fn the_provider_entry_names_this_executable_and_writes_nothing() {
                "commandPath": executable, "commandArgs": ["acp"]}})
     );
     assert_eq!(snapshot(&fixture.root), before);
-    let guide = fixture.command().output().unwrap();
+    let guide = fixture.command().args(["guide", "t3"]).output().unwrap();
     let guide = String::from_utf8_lossy(&guide.stdout);
     assert!(guide.contains("ACP FRONT (T3 CODE)"), "{guide}");
     assert!(guide.contains("agent-delegate acp t3-provider"), "{guide}");

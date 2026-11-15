@@ -1,17 +1,109 @@
-//! Contract tests for the no-argument workflow guide.
+//! Contract tests for the guide: the map bare `agent-delegate` prints and
+//! the topics behind `agent-delegate guide`.
 
 #[path = "common/slice_guard.rs"]
 mod slice_guard;
 use std::process::Command;
 
-fn guide() -> String {
+fn raw_stdout(arguments: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_agent-delegate"))
+        .args(arguments)
         .output()
-        .expect("run agent-delegate with no arguments");
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).expect("guide is valid UTF-8");
+        .expect("run agent-delegate");
+    assert!(output.status.success(), "{arguments:?}: {output:?}");
+    String::from_utf8(output.stdout).expect("guide is valid UTF-8")
+}
+
+/// The map and every topic: what a reader who follows every route has read.
+fn guide() -> String {
+    let text = raw_stdout(&[]) + &raw_stdout(&["guide", "--all"]);
     // Line wrapping is not part of the contract; compare single-spaced text.
-    stdout.split_whitespace().collect::<Vec<_>>().join(" ")
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The topic names the index routes to.
+fn topics() -> Vec<String> {
+    raw_stdout(&["guide"])
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("agent-delegate guide "))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .filter(|name| !name.starts_with('-'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Bare `agent-delegate` prints a map short enough to be read whole, and its
+/// opening says so and names where the depth is. Rejects a guide so long that
+/// a reader cuts it with `head` and never learns what the rest held.
+#[test]
+fn the_bare_map_is_bounded_and_says_where_the_depth_is() {
+    let map = raw_stdout(&[]);
+    assert!(map.lines().count() <= 80, "{} lines", map.lines().count());
+    assert!(map.len() <= 6_144, "{} bytes", map.len());
+    let opening: String = map.lines().take(9).collect::<Vec<_>>().join("\n");
+    assert!(opening.contains("read all of it"), "{opening}");
+    assert!(opening.contains("`agent-delegate guide`"), "{opening}");
+    assert!(opening.contains("--help"), "{opening}");
+}
+
+/// `agent-delegate guide` lists every topic and each prints within its bound;
+/// `--all` holds each exactly as it prints alone. Rejects an index naming a
+/// topic that does not print, a topic too long to be one read, and a full
+/// print that drops or alters one.
+#[test]
+fn the_guide_index_routes_to_bounded_topics_and_all_holds_them() {
+    let topics = topics();
+    assert!(topics.len() >= 15, "{topics:?}");
+    let whole = raw_stdout(&["guide", "--all"]);
+    for topic in &topics {
+        let body = raw_stdout(&["guide", topic]);
+        assert!(!body.is_empty(), "agent-delegate guide {topic} is empty");
+        assert!(
+            body.len() <= 16_384,
+            "guide {topic} prints {} bytes",
+            body.len()
+        );
+        assert!(whole.contains(&body), "--all lacks `{topic}`");
+    }
+}
+
+/// An unknown topic is misuse, and the refusal lists the topics that exist.
+/// Rejects a silent empty answer or a dump of the whole guide.
+#[test]
+fn an_unknown_guide_topic_is_refused_with_the_topic_names() {
+    let output = Command::new(env!("CARGO_BIN_EXE_agent-delegate"))
+        .args(["guide", "no-such-topic"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let refusal = String::from_utf8_lossy(&output.stderr);
+    assert!(refusal.contains("completion"), "{refusal}");
+    assert!(refusal.contains("admission"), "{refusal}");
+}
+
+/// `--search` finds text whatever its case, in topics and in command help,
+/// and answers with routes and a few lines each. Rejects a search that misses
+/// a command's help, and one that prints a matching topic whole.
+#[test]
+fn guide_search_lists_routes_without_printing_them_whole() {
+    let found = raw_stdout(&["guide", "--search", "--NO-WAIT"]);
+    assert!(
+        found.contains("\nagent-delegate guide admission\n"),
+        "{found}"
+    );
+    assert!(found.contains("\nagent-delegate run --help\n"), "{found}");
+    assert!(
+        found.len() < raw_stdout(&["guide", "admission"]).len(),
+        "{found}"
+    );
+    let common = raw_stdout(&["guide", "--search", "handle"]);
+    assert!(common.contains("more matching lines"), "{common}");
+    let nothing = raw_stdout(&["guide", "--search", "zzz-no-such-text-zzz"]);
+    assert!(
+        nothing.contains("`agent-delegate guide` lists the topics"),
+        "{nothing}"
+    );
 }
 
 #[test]

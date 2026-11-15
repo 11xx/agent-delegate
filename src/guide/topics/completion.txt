@@ -1,0 +1,128 @@
+COMPLETION: FOLLOW, WAIT, WATCH AND NOTIFICATION
+The completion-friendly order is:
+
+  1. Start a run and keep its handle:
+       agent-delegate run --profile <profile> --backend <backend> --brief <file>
+  2. Discover runs needing native tasks for the adapter's consumer:
+       agent-delegate attach --caller-session SESSION --consumer NAME --follow
+  3. Register each emitted argv as a native background or extension task:
+       agent-delegate follow HANDLE --consumer NAME
+  4. Yield the supervising turn. The native task exposes progress and its
+     terminal summary; follow acknowledges the result and exits using the
+     terminal-kind mapping.
+     Inspect retained observations with agent-delegate status HANDLE.
+
+Claude Code runs follow as a backgrounded Bash call per run. Codex, pi and
+OpenCode adapters register the same process through their native task or
+extension mechanism. The task lifecycle belongs to the harness; follow owns
+the event stream, consumer acknowledgement and liveness claim. Native task
+registration does not launch another backend.
+
+A local run dispatched from a Codex thread notifies that thread through the Codex
+queue. run, resume, fork and rerun arm the recorded Codex caller's completion
+watch once the run is launched and print `watch:   armed for codex:<thread>`
+in place of the wait hint; the caller resolves only as an exact ID in the
+native Codex store. --no-watch skips the arm, for a caller that will collect
+synchronously with wait. A dispatch with no recorded caller, ambiguous session
+variables, or a Codex thread that does not resolve states that no completion
+notification is armed. A caller of another harness gets no watch line: its
+adapter collects results its own way, and the queue delivers to Codex only. A
+failed arm keeps the dispatch successful and the run running, and prints the
+error beside its recovery command:
+  agent-delegate watch <HANDLE> --notify <SESSION-ID> --rearm
+watch arms the same notification by hand for any local run:
+  agent-delegate watch <HANDLE> --notify <SESSION-ID>
+The full ID or unambiguous prefix resolves through agent-tapes-discovery at
+arm time. The watcher pins the canonical ID and harness without storing a
+store path or transcript content, then listens for the supervisor's exit
+record. Queue delivery supports Codex only; unsupported harnesses and
+incomplete discovery fail before arming. The wake starts with a fixed line
+that hands collection to the hook below, followed by retained automatic
+follow-up outcomes and rejection reasons.
+A hosted run arms no watch and watch refuses it; follow it with its explicit
+observation workflow: wait, follow or events --run.
+Notification waits for queued automatic follow-up launch attempts to finish.
+Automatic outcome notices fit within 2000 UTF-8 bytes, mark elided fields or
+outcomes, and name wait --json for full diagnostics retained in controls.json.
+Results arrive as `hookSpecificOutput.additionalContext` developer context
+from `agent-delegate hook codex`,
+which defers completion acknowledgement while launch outcomes are pending or
+unreadable and reports finalized outcomes on a later prompt or tool call,
+installed as both a UserPromptSubmit and a PostToolUse hook in
+~/.codex/hooks.json:
+  {"hooks":{
+    "UserPromptSubmit":[{"hooks":[{"command":"agent-delegate hook codex","timeout":5,"type":"command"}]}],
+    "PostToolUse":[{"hooks":[{"command":"agent-delegate hook codex","timeout":5,"type":"command"}]}]}}
+The UserPromptSubmit entry attaches finished runs when the thread's next
+prompt is submitted, typed or queued. The PostToolUse entry, with no matcher,
+runs after every successful tool call and carries them into a turn still busy
+with its own tools, labelled PostToolUse, at no request of its own; it never
+writes a decision or blocks the tool. A payload naming another event, or
+none, is answered as a UserPromptSubmit. A prompt scans the whole store; a
+tool call reads only the runs listed under callers/<session>/ beside runs/,
+which dispatch and each prompt scan write, so a run missing there waits for
+the next prompt, and a tool call with nothing to carry makes no backend
+call.
+Hook run blocks fit within 6000 UTF-8 bytes with explicit context elision and
+their full-result collection command, and all blocks within 8000 bytes, inside
+Codex's default 2500-token hook context limit; an N more finished runs line
+names the command listing the rest, which later prompts or tool calls carry.
+A prompt that is exactly the thread's wake line is answered with decision
+block when a complete, readable scan of the store finds the thread's runs and
+shows each of them reported or collected with its launches settled, or still
+without an exit record, and no run without metadata holding an exit record or
+event log. Codex consumes that stale wake before normal sampling; the block
+carries no results and acknowledges nothing. The hook's scan waits at most
+1.5 s in all for run locks held elsewhere, such as by a stage writer syncing,
+and reads a run still locked then as unreadable: neither reported nor
+rejected, it stays pending. Those 1.5 s also bound reconciling follow-up
+launches: one whose keeper ended is rejected only once its follow-up event is
+appended in time, else it stays accepted and its run deferred for status,
+wait, the keeper or a later invocation to settle. Its acknowledgements wait at most 1 s in all; a
+run not acknowledged by then stays pending and is reported again by the next
+invocation. A decorated wake, any other
+prompt, and a scan with no run of the thread, an unreadable or deferred run,
+or an exit record whose terminal event is not visible, keep the wake and its
+recovery path.
+Without the hook, run the command the wake line names. A caller explicitly
+collecting a retained result can use agent-delegate wait <HANDLE>.
+
+Wait returns the terminal-kind mapped status, 124 on `--timeout`, 125 when no
+first artifact appears under `--on-stall report`, or 3 for a typed watch
+refusal; `--on-stall kill` collects the killed run using the same mapping. A
+tool-call stall prints one advisory per episode and does not end the wait. Without `--timeout`,
+a coding run stalled for good after its first artifact can keep the wait
+indefinitely because coding runs have no supervisor round timeout, so callers
+that need a bound on the parent exit pass `--timeout`. Terminal collection
+waits for queued follow-up launch attempts, which can take longer. After an ordinary run has produced its
+first artifact, wait refuses to block when a positively verified live watch
+has harness `codex` and its canonical session ID matches the current
+CODEX_THREAD_ID. End the
+supervising turn and await the notification. Deliberate blocking or recovery
+uses `wait <HANDLE> --allow-watched-wait --reason TEXT`; the reason is a
+diagnostic, not authorization. A run dispatched with --no-watch has no watch
+for the guard to find. A missing, failed, stopped, dead, mismatched,
+or otherwise uncertain watch permits ordinary wait and names the evidence;
+a missing watch needs no warning. Terminal collection, timeout, and startup
+stall outcomes keep precedence, and --follow does not override the guard.
+wait --follow and log --follow print the log, then only its appended bytes;
+a log that is truncated or replaced is printed again from its start after a
+notice on stderr.
+status answers live run observations; a completion watch answers notification
+state. queued means Codex accepted the queue request, not that the parent
+received it; there is no receipt channel, so delivery is never recorded. A
+failed watch requires an explicit --rearm after inspecting watch.json, and a
+failure that happened after the queue command started may duplicate an
+accepted message.
+
+A watch is live for this guard only while its ready marker and watch.json
+agree on the same run and attempt, and the recorded watcher PID, Linux boot
+ID, and process start-time ticks still identify a running watcher with the
+exact internal __watch run-directory and attempt arguments. This bounded
+evidence proves presence, not future completion or notification delivery.
+Ordinary detached watchers do not own first-artifact supervision: a run/watch
+sequence that never invokes wait has no asynchronous startup watchdog from
+this feature. Computer-use startup deadlines remain with the supervisor.
+
+Automatic wakeup requires an installed CLI that exposes codex queue --thread
+... --message .... A watch never starts, retries, or reruns a backend task.
