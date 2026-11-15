@@ -2065,6 +2065,8 @@ fn old_run_records_read_the_timeline_and_leave_the_report_untouched() {
     meta["report_path"] = json!(report);
     fs::write(&paths.meta, meta.to_string()).unwrap();
     let mut rows = fixture.events(&handle);
+    let mut snapshot =
+        serde_json::to_value(events::RunState::fold(&handle, &rows).unwrap()).unwrap();
     for row in &mut rows {
         row.schema = "agent-delegate-run-event/3".into();
         if events::is_terminal(&row.kind) {
@@ -2081,13 +2083,13 @@ fn old_run_records_read_the_timeline_and_leave_the_report_untouched() {
             .collect::<String>(),
     )
     .unwrap();
-    let mut snapshot =
-        serde_json::to_value(events::RunState::fold(&handle, &rows).unwrap()).unwrap();
     snapshot["schema"] = "agent-delegate-run-state/3".into();
     snapshot["exit"]["report_path"] = json!(report);
     fs::write(&paths.state, snapshot.to_string()).unwrap();
     assert!(run(&fixture, &["list", "--all", "--json"]).status.success());
-    let status = json_out(&run(&fixture, &["status", &handle, "--json"]));
+    let output = run(&fixture, &["status", &handle, "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let status = json_out(&output);
     assert_eq!(status["message"], "done", "{status}");
     assert_eq!(status["state"]["schema"], "agent-delegate-run-state/4");
     assert!(status["state"]["exit"].get("report_path").is_none());
@@ -2117,9 +2119,9 @@ if os.environ['RECORDED']=='1':
     os.makedirs(directory,exist_ok=True)
     with open(os.path.join(directory,'rollout-2026-11-15T00-00-00-'+sid+'.jsonl'),'w') as f:
         f.write(json.dumps({'type':'session_meta','payload':{'id':sid,'cwd':os.getcwd()}})+'\n')
-        f.write(json.dumps({'type':'response_item','payload':{'type':'message','role':'assistant','content':[{'type':'output_text','text':'native Codex result'}]}})+'\n')
+        f.write(json.dumps({'type':'response_item','payload':{'type':'message','role':'assistant','content':[{'type':'output_text','text':'ERROR: Selected model is at capacity.'}]}})+'\n')
 print('session id: '+sid)
-print('ERROR: Selected model is at capacity.',file=sys.stderr)
+if os.environ['RECORDED']=='0': print('ERROR: Selected model is at capacity.',file=sys.stderr)
 sys.exit(7)
 "#,
         );
@@ -2159,10 +2161,80 @@ sys.exit(7)
             "{result}"
         );
         if recorded {
-            assert_eq!(result["message"], "native Codex result");
+            assert_eq!(result["message"], "ERROR: Selected model is at capacity.");
         } else {
             assert!(result["message"].is_null());
             assert_eq!(result["message_unreadable"]["state"], "missing");
         }
     }
+}
+
+/// Claim: terminal event, fold and incremental follow retain a complete
+/// assistant message larger than four MiB. Rejects a stream whose record
+/// bound makes its own terminal result unreadable or silently clips it.
+#[test]
+fn large_terminal_messages_remain_complete_in_events_state_and_follow() {
+    let fixture = Fixture::new();
+    executable::write_executable(
+        &fixture.bin.join("claude"),
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+sys.stdin.readline()
+sid='00000000-0000-4000-8000-000000000001'
+directory=os.path.join(os.environ['CLAUDE_CONFIG_DIR'],'projects','fixture')
+os.makedirs(directory,exist_ok=True)
+with open(os.path.join(directory,sid+'.jsonl'),'w') as out:
+    out.write(json.dumps({'type':'user','uuid':'u1','sessionId':sid,'promptSource':'sdk','message':{'role':'user','content':'brief'}})+'\n')
+print(json.dumps({'type':'system','subtype':'init','session_id':sid}),flush=True)
+while not os.path.exists(os.environ['EVENT_GATE']): time.sleep(.01)
+with open(os.path.join(directory,sid+'.jsonl'),'a') as out:
+    out.write(json.dumps({'type':'assistant','uuid':'a1','sessionId':sid,'message':{'id':'m1','role':'assistant','content':[{'type':'text','text':'x'*(5*1024*1024)}]}})+'\n')
+print(json.dumps({'type':'system','subtype':'init','session_id':sid}))
+"#,
+    );
+    let gate = fixture.root.join("large-terminal-gate");
+    let handle = fixture.launch(&[], Some(&gate));
+    let followed = fixture.root.join("large-follow.jsonl");
+    let mut child = fixture
+        .command()
+        .args(["follow", &handle, "--json"])
+        .stdout(fs::File::create(&followed).unwrap())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    await_text(&followed, "\"kind\":\"header\"");
+    fs::write(gate, "").unwrap();
+    assert!(child.wait().unwrap().success());
+    fixture.await_terminal(&handle);
+    let paths = fixture.paths(&handle);
+    let rows = events::read_recorded(&paths).unwrap();
+    let terminal = rows
+        .iter()
+        .find(|row| events::is_terminal(&row.kind))
+        .unwrap();
+    assert!(
+        terminal.data["message"].is_string(),
+        "{}",
+        terminal.data["message_unreadable"]
+    );
+    assert_eq!(
+        terminal.data["message"].as_str().unwrap().len(),
+        5 * 1024 * 1024
+    );
+    assert!(terminal.data["message_unreadable"].is_null());
+    let snapshot: Value = serde_json::from_slice(&fs::read(&paths.state).unwrap()).unwrap();
+    assert_eq!(snapshot["exit"]["message"], terminal.data["message"]);
+    let rows: Vec<Value> = fs::read_to_string(followed)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let unavailable: Vec<_> = rows
+        .iter()
+        .filter(|row| row["kind"] == "exchange-unavailable")
+        .collect();
+    assert!(unavailable.is_empty(), "{unavailable:?}");
+    let summary = rows.iter().find(|row| row["kind"] == "summary").unwrap();
+    assert_eq!(summary["message"], terminal.data["message"]);
+    assert!(!paths.dir.join("report").exists());
 }

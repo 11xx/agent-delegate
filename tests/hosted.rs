@@ -992,3 +992,50 @@ fn the_guide_states_the_hosted_contract() {
         assert!(readme.contains(required), "manual is missing {required:?}");
     }
 }
+
+/// Claim: final hosted status, events and follow report provider lifecycle
+/// outcomes with typed unsupported conversation availability and no report
+/// file. Rejects inventing assistant text from provider result metadata or
+/// treating unavailable native recordings as an unknown provider outcome.
+#[test]
+fn hosted_terminal_results_name_the_provider_only_recording_without_a_report() {
+    let fixture = Fixture::new();
+    let adapter = fixture.adapter("refused", REFUSED, NO_FIND);
+    let output = fixture.launch_with(&adapter, &[]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let handle = handle_of(&output);
+    assert!(!fixture.run_dir(&handle).join("report").exists());
+    let status = fixture.status_json(&handle);
+    assert_eq!(status["state"], "refused");
+    assert!(status["message"].is_null());
+    assert_eq!(status["message_unreadable"]["state"], "unsupported");
+    let output = fixture.agent_delegate(&["follow", &handle, "--json"]);
+    assert_eq!(output.status.code(), Some(126), "{output:?}");
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let summary = rows.iter().find(|row| row["kind"] == "summary").unwrap();
+    assert!(summary["message"].is_null());
+    assert_eq!(summary["message_unreadable"]["state"], "unsupported");
+    assert!(summary.get("report_path").is_none());
+    let output = fixture.agent_delegate(&["events", "--run", &handle]);
+    assert!(output.status.success(), "{output:?}");
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let terminal = rows
+        .iter()
+        .find(|row| agent_delegate::events::is_terminal(row["kind"].as_str().unwrap()))
+        .unwrap();
+    assert_eq!(terminal["schema"], "agent-delegate-run-event/4");
+    assert!(terminal["data"]["message"].is_null());
+    assert_eq!(
+        terminal["data"]["message_unreadable"]["state"],
+        "unsupported"
+    );
+    assert!(terminal["data"].get("report_path").is_none());
+}

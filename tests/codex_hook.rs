@@ -351,6 +351,8 @@ fn hook_context(stdout: &[u8]) -> String {
         .to_owned()
 }
 
+/// Claim: A hook carries the native last message, including quotes and newlines.
+/// Rejects report-file bytes or a result omitted from developer context.
 #[test]
 fn pending_result_uses_codex_user_prompt_json_context() {
     let fixture = Fixture::new();
@@ -398,6 +400,8 @@ fn failed_stdout_write_keeps_the_result_pending() {
         .is_some());
 }
 
+/// Claim: A hook names typed recording absence and reports pending runs once.
+/// Rejects a report pathname or missing result availability.
 #[test]
 fn reports_once_oldest_first() {
     let fixture = Fixture::new();

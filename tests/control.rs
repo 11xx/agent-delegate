@@ -1323,6 +1323,8 @@ fn terminal_follow_up_resumes_now_and_deduplicates() {
     });
 }
 
+/// Claim: A steerable Codex run exposes its native message without a report file.
+/// Rejects artifact creation and protocol text used as a second result source.
 #[test]
 fn fake_codex_app_server_delivers_mid_turn_and_reads_its_native_result() {
     let fixture = Fixture::new("codex");
@@ -1460,6 +1462,8 @@ fn codex_rejects_without_a_live_turn_and_cancellation_stops_server() {
 
 // Claim: the confirmed protocol rollout anchors activity before the first brief.
 // Rejects startup discovery that ignores it and depends on a full history scan.
+/// Claim: The confirmed rollout supplies the final native message without a report.
+/// Rejects artifact creation or ignoring the advertised recording.
 #[test]
 fn codex_startup_uses_the_confirmed_rollout_path() {
     let fixture = Fixture::new("codex");

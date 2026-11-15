@@ -155,6 +155,8 @@ impl Drop for Fixture {
     }
 }
 
+/// Claim: A daemon turn ends successfully without a readable native recording or
+/// report file. Rejects inventing a message or changing its real turn outcome.
 #[test]
 fn completion_uses_turn_evidence_and_archives_only_at_collection() {
     let fixture = Fixture::new("unrelated");

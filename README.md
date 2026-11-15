@@ -66,6 +66,11 @@ validated, and `--variant` picks another route of the profile
 `--arc --change ID` records the dispatch in [arc](https://github.com/11xx/arc),
 and `cancel HANDLE` stops a run.
 
+A run's result is its last assistant message in the backend's native recording.
+`status --json`, `follow`, completion hooks and swarm reports read it through
+Timeline; an unavailable recording carries a typed reason beside the backend's
+outcome. `status` leaves the result pending for its consumers.
+
 ## See runs as threads in T3 Code
 
 ```sh
@@ -92,8 +97,3 @@ Session recordings are read through [tapes](https://github.com/11xx/tapes).
 ## License
 
 Public domain, under the [Unlicense](UNLICENSE).
-
-A run's result is its last assistant message in the backend's native recording.
-`status --json`, `follow`, completion hooks and swarm reports read it through
-Timeline; an unavailable recording carries a typed reason beside the backend's
-outcome. `status` leaves the result pending for its consumers.

@@ -159,3 +159,71 @@ fn unrouted_lanes_freeze_their_named_values_and_refuse_a_variant() {
         "{stderr}"
     );
 }
+
+/// Claim: lane outcomes and swarm report expose each latest native message or
+/// typed absence, with no report file. Rejects artifact paths/results, absent
+/// availability, and recording availability changing successful lane outcomes.
+#[test]
+fn lane_results_use_timeline_messages_or_typed_absence_without_report_files() {
+    let f = Fixture::new();
+    let backend = f.root.join("bin/pi");
+    let source = std::fs::read_to_string(&backend).unwrap();
+    let source = source.replace("print('working',flush=True)", r#"if mode != 'missing-recording':
+    import datetime
+    directory=os.environ['PI_CODING_AGENT_SESSION_DIR']
+    os.makedirs(directory,exist_ok=True)
+    recording=os.path.join(directory,'2026-11-15T00-00-00_'+session+'.jsonl')
+    now=datetime.datetime.now(datetime.timezone.utc).isoformat()
+    with open(recording,'w') as out:
+        out.write(json.dumps({'type':'session','version':3,'id':session,'timestamp':now,'cwd':os.getcwd()})+'\n')
+        out.write(json.dumps({'type':'message','id':'user','timestamp':now,'message':{'role':'user','content':[{'type':'text','text':brief}]}})+'\n')
+        if mode != 'no-message':
+            out.write(json.dumps({'type':'message','id':'final','timestamp':now,'message':{'role':'assistant','content':[{'type':'text','text':'native lane '+name}]}})+'\n')
+print('working',flush=True)"#);
+    fixture::executable::write_executable(&backend, source);
+    f.write(vec![
+        f.lane("a", "success"),
+        f.lane("b", "no-message"),
+        f.lane("c", "missing-recording"),
+    ]);
+    let output = f.start();
+    assert!(output.status.success(), "{output:?}");
+    let output = f.invoke(&["swarm", "report", "fixture"]);
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schema"], "agent-delegate-swarm-report/2");
+    assert_eq!(report["all_runs_exited_zero"], true);
+    let state = f.state();
+    let output = f.invoke(&["swarm", "events", "fixture"]);
+    assert!(output.status.success(), "{output:?}");
+    let events: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for lane in report["lanes"].as_array().unwrap() {
+        let id = lane["id"].as_str().unwrap();
+        let handle = state["lanes"][id]["handle"].as_str().unwrap();
+        let dir = f.root.join("state/agent-delegate/runs").join(handle);
+        assert!(!dir.join("report").exists());
+        let event = events
+            .iter()
+            .find(|event| event["lane"] == id && event["kind"] == "lane-outcome")
+            .unwrap();
+        assert_eq!(event["schema"], "agent-delegate-swarm-event/2");
+        assert_eq!(event["data"]["schema"], "agent-delegate-swarm-outcome/2");
+        assert!(event["data"].get("report").is_none());
+        assert_eq!(event["data"]["message"], lane["message"]);
+        assert_eq!(
+            event["data"]["message_unreadable"],
+            lane["message_unreadable"]
+        );
+        if id == "a" {
+            assert_eq!(lane["message"], "native lane a");
+            assert!(lane["message_unreadable"].is_null());
+        } else {
+            assert!(lane["message"].is_null());
+            assert_eq!(lane["message_unreadable"]["state"], "missing");
+        }
+    }
+}

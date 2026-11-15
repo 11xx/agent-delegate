@@ -5878,3 +5878,36 @@ fn watcher_survives_fixture_record_republication() {
     }
     finish_direct_live_watch(&paths, &mut watcher, 0);
 }
+
+/// Claim: computer-use rounds create no report file and classify native
+/// recording absence independently of their real exit and output evidence.
+/// Rejects an unavailable message measured as zero or a failed partial round
+/// classified as complete/empty because its recording cannot be read.
+#[test]
+fn computer_use_without_a_recording_preserves_outcomes_and_writes_no_report() {
+    for (mode, status, outcome) in [
+        ("fast", 0, WorkerOutcome::Complete),
+        ("fail", 7, WorkerOutcome::Partial),
+    ] {
+        let mut fixture = ComputerUseFixture::new();
+        let handle = fixture.launch(mode, 30, 10);
+        let output = fixture.wait(&handle, 15);
+        assert_eq!(output.status.code(), Some(status), "{output:?}");
+        let paths = fixture.paths(&handle);
+        assert!(!paths.dir.join("report").exists());
+        let lifecycle = paths.read_meta().unwrap().lifecycle.unwrap();
+        assert_eq!(lifecycle.outcome, Some(outcome));
+        assert!(lifecycle.observed_output_bytes > 0);
+        assert_eq!(lifecycle.observed_message_bytes, None);
+        let output = fixture
+            .command("ignored")
+            .args(["status", &handle, "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["state"]["exit"]["status"], status);
+        assert!(result["message"].is_null());
+        assert_eq!(result["message_unreadable"]["state"], "missing");
+    }
+}
