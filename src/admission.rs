@@ -151,7 +151,16 @@ fn ordered(ledger: &Ledger) -> Vec<usize> {
 
 fn reconcile(ledger: &mut Ledger) -> Result<()> {
     for entry in &mut ledger.entries {
+        if !matches!(entry.phase, Phase::Queued | Phase::Admitted) {
+            continue;
+        }
         let run = paths(entry)?;
+        if entry.phase == Phase::Queued && !entry.dir.try_exists()? {
+            entry.phase = Phase::WaiterLost;
+            entry.reason = "queued run directory disappeared".into();
+            entry.position = None;
+            continue;
+        }
         let exited = run.read_exit_unchecked()?.is_some();
         if entry.phase == Phase::Queued {
             if exited {
@@ -162,14 +171,26 @@ fn reconcile(ledger: &mut Ledger) -> Result<()> {
                 entry.waiter_start_time_ticks,
             ) {
                 // Only a queued waiter owns this entry; it has not reserved or spawned a backend.
-                let Some(_fence) = run.try_launch_fence()? else {
-                    continue;
+                let _fence = match run.try_launch_fence() {
+                    Ok(Some(fence)) => fence,
+                    Ok(None) => continue,
+                    Err(_) if !entry.dir.try_exists()? => {
+                        entry.phase = Phase::WaiterLost;
+                        entry.reason = "queued run directory disappeared".into();
+                        entry.position = None;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
                 };
-                terminal(
+                if let Err(error) = terminal(
                     &run,
                     "launch-failed",
                     "admission waiter disappeared before launch",
-                )?;
+                ) {
+                    if entry.dir.try_exists()? {
+                        return Err(error);
+                    }
+                }
                 entry.phase = Phase::WaiterLost;
                 entry.reason = "admission waiter disappeared before launch".into();
                 entry.position = None;
@@ -185,14 +206,22 @@ fn reconcile(ledger: &mut Ledger) -> Result<()> {
             );
             if !owner_alive && !memory::launch_survives(&meta, exited) {
                 if !exited && meta.child_pid.is_none() {
-                    let Some(_fence) = run.try_launch_fence()? else {
-                        continue;
-                    };
-                    terminal(
-                        &run,
-                        "launch-failed",
-                        "admission owner disappeared before backend registration",
-                    )?;
+                    match run.try_launch_fence() {
+                        Ok(Some(_fence)) => {
+                            if let Err(error) = terminal(
+                                &run,
+                                "launch-failed",
+                                "admission owner disappeared before backend registration",
+                            ) {
+                                if entry.dir.try_exists()? {
+                                    return Err(error);
+                                }
+                            }
+                        }
+                        Ok(None) => continue,
+                        Err(error) if entry.dir.try_exists()? => return Err(error),
+                        Err(_) => {}
+                    }
                 }
                 entry.phase = Phase::Finished;
             }
@@ -234,7 +263,11 @@ fn transaction<T>(operation: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T>
             && fs::read(entry.dir.join("admission.json")).ok().as_deref()
                 != Some(serde_json::to_vec(entry)?.as_slice())
         {
-            project(entry)?;
+            if let Err(error) = project(entry) {
+                if entry.dir.try_exists()? {
+                    return Err(error);
+                }
+            }
         }
     }
     result
@@ -435,7 +468,11 @@ pub fn acquire(paths: &RunPaths, mut announce: impl FnMut(&str)) -> Result<Permi
                 if matches!(entry.phase, Phase::Queued | Phase::Admitted)
                     && watched.insert(entry.dir.clone())
                 {
-                    monitor.watch(&entry.dir)?;
+                    if let Err(error) = monitor.watch(&entry.dir) {
+                        if entry.dir.try_exists()? {
+                            return Err(error);
+                        }
+                    }
                 }
             }
             let index = ledger

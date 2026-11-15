@@ -1834,6 +1834,7 @@ fn run_cli() -> Result<Option<i32>> {
                 {
                     let _ = record_supervisor_failure(&args.run_dir, &error);
                 }
+                let _ = writeln!(io::stdout(), "supervisor-error:{error:#}");
                 Err(error)
             }
         },

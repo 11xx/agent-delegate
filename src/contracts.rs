@@ -243,7 +243,9 @@ place is removed. One owner lock per run prevents duplicate supervision and
 the backend launch fence protects startup. A scope helper verifies its live
 admitted supervisor and holds .scope-owner.lock through execution. Waiters wake on retained filesystem
 events and recheck memory counters and process death within a second. Read
-commands can reconcile and write terminal records for dead waiters.
+commands can reconcile and write terminal records for dead waiters. A queued
+ticket whose run directory has disappeared loses its place without recreating
+the removed run. Projection repair tolerates directories removed concurrently.
 
 status HANDLE --json carries queue, and signals.admission carries that entry;
 list --json carries admission and a queued state. Text status and launch output

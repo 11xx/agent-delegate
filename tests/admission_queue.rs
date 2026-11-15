@@ -616,3 +616,29 @@ fn cancellation_waits_for_a_launch_fence_without_holding_host_admission() {
     );
     assert!(!q.0.root.join("blocked-fence.started").exists());
 }
+
+/// A dead waiter whose retained directory disappears cannot block host admission.
+/// Rejects queue reconciliation failing while opening the missing launch fence.
+#[test]
+fn a_missing_dead_waiter_directory_does_not_block_the_host_queue() {
+    let q = Queue::new();
+    q.cap("backend", "pi", "0");
+    let old = q.run("removed", "success", &[]);
+    let entry = q.queued(&old);
+    let pid = entry["waiter_pid"].as_u64().unwrap() as u32;
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+    q.0.wait("removed waiter exits", || {
+        !agent_delegate::is_process_alive(pid)
+    });
+    fs::remove_dir_all(q.dir(&old)).unwrap();
+    let ledger = q.good(&["admission"]);
+    assert!(!ledger["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["handle"] == old && e["phase"] == "queued"));
+    q.cap("backend", "pi", "1");
+    let next = q.run("next", "success", &[]);
+    q.finish(&next);
+    assert_eq!(q.started(), ["next"]);
+}
