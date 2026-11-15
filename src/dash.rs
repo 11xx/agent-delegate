@@ -508,6 +508,7 @@ impl RowWorker {
             let mut cache = initial;
             let mut visible = Vec::new();
             let mut watched = BTreeSet::new();
+            let mut reconciled = BTreeSet::new();
             while let Ok(changes) = requests.recv() {
                 if changes.rescan {
                     let _ = cache.discover(&store);
@@ -535,6 +536,19 @@ impl RowWorker {
                     }
                 }
                 let retry = cache.load_visible(&store, &scope, &visible);
+                // A reconciling read concludes the ticket of a run that has
+                // ended, so it leaves the active rows and the seats in use.
+                // Once per run: a seat the ledger retains on purpose stays.
+                let ended: Vec<_> = cache
+                    .ended_tickets()
+                    .into_iter()
+                    .filter(|handle| reconciled.insert(handle.clone()))
+                    .collect();
+                if !ended.is_empty() {
+                    if let Ok(ledger) = crate::admission::view() {
+                        cache.admission(ledger, &store);
+                    }
+                }
                 if results
                     .send(RowUpdate::Loaded(Box::new(cache.clone()), retry))
                     .is_err()
@@ -1306,7 +1320,7 @@ impl DashState {
         if steer {
             hints.push(("s", "steer"));
         }
-        hints.push(("f", "queue"));
+        hints.push(("f", "follow-up"));
         if self.mode == Mode::List {
             hints.push(("r", "refresh"));
         }
@@ -1391,15 +1405,20 @@ fn render_cached_at(
     now: DateTime<Utc>,
 ) -> Frame {
     if state.admission {
-        let content = exchange::wrap(&state.admission_text, width);
-        let mut lines: Vec<_> = content
+        // A heading starts its line; what it holds is indented under it.
+        let mut lines: Vec<_> = exchange::wrap(&state.admission_text, width)
             .into_iter()
+            .map(|line| match line.starts_with(' ') {
+                true => line,
+                false => theme.paint(BOLD, "", &line),
+            })
             .skip(state.admission_scroll)
             .take(height.saturating_sub(1))
             .collect();
         lines.resize(height.saturating_sub(1), String::new());
         if height > 0 {
-            lines.push(fit("j/k scroll · Q/esc back · q quit", width));
+            let hints = [("j/k", "scroll"), ("Q/esc", "back"), ("q", "quit")];
+            lines.push(theme.paint(DIM, "", &hint_line(&hints, width)));
         }
         return Frame {
             lines,
@@ -1509,51 +1528,127 @@ fn render_list(
 
 /// Wrapping preserves an item's identity and character offset across prepends.
 fn pane_lines(detail: Option<&Detail>, width: usize, theme: Theme) -> Vec<(String, Position)> {
+    pane_lines_in(detail, width, theme, &chrono::Local)
+}
+
+/// An item's time for its heading, in `zone`: the hour and minute, led by the
+/// date on the first item and wherever the date differs from the item before.
+fn heading_time<Zone: chrono::TimeZone>(
+    ts: DateTime<Utc>,
+    zone: &Zone,
+    previous: &mut Option<chrono::NaiveDate>,
+) -> String
+where
+    Zone::Offset: std::fmt::Display,
+{
+    let local = ts.with_timezone(zone);
+    let date = local.date_naive();
+    let format = if previous.replace(date) == Some(date) {
+        "%H:%M"
+    } else {
+        "%b %-d %H:%M"
+    };
+    local.format(format).to_string()
+}
+
+/// The pane's lines with item times in `zone`. Each item is a heading, who
+/// or what it is in its colour and then when, over its complete text; a
+/// message's text keeps the terminal's own colour and everything else is
+/// dimmed, so prose stays the foreground when tools are shown.
+fn pane_lines_in<Zone: chrono::TimeZone>(
+    detail: Option<&Detail>,
+    width: usize,
+    theme: Theme,
+    zone: &Zone,
+) -> Vec<(String, Position)>
+where
+    Zone::Offset: std::fmt::Display,
+{
     let mut lines = Vec::new();
-    let mut push = |text: &str, entry: &str, attrs: &str, colour: &str| {
+    let at = |entry: &str, part: usize, offset: usize| Position {
+        entry: entry.into(),
+        part,
+        offset,
+    };
+    let push = |lines: &mut Vec<(String, Position)>,
+                text: &str,
+                entry: &str,
+                part: usize,
+                attrs: &str,
+                colour: &str| {
         for (text, offset) in exchange::wrap_positions(text, width) {
-            lines.push((
-                theme.paint(attrs, colour, &text),
-                Position {
-                    entry: entry.into(),
-                    part: 0,
-                    offset,
-                },
-            ));
+            lines.push((theme.paint(attrs, colour, &text), at(entry, part, offset)));
         }
     };
     match detail {
-        None => push("loading…", "status", DIM, ""),
+        None => push(&mut lines, "loading…", "status", 0, DIM, ""),
         Some(detail) => {
             let conversation = &detail.conversation;
             for note in &conversation.notes {
-                push(note, "status", DIM, BLUE);
+                push(&mut lines, note, "status", 0, DIM, BLUE);
             }
             if conversation.more_before {
-                push("↑ scroll up for earlier items", "status", DIM, "");
+                push(
+                    &mut lines,
+                    "↑ scroll up for earlier items",
+                    "status",
+                    0,
+                    DIM,
+                    "",
+                );
             }
             if let Some(state) = &conversation.unreadable {
-                push(&state.to_string(), "status", DIM, "");
+                push(&mut lines, &state.to_string(), "status", 0, DIM, "");
             }
             if conversation.message_absent {
                 push(
+                    &mut lines,
                     "no assistant message: the recording has none",
                     "status",
+                    0,
                     DIM,
                     "",
                 );
             } else if conversation.items.is_empty() && conversation.unreadable.is_none() {
-                push("no conversation items yet", "status", DIM, "");
+                push(
+                    &mut lines,
+                    "no conversation items yet",
+                    "status",
+                    0,
+                    DIM,
+                    "",
+                );
             }
             let mut text = crate::exchange_cli::Text::default();
+            let mut date = None;
             for item in &conversation.items {
-                let colour = match item.kind.as_str() {
-                    "user" => MAGENTA,
-                    "assistant" => GREEN,
-                    _ => BLUE,
+                let rendered = text.render(item);
+                let (heading, body) = rendered.split_once('\n').unwrap_or((&rendered, ""));
+                let name = heading.split_once(" · ").map_or(heading, |(_, name)| name);
+                let failed = item.tool.as_ref().is_some_and(|tool| tool.failed());
+                let (colour, body_attrs) = match item.kind.as_str() {
+                    "user" => (MAGENTA, ""),
+                    "assistant" => (GREEN, ""),
+                    _ if failed => (RED, DIM),
+                    _ => (BLUE, DIM),
                 };
-                push(&text.render(item), item.id.as_str(), "", colour);
-                push("", item.id.as_str(), "", "");
+                let when = item.ts.map_or_else(String::new, |ts| {
+                    format!("  {}", heading_time(ts, zone, &mut date))
+                });
+                let id = item.id.as_str();
+                lines.push((
+                    format!(
+                        "{}{}",
+                        theme.paint(BOLD, colour, name),
+                        theme.paint(DIM, "", &when)
+                    ),
+                    at(id, 0, 0),
+                ));
+                let body = body.trim_end();
+                if !body.is_empty() {
+                    push(&mut lines, body, id, 1, body_attrs, "");
+                }
+                push(&mut lines, "", id, 2, "", "");
             }
         }
     }
@@ -1669,14 +1764,13 @@ fn render_detail(
             "",
             &fit(
                 &format!(
-                    "{} · {} · t tools {}",
+                    "{} · {}",
                     row.activity,
                     if state.tools {
-                        "conversation + tools"
+                        "prose and tools"
                     } else {
-                        "conversation"
-                    },
-                    if state.tools { "on" } else { "off" }
+                        "prose"
+                    }
                 ),
                 width,
             ),

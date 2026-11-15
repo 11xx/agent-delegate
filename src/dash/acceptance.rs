@@ -320,6 +320,91 @@ fn queued_rows_show_the_hold_then_running_and_expose_host_caps() {
     assert_eq!(list.rows()[0].indicator, Indicator::Running);
 }
 
+/// Claim: a ticket still admitted for a run that has ended is named for
+/// reconciliation once the run's row is loaded. Rejects a finished run that
+/// stays among the active rows and the seats in use until some other command
+/// happens to reconcile the ledger.
+#[test]
+fn an_admitted_ticket_of_an_ended_run_is_named_for_reconciliation() {
+    let fixture = Fixture::new();
+    let ended = fixture.run("ended");
+    let running = fixture.run("running");
+    ended
+        .write_terminal_once(
+            &crate::ExitRecord {
+                kind: Some("exited".into()),
+                signal: None,
+                status: 0,
+                end_timestamp: Utc::now(),
+                reason: None,
+            },
+            "exited",
+        )
+        .unwrap();
+    let mut ledger = crate::admission::Ledger::default();
+    for paths in [&ended, &running] {
+        ledger.entries.push(serde_json::from_value(json!({"dir":paths.dir,"handle":paths.handle,"backend":"claude","repository":"/fixtures/project","priority":0,"sequence":1,"enqueued_at":Utc::now(),"phase":"admitted","reason":"admitted","position":null,"waiter_pid":std::process::id(),"waiter_start_time_ticks":0})).unwrap());
+    }
+    let mut list = RunList::open(&fixture.store, ledger).unwrap();
+    assert!(list.ended_tickets().is_empty(), "no row is loaded yet");
+    let handles = vec![ended.handle.clone(), running.handle.clone()];
+    list.load_visible(&fixture.store, &Scope::All, &handles);
+    assert_eq!(list.ended_tickets(), std::slice::from_ref(&ended.handle));
+}
+
+/// Claim: the pane reads as a conversation: each item is a heading, who or
+/// what it is and when in the reader's zone, over its whole text, one blank
+/// line apart, with the date on the first item and each change of day.
+/// Rejects a raw timestamp as the heading, text run together with it, and
+/// the gap a message's trailing newlines would add.
+#[test]
+fn conversation_items_read_as_headed_messages_one_blank_line_apart() {
+    let item = |id: &str, kind: &str, ts: &str, text: &str| -> Item {
+        serde_json::from_value(json!({"id":id,"end":id,"kind":kind,"text":text,"ts":ts})).unwrap()
+    };
+    let fixture = Fixture::new();
+    let detail = Detail {
+        row: row(&fixture.run("headed")),
+        conversation: Conversation {
+            message_absent: false,
+            items: vec![
+                item("a", "user", "2026-03-04T23:58:00Z", "check the notes"),
+                item(
+                    "b",
+                    "assistant",
+                    "2026-03-04T23:59:30Z",
+                    "two lines\nof answer\n\n",
+                ),
+                item("c", "reasoning", "2026-03-05T00:01:00Z", "weighing it"),
+            ],
+            start: None,
+            end: None,
+            more_before: false,
+            notes: Vec::new(),
+            unreadable: None,
+        },
+    };
+    let lines: Vec<String> = pane_lines_in(Some(&detail), 80, Theme::PLAIN, &Utc)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "\u{1b}[1moperator\u{1b}[0m\u{1b}[2m  Mar 4 23:58\u{1b}[0m",
+            "check the notes",
+            "",
+            "\u{1b}[1massistant\u{1b}[0m\u{1b}[2m  23:59\u{1b}[0m",
+            "two lines",
+            "of answer",
+            "",
+            "\u{1b}[1mreasoning\u{1b}[0m\u{1b}[2m  Mar 5 00:01\u{1b}[0m",
+            "\u{1b}[2mweighing it\u{1b}[0m",
+            "",
+        ]
+    );
+}
+
 /// Claim: conversation absence is the reader's typed state. Rejects displaying
 /// a report artifact or inventing an answer when the native recording is missing.
 #[test]

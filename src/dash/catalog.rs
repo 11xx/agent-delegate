@@ -103,6 +103,22 @@ impl RunList {
         self.order();
     }
 
+    /// Handles whose ticket is still admitted though the run's own record
+    /// says it ended: nothing has reconciled the ledger since.
+    pub(super) fn ended_tickets(&self) -> Vec<String> {
+        self.active
+            .iter()
+            .filter(|(handle, entry)| {
+                entry.phase == crate::admission::Phase::Admitted
+                    && self
+                        .loaded
+                        .get(*handle)
+                        .is_some_and(|row| row.ended.is_some())
+            })
+            .map(|(handle, _)| handle.clone())
+            .collect()
+    }
+
     fn order(&mut self) {
         self.ordered = self
             .handles
@@ -236,30 +252,65 @@ pub(super) fn queue_text(entry: &crate::admission::Entry) -> String {
     )
 }
 
+/// The admission screen: the launches waiting in order, each cap with what
+/// it holds, and the seats in use by backend. What is waiting comes first so
+/// a short terminal still shows it. A heading starts its line and what it
+/// holds is indented under it.
 pub(super) fn admission_text(ledger: &crate::admission::Ledger) -> String {
-    let mut text =
-        String::from("Host admission · Q or Esc returns\n\nBackend caps (unlisted: unlimited)\n");
-    for (key, cap) in &ledger.caps.backend {
-        text.push_str(&format!("{key}: {cap}\n"));
+    use crate::admission::Phase;
+    let admitted = |matches: &dyn Fn(&crate::admission::Entry) -> bool| {
+        ledger
+            .entries
+            .iter()
+            .filter(|entry| entry.phase == Phase::Admitted && matches(entry))
+            .count()
+    };
+    let mut running: std::collections::BTreeMap<&str, usize> = Default::default();
+    for entry in &ledger.entries {
+        if entry.phase == Phase::Admitted {
+            *running.entry(entry.backend.as_str()).or_default() += 1;
+        }
     }
-    text.push_str("\nRepository caps (unlisted: unlimited)\n");
-    for (key, cap) in &ledger.caps.repository {
-        text.push_str(&format!("{key}: {cap}\n"));
-    }
-    text.push_str("\nWaiting launches\n");
+    let mut text = String::from("Host admission\n\nWaiting launches\n");
     let mut queued: Vec<_> = ledger
         .entries
         .iter()
-        .filter(|entry| entry.phase == crate::admission::Phase::Queued)
+        .filter(|entry| entry.phase == Phase::Queued)
         .collect();
     queued.sort_by_key(|entry| entry.position);
+    if queued.is_empty() {
+        text.push_str("  none\n");
+    }
     for entry in queued {
         text.push_str(&format!(
-            "{} · {} · {}\n",
+            "  {} · {} · {}\n",
             entry.handle,
             entry.backend,
             queue_text(entry)
         ));
+    }
+    text.push_str("\nBackend caps\n");
+    if ledger.caps.backend.is_empty() {
+        text.push_str("  none: every backend is unlimited\n");
+    }
+    for (key, cap) in &ledger.caps.backend {
+        let used = admitted(&|entry| entry.backend == *key);
+        text.push_str(&format!("  {key}: {cap}, {used} in use\n"));
+    }
+    text.push_str("\nRepository caps\n");
+    if ledger.caps.repository.is_empty() {
+        text.push_str("  none: every repository is unlimited\n");
+    }
+    for (key, cap) in &ledger.caps.repository {
+        let used = admitted(&|entry| entry.repository.to_string_lossy() == *key);
+        text.push_str(&format!("  {key}: {cap}, {used} in use\n"));
+    }
+    text.push_str("\nRunning\n");
+    if running.is_empty() {
+        text.push_str("  nothing\n");
+    }
+    for (backend, count) in &running {
+        text.push_str(&format!("  {backend}: {count}\n"));
     }
     text
 }

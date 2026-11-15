@@ -3339,17 +3339,25 @@ and the default uses the captured caller session when available.
 
 Rows show status, label, route, Arc change, elapsed time and lifecycle
 activity. Queued launches show their reason and one-based queue position;
-admission and startup update them automatically. `Q` opens the host caps
-and the reasons holding queued launches, without leaving the dashboard.
-Backend and repository caps omitted from the ledger are unlimited.
+admission and startup update them automatically. `Q` opens the launches
+waiting in order with their reasons, the host caps with what each holds,
+and the seats in use by backend, without leaving the dashboard. Backend
+and repository caps omitted from the ledger are unlimited. A ticket the
+ledger still holds admitted for a run whose row shows it ended is concluded
+by a reconciling read, so a finished run leaves the active rows and the
+seats in use.
 
 `Enter` opens one conversation pane at the newest 40 timeline items. Prose
 is the operator's prompts and the assistant's messages, complete. `t` toggles
 reasoning, tool calls and tool results with the same selection as
 `exchange --tools`. Scrolling to the top requests the preceding page;
 prepending it preserves the held item and text offset. Appends extend the
-conversation while `G` follows its end. The lifecycle line above the pane
-comes from retained events, independently of the conversation.
+conversation while `G` follows its end. Each item is a heading, who or
+what it is and its local time, over its text; the date leads the first item
+and each change of day. Message text keeps the terminal's own colour, and
+reasoning and tool items are dimmed. The lifecycle line above the pane
+comes from retained events, independently of the conversation, and names
+the view.
 
 Run spans, conversation/estimated attribution and unreadable states have
 the meaning [`exchange`](#exchange) defines. Native recording IO and wrapping

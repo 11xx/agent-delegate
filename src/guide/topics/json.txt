@@ -123,7 +123,7 @@ of 100; scrolling exposes older pages. Caller scope is checked as rows load.
 Enter opens one Timeline conversation at the newest 40 items; scrolling up
 loads older pages and preserves the held item. Prose is complete; t adds the
 same reasoning/tool items as exchange --tools. The status line is lifecycle
-state. Queued rows show reason and position; Q opens host caps and queued
-holds inside the dashboard. Native IO and layout stay in background workers;
+state. Queued rows show reason and position; Q opens the seats in use, the
+host caps and queued holds inside the dashboard. Native IO and layout stay in background workers;
 action checks have a half-second deadline and pending work keeps quit live.
 --once prints a current snapshot of live and recently finished runs.

@@ -903,7 +903,7 @@ fn hints_compact_to_the_width() {
     let state = DashState::default();
     assert_eq!(
         state.footer(&rows, 120),
-        "j/k move  enter open  c cancel  a collect  s steer  f queue  r refresh  Q admission  q quit"
+        "j/k move  enter open  c cancel  a collect  s steer  f follow-up  r refresh  Q admission  q quit"
     );
     assert_eq!(state.footer(&rows, 72), "j/k enter c a s f r Q q");
     assert_eq!(state.footer(&rows, 30), "j/k enter c a s f r Q q");
@@ -1616,7 +1616,7 @@ fn regression_detail_io_keeps_quit_responsive() {
     let mut pty = Pty::start(&fixture);
     pty.wait_text("enter open");
     pty.send(b"\r");
-    pty.wait_text("conversation");
+    pty.wait_text("esc back");
     pty.send(b"q");
     assert!(
         pty.exited_within(Duration::from_secs(1)),
