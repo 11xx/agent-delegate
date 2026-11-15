@@ -427,7 +427,10 @@ cgroup for tests that do not read the live hierarchy, and
 reservations. Every test executable also carries a guard that runs before its
 tests, cargo or not: it sets the test slice when `AGENT_DELEGATE_SLICE` is
 unset, keeps a slice nested in it, and exits before any test on an empty
-value or any other slice.
+value or any other slice. It also sets `XDG_STATE_HOME` to a directory under
+the build output, so a run a test launches from its own process, and any
+child given no state home of its own, resolves its state and the host
+admission ledger there.
 
 Optional defaults live in
 `${XDG_CONFIG_HOME:-$HOME/.config}/agent-delegate/config.json`:

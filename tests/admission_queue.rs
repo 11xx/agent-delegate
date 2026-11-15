@@ -768,6 +768,48 @@ fn a_missing_dead_waiter_directory_does_not_block_the_host_queue() {
     assert_eq!(q.started(), ["next"]);
 }
 
+/// A seat held for a run whose directory is gone and whose owner has ended
+/// returns to the host. Rejects a vanished run holding its backend seat for as
+/// long as the ledger exists.
+#[test]
+fn a_vanished_admitted_run_returns_its_seat() {
+    let q = Queue::new();
+    q.cap("backend", "pi", "1");
+    let gone = q.run("gone", "hold", &[]);
+    let admitted = |ledger: &Value| {
+        ledger["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["handle"] == gone && e["phase"] == "admitted")
+            .cloned()
+    };
+    let mut owner = 0;
+    q.0.wait("the held run takes its seat", || {
+        admitted(&q.good(&["admission"]))
+            .map(|entry| owner = entry["waiter_pid"].as_u64().unwrap() as u32)
+            .is_some()
+    });
+    q.0.wait("the held backend starts", || q.started() == ["gone"]);
+    assert_eq!(unsafe { libc::kill(owner as i32, libc::SIGKILL) }, 0);
+    q.0.wait("the seat's owner exits", || !process_state::is_alive(owner));
+    q.release();
+    fs::remove_dir_all(q.dir(&gone)).unwrap();
+    assert_eq!(admitted(&q.good(&["admission"])), None);
+    let next = q.run("next", "success", &[]);
+    q.finish(&next);
+    assert_eq!(q.started(), ["gone", "next"]);
+}
+
+/// The test process resolves host admission under the build output. Rejects a
+/// run enrolled from a test taking a seat in the operator's ledger.
+#[test]
+fn the_test_process_keeps_its_ledger_under_the_build_output() {
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    let ledger = agent_delegate::admission::directory().unwrap();
+    assert!(ledger.starts_with(&target), "{}", ledger.display());
+}
+
 /// A stale kernel boot cannot lend its queue place to a reused live PID.
 /// Rejects accepting PID/start ticks without the retained boot identity.
 #[test]
