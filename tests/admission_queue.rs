@@ -220,9 +220,10 @@ fn queued_dispatch_is_visible_to_attach_events_and_subscriptions() {
         .unwrap();
     let stores =
         agent_delegate::exchange::Stores::rooted("pi", q.0.root.join("pi/sessions")).unwrap();
-    let pending = Timeline::run(&stores, &paths, View::Prose)
-        .err()
-        .expect("queued timeline has no backend recording");
+    let pending = match Timeline::run(&stores, &paths, View::Prose) {
+        Err(pending) => pending,
+        Ok(_) => panic!("queued timeline has no backend recording"),
+    };
     assert!(pending.is_pending(), "{pending:?}");
     assert!(pending.reason().contains("queued"), "{pending:?}");
     assert!(
