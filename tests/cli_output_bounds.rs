@@ -403,11 +403,13 @@ fn status_ends_quietly_when_its_reader_closes_after_one_line() {
     assert_ended_quietly("status", exit, &stderr);
 }
 
-/// The guide, a long formatted print, ends the same way.
+/// Every guide topic at once, a long formatted print, ends the same way.
 #[test]
 fn guide_ends_quietly_when_its_reader_closes_after_one_line() {
     let fixture = StoreFixture::new();
-    let (exit, stderr) = run_into_reader_that_closes_after_one_line(&mut fixture.command());
+    let mut guide = fixture.command();
+    guide.args(["guide", "--all"]);
+    let (exit, stderr) = run_into_reader_that_closes_after_one_line(&mut guide);
     assert_ended_quietly("the guide", exit, &stderr);
 }
 
