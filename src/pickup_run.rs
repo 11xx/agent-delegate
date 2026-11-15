@@ -373,9 +373,9 @@ impl Lanes<'_> {
         self.state.set_lane(&id, &history)
     }
 
-    /// Launch queued lanes up to the cap and collect them until none is
-    /// live, retrying a failed lane once. A lane memory admission refuses
-    /// while another lane runs waits, unattempted, for one to finish.
+    /// Dispatch lanes up to the handle window and collect them until all end.
+    /// Queued handles count toward the window. An immediate memory refusal
+    /// waits unattempted for a current lane to end; failed lanes retry once.
     fn run(&mut self) -> Result<()> {
         loop {
             while self.stop.is_none() && self.live.len() < self.options.lanes {
@@ -674,6 +674,9 @@ fn start_lane(
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         );
+    }
+    if let Some(queued) = stdout.lines().find(|line| line.starts_with("queued: ")) {
+        progress(format_args!("lane {label} {queued}"));
     }
     stdout
         .lines()

@@ -1010,3 +1010,62 @@ fn a_failed_bind_stays_retryable_and_a_later_observer_records_it() {
     assert_eq!(meta["arc"]["bind_event_id"], "01BIND");
     assert!(fixture.run_dir(&handle).join(".arc-bind-claimed").is_file());
 }
+
+/// A retained dispatch has no executor binding until its backend starts.
+/// Rejects binding a queued known-session resume, including one cancelled there.
+#[test]
+fn queued_dispatch_binds_only_after_a_backend_starts() {
+    let fixture = Fixture::recording();
+    let (parent, _) = fixture.launch(&["--arc"]);
+    fixture.wait(&parent);
+    fixture.run(&["admission", "caps", "backend", "claude", "0"]);
+    let args = [
+        "resume",
+        &parent,
+        "--brief",
+        fixture.brief.to_str().unwrap(),
+    ];
+    let queued = handle(&fixture.run(&args));
+    let paths = agent_delegate::RunStore::new(fixture.state.join("agent-delegate"))
+        .paths(&queued)
+        .unwrap();
+    let before = paths.read_meta().unwrap();
+    assert!(before.arc.as_ref().unwrap().dispatch_event_id.is_some());
+    assert!(before.child_pid.is_none());
+    fixture.run(&["cancel", &queued, "--json"]);
+    let _ = fixture
+        .command()
+        .args(["wait", &queued, "--timeout", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        before.arc.unwrap().bound_session.is_none(),
+        "queued dispatch was bound before backend startup"
+    );
+    assert!(
+        paths
+            .read_meta()
+            .unwrap()
+            .arc
+            .unwrap()
+            .bound_session
+            .is_none(),
+        "cancelled queued dispatch acquired an executor"
+    );
+    let admitted = handle(&fixture.run(&args));
+    fixture.run(&["admission", "caps", "backend", "claude", "1"]);
+    fixture.wait(&admitted);
+    let paths = agent_delegate::RunStore::new(fixture.state.join("agent-delegate"))
+        .paths(&admitted)
+        .unwrap();
+    assert_eq!(
+        paths
+            .read_meta()
+            .unwrap()
+            .arc
+            .unwrap()
+            .bound_session
+            .as_deref(),
+        Some(SESSION)
+    );
+}

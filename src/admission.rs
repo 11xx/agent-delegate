@@ -204,6 +204,10 @@ fn reconcile(ledger: &mut Ledger) -> Result<()> {
                 entry.waiter_pid,
                 entry.waiter_start_time_ticks,
             );
+            if !owner_alive && !exited && meta.codex_daemon.is_some() {
+                entry.reason = "shared daemon outcome unknown; admission seat retained".into();
+                continue;
+            }
             if !owner_alive && !memory::launch_survives(&meta, exited) {
                 if !exited && meta.child_pid.is_none() {
                     match run.try_launch_fence() {
@@ -415,6 +419,7 @@ impl std::error::Error for OwnershipConflict {}
 pub struct Permit {
     _owner: File,
     pub reservation: Option<memory::Reservation>,
+    pub waited: bool,
 }
 
 /// Claim the waiter once and wait without holding a lease or a ledger lock.
@@ -570,6 +575,7 @@ pub fn acquire(paths: &RunPaths, mut announce: impl FnMut(&str)) -> Result<Permi
             return Ok(Permit {
                 _owner: owner,
                 reservation,
+                waited: announced,
             });
         }
         // Exit/retune/enqueue events wake immediately; memory counters and dead

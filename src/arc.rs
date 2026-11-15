@@ -373,6 +373,16 @@ pub fn bind_identified_executor(paths: &RunPaths) -> bool {
     let Ok(meta) = paths.read_meta() else {
         return false;
     };
+    if meta.child_pid.is_none()
+        && meta
+            .codex_daemon
+            .as_ref()
+            .and_then(|daemon| daemon.proxy_pid)
+            .is_none()
+        && paths.dir.join("admission.json").exists()
+    {
+        return false;
+    }
     let Some(arc) = meta.arc.as_ref() else {
         return false;
     };

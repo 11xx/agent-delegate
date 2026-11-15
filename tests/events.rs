@@ -100,6 +100,8 @@ impl Fixture {
                 "implement",
                 "--backend",
                 "claude",
+                "--memory-max",
+                "64M",
                 "--repo",
             ])
             .arg(&self.repo)
@@ -360,6 +362,8 @@ fn hold_lock(path: &Path) -> Child {
     child
 }
 
+/// Admission appears between dispatch and backend start in a gapless event fold.
+/// Rejects an omitted admission transition or an incorrectly ordered lifecycle.
 #[test]
 fn ordinary_run_has_ordered_events_and_a_folded_snapshot() {
     let fixture = Fixture::new();
@@ -376,6 +380,7 @@ fn ordinary_run_has_ordered_events_and_a_folded_snapshot() {
             "acknowledged",
             "activity",
             "activity",
+            "admission-admitted",
             "dispatched",
             "executor-identified",
             "exited",
@@ -391,6 +396,7 @@ fn ordinary_run_has_ordered_events_and_a_folded_snapshot() {
             .collect::<Vec<_>>(),
         [
             "dispatched",
+            "admission-admitted",
             "started",
             "exited",
             "acknowledged",
@@ -408,12 +414,14 @@ fn ordinary_run_has_ordered_events_and_a_folded_snapshot() {
     assert_eq!(state, RunState::fold(&handle, &events).unwrap());
 }
 
+/// Writers preserve the admitted prefix and serialize appends after a partial tail.
+/// Rejects losing a lifecycle record or assigning overlapping sequence numbers.
 #[test]
 fn partial_tail_is_ignored_then_truncated_and_writers_serialize() {
     let fixture = Fixture::new();
     let gate = fixture.root.join("gate");
     let handle = fixture.launch(&[], Some(&gate));
-    fixture.await_events(&handle, 2);
+    fixture.await_events(&handle, 3);
     let path = fixture.paths(&handle);
     fs::OpenOptions::new()
         .append(true)
@@ -421,11 +429,11 @@ fn partial_tail_is_ignored_then_truncated_and_writers_serialize() {
         .unwrap()
         .write_all(b"{\"partial\":")
         .unwrap();
-    assert_eq!(fixture.events(&handle).len(), 2);
+    assert_eq!(fixture.events(&handle).len(), 3);
     let one = events::append(&path, "activity", json!({"source":"test"}))
         .unwrap()
         .unwrap();
-    assert_eq!(one.seq, 3);
+    assert_eq!(one.seq, 4);
     let threads: Vec<_> = (0..12)
         .map(|index| {
             let path = path.clone();
@@ -697,12 +705,14 @@ fn run_follow_and_until_terminal_wait_for_the_terminal_event() {
     assert!(terminal.seq < acknowledged.seq);
 }
 
+/// Snapshots and cursors observe each admission and execution event once.
+/// Rejects dropping or replaying a record across a saved cursor.
 #[test]
 fn follow_cursor_and_fixed_scope_observe_each_event_once() {
     let fixture = Fixture::new();
     let gate = fixture.root.join("gate");
     let handle = fixture.launch(&[], Some(&gate));
-    fixture.await_events(&handle, 2);
+    fixture.await_events(&handle, 3);
     let output = fixture
         .command()
         .args(["events", "--run", &handle])
@@ -743,7 +753,7 @@ fn follow_cursor_and_fixed_scope_observe_each_event_once() {
             .filter(|line| !line.is_empty())
             .count();
     assert_eq!(total, fixture.events(&handle).len());
-    assert_eq!(first.len(), 2);
+    assert_eq!(first.len(), 3);
     let output = fixture
         .command()
         .args(["events", "--run", &handle, "--follow"])
@@ -1102,7 +1112,7 @@ fn idle_follow_does_not_wake_on_its_own_lock_files() {
     let fixture = Fixture::new();
     let gate = fixture.root.join("gate");
     let handle = fixture.launch(&[], Some(&gate));
-    fixture.await_events(&handle, 2);
+    fixture.await_events(&handle, 3);
     let mut child = fixture.follow(&["--run", &handle, "--follow"]);
     thread::sleep(Duration::from_millis(100));
     let before = cpu_ticks(child.id());

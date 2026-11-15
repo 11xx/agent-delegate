@@ -188,11 +188,13 @@ helper of each kind under `shared_helpers`, which `status` reports.
 
 Every local run enters one host ledger before its supervisor starts a backend.
 Fresh launches, resumes, forks, reruns, automatic follow-ups, reroute
-continuations, computer-use rounds, shared-daemon turns, managed swarm lanes
-and ACP launches use this boundary. Hosted provider sessions do not launch a
+continuations, computer-use rounds, shared-daemon turns, managed swarm lanes,
+pickup scouts and ACP launches use this boundary. Hosted provider sessions do not launch a
 local backend and use their provider's lifecycle.
 
-A launch that cannot fit returns its retained handle immediately. `status`
+A launch that cannot fit returns its retained handle immediately. Its Arc
+record is a dispatch; known native session IDs bind only after backend startup.
+A queued launch that is cancelled or loses its waiter acquires no executor binding. `status`
 shows `queued: <reason>` and a one-based position; `status HANDLE --json`
 includes `queue`, and `list --json` includes each run's `admission` entry.
 `agent-delegate admission` always prints the host ledger as JSON, including
@@ -222,7 +224,10 @@ A queued run cannot be rerouted: cancel it and launch the desired route.
 
 Backend and repository caps count admitted local launches across stores sharing
 the ledger. A shared-daemon turn consumes one host seat, while its daemon's
-physical memory remains outside per-run memory accounting. Caps are absent
+physical memory remains outside per-run memory accounting. Supervisor loss
+retains that seat until the run's liveness reconciliation records its unknown
+outcome as `executor-lost`; admission does not call a started turn unlaunched.
+Caps are absent
 unless explicitly set; zero pauses a key. Retuning is serialized with admission
 and takes effect on its next decision without restarting any process:
 
@@ -2280,10 +2285,11 @@ lane skipped as covered keeps the runs behind its facts. A pickup holds
 bundle whose `workset.json` froze another session, or the same id under
 another harness, is refused before any work, naming both. At most
 `--lanes` (default 16, at least 1) run at once, so a pickup with 16 lanes or
-fewer runs them all together while the memory budget admits them. Each lane
-asks for `--memory-max 1G`, where scout lanes usually peak below half a GiB,
-and a lane memory admission refuses while another lane runs waits for one to finish
-instead of failing. Each lane is an `agent-delegate
+fewer dispatches them all together. Each lane asks for `--memory-max 1G`,
+where scout lanes usually peak below half a GiB. A lane that does not fit the
+host's caps or memory budget keeps its handle queued and counts toward the
+lane window until collection; progress reports its queue reason. An immediate
+memory refusal waits for a running lane instead of failing. Each lane is an `agent-delegate
 run --profile explore` on `--backend` with `--sandbox read-only`, or
 `workspace-write` on Codex, whose read-only OS sandbox would block the lane's
 one write: a Codex scout's OS sandbox confines its writes to the bundle. Each

@@ -210,8 +210,8 @@ HOST ADMISSION
   admission caps backend pi unlimited remove a cap; zero pauses admissions
 
 Every local launch, including resumes, forks, reruns, automatic follow-ups,
-reroute continuations, computer-use rounds, shared-daemon turns, swarm lanes
-and ACP launches, enters the host ledger before its backend starts. Hosted
+reroute continuations, computer-use rounds, shared-daemon turns, swarm lanes,
+pickup scouts and ACP launches, enters the host ledger before its backend starts. Hosted
 provider sessions have no local backend. --no-wait opts into immediate refusal;
 --priority N puts larger priorities first, then ledger enqueue sequence breaks
 ties. Only the first queued entry may enter, so its blocked resource can delay
@@ -237,6 +237,8 @@ no_wait, memory_overcommit and budget (the selected memory Budget). A plain
 admission-warning file retains a memory-registration warning for the launcher. The host
 ledger owns decisions; clients use the verb to retune, never edit its files.
 
+A queued Arc launch is dispatched; known native session IDs bind only after
+backend startup. Cancellation or waiter loss before startup binds no executor.
 Queued supervisors hold no resource lease. A dead waiter is concluded
 launch-failed by the next queue reader, without restarting its backend; its
 place is removed. One owner lock per run prevents duplicate supervision and
@@ -261,7 +263,9 @@ its first-artifact deadline begins at admission. cancel concludes a queued
 handle as cancelled, fences an admitted launch before backend registration,
 and retains the accepted cancel command ID. Waiting for a launch fence holds
 no host admission lock. Unreadable admitted run metadata retains its cap seat
-until the evidence can be read. steer rejects live input before admission; follow-up
+until the evidence can be read. An unconcluded shared-daemon supervisor loss
+retains its seat until liveness reconciliation records executor-lost; admission
+never reclassifies a started shared turn as launch-failed. steer rejects live input before admission; follow-up
 queues its brief for a resume after this run ends, entering admission itself.
 Queued runs cannot be rerouted; cancel and dispatch the desired route.
 
@@ -1410,8 +1414,10 @@ Mechanics: tapes workset freezes the session and its relatives into lanes,
 once per bundle. Each lane gets a read-only brief and runs as an explore run,
 at most --lanes (default 16) at once: read-only on Claude and Pi, and
 workspace-write on Codex, whose OS sandbox confines a Codex scout to the
-bundle; opencode is refused. Each lane asks for --memory-max 1G; a lane
-memory admission refuses while another runs waits for one to finish. A failed lane, or one with more than half its
+bundle; opencode is refused. Each lane asks for --memory-max 1G; blocked handles
+stay queued in host admission and count toward the lane window until collection.
+Progress reports the queue reason. An immediate memory refusal waits for a
+running lane. A failed lane, or one with more than half its
 facts unresolved, runs once more, fresh; the first usage-limit refusal stops
 launching. Scouts write pickup-fact/1 lines ending in a pickup-coverage/1
 record, and tapes locate verifies every cited ref in batches.

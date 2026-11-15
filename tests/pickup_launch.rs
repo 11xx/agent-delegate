@@ -77,7 +77,7 @@ else:
 /// coverage record to the brief's output, or what `behave/<lane>` asks for.
 /// `live/` holds one entry per running lane; `peak` logs how many it saw.
 /// A `hold` lane stays live until pickup's `wait-any` collects only lanes of
-/// this fixture and every one of them is live, logs how many it named to
+/// this fixture and every admitted lane is live, logs how many it named to
 /// `collected`, and releases every later `hold` lane through `released`.
 /// After five minutes it logs `gave-up` instead, so a pickup that never
 /// collects still ends.
@@ -117,7 +117,15 @@ def collecting():
             continue
         handles = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "--run"]
         if argv[1:2] == ["wait-any"] and handles and all(os.path.isdir(os.path.join(runs, h)) for h in handles):
-            return len(handles)
+            admitted = []
+            for handle in handles:
+                try:
+                    entry = json.load(open(os.path.join(runs, handle, "admission.json")))
+                except (OSError, ValueError):
+                    entry = {}
+                if entry.get("phase") != "queued":
+                    admitted.append(handle)
+            return len(admitted)
     return 0
 lane = re.search(r"^# Pickup scout: lane (\S+)$", brief, re.M).group(1)
 output = re.search(r"^- Write only this file: `(.+)`$", brief, re.M).group(1)
@@ -363,9 +371,8 @@ fn by_default_up_to_sixteen_lanes_run_at_once() {
 }
 
 /// A lane the memory budget cannot admit while other lanes run waits for one
-/// to finish and then launches, unattempted until then. The rejected
-/// behaviour is a pickup that stops at the first lane the budget refuses,
-/// leaving the remaining lanes uncovered.
+/// to finish through a retained queued handle. The rejected behaviour is a
+/// pickup that fails queued launches or counts one as a second attempt.
 #[test]
 fn lanes_past_the_memory_budget_wait_for_a_running_lane() {
     let fixture = Fixture::new();
@@ -386,7 +393,7 @@ fn lanes_past_the_memory_budget_wait_for_a_running_lane() {
         );
     }
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("waits for a running lane"),
+        String::from_utf8_lossy(&output.stderr).contains("queued: memory admission refused"),
         "{}",
         report(&output)
     );

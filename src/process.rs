@@ -820,7 +820,7 @@ pub fn run_supervisor(run_dir: &Path) -> Result<()> {
     }
     let computer_use = initial_meta.lifecycle.is_some();
     if !computer_use {
-        return run_supervisor_round(&paths, &mut permit.reservation);
+        return run_supervisor_round(&paths, &mut permit.reservation, permit.waited);
     }
     if paths.read_exit()?.is_some() {
         return Ok(());
@@ -866,7 +866,7 @@ pub fn run_supervisor(run_dir: &Path) -> Result<()> {
     let round_result = match bind_reservation(&paths, &reservation) {
         Ok(()) => match prepare_playground(&paths) {
             Ok(()) => match bind_playground_runtime(&paths) {
-                Ok(()) => run_supervisor_round(&paths, &mut permit.reservation),
+                Ok(()) => run_supervisor_round(&paths, &mut permit.reservation, permit.waited),
                 Err(error) => {
                     let failure = PlaygroundFailure::startup(format!(
                         "bind playground runtime context: {error:#}"
@@ -948,6 +948,7 @@ fn supervisor_hold(_step: &str) {}
 fn run_supervisor_round(
     paths: &RunPaths,
     reservation: &mut Option<memory::Reservation>,
+    bind_after_queue: bool,
 ) -> Result<()> {
     let initial_meta = paths.read_meta()?;
     paths.modify_meta(|meta| {
@@ -1366,6 +1367,9 @@ fn run_supervisor_round(
         }
     });
 
+    if bind_after_queue {
+        crate::arc::bind_identified_executor(paths);
+    }
     if computer_use {
         run_computer_use_round(
             paths,

@@ -347,6 +347,8 @@ fn logical_cancel_waits_for_the_interrupted_notification() {
         .any(|r| r["method"] == "turn/interrupt"));
 }
 
+/// Admission readers preserve an unknown shared turn after supervisor loss.
+/// Rejects describing a started daemon turn as a launch that never happened.
 #[test]
 fn supervisor_loss_is_unknown_even_while_the_proxy_survives() {
     let fixture = Fixture::new("held-linger");
@@ -372,6 +374,22 @@ fn supervisor_loss_is_unknown_even_while_the_proxy_survives() {
         .status()
         .unwrap()
         .success());
+    while process_state::is_alive(meta.supervisor_pid.unwrap()) {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let admission = fixture.command().arg("admission").output().unwrap();
+    assert!(admission.status.success(), "{admission:?}");
+    let premature = paths.read_exit_stored().unwrap();
+    if premature.is_some() {
+        let _ = Command::new("kill")
+            .args(["-KILL", &proxy.to_string()])
+            .status();
+    }
+    assert!(
+        premature.is_none(),
+        "admission reclassified a started shared turn: {premature:?}"
+    );
     let exit = loop {
         if let Some(exit) = agent_delegate::reconcile_lost_executor(&paths).unwrap() {
             break exit;
