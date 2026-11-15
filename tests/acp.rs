@@ -2012,10 +2012,12 @@ fn holding(front: &mut Front, fixture: &Fixture, session: &str, text: &str) -> (
 /// Claim: a launch streams its run as ACP updates: in prose, the title and
 /// the final message alone; with the `tools` option on, the thought, the
 /// tool call with its input and its result as an update of that call
-/// between them. The turn ends `end_turn` with the run bound to the
-/// session. Rejects tool detail in the prose view, a turn that ends before
-/// its run, a tool's result without its call, an echoed brief, or anything
-/// after the final message of a run that succeeded.
+/// between them, the same items `exchange --tools` pages for the run. The
+/// turn ends `end_turn` with the run bound to the session. Rejects tool
+/// detail in the prose view, an option or flag that does not select the
+/// tools view, a turn that ends before its run, a tool's result without its
+/// call, an echoed brief, or anything after the final message of a run that
+/// succeeded.
 #[test]
 fn a_launch_streams_its_run_and_ends_with_the_final_message() {
     let fixture = Fixture::new();
@@ -2239,9 +2241,11 @@ fn a_pending_cancel_is_carried_out_when_the_front_ends() {
 }
 
 /// Claim: a prompt after the session's run ended resumes the same backend
-/// session with the text as the brief, binds the new run and follows it.
-/// Rejects a fresh session, a steer into an ended run, and a resumed run
-/// left unbound.
+/// session with the text as the brief, binds the new run and follows it;
+/// `session/load` then replays both runs from the conversation's session
+/// file, prompts and messages in recording order. Rejects a fresh session,
+/// a steer into an ended run, a resumed run left unbound, and a replay of
+/// only the last run or out of order.
 #[test]
 fn a_prompt_after_the_run_ended_resumes_its_session() {
     let fixture = Fixture::new();
