@@ -514,6 +514,7 @@ pub fn acquire(paths: &RunPaths, mut announce: impl FnMut(&str)) -> Result<Permi
     let mut watched = std::collections::HashSet::new();
     monitor.watch(&paths.dir)?;
     loop {
+        let mut newly_queued = None;
         let result = transaction(|ledger| {
             for entry in &ledger.entries {
                 if matches!(entry.phase, Phase::Queued | Phase::Admitted)
@@ -597,7 +598,7 @@ pub fn acquire(paths: &RunPaths, mut announce: impl FnMut(&str)) -> Result<Permi
                     );
                 }
                 if !announced {
-                    announce(&format!("queued:{}", entry.reason));
+                    newly_queued = Some(entry.reason.clone());
                     announced = true;
                 }
                 return Ok(None);
@@ -617,6 +618,11 @@ pub fn acquire(paths: &RunPaths, mut announce: impl FnMut(&str)) -> Result<Permi
             );
             Ok(Some(reservation))
         })?;
+        // The announcement follows the commit, so a launcher that reads the
+        // run's admission record on hearing it finds this reason there.
+        if let Some(reason) = newly_queued {
+            announce(&format!("queued:{reason}"));
+        }
         if let Some(reservation) = result {
             return Ok(Permit {
                 _owner: owner,
