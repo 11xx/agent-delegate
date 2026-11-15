@@ -1191,6 +1191,15 @@ impl StoreFixture {
         agent_delegate::events::dispatch(&paths, &meta).unwrap();
         spawn_detached_with_supervisor(Path::new(env!("CARGO_BIN_EXE_agent-delegate")), &paths)
             .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while paths.read_meta().unwrap().child_pid.is_none() {
+            assert!(
+                paths.read_exit().unwrap().is_none(),
+                "backend never started"
+            );
+            assert!(Instant::now() < deadline, "backend remained queued");
+            thread::sleep(Duration::from_millis(10));
+        }
         paths
     }
 }
