@@ -207,7 +207,7 @@ fn controller_loop(dir: &Path, run_store: &crate::RunStore, manifest: &Manifest)
                 }
                 continue;
             }
-            let uses = resource_uses(run_store)?;
+            let uses = resource_uses(run_store, Some(&state.id))?;
             if let Some(reason) = resources::admit(
                 &state.guards,
                 &lane_resources(lane, &retained.route.model)?,
@@ -299,7 +299,13 @@ fn swarm_directories(run_store: &crate::RunStore) -> Result<Vec<PathBuf>> {
     Ok(directories)
 }
 
-fn resource_uses(run_store: &crate::RunStore) -> Result<Vec<ResourceUse>> {
+/// The seats in use on the host. A lane frees its seat once its run has
+/// stored an exit, except a lane of the swarm `admitting` names, the one
+/// whose controller is choosing its next launch: that lane holds its seat
+/// until its swarm's state records the outcome, which may stop the swarm.
+/// The seat and the stop then change in one reconciliation, and no lane is
+/// launched between them.
+fn resource_uses(run_store: &crate::RunStore, admitting: Option<&str>) -> Result<Vec<ResourceUse>> {
     let mut uses = Vec::new();
     for dir in swarm_directories(run_store)? {
         let state = store::read_state(&dir)?;
@@ -307,7 +313,8 @@ fn resource_uses(run_store: &crate::RunStore) -> Result<Vec<ResourceUse>> {
         for lane in &manifest.lanes {
             let retained = &state.lanes[&lane.id];
             if retained.phase.active() || retained.phase == LanePhase::Uncertain {
-                if matches!(retained.phase, LanePhase::Running | LanePhase::Frozen)
+                if admitting != Some(state.id.as_str())
+                    && matches!(retained.phase, LanePhase::Running | LanePhase::Frozen)
                     && retained
                         .handle
                         .as_ref()
@@ -946,7 +953,7 @@ pub fn set_frozen(dir: &Path, selection: Option<&str>, frozen: bool) -> Result<(
             continue;
         }
         if !frozen {
-            let mut uses = resource_uses(&run_store)?;
+            let mut uses = resource_uses(&run_store, None)?;
             uses.retain(|usage| usage.lane_id != format!("{}:{}", current.id, lane.id));
             if let Some(reason) = resources::admit(
                 &current.guards,
