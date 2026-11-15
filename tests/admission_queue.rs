@@ -146,10 +146,17 @@ impl Queue {
 fn independent_state_homes_do_not_share_default_admission() {
     let a = Queue::new();
     let b = Queue::new();
-    a.cap("backend", "pi", "0");
+    a.budget("128M");
+    b.budget("128M");
+    a.cap("backend", "pi", "1");
+    let blocker = a.run("isolated-blocker", "hold", &["--memory-max", "96M"]);
     let waiting = a.run("isolated-waiter", "success", &[]);
     a.queued(&waiting);
-    let running = b.run("independent-run", "success", &["--no-wait"]);
+    let running = b.run(
+        "independent-run",
+        "success",
+        &["--no-wait", "--memory-max", "96M"],
+    );
     b.finish(&running);
     let first = a.good(&["admission"]);
     let second = b.good(&["admission"]);
@@ -165,8 +172,9 @@ fn independent_state_homes_do_not_share_default_admission() {
         .all(|e| e["handle"] != waiting));
     assert_eq!(second["caps"]["backend"], json!({}));
     a.queued(&waiting);
-    let cancelled = a.good(&["cancel", &waiting, "--json"]);
-    assert_eq!(cancelled["outcome"], "accepted");
+    a.release();
+    a.finish(&blocker);
+    a.finish(&waiting);
 }
 
 /// Every handle reader can observe an owned queued run before a backend exists.
