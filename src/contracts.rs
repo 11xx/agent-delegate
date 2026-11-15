@@ -1649,10 +1649,17 @@ run lifecycle
   unavailable with its reason.
   `run --stall-after SECS` sets the unanswered-tool-call threshold (default
   600). An unanswered call appears beside other status signals.
-  With an empty or missing report, wait prints terminal status, report and log
-  paths, and at most 4096 UTF-8 bytes of normalized log text. It reads only the
-  final 64 KiB, omits opaque thinking, signatures and tool payloads, and leaves
-  full logs on disk for explicit log inspection.
+  wait prints the run's last assistant message, complete, read from its
+  timeline: the trailing assistant items of one native message, joined.
+  Without one it prints the terminal status, "no assistant message:" with
+  the recording's state or that it has none, the log path, and at most 4096
+  UTF-8 bytes of normalized log text. It reads only the final 64 KiB, omits
+  opaque thinking, signatures and tool payloads, and leaves full logs on
+  disk for explicit log inspection. wait --json and wait-any --json print
+  agent-delegate-wait/3: handle, terminal, status, reason, message (the text
+  or null), message_unreadable (null|{state,reason}), log_path, log_excerpt
+  (empty when there is a message), follow_up, usage and abandoned_reroute;
+  a timeout or stall prints handle and outcome, a stall with its evidence.
   `wait --on-stall report` is the default;
   `--on-stall kill` is an explicit caller decision when no first artifact
   appears by the deadline; neither acts while a first-artifact probe is

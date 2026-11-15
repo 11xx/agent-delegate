@@ -1535,7 +1535,7 @@ fn codex_startup_failures_retain_the_phase_and_brief() {
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(result["terminal"], "launch-failed");
         assert_eq!(result["reason"], exit.reason.unwrap());
-        assert_eq!(result["report_available"], false);
+        assert!(result["message"].is_null(), "{result}");
     }
 }
 

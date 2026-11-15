@@ -2885,15 +2885,15 @@ complete.
 
 ### `wait`
 
-Wait for a run and print its final report or a bounded log excerpt:
+Wait for a run and print its last assistant message, or say there is none:
 
 ```sh
 agent-delegate wait implement-20260828T120000Z-01ab --timeout 3600
 ```
 
 Add `--follow` to stream the retained log while waiting. It stops when the
-retained exit record appears and then prints the final report when one exists;
-when no report exists, the streamed log is already the output:
+retained exit record appears and then prints the run's last assistant
+message; when there is none, the streamed log is already the output:
 
 ```sh
 agent-delegate wait implement-20260828T120000Z-01ab --follow
@@ -2903,9 +2903,13 @@ The follower reads only the bytes appended since its previous poll. A log that
 is truncated or replaced by another file is printed again from its start after
 a notice on stderr.
 
-It prints the Codex or Claude report when one exists. With an empty or missing
-report, it prints retained terminal status, report and log paths, and at most
-4096 UTF-8 bytes of normalized text from the final 64 KiB of the log. Opaque
+It prints the run's last assistant message, complete, read from the run's
+timeline as [`exchange`](#exchange) reads it: the trailing assistant items of
+one native message, joined by blank lines. A run whose recording holds no
+assistant message, or cannot be read, prints its retained terminal status,
+`no assistant message:` with the recording's state (missing, replaced,
+changed) or that it has none, the log path, and at most 4096 UTF-8 bytes of
+normalized text from the final 64 KiB of the log. Opaque
 thinking, signatures and tool payloads are omitted; full logs remain on disk
 for explicit `log` inspection. Terminal
 usage-limit, authentication, and model-capacity errors are printed on stderr. The detector
@@ -2960,17 +2964,18 @@ or model-capacity failure to `stopped` with the error as its note, and another n
 `unknown` with its status as the note.
 
 `--json` changes only the output, never the exit status. A terminal result
-prints one `agent-delegate-wait/2` object with `handle`, `terminal` (the
+prints one `agent-delegate-wait/3` object with `handle`, `terminal` (the
 terminal event kind), `status` (the retained child status, not the caller exit),
-`reason`, `report_path`, `report_available`, `report` (the report text or null),
-`log_path`, `log_excerpt` (at most 4096 UTF-8 bytes, empty when a report exists), `follow_up`
-(the retained automatic follow-up outcomes), and `usage` (the object
-`status --json` carries). Terminal collection waits for
+`reason`, `message` (the last assistant message, or null),
+`message_unreadable` (null, or `{state, reason}` when the recording cannot be
+read), `log_path`, `log_excerpt` (at most 4096 UTF-8 bytes, empty when there is
+a message), `follow_up` (the retained automatic follow-up outcomes), `usage`
+(the object `status --json` carries) and `abandoned_reroute`. Terminal collection waits for
 queued automatic follow-up launch attempts and includes rejection reasons in
 text output. `--timeout` bounds waiting for the parent exit; collecting its
 follow-up launch outcomes can take longer. `wait-any` uses the same collection
 rule. A timeout prints
-`{"schema":"agent-delegate-wait/2",
+`{"schema":"agent-delegate-wait/3",
 "handle":…, "outcome":"timeout"}`, and a first-output stall prints
 `"outcome":"stall"` with its `evidence`. The watch refusal keeps its stderr
 object.

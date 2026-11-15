@@ -108,8 +108,12 @@ impl Fixture {
             format!(
                 r#"#!/bin/sh
 IFS= read -r prompt
+session="$CLAUDE_CONFIG_DIR/projects/fixture/00000000-0000-4000-8000-000000000001.jsonl"
+mkdir -p "${{session%/*}}"
+printf '%s\n' '{{"type":"user","uuid":"u1","sessionId":"00000000-0000-4000-8000-000000000001","promptSource":"sdk","message":{{"role":"user","content":"brief"}}}}' >> "$session"
 [ "${{FAKE_SILENT:-0}}" = 1 ] || printf '%s\n' '{{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-000000000001"}}'
 while [ -e '{}' ]; do sleep 0.05; done
+printf '%s\n' '{{"type":"assistant","uuid":"a1","sessionId":"00000000-0000-4000-8000-000000000001","message":{{"id":"m1","role":"assistant","content":[{{"type":"text","text":"done"}}]}}}}' >> "$session"
 [ "${{FAKE_SILENT:-0}}" = 1 ] || printf '%s\n' '{{"type":"result","session_id":"00000000-0000-4000-8000-000000000001","result":"done"}}'
 "#,
                 hold.display()

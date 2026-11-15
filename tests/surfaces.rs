@@ -47,7 +47,20 @@ impl Fixture {
         let brief = root.join("brief.md");
         fs::write(&brief, "A bounded fixture run.\n").unwrap();
         executable::write_executable(&bin.join("agent-routing"), "#!/bin/sh\nprintf '%s\\n' '{\"backend\":\"claude\",\"effort\":\"low\",\"model\":\"fixture-model\",\"profile\":\"implement\",\"provider\":\"fixture\",\"route_version\":\"fixture\",\"stability\":\"stable\"}'\n");
-        executable::write_executable(&bin.join("claude"), "#!/bin/sh\nIFS= read -r prompt\nif [ -n \"${EVENT_GATE:-}\" ]; then while [ ! -e \"$EVENT_GATE\" ]; do sleep 0.02; done; fi\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"00000000-0000-4000-8000-000000000001\"}' '{\"type\":\"result\",\"session_id\":\"00000000-0000-4000-8000-000000000001\",\"result\":\"done\"}'\n");
+        // The fake records its session the way Claude does, so a result is
+        // read from the recording.
+        executable::write_executable(
+            &bin.join("claude"),
+            r#"#!/bin/sh
+IFS= read -r prompt
+session="$CLAUDE_CONFIG_DIR/projects/fixture/00000000-0000-4000-8000-000000000001.jsonl"
+mkdir -p "${session%/*}"
+printf '%s\n' "{\"type\":\"user\",\"uuid\":\"u$$\",\"sessionId\":\"00000000-0000-4000-8000-000000000001\",\"promptSource\":\"sdk\",\"message\":{\"role\":\"user\",\"content\":\"brief\"}}" >> "$session"
+if [ -n "${EVENT_GATE:-}" ]; then while [ ! -e "$EVENT_GATE" ]; do sleep 0.02; done; fi
+printf '%s\n' "{\"type\":\"assistant\",\"uuid\":\"a$$\",\"sessionId\":\"00000000-0000-4000-8000-000000000001\",\"message\":{\"id\":\"m$$\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}" >> "$session"
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-000000000001"}' '{"type":"result","session_id":"00000000-0000-4000-8000-000000000001","result":"done"}'
+"#,
+        );
         // Room for the several live runs these surfaces list: this host shares
         // one ledger and charges each run its whole request.
         let config = root.join("config/agent-delegate");
@@ -243,17 +256,17 @@ fn status_json_reports_signals_and_folded_state() {
 }
 
 #[test]
-fn wait_json_prints_the_report_and_collects_once() {
+fn wait_json_prints_the_last_message_and_collects_once() {
     let fixture = Fixture::new();
     let handle = fixture.launch(&caller("waiter"), None);
     let output = run(&fixture, &["wait", &handle, "--timeout", "10", "--json"]);
     assert_eq!(output.status.code(), Some(0));
     let object = json_out(&output);
-    assert_eq!(object["schema"], "agent-delegate-wait/2");
+    assert_eq!(object["schema"], "agent-delegate-wait/3");
     assert_eq!(object["handle"], handle.as_str());
     assert_eq!(object["terminal"], "exited");
     assert_eq!(object["status"], 0);
-    assert!(object["report"].as_str().unwrap().contains("done"));
+    assert_eq!(object["message"], "done");
     assert_eq!(acknowledgements(&fixture, &handle, "collect"), 1);
     fixture.finish(&handle);
     assert_eq!(acknowledgements(&fixture, &handle, "collect"), 1);
@@ -485,7 +498,7 @@ fn wait_any_collects_the_earliest_then_the_next() {
     );
     assert_eq!(second.status.code(), Some(0));
     let object = json_out(&second);
-    assert_eq!(object["schema"], "agent-delegate-wait/2");
+    assert_eq!(object["schema"], "agent-delegate-wait/3");
     assert_eq!(object["handle"], late.as_str());
 
     let started = Instant::now();
@@ -559,7 +572,7 @@ fn wait_json_survives_a_malformed_event_log() {
     let object = json_out(&output);
     assert_eq!(object["status"], 0);
     assert_eq!(object["terminal"], "exited");
-    assert!(object["report"].as_str().unwrap().contains("done"));
+    assert_eq!(object["message"], "done");
 }
 
 #[test]
@@ -1452,6 +1465,11 @@ fn legacy_claude_dot_directory_uses_status_recording() {
         return;
     }
     let fixture = Fixture::new();
+    // The run's recording is the legacy one this test writes, not the fake's.
+    executable::write_executable(
+        &fixture.bin.join("claude"),
+        "#!/bin/sh\nIFS= read -r prompt\nwhile [ ! -e \"$EVENT_GATE\" ]; do sleep 0.02; done\nprintf '%s\\n' '{\"type\":\"result\",\"result\":\"done\"}'\n",
+    );
     let gate = fixture.root.join("follow-gate");
     let handle = fixture.launch(&[], Some(&gate));
     let paths = fixture.paths(&handle);
@@ -1845,37 +1863,69 @@ fn native_follow_merges_source_time_and_closes_tool_counts_before_turn_end() {
     assert_eq!(text.matches("first output").count(), 1);
 }
 
+/// Claim: a run without an assistant message in its recording says so in
+/// `wait`, with the recording's state, a bounded and normalized log excerpt
+/// and the log's path, without changing the exit status or the collection.
+/// Rejects: a wait that prints nothing, an unbounded raw log, or one that
+/// says the recording has no message when it is missing.
 #[test]
-fn empty_report_collection_bounds_and_normalizes_logs_without_changing_exit_or_ack() {
-    for missing in [false, true] {
+fn a_run_without_a_message_says_so_with_a_bounded_log_and_unchanged_exit() {
+    for recorded in [false, true] {
         let fixture = Fixture::new();
         executable::write_executable(
             &fixture.bin.join("claude"),
             r#"#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 sys.stdin.readline() if '--input-format' in sys.argv else sys.stdin.read()
+if os.environ.get('RECORDED') == '1':
+    session = '00000000-0000-4000-8000-000000000002'
+    project = os.path.join(os.environ['CLAUDE_CONFIG_DIR'], 'projects', 'fixture')
+    os.makedirs(project, exist_ok=True)
+    with open(os.path.join(project, session + '.jsonl'), 'a') as recording:
+        recording.write(json.dumps({'type':'user','uuid':'u1','sessionId':session,'promptSource':'sdk','message':{'role':'user','content':'brief'}}) + '\n')
+        recording.write(json.dumps({'type':'assistant','uuid':'a1','sessionId':session,'message':{'id':'m1','role':'assistant','content':[{'type':'tool_use','id':'t1','name':'Bash','input':{'command':'true'}}]}}) + '\n')
+    print(json.dumps({'type':'system','subtype':'init','session_id':session}))
 print(json.dumps({'type':'assistant','message':{'content':[{'type':'thinking','thinking':'opaque','signature':'signature-'+('x'*200000)}]}}))
 print(json.dumps({'type':'assistant','message':{'content':[{'type':'text','text':'useful diagnostic'}, {'type':'tool_use','input':{'payload':'verbose-tool-payload'}}, {'type':'thinking','signature':'hidden-signature'}]}}))
 print('error: executor ended')
 sys.exit(137)
 "#,
         );
-        let handle = fixture.launch(&caller("empty-report"), None);
+        let mut command = fixture.command();
+        command
+            .args(["run", "--profile", "implement", "--backend", "claude"])
+            .args(caller("no-message"))
+            .arg("--repo")
+            .arg(&fixture.repo)
+            .arg("--brief")
+            .arg(&fixture.brief)
+            .env("RECORDED", if recorded { "1" } else { "0" });
+        let launched = command.output().unwrap();
+        assert!(
+            launched.status.success(),
+            "{}",
+            String::from_utf8_lossy(&launched.stderr)
+        );
+        let handle = stdout(&launched)
+            .lines()
+            .find_map(|line| line.strip_prefix("handle: "))
+            .unwrap()
+            .to_owned();
         fixture.await_terminal(&handle);
         let paths = fixture.paths(&handle);
-        if missing {
-            let _ = fs::remove_file(&paths.report);
-        } else {
-            fs::write(&paths.report, "").unwrap();
-        }
         let original_log = fs::read(&paths.log).unwrap();
         let output = run(&fixture, &["wait", &handle, "--timeout", "10"]);
         assert_eq!(output.status.code(), Some(137));
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.len() < 8192, "{} bytes", text.len());
+        let state = if recorded {
+            "no assistant message: the run's recording has none"
+        } else {
+            "no assistant message: the run's recording is missing"
+        };
         for expected in [
             "status 137",
-            "report unavailable:",
+            state,
             "full log:",
             "useful diagnostic",
             "executor ended",
@@ -1888,14 +1938,73 @@ sys.exit(137)
         let output = run(&fixture, &["wait", &handle, "--json"]);
         assert_eq!(output.status.code(), Some(137));
         let object = json_out(&output);
-        assert_eq!(object["schema"], "agent-delegate-wait/2");
-        assert_eq!(object["report_available"], false);
-        assert!(object["report"].is_null());
+        assert_eq!(object["schema"], "agent-delegate-wait/3");
+        assert!(object["message"].is_null(), "{object}");
+        if recorded {
+            assert!(object["message_unreadable"].is_null(), "{object}");
+        } else {
+            assert_eq!(object["message_unreadable"]["state"], "missing", "{object}");
+        }
         assert_eq!(object["log_path"], paths.log.to_str().unwrap());
         assert!(object["log_excerpt"].as_str().unwrap().len() <= 4096);
         assert_eq!(fs::read(&paths.log).unwrap(), original_log);
         assert_eq!(acknowledgements(&fixture, &handle, "collect"), 1);
     }
+}
+
+/// Claim: `wait` prints the run's last assistant message from its recording,
+/// every part of it, rather than the backend's own result line.
+/// Rejects: a wait that prints a separately captured result, or only the
+/// last part of the message.
+#[test]
+fn wait_prints_the_runs_last_assistant_message_whole() {
+    let fixture = Fixture::new();
+    let session = "00000000-0000-4000-8000-000000000003";
+    let project = fixture.state.join("claude/projects/fixture");
+    fs::create_dir_all(&project).unwrap();
+    executable::write_executable(
+        &fixture.bin.join("claude"),
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+sys.stdin.readline() if '--input-format' in sys.argv else sys.stdin.read()
+session = '{session}'
+path = os.path.join(os.environ['CLAUDE_CONFIG_DIR'], 'projects', 'fixture', session + '.jsonl')
+def record(entry):
+    with open(path, 'a') as recording:
+        recording.write(json.dumps(entry) + '\n')
+record({{'type':'user','uuid':'u1','sessionId':session,'promptSource':'sdk','message':{{'role':'user','content':'brief'}}}})
+print(json.dumps({{'type':'system','subtype':'init','session_id':session}}), flush=True)
+record({{'type':'assistant','uuid':'a1','sessionId':session,'message':{{'id':'m1','role':'assistant','content':[{{'type':'text','text':'a progress note'}}]}}}})
+record({{'type':'assistant','uuid':'a2','sessionId':session,'message':{{'id':'m2','role':'assistant','content':[{{'type':'tool_use','id':'t1','name':'Bash','input':{{'command':'true'}}}}]}}}})
+record({{'type':'user','uuid':'r1','sessionId':session,'message':{{'role':'user','content':[{{'type':'tool_result','tool_use_id':'t1','content':'ok'}}]}}}})
+record({{'type':'assistant','uuid':'a3','sessionId':session,'message':{{'id':'m3','role':'assistant','content':[{{'type':'text','text':'the final answer begins'}}]}}}})
+record({{'type':'assistant','uuid':'a4','sessionId':session,'message':{{'id':'m3','role':'assistant','content':[{{'type':'text','text':'and ends here'}}]}}}})
+print(json.dumps({{'type':'result','session_id':session,'result':'a separately captured result'}}))
+"#
+        ),
+    );
+    let handle = fixture.launch(&caller("whole"), None);
+    fixture.await_terminal(&handle);
+    let output = run(&fixture, &["wait", &handle, "--timeout", "10"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        stdout(&output),
+        "the final answer begins\n\nand ends here\n"
+    );
+    let output = run(&fixture, &["wait", &handle, "--json"]);
+    let object = json_out(&output);
+    assert_eq!(
+        object["message"],
+        "the final answer begins\n\nand ends here"
+    );
+    assert!(object["message_unreadable"].is_null(), "{object}");
+    assert_eq!(object["log_excerpt"], "");
 }
 
 #[test]

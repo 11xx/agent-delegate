@@ -146,6 +146,10 @@ enum Command {
     Close(CloseArgs),
     /// Wait for a delegated task.
     ///
+    /// An ended run prints its last assistant message, complete, read from
+    /// its recording, or says there is none, with the recording's state,
+    /// the log path and a bounded log excerpt.
+    ///
     /// The exit status is the child's own status for terminal kind exited
     /// (including legacy kindless records), or 126 for every other terminal
     /// kind, including cancelled, executor-lost and launch-failed. Retained
@@ -5263,7 +5267,7 @@ fn command_wait_hosted(paths: &RunPaths, args: &WaitArgs) -> Result<Option<i32>>
         outln!(
             "{}",
             serde_json::to_string(&serde_json::json!({
-                "schema": "agent-delegate-wait/2",
+                "schema": WAIT_SCHEMA,
                 "handle": paths.handle,
                 "terminal": terminal.as_ref().map(|event| event.kind.clone()),
                 "status": terminal.as_ref().map(|event| event.data["status"].clone()),
@@ -5382,25 +5386,44 @@ fn terminal_kind(paths: &RunPaths) -> String {
 
 fn wait_json(paths: &RunPaths, exit: &ExitRecord) -> Result<serde_json::Value> {
     let terminal = terminal_kind(paths);
-    let report = match fs::read(&paths.report) {
-        Ok(report) if !report.is_empty() => Some(String::from_utf8_lossy(&report).into_owned()),
-        _ => None,
+    let message = run_message(paths);
+    let (text, unreadable) = match &message {
+        Ok(message) => (message.as_ref().map(|message| message.text.as_str()), None),
+        Err(state) => (
+            None,
+            Some(serde_json::json!({"state": state.state(), "reason": state.reason()})),
+        ),
     };
     Ok(serde_json::json!({
-        "schema": "agent-delegate-wait/2",
+        "schema": WAIT_SCHEMA,
         "follow_up": agent_delegate::control::follow_up_outcomes(paths)?,
         "handle": paths.handle,
         "terminal": terminal,
         "status": exit.status,
         "reason": exit.reason,
-        "report_path": paths.report,
-        "report_available": report.is_some(),
+        "message": text,
+        "message_unreadable": unreadable,
         "log_path": paths.log,
-        "log_excerpt": if report.is_none() { agent_delegate::log_excerpt(&paths.log).unwrap_or_default() } else { String::new() },
-        "report": report,
+        "log_excerpt": if text.is_none() { agent_delegate::log_excerpt(&paths.log).unwrap_or_default() } else { String::new() },
         "usage": agent_delegate::usage::run_usage(paths),
         "abandoned_reroute": agent_delegate::reroute::abandoned_reroute(paths).map(|notice| notice.json()),
     }))
+}
+
+/// The schema of every `wait` and `wait-any` JSON object.
+const WAIT_SCHEMA: &str = "agent-delegate-wait/3";
+
+/// The run's last assistant message, read from its recording.
+fn run_message(
+    paths: &RunPaths,
+) -> std::result::Result<
+    Option<agent_delegate::timeline::Message>,
+    agent_delegate::timeline::Unreadable,
+> {
+    agent_delegate::timeline::Timeline::run_message(
+        &agent_delegate::exchange::Stores::from_env(),
+        paths,
+    )
 }
 
 fn print_wait_outcome(
@@ -5411,7 +5434,7 @@ fn print_wait_outcome(
 ) -> Result<()> {
     if json {
         let mut object = serde_json::json!({
-            "schema": "agent-delegate-wait/2",
+            "schema": WAIT_SCHEMA,
             "handle": paths.handle,
             "outcome": outcome,
         });
@@ -5917,30 +5940,35 @@ fn print_final_output(paths: &RunPaths, exit: &ExitRecord, log_followed: bool) -
     if let Some(reason) = &exit.reason {
         eprintln!("terminal error: {reason}");
     }
-    if paths
-        .report
-        .metadata()
-        .map(|metadata| metadata.len() > 0)
-        .unwrap_or(false)
-    {
-        let report = fs::read(&paths.report)
-            .with_context(|| format!("read report {}", paths.report.display()))?;
-        CliStdout::lock()
-            .write_all(&report)
-            .context("write backend report")?;
-    } else {
-        outln!(
-            "run {}: {} status {}",
-            paths.handle,
-            terminal_kind(paths),
-            exit.status
-        );
-        outln!("report unavailable: {}", paths.report.display());
-        outln!("full log: {}", paths.log.display());
-        if !log_followed {
-            let excerpt = agent_delegate::log_excerpt(&paths.log).unwrap_or_default();
-            if !excerpt.is_empty() {
-                outln!("log excerpt (at most 4096 bytes):\n{excerpt}");
+    match run_message(paths) {
+        Ok(Some(message)) => {
+            let mut stdout = CliStdout::lock();
+            stdout
+                .write_all(message.text.as_bytes())
+                .context("write the run's last message")?;
+            if !message.text.ends_with('\n') {
+                stdout
+                    .write_all(b"\n")
+                    .context("write the run's last message")?;
+            }
+        }
+        read => {
+            outln!(
+                "run {}: {} status {}",
+                paths.handle,
+                terminal_kind(paths),
+                exit.status
+            );
+            match read {
+                Err(state) => outln!("no assistant message: {state}"),
+                _ => outln!("no assistant message: the run's recording has none"),
+            }
+            outln!("full log: {}", paths.log.display());
+            if !log_followed {
+                let excerpt = agent_delegate::log_excerpt(&paths.log).unwrap_or_default();
+                if !excerpt.is_empty() {
+                    outln!("log excerpt (at most 4096 bytes):\n{excerpt}");
+                }
             }
         }
     }

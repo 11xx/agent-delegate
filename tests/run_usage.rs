@@ -582,7 +582,7 @@ fn the_completion_notice_carries_the_runs_usage() {
     let text = fixture.text(&["follow", "notice", "--consumer", "notice-text"]);
     assert!(text.contains("usage: final"), "{text}");
     let collected = fixture.json(&["wait", "notice", "--json"]);
-    assert_eq!(collected["schema"], "agent-delegate-wait/2");
+    assert_eq!(collected["schema"], "agent-delegate-wait/3");
     assert_eq!(
         collected["usage"]["measurement"]["money"][0]["amount"],
         0.375

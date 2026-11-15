@@ -1659,7 +1659,7 @@ fn assert_terminal_callers(fixture: &StoreFixture, paths: &RunPaths, expected: i
                     if command == "follow" {
                         "agent-delegate-follow/1"
                     } else {
-                        "agent-delegate-wait/2"
+                        "agent-delegate-wait/3"
                     }
                 );
             } else if command == "follow" {
