@@ -558,7 +558,7 @@ fn launch_lane(
             retained.reason = Some(
                 "launch exited without creating a retained run; inspect its launch log".into(),
             );
-            events.push(store::event("lane-outcome",Some(&lane.id),serde_json::json!({"schema":"agent-delegate-swarm-outcome/2","phase":"failed","dispatched":false,"attempt":attempt,"subject":lane.subject})));
+            events.push(store::event("lane-outcome",Some(&lane.id),serde_json::json!({"schema":"agent-delegate-swarm-outcome/2","phase":"failed","dispatched":false,"attempt":attempt,"subject":lane.subject,"message":null,"message_unreadable":crate::timeline::Unreadable::Missing { reason: "the lane has no run".into() }})));
             Ok(())
         })?;
     } else {
@@ -1100,7 +1100,7 @@ pub fn cancel(dir: &Path, selection: Option<&str>) -> Result<()> {
                 let retained = state.lanes.get_mut(id).context("lane missing")?;
                 retained.phase = LanePhase::Cancelled;
                 retained.reason = Some("cancelled before dispatch".into());
-                events.push(store::event("lane-outcome", Some(id), serde_json::json!({"schema":"agent-delegate-swarm-outcome/2","phase":"cancelled","dispatched":false})));
+                events.push(store::event("lane-outcome", Some(id), serde_json::json!({"schema":"agent-delegate-swarm-outcome/2","phase":"cancelled","dispatched":false,"message":null,"message_unreadable":crate::timeline::Unreadable::Missing { reason: "the lane has no run".into() }})));
                 Ok(())
             })?;
         }

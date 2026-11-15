@@ -400,7 +400,9 @@ fn cap_changes_admit_waiting_work_and_event_follow_returns_its_outcomes() {
     );
 }
 
-/// Whole-swarm cancellation owns the live handle and cancels queued work too.
+/// Claim: swarm cancellation retains both outcomes and names typed missing
+/// result availability for a lane cancelled before dispatch. Rejects an
+/// outcome/2 record with no message availability for its undispatched lane.
 #[test]
 fn cancelling_a_swarm_retains_cancelled_running_and_queued_outcomes() {
     let f = Fixture::new();
@@ -426,4 +428,22 @@ fn cancelling_a_swarm_retains_cancelled_running_and_queued_outcomes() {
     let state = f.state();
     assert_eq!(state["lanes"]["b"]["phase"], "cancelled");
     assert!(!f.root.join("b.started").exists());
+    let output = f.invoke(&["swarm", "events", "fixture"]);
+    succeeded(&output);
+    let events: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let outcome = events
+        .iter()
+        .find(|event| event["kind"] == "lane-outcome" && event["lane"] == "b")
+        .unwrap();
+    assert_eq!(outcome["data"]["dispatched"], false);
+    assert_eq!(outcome["data"]["message"], Value::Null);
+    assert_eq!(outcome["data"]["message_unreadable"]["state"], "missing");
+    assert_eq!(
+        outcome["data"]["message_unreadable"]["reason"],
+        "the lane has no run"
+    );
 }
