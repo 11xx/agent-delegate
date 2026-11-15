@@ -3591,6 +3591,7 @@ unreadable run metadata fail on stderr.
 | `scope` | `run`, `conversation` or `estimated` |
 | `notes` | what the view is, when it is not the run's span alone |
 | `unreadable` | null, or `{state, reason}` |
+| `admission` | retained admission entry while the run is queued; omitted otherwise |
 | `terminal` | the run has ended and the page is final |
 | `items` | the page's items |
 | `start`, `end` | the marks before and after the page |
@@ -3616,6 +3617,11 @@ unknown future fields.
 | `message` | `id`, `timestamp`, `role`, `text`, `elided` (false), `omitted_chars` (0) |
 | `thought` | as `message`, for reasoning |
 | `tool` | `id`, `timestamp`, `name`, `input`, `arguments`, `result` |
+
+While a run awaits admission, its timeline reports `pending` with a
+`queued: REASON` explanation and opens no backend recording. The JSON
+metadata row includes the retained `admission` entry with its `phase`,
+`reason` and `position`; the page object carries the same entry.
 
 A page starts with metadata. `availability` is `available`, `pending`,
 `absent` (missing) or `failed` (replaced, changed, unsupported or failed);

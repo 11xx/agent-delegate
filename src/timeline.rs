@@ -118,7 +118,7 @@ impl Scope {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
 pub enum Unreadable {
-    /// The run has not written its recording yet.
+    /// The run awaits admission or has not written its recording yet.
     Pending { reason: String },
     /// The recording is not where the run wrote it.
     Missing { reason: String },
@@ -483,6 +483,13 @@ impl Timeline {
 
     /// Open the run at `paths` in `view`.
     pub fn run(stores: &Stores, paths: &RunPaths, view: View) -> Result<Self, Unreadable> {
+        crate::admission::reconcile_run(paths).map_err(|error| Unreadable::failed(&error))?;
+        if let Some(entry) = crate::admission::local(paths)
+            .map_err(|error| Unreadable::failed(&error))?
+            .filter(|entry| entry.phase == crate::admission::Phase::Queued)
+        {
+            return Err(Unreadable::pending(format!("queued: {}", entry.reason)));
+        }
         let meta = paths
             .read_meta()
             .map_err(|error| Unreadable::failed(&error))?;

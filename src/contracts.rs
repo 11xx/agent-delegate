@@ -836,15 +836,17 @@ Text output names the command for the earlier page. A mark is an opaque
 string; pass it unchanged. It never acknowledges a consumer, holds a follow
 claim, repairs lifecycle artifacts or changes run state. A retained exit is
 authoritative for completion even when the lifecycle log is unreadable.
-A recording that cannot be read is one typed state: pending (not yet
-written), missing, replaced (replaced or truncated under a recorded
+A recording that cannot be read is one typed state: pending (awaiting
+admission or not yet written), missing, replaced (replaced or truncated under a recorded
 position), changed (the content under a position changed), unsupported or
 failed. Pending and missing exit 0; the others exit 1, independently of the
 backend's status.
 --page prints agent-delegate-timeline/1 objects: schema, handle, view
 (prose|tools), scope (run|conversation|estimated), notes, unreadable
 (null|{state,reason}), terminal, items, start, end, more_before and
-more_after. Each item has id (the mark before it), end (the mark after it),
+more_after. A queued run includes admission with its retained queue entry;
+its pending reason starts with queued and names the admission reason.
+Each item has id (the mark before it), end (the mark after it),
 kind (user|assistant|reasoning|tool-call|tool-result or another kind Tapes
 names), complete text, and when recorded ts, message_id, call_id and tool
 {name, arguments, output, status}. Following prints one object per batch with
@@ -854,7 +856,9 @@ items. Every record has schema, kind, handle and sanitized rendered text.
 metadata carries backend, availability (available|pending|absent|failed),
 estimated (boolean|null), scope, view, terminal, tail (the page's item
 bound), more_before, start, end, and reader (page|incremental); message_chars
-is null, message_tail false and earlier null. absence carries state and
+is null, message_tail false and earlier null. Queued metadata includes
+admission and renders its reason without opening a backend recording.
+absence carries state and
 reason; note carries text. message carries stable opaque id, nullable RFC 3339
 timestamp, role (operator|assistant), complete text, elided=false and
 omitted_chars=0. thought carries reasoning the same way. tool carries an id

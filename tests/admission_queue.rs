@@ -33,6 +33,7 @@ impl Queue {
     }
     fn command(&self) -> Command {
         let mut command = self.0.command();
+        command.env_remove("AGENT_DELEGATE_ADMISSION_DIR");
         if let Some(hold) = &self.2 {
             command.env("AGENT_DELEGATE_SUPERVISOR_HOLD", hold);
         }
@@ -137,6 +138,121 @@ impl Queue {
             .map(|v| v["lane"].as_str().unwrap().into())
             .collect()
     }
+}
+
+/// Independent state homes keep their caps and queued tickets separate unless
+/// they explicitly share an admission directory. Rejects cross-store blocking.
+#[test]
+fn independent_state_homes_do_not_share_default_admission() {
+    let a = Queue::new();
+    let b = Queue::new();
+    a.cap("backend", "pi", "0");
+    let waiting = a.run("isolated-waiter", "success", &[]);
+    a.queued(&waiting);
+    let running = b.run("independent-run", "success", &["--no-wait"]);
+    b.finish(&running);
+    let first = a.good(&["admission"]);
+    let second = b.good(&["admission"]);
+    assert!(first["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["handle"] != running));
+    assert!(second["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["handle"] != waiting));
+    assert_eq!(second["caps"]["backend"], json!({}));
+    a.queued(&waiting);
+    let cancelled = a.good(&["cancel", &waiting, "--json"]);
+    assert_eq!(cancelled["outcome"], "accepted");
+}
+
+/// Every handle reader can observe an owned queued run before a backend exists.
+/// Rejects hiding its dispatch, reason or pending subscription behind startup.
+#[test]
+fn queued_dispatch_is_visible_to_attach_events_and_subscriptions() {
+    use agent_delegate::subscription::{Item, Options, Subscription};
+    use agent_delegate::timeline::{Timeline, View};
+    let q = Queue::new();
+    q.cap("backend", "pi", "0");
+    let handle = q.run(
+        "reader-waiter",
+        "success",
+        &[
+            "--caller-harness",
+            "codex",
+            "--caller-session",
+            "reader-owner",
+            "--consumer",
+            "codex:reader-owner",
+        ],
+    );
+    let queued = q.queued(&handle);
+    let attached = q.invoke(&[
+        "attach",
+        "--caller-harness",
+        "codex",
+        "--caller-session",
+        "reader-owner",
+        "--consumer",
+        "native-tasks",
+    ]);
+    assert!(attached.status.success(), "{attached:?}");
+    assert!(
+        String::from_utf8_lossy(&attached.stdout).contains(&handle),
+        "{attached:?}"
+    );
+    let events = q.invoke(&["events", "--run", &handle]);
+    assert!(events.status.success(), "{events:?}");
+    assert!(String::from_utf8_lossy(&events.stdout).contains("admission-queued"));
+    let paths = agent_delegate::RunStore::new(q.0.root.join("state/agent-delegate"))
+        .paths(&handle)
+        .unwrap();
+    let stores =
+        agent_delegate::exchange::Stores::rooted("pi", q.0.root.join("pi/sessions")).unwrap();
+    let pending = Timeline::run(&stores, &paths, View::Prose)
+        .err()
+        .expect("queued timeline has no backend recording");
+    assert!(pending.is_pending(), "{pending:?}");
+    assert!(pending.reason().contains("queued"), "{pending:?}");
+    assert!(
+        pending
+            .reason()
+            .contains(queued["reason"].as_str().unwrap()),
+        "{pending:?}"
+    );
+    let exchange = q.invoke(&["exchange", &handle, "--json"]);
+    assert!(exchange.status.success(), "{exchange:?}");
+    let text = String::from_utf8_lossy(&exchange.stdout);
+    assert!(text.contains("\"phase\":\"queued\""), "{text}");
+    assert!(text.contains(queued["reason"].as_str().unwrap()), "{text}");
+    let page = q.good(&["exchange", &handle, "--page"]);
+    assert_eq!(page["admission"]["phase"], "queued", "{page}");
+    let list = q.good(&["list", "--all", "--json"]);
+    assert!(list.to_string().contains(&handle));
+    let mut subscription =
+        Subscription::open(paths, stores, Options::timeline(View::Prose), None).unwrap();
+    let mut visible = false;
+    for _ in 0..32 {
+        match subscription.next(std::time::Duration::ZERO) {
+            Some(Item::Unreadable(state)) => {
+                assert!(state.is_pending(), "{state:?}");
+                visible = state.reason().contains("queued")
+                    && state.reason().contains(queued["reason"].as_str().unwrap());
+            }
+            Some(Item::Terminal(outcome)) => panic!("queued subscription ended: {outcome:?}"),
+            Some(_) => {}
+            None => break,
+        }
+    }
+    assert!(visible, "queued metadata absent from subscription");
+    assert!(!subscription.is_finished());
+    let wait = q.invoke(&["wait", &handle, "--timeout", "0"]);
+    assert_eq!(wait.status.code(), Some(124), "{wait:?}");
+    q.cap("backend", "pi", "1");
+    q.finish(&handle);
 }
 
 /// A memory-blocked launch returns a usable handle and waits through collection;

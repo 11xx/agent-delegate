@@ -240,6 +240,7 @@ fn safe_value(value: Value) -> Value {
 /// What the rendering says about the timeline before its items.
 struct Header<'a> {
     backend: &'a str,
+    admission: Option<&'a crate::admission::Entry>,
     view: View,
     scope: Option<timeline::Scope>,
     unreadable: Option<&'a Unreadable>,
@@ -275,6 +276,14 @@ impl Header<'_> {
             "rendered": format!("exchange · {} · {availability}{}", label(self.backend),
                 if self.scope == Some(timeline::Scope::Estimated) { " · estimated attribution" } else { "" }),
         })];
+        if let Some(entry) = self.admission {
+            rows[0]["admission"] = safe_value(json!(entry));
+            rows[0]["rendered"] = json!(format!(
+                "{} · queued: {}",
+                rows[0]["rendered"].as_str().unwrap_or_default(),
+                label(&entry.reason)
+            ));
+        }
         if let Some(unreadable) = self.unreadable {
             let reason = label(&unreadable.to_string());
             rows.push(json!({"kind":"absence","state":unreadable.state(),"reason":reason,"rendered":reason}));
@@ -302,8 +311,9 @@ fn page_object(
     page: Option<&Page>,
     unreadable: Option<&Unreadable>,
     terminal: bool,
+    admission: Option<&crate::admission::Entry>,
 ) -> Value {
-    json!({
+    let mut object = json!({
         "schema": timeline::PAGE_SCHEMA, "handle": handle, "view": view.label(),
         "scope": timeline.map(|timeline| timeline.scope().label()),
         "notes": timeline.map_or(&[][..], Timeline::notes),
@@ -314,7 +324,11 @@ fn page_object(
         "end": page.map(|page| page.end.as_str()),
         "more_before": page.map(|page| page.more_before),
         "more_after": page.map(|page| page.more_after),
-    })
+    });
+    if let Some(entry) = admission {
+        object["admission"] = safe_value(json!(entry));
+    }
+    object
 }
 
 fn ended(paths: &RunPaths) -> Result<bool> {
@@ -346,10 +360,13 @@ fn run_inner(
         "items must be between 1 and 10000"
     );
     let paths = store.paths(handle)?;
+    crate::admission::reconcile_run(&paths)?;
     let meta = paths.read_meta()?;
     let terminal = ended(&paths)?;
     let stores = Stores::from_env();
     let opened = Timeline::run(&stores, &paths, options.view);
+    let admission = crate::admission::local(&paths)?
+        .filter(|entry| entry.phase == crate::admission::Phase::Queued);
     let (timeline, unreadable) = match opened {
         Ok(timeline) => (Some(timeline), None),
         Err(unreadable) => (None, Some(unreadable)),
@@ -384,12 +401,14 @@ fn run_inner(
                 page.as_ref(),
                 unreadable.as_ref(),
                 terminal && !followed,
+                admission.as_ref(),
             );
             writeln!(out, "{object}")?;
         }
         Format::Rows => {
             let header = Header {
                 backend: &meta.backend,
+                admission: admission.as_ref(),
                 view: options.view,
                 scope: timeline.as_ref().map(Timeline::scope),
                 unreadable: unreadable.as_ref(),
@@ -532,6 +551,7 @@ fn follow(
                 if terminal {
                     let header = Header {
                         backend: &meta.backend,
+                        admission: None,
                         view: options.view,
                         scope: None,
                         unreadable,
