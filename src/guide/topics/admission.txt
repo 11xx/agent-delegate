@@ -61,7 +61,8 @@ its first-artifact deadline begins at admission. cancel concludes a queued
 handle as cancelled, fences an admitted launch before backend registration,
 and retains the accepted cancel command ID. Waiting for a launch fence holds
 no host admission lock. Unreadable admitted run metadata retains its cap seat
-until the evidence can be read. An unconcluded shared-daemon supervisor loss
+until the evidence can be read; a seat whose run directory is gone and whose
+owner has ended is released. An unconcluded shared-daemon supervisor loss
 retains its seat until liveness reconciliation records executor-lost; admission
 never reclassifies a started shared turn as launch-failed. steer rejects live input before admission; follow-up
 queues its brief for a resume after this run ends, entering admission itself.

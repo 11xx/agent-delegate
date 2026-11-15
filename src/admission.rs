@@ -240,14 +240,21 @@ fn reconcile(ledger: &mut Ledger) -> Result<()> {
                 entry.position = None;
             }
         } else if entry.phase == Phase::Admitted {
-            let Ok(meta) = run.read_meta() else {
-                entry.reason = "run metadata unreadable; admission seat retained".into();
-                continue;
-            };
             let owner_alive = crate::process::recorded_process_alive(
                 entry.waiter_pid,
                 entry.waiter_start_time_ticks,
             );
+            let Ok(meta) = run.read_meta() else {
+                // A run with neither a directory nor an owner has nothing left
+                // to run under the seat, and no record that could ever end it.
+                if !owner_alive && !entry.dir.try_exists()? {
+                    entry.phase = Phase::Finished;
+                    entry.reason = "admitted run directory disappeared".into();
+                } else {
+                    entry.reason = "run metadata unreadable; admission seat retained".into();
+                }
+                continue;
+            };
             if !owner_alive && !exited && meta.codex_daemon.is_some() {
                 entry.reason = "shared daemon outcome unknown; admission seat retained".into();
                 continue;
