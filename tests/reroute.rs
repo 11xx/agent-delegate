@@ -558,15 +558,56 @@ fn is_alive(pid: u64) -> bool {
     process_state::is_alive(u32::try_from(pid).expect("a process id fits in u32"))
 }
 
-/// Wait up to `limit` for `child` to exit, answering its output.
+/// Captured output must drain while a child runs, even beyond its pipe capacity.
+/// Rejects waiting for exit before reading a full stdout or stderr pipe.
+#[test]
+fn finish_drains_captured_pipes_before_waiting_for_exit() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let mut child = Command::new("python3")
+        .args(["-c", "import sys; sys.stdin.buffer.read(1); sys.stdout.buffer.write(b'x'*65536); sys.stdout.flush(); sys.stderr.buffer.write(b'y'*65536); sys.stderr.flush()"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    for fd in [
+        child.stdout.as_ref().unwrap().as_raw_fd(),
+        child.stderr.as_ref().unwrap().as_raw_fd(),
+    ] {
+        // Both descriptors belong to this test, and its child has not written yet.
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, 4096) }, 4096);
+    }
+    child.stdin.take().unwrap().write_all(b"x").unwrap();
+    let output = finish(child, Duration::from_secs(2)).expect("captured output blocked child exit");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, vec![b'x'; 65536]);
+    assert_eq!(output.stderr, vec![b'y'; 65536]);
+}
+
+fn drain_output<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            pipe.read_to_end(&mut bytes).unwrap();
+        }
+        bytes
+    })
+}
+
+/// Drain captured output while waiting up to `limit` for `child` to exit.
 fn finish(mut child: Child, limit: Duration) -> Option<Output> {
+    let stdout = drain_output(child.stdout.take());
+    let stderr = drain_output(child.stderr.take());
     let started = Instant::now();
     while started.elapsed() < limit {
-        if child.try_wait().unwrap().is_some() {
-            return Some(child.wait_with_output().unwrap());
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(Output {
+                status,
+                stdout: stdout.join().unwrap(),
+                stderr: stderr.join().unwrap(),
+            });
         }
         thread::sleep(Duration::from_millis(20));
     }
+    let _ = child.kill();
+    let _ = child.wait();
     None
 }
 
