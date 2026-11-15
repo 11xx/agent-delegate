@@ -3,8 +3,8 @@
 //! routing policy before anything launches.
 //!
 //! The fixture answers `agent-routing validate` for a fixed tuple matrix, and
-//! its fake `codex` records the argv it received and writes the report file it
-//! was handed. Nothing here names a roster model, so the tests do not pin one.
+//! its fake `codex` records its argv and native assistant message. Invented
+//! models keep routing policy independent of a changing provider roster.
 
 #[path = "common/executable.rs"]
 mod executable;
@@ -115,6 +115,9 @@ printf '%s\n' "{\"backend\":\"$backend\",\"backend_model\":\"directed-model-1\",
             &bin.join("agent-status"),
             "#!/bin/sh\nprintf '{\"threads\":[]}\\n'\n",
         );
+        let session_header =
+            serde_json::json!({"type":"session_meta","payload":{"id":CODEX_SESSION,"cwd":task}});
+        let native_result = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"directed fixture verdict"}]}});
         executable::write_executable(
             &bin.join("codex"),
             format!(
@@ -127,7 +130,12 @@ for argument in "$@"; do
   [ "$previous" != -o ] || report=$argument
   previous=$argument
 done
-[ -z "$report" ] || printf 'directed fixture verdict\n' > "$report"
+[ -z "$report" ] || printf 'wrong artifact result\n' > "$report"
+if [ "${{CODEX_SILENT:-0}}" != 1 ]; then
+  recording="$CODEX_HOME/sessions/2026/11/15/rollout-2026-11-15T00-00-00-{CODEX_SESSION}.jsonl"
+  mkdir -p "${{recording%/*}}"
+  printf '%s\n' '{session_header}' '{native_result}' >> "$recording"
+fi
 [ "${{CODEX_SILENT:-0}}" = 1 ] || printf 'session id: {CODEX_SESSION}\n'
 [ "${{CODEX_SILENT:-0}}" = 1 ] || printf 'directed fixture ran\n'
 exit 0
@@ -363,6 +371,9 @@ exit 0
     }
 }
 
+/// Claim: a directed tuple keeps its ordinary run metadata and native last
+/// message without a report file. Rejects an artifact result or lost routing
+/// provenance when no configured profile seats the tuple.
 #[test]
 fn a_directed_tuple_absent_from_every_profile_keeps_the_ordinary_run_record() {
     let fixture = DirectedFixture::new();
@@ -421,11 +432,16 @@ fn a_directed_tuple_absent_from_every_profile_keeps_the_ordinary_run_record() {
         "directed fixture ran",
     );
     assert!(log.contains(&format!("session id: {CODEX_SESSION}")));
-    let report = DirectedFixture::wait_for(
-        &fixture.run_dir(&handle).join("report"),
-        "directed fixture verdict",
-    );
-    assert!(report.contains("directed fixture verdict"));
+    let result = fixture
+        .command()
+        .args(["wait", &handle, "--json", "--timeout", "10"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let result: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(result["message"], "directed fixture verdict");
+    assert!(result["message_unreadable"].is_null());
+    assert!(!fixture.run_dir(&handle).join("report").exists());
 
     let status = fixture
         .command()

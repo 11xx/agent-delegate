@@ -84,7 +84,6 @@ impl Fixture {
         fs::write(dir.join("events.jsonl"), log).unwrap();
         fs::write(dir.join("exit"), end.to_string()).unwrap();
         fs::write(dir.join("log"), "").unwrap();
-        fs::write(dir.join("report"), "done\n").unwrap();
         let meta = json!({
             "route": {"backend": "claude", "effort": "low", "model": "fixture", "profile": "implement",
                 "provider": "fixture", "route_version": "fixture", "stability": "stable"},
