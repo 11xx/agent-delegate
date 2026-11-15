@@ -1,5 +1,7 @@
 #[path = "common/executable.rs"]
 mod executable;
+#[path = "common/process_state.rs"]
+mod process_state;
 #[path = "common/slice_guard.rs"]
 mod slice_guard;
 #[path = "common/stage_writers.rs"]
@@ -1997,7 +1999,12 @@ fn status_reads_the_complete_timeline_result_without_collecting() {
         let result = json_out(&output);
         assert_eq!(result["message"], complete, "{result}");
         assert!(result["message_unreadable"].is_null());
-        assert!(result["state"]["exit"].get("report_path").is_none());
+        for field in ["report_path", "message", "message_unreadable"] {
+            assert!(
+                result["state"]["exit"].get(field).is_none(),
+                "retained {field}"
+            );
+        }
     }
     assert!(events::pending(&paths, "collect").unwrap().is_some());
     assert!(events::pending(&paths, "polling-adapter")
@@ -2099,8 +2106,9 @@ fn old_run_records_read_the_timeline_and_leave_the_report_untouched() {
 }
 
 /// Claim: Codex exec receives no output-file flag and returns its native
-/// message. Rejects allocating a report through -o, reading its bytes, or
-/// treating an unreadable recording as a failed process.
+/// message when collected. Ordinary completion interprets only its error
+/// log. Rejects a report file, synchronous native-message interpretation or
+/// recording availability changing the observed process status.
 #[test]
 fn codex_exec_has_no_report_file_and_keeps_real_outcomes_without_a_recording() {
     for recorded in [false, true] {
@@ -2156,24 +2164,28 @@ sys.exit(7)
         assert_eq!(output.status.code(), Some(7), "{output:?}");
         let result = json_out(&output);
         assert_eq!(result["status"], 7);
-        assert!(
-            result["reason"].as_str().unwrap().contains("capacity:"),
-            "{result}"
-        );
         if recorded {
+            assert!(
+                result["reason"].is_null(),
+                "native prose was read during completion: {result}"
+            );
             assert_eq!(result["message"], "ERROR: Selected model is at capacity.");
         } else {
+            assert!(
+                result["reason"].as_str().unwrap().contains("capacity:"),
+                "{result}"
+            );
             assert!(result["message"].is_null());
             assert_eq!(result["message_unreadable"]["state"], "missing");
         }
     }
 }
 
-/// Claim: terminal event, fold and incremental follow retain a complete
-/// assistant message larger than four MiB. Rejects a stream whose record
-/// bound makes its own terminal result unreadable or silently clips it.
+/// Claim: status and follow read a complete five-MiB native message while
+/// lifecycle records stay small and contain no result. Rejects retained
+/// copies, duplicate status fields and a false lifecycle record-size failure.
 #[test]
-fn large_terminal_messages_remain_complete_in_events_state_and_follow() {
+fn large_results_are_read_fresh_without_lifecycle_copies() {
     let fixture = Fixture::new();
     executable::write_executable(
         &fixture.bin.join("claude"),
@@ -2212,18 +2224,29 @@ print(json.dumps({'type':'system','subtype':'init','session_id':sid}))
         .iter()
         .find(|row| events::is_terminal(&row.kind))
         .unwrap();
-    assert!(
-        terminal.data["message"].is_string(),
-        "{}",
-        terminal.data["message_unreadable"]
-    );
-    assert_eq!(
-        terminal.data["message"].as_str().unwrap().len(),
-        5 * 1024 * 1024
-    );
-    assert!(terminal.data["message_unreadable"].is_null());
     let snapshot: Value = serde_json::from_slice(&fs::read(&paths.state).unwrap()).unwrap();
-    assert_eq!(snapshot["exit"]["message"], terminal.data["message"]);
+    for field in ["report_path", "message", "message_unreadable"] {
+        assert!(
+            terminal.data.get(field).is_none(),
+            "terminal retained {field}"
+        );
+        assert!(
+            snapshot["exit"].get(field).is_none(),
+            "state retained {field}"
+        );
+    }
+    assert!(fs::metadata(&paths.events).unwrap().len() < 8192);
+    let status = run(&fixture, &["status", &handle, "--json"]);
+    assert!(status.status.success(), "{status:?}");
+    assert!(
+        status.stdout.len() < 6 * 1024 * 1024,
+        "status repeated the five-MiB result"
+    );
+    let status = json_out(&status);
+    assert_eq!(status["message"].as_str().unwrap().len(), 5 * 1024 * 1024);
+    assert!(status["message_unreadable"].is_null());
+    assert!(status["state"]["exit"].get("message").is_none());
+    assert!(status["state"]["exit"].get("message_unreadable").is_none());
     let rows: Vec<Value> = fs::read_to_string(followed)
         .unwrap()
         .lines()
@@ -2235,6 +2258,200 @@ print(json.dumps({'type':'system','subtype':'init','session_id':sid}))
         .collect();
     assert!(unavailable.is_empty(), "{unavailable:?}");
     let summary = rows.iter().find(|row| row["kind"] == "summary").unwrap();
-    assert_eq!(summary["message"], terminal.data["message"]);
+    assert_eq!(summary["message"], status["message"]);
     assert!(!paths.dir.join("report").exists());
+}
+
+struct RecordingOpens(fs::File);
+
+impl RecordingOpens {
+    fn watch(recording: &Path) -> Self {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        let events = unsafe { fs::File::from_raw_fd(fd) };
+        let name = std::ffi::CString::new(recording.as_os_str().as_bytes()).unwrap();
+        assert!(
+            unsafe {
+                libc::inotify_add_watch(fd, name.as_ptr(), libc::IN_OPEN | libc::IN_CLOSE_NOWRITE)
+            } >= 0
+        );
+        Self(events)
+    }
+
+    fn count(&mut self) -> usize {
+        use std::io::Read;
+        let mut count = 0;
+        let mut bytes = [0u8; 16384];
+        loop {
+            let length = match self.0.read(&mut bytes) {
+                Ok(length) => length,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return count,
+                Err(error) => panic!("{error}"),
+            };
+            assert!(length > 0);
+            let mut offset = 0;
+            while offset < length {
+                let event = unsafe {
+                    std::ptr::read_unaligned(
+                        bytes.as_ptr().add(offset).cast::<libc::inotify_event>(),
+                    )
+                };
+                assert_eq!(event.mask & libc::IN_Q_OVERFLOW, 0);
+                count += usize::from(event.mask & libc::IN_OPEN != 0);
+                offset += std::mem::size_of::<libc::inotify_event>() + event.len as usize;
+            }
+        }
+    }
+}
+
+/// Claim: terminal emission and exit annotation open no native recording and
+/// retain lifecycle facts only. Rejects synchronous result reads, including a
+/// read whose availability or text is then copied into terminal state.
+#[test]
+fn terminal_emission_and_annotations_never_open_the_recording() {
+    let fixture = Fixture::new();
+    let seed = fixture.launch(&[], None);
+    fixture.finish(&seed);
+    let mut meta = fixture.paths(&seed).read_meta().unwrap();
+    if let Some(pid) = meta.supervisor_pid {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while process_state::is_alive(pid) {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let paths = RunStore::new(fixture.state.join("agent-delegate"))
+        .create_run(Some("terminal-read"), "claude")
+        .unwrap();
+    meta.memory = None;
+    meta.child_pid = None;
+    meta.child_start_time_ticks = None;
+    meta.supervisor_pid = None;
+    meta.supervisor_start_time_ticks = None;
+    meta.arc = None;
+    meta.label = paths.handle.clone();
+    meta.brief_path = paths.brief.clone();
+    paths.write_meta(&meta).unwrap();
+    events::dispatch(&paths, &meta).unwrap();
+    let recording = fixture
+        .state
+        .join("claude/projects/fixture/00000000-0000-4000-8000-000000000001.jsonl");
+    fs::write(paths.dir.join("exchange-boundary.json"), json!({
+        "schema":"agent-delegate-exchange-boundary/1", "backend":"claude", "session_id":meta.session_id,
+        "path":recording, "offset":0, "end_path":recording, "end":fs::metadata(&recording).unwrap().len()
+    }).to_string()).unwrap();
+    let mut opens = RecordingOpens::watch(&recording);
+    let mut exit = agent_delegate::ExitRecord {
+        kind: None,
+        status: 0,
+        signal: None,
+        end_timestamp: chrono::Utc::now(),
+        reason: None,
+    };
+    paths.write_terminal_once(&exit, "exited").unwrap();
+    assert_eq!(
+        opens.count(),
+        0,
+        "terminal emission opened the native recording"
+    );
+    exit.reason = Some("diagnostic annotation".into());
+    paths.write_exit(&exit).unwrap();
+    assert_eq!(
+        opens.count(),
+        0,
+        "exit annotation opened the native recording"
+    );
+    for row in events::read_recorded(&paths)
+        .unwrap()
+        .iter()
+        .filter(|row| events::is_terminal(&row.kind) || row.kind == "exit-annotated")
+    {
+        for field in ["report_path", "message", "message_unreadable"] {
+            assert!(
+                row.data.get(field).is_none(),
+                "{} retained {field}",
+                row.kind
+            );
+        }
+    }
+}
+
+/// Claim: status and follow retry the recording when asked after completion,
+/// without retained result fields or a collection side effect from status.
+/// Rejects a permanently cached missing result and nested result copies.
+#[test]
+fn status_and_follow_retry_recording_availability_after_completion() {
+    let fixture = Fixture::new();
+    executable::write_executable(
+        &fixture.bin.join("claude"),
+        r#"#!/bin/sh
+IFS= read -r prompt
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-000000000001"}'
+"#,
+    );
+    let handle = fixture.launch(&[], None);
+    fixture.await_terminal(&handle);
+    let paths = fixture.paths(&handle);
+    let missing = json_out(&run(&fixture, &["status", &handle, "--json"]));
+    assert!(missing["message"].is_null());
+    assert_eq!(missing["message_unreadable"]["state"], "missing");
+    assert!(missing["state"]["exit"].get("message").is_none());
+    assert!(missing["state"]["exit"].get("message_unreadable").is_none());
+    let recording = fixture
+        .state
+        .join("claude/projects/fixture/00000000-0000-4000-8000-000000000001.jsonl");
+    fs::create_dir_all(recording.parent().unwrap()).unwrap();
+    let user = json!({"type":"user","uuid":"u1","sessionId":"00000000-0000-4000-8000-000000000001","promptSource":"sdk","message":{"role":"user","content":"brief"}});
+    let assistant = json!({"type":"assistant","uuid":"a1","sessionId":"00000000-0000-4000-8000-000000000001","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"late native result"}]}});
+    fs::write(recording, format!("{user}\n{assistant}\n")).unwrap();
+    let output = run(&fixture, &["status", &handle, "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let available = json_out(&output);
+    assert_eq!(available["message"], "late native result");
+    assert!(available["message_unreadable"].is_null());
+    assert_eq!(stdout(&output).matches("late native result").count(), 1);
+    assert!(events::pending(&paths, "collect").unwrap().is_some());
+    let output = run(
+        &fixture,
+        &["follow", &handle, "--consumer", "fresh-reader", "--json"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let rows: Vec<Value> = stdout(&output)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let summary = rows.iter().find(|row| row["kind"] == "summary").unwrap();
+    assert_eq!(summary["message"], "late native result");
+    assert!(summary["message_unreadable"].is_null());
+}
+
+/// Claim: folds ignore result copies in retained records, and status reads
+/// the native result. Rejects a stale event value reappearing in state or
+/// being treated as the requested result.
+#[test]
+fn status_fold_ignores_retained_result_copies() {
+    let fixture = Fixture::new();
+    let handle = fixture.launch(&[], None);
+    fixture.await_terminal(&handle);
+    let paths = fixture.paths(&handle);
+    let mut rows = events::read_recorded(&paths).unwrap();
+    let terminal = rows
+        .iter_mut()
+        .find(|row| events::is_terminal(&row.kind))
+        .unwrap();
+    terminal.data["message"] = json!("stale event copy");
+    terminal.data["message_unreadable"] = json!({"state":"failed","reason":"old lookup failed"});
+    fs::write(
+        &paths.events,
+        rows.iter()
+            .map(|row| serde_json::to_string(row).unwrap() + "\n")
+            .collect::<String>(),
+    )
+    .unwrap();
+    let status = json_out(&run(&fixture, &["status", &handle, "--json"]));
+    assert_eq!(status["message"], "done");
+    assert!(status["state"]["exit"].get("message").is_none());
+    assert!(status["state"]["exit"].get("message_unreadable").is_none());
 }

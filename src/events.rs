@@ -431,7 +431,9 @@ impl RunState {
             }
             kind if kind == "exit-annotated" || is_terminal(kind) => {
                 let mut data = event.data.clone();
-                data.as_object_mut().unwrap().remove("report_path");
+                for field in ["report_path", "message", "message_unreadable"] {
+                    data.as_object_mut().unwrap().remove(field);
+                }
                 state.exit = Some(data);
             }
             _ => {}
@@ -589,6 +591,11 @@ impl Log {
         if saved.schema != CHECKPOINT_SCHEMA
             || saved.state.schema != STATE_SCHEMA
             || saved.state.handle != paths.handle
+            || saved.state.exit.as_ref().is_some_and(|exit| {
+                ["report_path", "message", "message_unreadable"]
+                    .iter()
+                    .any(|field| exit.get(field).is_some())
+            })
             || (saved.offset == 0) != (saved.boundary_len == 0)
         {
             return None;
@@ -839,9 +846,8 @@ pub fn append(paths: &RunPaths, kind: &str, data: Value) -> Result<Option<RunEve
 }
 
 fn exit_data(paths: &RunPaths, exit: &ExitRecord) -> Value {
-    let result = crate::timeline::RunResult::read(&crate::exchange::Stores::from_env(), paths);
     let meta = paths.read_meta().ok();
-    let mut data = json!({"status": exit.status, "signal": exit.signal, "reason": exit.reason, "end_timestamp": exit.end_timestamp, "message": result.message, "message_unreadable": result.message_unreadable});
+    let mut data = json!({"status": exit.status, "signal": exit.signal, "reason": exit.reason, "end_timestamp": exit.end_timestamp});
     if let Some(daemon) = meta.as_ref().and_then(|meta| meta.codex_daemon.as_ref()) {
         data["status_source"] = json!("codex-turn");
         data["native_exit_status"] = Value::Null;
@@ -1324,8 +1330,17 @@ impl RecordedCursor {
             .get_or_insert_with(|| RunState::empty(&paths.handle));
         let mut rows = Vec::new();
         loop {
-            let count = reader.read_until(b'\n', &mut self.partial)?;
+            let before = self.partial.len();
+            let remaining = (4 * 1024 * 1024 + 1usize).saturating_sub(before);
+            let count = reader
+                .by_ref()
+                .take(remaining as u64)
+                .read_until(b'\n', &mut self.partial)?;
             self.offset += count as u64;
+            anyhow::ensure!(
+                self.partial.len() <= 4 * 1024 * 1024,
+                "event record exceeds its read bound"
+            );
             if self.partial.last() != Some(&b'\n') {
                 break;
             }
@@ -1672,6 +1687,52 @@ mod tests {
         )
         .unwrap();
         paths
+    }
+
+    /// Claim: incremental lifecycle reads reject a record above four MiB.
+    /// Rejects unbounded event reads even when the payload is valid JSON.
+    #[test]
+    fn incremental_event_records_keep_the_four_mib_bound() {
+        let paths = finished_run("oversized-record");
+        let first = fs::read_to_string(&paths.events)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned();
+        let mut row: Value = serde_json::from_str(&first).unwrap();
+        row["data"] = json!({"note":"x".repeat(4 * 1024 * 1024)});
+        fs::write(&paths.events, format!("{row}\n")).unwrap();
+        let result = RecordedCursor::default().read(&paths, false);
+        assert!(result.is_err(), "an event above four MiB was accepted");
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("event record exceeds its read bound"));
+    }
+
+    /// Claim: a matching result-bearing checkpoint is refolded from the log.
+    /// Rejects reuse of a valid cache that would copy stale text into state.
+    #[test]
+    fn checkpoint_with_result_fields_is_refolded() {
+        let paths = finished_run("result-bearing-checkpoint");
+        Log::whole(&paths).unwrap().save(&paths).unwrap();
+        assert!(
+            Log::from_checkpoint(&paths).is_some(),
+            "fixture checkpoint is not reusable"
+        );
+        let checkpoint = checkpoint_path(&paths);
+        let mut saved: Value = serde_json::from_slice(&fs::read(&checkpoint).unwrap()).unwrap();
+        saved["state"]["exit"]["message"] = json!("stale checkpoint copy");
+        saved["state"]["exit"]["message_unreadable"] =
+            json!({"state":"failed","reason":"old lookup failed"});
+        fs::write(checkpoint, saved.to_string()).unwrap();
+        assert!(
+            Log::from_checkpoint(&paths).is_none(),
+            "result-bearing checkpoint was reused"
+        );
+        let resumed = Log::resumed(&paths).unwrap();
+        assert!(resumed.state.exit.unwrap().get("message").is_none());
     }
 
     /// Run `test` on its own thread and fail if it outlasts its bound.

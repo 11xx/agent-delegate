@@ -65,8 +65,10 @@ the next prompt, and a tool call with nothing to carry makes no backend
 call.
 Hook results come from Timeline: the run's last assistant message or its typed
 availability state, independently of backend completion. status HANDLE --json
-reads an ended run's message/message_unreadable without acknowledging any
-consumer or holding a follow claim.
+reads an ended run's message/message_unreadable freshly at the top level,
+without acknowledging any consumer or holding a follow claim. Hook context
+and follow summaries read Timeline when printing. Terminal records retain
+lifecycle facts only, without message or message_unreadable.
 Hook run blocks fit within 6000 UTF-8 bytes with explicit context elision and
 their full-result collection command, and all blocks within 8000 bytes, inside
 Codex's default 2500-token hook context limit; an N more finished runs line

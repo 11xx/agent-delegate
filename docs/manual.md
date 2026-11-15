@@ -2747,9 +2747,10 @@ with the `expected` path, `unavailable` with a `detail`, or `not-applicable`.
 Read the path from this object; the `signals` strings are rendered prose. A run without an event log folds its
 synthesized events. `--json` requires a handle; `list` is the plural form.
 
-An ended local run also carries `message`, its complete last assistant message
-read through Timeline, and `message_unreadable`, null or the reader's
-`{state, reason}`. A readable recording without assistant prose yields `missing`.
+An ended local run carries `message`, its complete last assistant message
+read through Timeline at the time of the call, and `message_unreadable`, null
+or the reader's `{state, reason}`. Both fields appear at the top level only;
+`state.exit` contains lifecycle facts and no result fields. A readable recording without assistant prose yields `missing`.
 An active run omits both fields. Reading status acknowledges no consumer and
 holds no follow claim. The fields have the shapes used by `wait --json`;
 `wait/3` keeps both null when a readable recording contains no assistant message.
@@ -3646,8 +3647,8 @@ read. Pending recordings remain pending; a failed recording emits a typed
 `exchange unavailable` notice while lifecycle completion remains authoritative.
 A terminal run replays its newest page or states why its recording is
 unavailable, then prints its summary. The final subscription drain precedes
-that summary and the acknowledgement. The summary includes status, duration,
-last assistant message or typed absence, Arc change, warnings, pending background work, retained automatic
+that summary and the acknowledgement. The summary reads the last assistant
+message or typed absence through Timeline when it prints and includes status, duration, Arc change, warnings, pending background work, retained automatic
 follow-up outcomes and usage. Collection waits for queued follow-up launch
 attempts to finish.
 
@@ -3785,17 +3786,22 @@ obsolete `report_path` and `observed_report_bytes` as unknown fields.
 Computer-use lifecycle records carry `observed_message_bytes` only when a
 Timeline message was read; successful completion and failed/partial/uncertain
 outcomes still follow exit, termination and output evidence.
-Terminal `agent-delegate-run-event/4` data and `agent-delegate-run-state/4`
-`exit` contain `message`/`message_unreadable`, without `report_path`.
-`agent-delegate-follow/2` summaries use the same fields.
+Terminal and exit-annotation `agent-delegate-run-event/4` data and
+`agent-delegate-run-state/4` `exit` contain lifecycle facts, with no
+`report_path`, `message` or `message_unreadable`. Terminal event writers read
+no native messages. Incremental event reads reject a record above 4 MiB.
+`status/6` reads the result from Timeline when called, at the top level only.
+`agent-delegate-follow/2` summaries and `hook codex` read when they print.
 `agent-delegate-swarm-event/2` lane-outcome data uses
-`agent-delegate-swarm-outcome/2`, with those fields instead of `report`;
-`agent-delegate-swarm-report/2` lanes read their latest run through Timeline.
-A lane with no run has typed `missing` availability. Swarm state, status,
-manifest, transaction and handoff records use version 1.
-Run-event versions 1, 2 and 3 remain readable; the version 4 fold omits legacy
-`report_path`. The internal `agent-delegate-run-fold/3` checkpoint is rebuilt
-when incompatible.
+`agent-delegate-swarm-outcome/2`, with no `report`, `message` or
+`message_unreadable`; `agent-delegate-swarm-report/2` reads each lane's latest
+run through Timeline when requested. A lane with no run has typed `missing`
+availability in the report. Swarm state, status, manifest, transaction and
+handoff records use version 1.
+Run-event versions 1, 2 and 3 remain readable. The version 4 fold omits
+`report_path`, `message` and `message_unreadable` from retained terminal data.
+The internal `agent-delegate-run-fold/3` checkpoint is rebuilt when
+incompatible or when its exit contains those fields.
 
 - `events.jsonl` carries `agent-delegate-run-event/4` objects with per-run
   sequence numbers starting at 1. `state.json` carries the

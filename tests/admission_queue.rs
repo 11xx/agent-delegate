@@ -854,9 +854,9 @@ fn a_waiter_from_a_previous_boot_cannot_hold_a_queue_place() {
     assert_eq!(q.started(), ["next"]);
 }
 
-/// Claim: cancelling a queued run finishes while admission owns its ledger,
-/// and terminal result availability is missing rather than pending. Rejects
-/// a Timeline result read that reenters admission and deadlocks cancellation.
+/// Claim: queued cancellation finishes without projecting a result into
+/// its lifecycle record, and a later status read yields typed missing.
+/// Rejects result retention or a synchronous terminal read under admission.
 #[test]
 fn queued_terminal_results_do_not_reenter_admission() {
     use std::process::Stdio;
@@ -888,8 +888,6 @@ fn queued_terminal_results_do_not_reenter_admission() {
     assert_eq!(status["state"]["terminal"], "cancelled");
     assert!(status["message"].is_null());
     assert_eq!(status["message_unreadable"]["state"], "missing");
-    assert_eq!(
-        status["state"]["exit"]["message_unreadable"]["state"],
-        "missing"
-    );
+    assert!(status["state"]["exit"].get("message").is_none());
+    assert!(status["state"]["exit"].get("message_unreadable").is_none());
 }

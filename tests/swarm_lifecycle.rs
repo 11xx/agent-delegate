@@ -400,9 +400,9 @@ fn cap_changes_admit_waiting_work_and_event_follow_returns_its_outcomes() {
     );
 }
 
-/// Claim: swarm cancellation retains both outcomes and names typed missing
-/// result availability for a lane cancelled before dispatch. Rejects an
-/// outcome/2 record with no message availability for its undispatched lane.
+/// Claim: cancellation retains lifecycle-only outcomes and swarm report
+/// names typed missing for an undispatched lane. Rejects retained result
+/// fields in outcome/2 or an untyped absence in the requested report.
 #[test]
 fn cancelling_a_swarm_retains_cancelled_running_and_queued_outcomes() {
     let f = Fixture::new();
@@ -440,10 +440,17 @@ fn cancelling_a_swarm_retains_cancelled_running_and_queued_outcomes() {
         .find(|event| event["kind"] == "lane-outcome" && event["lane"] == "b")
         .unwrap();
     assert_eq!(outcome["data"]["dispatched"], false);
-    assert_eq!(outcome["data"]["message"], Value::Null);
-    assert_eq!(outcome["data"]["message_unreadable"]["state"], "missing");
-    assert_eq!(
-        outcome["data"]["message_unreadable"]["reason"],
-        "the lane has no run"
-    );
+    assert!(outcome["data"].get("message").is_none());
+    assert!(outcome["data"].get("message_unreadable").is_none());
+    let report: Value =
+        serde_json::from_slice(&f.invoke(&["swarm", "report", "fixture"]).stdout).unwrap();
+    let lane = report["lanes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|lane| lane["id"] == "b")
+        .unwrap();
+    assert!(lane["message"].is_null());
+    assert_eq!(lane["message_unreadable"]["state"], "missing");
+    assert_eq!(lane["message_unreadable"]["reason"], "the lane has no run");
 }

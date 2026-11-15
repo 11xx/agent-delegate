@@ -3,6 +3,10 @@ events [--run HANDLE...] [--caller-session SESSION [--caller-harness HARNESS]] [
        [--follow] [--until-terminal]
 prints JSON lines from agent-delegate-run-event/4. Each event has handle,
 monotonic seq, HANDLE#SEQ id, UTC ts, attempt, kind, caller and object data.
+Terminal and exit-annotated data carry lifecycle facts only: no report_path,
+message or message_unreadable. State/4 exit has the same boundary. Result
+readers use Timeline when asked; terminal event writers read no native
+message. Incremental reads reject event records larger than 4 MiB.
 Dispatch includes the route and its selection kind and route_version, backend,
 mode, parent, label, repo, caller, t3_thread, Arc change and any consumer of
 record. Dispatch flags --caller-harness and --caller-session override harness

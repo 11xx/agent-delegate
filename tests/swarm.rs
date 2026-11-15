@@ -160,9 +160,9 @@ fn unrouted_lanes_freeze_their_named_values_and_refuse_a_variant() {
     );
 }
 
-/// Claim: lane outcomes and swarm report expose each latest native message or
-/// typed absence, with no report file. Rejects artifact paths/results, absent
-/// availability, and recording availability changing successful lane outcomes.
+/// Claim: swarm report reads the latest native message or typed absence
+/// while lane events retain only lifecycle facts. Rejects result copies in
+/// events, stale report reads and availability changing successful outcomes.
 #[test]
 fn lane_results_use_timeline_messages_or_typed_absence_without_report_files() {
     let f = Fixture::new();
@@ -213,11 +213,8 @@ print('working',flush=True)"#);
         assert_eq!(event["schema"], "agent-delegate-swarm-event/2");
         assert_eq!(event["data"]["schema"], "agent-delegate-swarm-outcome/2");
         assert!(event["data"].get("report").is_none());
-        assert_eq!(event["data"]["message"], lane["message"]);
-        assert_eq!(
-            event["data"]["message_unreadable"],
-            lane["message_unreadable"]
-        );
+        assert!(event["data"].get("message").is_none());
+        assert!(event["data"].get("message_unreadable").is_none());
         if id == "a" {
             assert_eq!(lane["message"], "native lane a");
             assert!(lane["message_unreadable"].is_null());
@@ -226,4 +223,22 @@ print('working',flush=True)"#);
             assert_eq!(lane["message_unreadable"]["state"], "missing");
         }
     }
+    let recording = f.root.join("pi/sessions").join(format!(
+        "2026-11-15T00-00-00_{}.jsonl",
+        state["lanes"]["a"]["handle"].as_str().unwrap()
+    ));
+    let bytes = std::fs::read(&recording).unwrap();
+    std::fs::remove_file(&recording).unwrap();
+    let missing: serde_json::Value =
+        serde_json::from_slice(&f.invoke(&["swarm", "report", "fixture"]).stdout).unwrap();
+    assert!(missing["lanes"][0]["message"].is_null());
+    assert_eq!(
+        missing["lanes"][0]["message_unreadable"]["state"],
+        "missing"
+    );
+    std::fs::write(recording, bytes).unwrap();
+    let restored: serde_json::Value =
+        serde_json::from_slice(&f.invoke(&["swarm", "report", "fixture"]).stdout).unwrap();
+    assert_eq!(restored["lanes"][0]["message"], "native lane a");
+    assert_eq!(restored["all_runs_exited_zero"], true);
 }

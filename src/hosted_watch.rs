@@ -547,7 +547,7 @@ fn ensure_log(paths: &RunPaths, meta: &RunMeta) -> Result<()> {
 }
 
 /// The terminal event's data for a final hosted state.
-fn terminal_data(paths: &RunPaths, hosted: &HostedRun, state: HostedState) -> Value {
+fn terminal_data(hosted: &HostedRun, state: HostedState) -> Value {
     let (_, status) = state.terminal().unwrap_or(("exited", 1));
     let settled = hosted
         .observations
@@ -567,14 +567,11 @@ fn terminal_data(paths: &RunPaths, hosted: &HostedRun, state: HostedState) -> Va
         }
     };
     let watch = hosted.watch.as_ref();
-    let result = crate::timeline::RunResult::read(&crate::exchange::Stores::from_env(), paths);
     json!({
         "status": status,
         "signal": null,
         "reason": reason,
         "end_timestamp": settled.map_or(hosted.reserved_at, |observation| observation.observed_at),
-        "message": result.message,
-        "message_unreadable": result.message_unreadable,
         "warnings": [],
         "pending_background_work": [],
         "execution": "hosted",
@@ -603,7 +600,7 @@ fn sync_terminal(paths: &RunPaths, meta: &RunMeta) -> Result<()> {
     {
         return Ok(());
     }
-    events::append(paths, kind, terminal_data(paths, hosted, state))?;
+    events::append(paths, kind, terminal_data(hosted, state))?;
     Ok(())
 }
 

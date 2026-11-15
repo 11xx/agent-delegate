@@ -2410,21 +2410,15 @@ fn finish_run_locked(
     })?;
 
     crate::exchange::finish_run(paths, observed_at)?;
-    let result = crate::timeline::RunResult::read(&crate::exchange::Stores::from_env(), paths);
-    let message_output = result.message.as_deref().unwrap_or_default();
     if meta.lifecycle.is_some() {
+        let result = crate::timeline::RunResult::read(&crate::exchange::Stores::from_env(), paths);
         return finish_computer_use_round(paths, &meta, status, &log_output, &result);
     }
     let reason = memory_oom_reason(&meta, exit_status_code(status))
         .or_else(|| meta.stall_reason.clone())
         .or_else(|| {
-            detect_backend_terminal_error(
-                &meta.backend,
-                exit_status_code(status),
-                &log_output,
-                message_output,
-            )
-            .map(|error| format!("terminal backend error: {}", error.reason()))
+            detect_backend_terminal_error(&meta.backend, exit_status_code(status), &log_output, "")
+                .map(|error| format!("terminal backend error: {}", error.reason()))
         });
     let reason = match (startup_failure, reason) {
         (Some(phase), Some(detail)) => {

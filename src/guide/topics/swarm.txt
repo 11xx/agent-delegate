@@ -11,9 +11,11 @@ MANAGED SWARMS
   swarm status ID reports retained state and controller liveness.
   swarm report ID joins lane outcomes, subjects and handoffs; zero exit
   statuses describe process outcomes, not acceptance or approval. Each lane's
-  message/message_unreadable comes from its latest run through Timeline;
-  unreadable recordings preserve the lane's outcome. Lane-outcome events
-  carry those fields in agent-delegate-swarm-outcome/2, without a file path.
+  message/message_unreadable comes from its latest run through Timeline when
+  the report is requested; unreadable recordings preserve the lane's outcome.
+  A lane without a run has typed missing availability in the report.
+  Lane-outcome/2 records and swarm-event/2 carry lifecycle facts, with no
+  report pathname, message or message_unreadable.
   swarm events ID --follow --until-terminal follows one central event feed.
   --attention limits the feed to failures, holds, quota stops and handoffs.
   pause stops admission; resume recovers a stopped controller. freeze/thaw

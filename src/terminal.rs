@@ -175,8 +175,8 @@ pub fn detect_backend_terminal_error(
     }
 
     let output = match backend {
-        // Codex error evidence is its Timeline message and merged log tail.
-        // An error-shaped line and a failed exit are both required.
+        // Computer-use rounds can supply native message evidence. Ordinary
+        // runs use the backend's error log. Both require a failed exit.
         "codex" => format!("{message_output}\n{}", trailing_output(log_output)),
         // Claude, Pi, and OpenCode merge stdout and stderr in this store. Their
         // non-interactive commands report failure with a non-zero exit and put

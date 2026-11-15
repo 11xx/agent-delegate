@@ -993,10 +993,9 @@ fn the_guide_states_the_hosted_contract() {
     }
 }
 
-/// Claim: final hosted status, events and follow report provider lifecycle
-/// outcomes with typed unsupported conversation availability and no report
-/// file. Rejects inventing assistant text from provider result metadata or
-/// treating unavailable native recordings as an unknown provider outcome.
+/// Claim: hosted status and follow expose typed unsupported availability,
+/// while terminal events retain provider lifecycle facts only. Rejects
+/// result fields in events or inventing assistant text from provider metadata.
 #[test]
 fn hosted_terminal_results_name_the_provider_only_recording_without_a_report() {
     let fixture = Fixture::new();
@@ -1032,10 +1031,7 @@ fn hosted_terminal_results_name_the_provider_only_recording_without_a_report() {
         .find(|row| agent_delegate::events::is_terminal(row["kind"].as_str().unwrap()))
         .unwrap();
     assert_eq!(terminal["schema"], "agent-delegate-run-event/4");
-    assert!(terminal["data"]["message"].is_null());
-    assert_eq!(
-        terminal["data"]["message_unreadable"]["state"],
-        "unsupported"
-    );
+    assert!(terminal["data"].get("message").is_none());
+    assert!(terminal["data"].get("message_unreadable").is_none());
     assert!(terminal["data"].get("report_path").is_none());
 }
