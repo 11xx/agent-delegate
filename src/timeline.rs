@@ -519,20 +519,26 @@ impl Timeline {
         }
     }
 
-    /// Open the run at `paths` in `view`.
+    /// Open the run at `paths` in `view`. Completed runs read their retained
+    /// span without reconciling admission.
     pub fn run(stores: &Stores, paths: &RunPaths, view: View) -> Result<Self, Unreadable> {
-        crate::admission::reconcile_run(paths).map_err(|error| Unreadable::failed(&error))?;
-        if let Some(entry) = crate::admission::local(paths)
-            .map_err(|error| Unreadable::failed(&error))?
-            .filter(|entry| entry.phase == crate::admission::Phase::Queued)
-        {
-            return Err(Unreadable::pending(format!("queued: {}", entry.reason)));
+        let mut ended = paths
+            .read_exit_unchecked()
+            .map_err(|error| Unreadable::failed(&error))?;
+        if ended.is_none() {
+            crate::admission::reconcile_run(paths).map_err(|error| Unreadable::failed(&error))?;
+            ended = paths
+                .read_exit_unchecked()
+                .map_err(|error| Unreadable::failed(&error))?;
+            if let Some(entry) = crate::admission::local(paths)
+                .map_err(|error| Unreadable::failed(&error))?
+                .filter(|entry| ended.is_none() && entry.phase == crate::admission::Phase::Queued)
+            {
+                return Err(Unreadable::pending(format!("queued: {}", entry.reason)));
+            }
         }
         let meta = paths
             .read_meta()
-            .map_err(|error| Unreadable::failed(&error))?;
-        let ended = paths
-            .read_exit_unchecked()
             .map_err(|error| Unreadable::failed(&error))?;
         let live = ended.is_none();
         let absent = |reason: &str| {

@@ -853,3 +853,43 @@ fn a_waiter_from_a_previous_boot_cannot_hold_a_queue_place() {
     q.finish(&next);
     assert_eq!(q.started(), ["next"]);
 }
+
+/// Claim: cancelling a queued run finishes while admission owns its ledger,
+/// and terminal result availability is missing rather than pending. Rejects
+/// a Timeline result read that reenters admission and deadlocks cancellation.
+#[test]
+fn queued_terminal_results_do_not_reenter_admission() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let q = Queue::new();
+    q.cap("backend", "pi", "0");
+    let handle = q.run("terminal-result", "success", &[]);
+    let mut child = q
+        .command()
+        .args(["cancel", &handle])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("queued cancellation deadlocked while recording its terminal result");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "queued cancellation failed: {status}");
+    let status = q.good(&["status", &handle, "--json"]);
+    assert_eq!(status["state"]["terminal"], "cancelled");
+    assert!(status["message"].is_null());
+    assert_eq!(status["message_unreadable"]["state"], "missing");
+    assert_eq!(
+        status["state"]["exit"]["message_unreadable"]["state"],
+        "missing"
+    );
+}

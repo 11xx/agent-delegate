@@ -3,8 +3,8 @@
 //! Each observation yields retained lifecycle events in log order, then the
 //! run's timeline items in recording order, each once. The two files have no
 //! shared clock or transaction: this order is an observation order, not a
-//! causal merge. Lifecycle events are the run's small status stream; the
-//! items are read through [`crate::timeline`] in the view the options name,
+//! causal merge. Lifecycle events carry retained status and completion results;
+//! conversation items are read through [`crate::timeline`] in the view the options name,
 //! forwards from where the last observation stopped, so a wake costs a check
 //! of the recording's length and, when it grew, the new records alone.
 //!
