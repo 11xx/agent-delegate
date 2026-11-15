@@ -1,6 +1,8 @@
 //! Caller-visible admission claims exercised with retained runs and fake backends.
 #[path = "common/swarm_fixture.rs"]
 mod fixture;
+#[path = "common/process_state.rs"]
+mod process_state;
 #[path = "common/slice_guard.rs"]
 mod slice_guard;
 use fixture::Fixture;
@@ -313,7 +315,7 @@ fn dead_waiter_is_reaped_without_double_launch() {
     let pid = entry["waiter_pid"].as_u64().unwrap() as i32;
     assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
     q.0.wait("waiter process exits", || {
-        !agent_delegate::is_process_alive(pid as u32)
+        !process_state::is_alive(pid as u32)
     });
     q.good(&["admission"]);
     assert!(
@@ -627,9 +629,7 @@ fn a_missing_dead_waiter_directory_does_not_block_the_host_queue() {
     let entry = q.queued(&old);
     let pid = entry["waiter_pid"].as_u64().unwrap() as u32;
     assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
-    q.0.wait("removed waiter exits", || {
-        !agent_delegate::is_process_alive(pid)
-    });
+    q.0.wait("removed waiter exits", || !process_state::is_alive(pid));
     fs::remove_dir_all(q.dir(&old)).unwrap();
     let ledger = q.good(&["admission"]);
     assert!(!ledger["entries"]
