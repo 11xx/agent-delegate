@@ -80,3 +80,7 @@ consumers; forward it unchanged. Resume with the same run, stores and options.
 Options::events(after_sequence) selects events only. Options::event_log also
 repairs state and backfills retained facts; read_events() supports plural log
 viewers that keep reading delivery annotations after a terminal event.
+
+The dashboard conversation and native follow use this same Timeline. The
+dashboard t key and follow --tools select the tools view. Neither consumer
+clips message text or derives conversation content from lifecycle events.

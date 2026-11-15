@@ -819,7 +819,8 @@ fn result_consumers_read_long_final_messages_complete() {
 
 #[test]
 fn legacy_prefix_streams_initial_and_appended_messages_for_every_file_backend() {
-    use agent_delegate::exchange::{Body, Limits, RunCursor, Stores};
+    use agent_delegate::exchange::Stores;
+    use agent_delegate::timeline::{Page, Timeline, View};
     for harness in ["claude", "codex", "pi"] {
         let fixture = Fixture::new(harness);
         fixture.append(&fixture.message("first", "assistant", "initial prefix message"));
@@ -835,39 +836,23 @@ fn legacy_prefix_streams_initial_and_appended_messages_for_every_file_backend() 
             _ => unreachable!(),
         });
         let stores = Stores::rooted(harness, &root).unwrap();
-        let texts = |exchange: agent_delegate::exchange::Exchange| {
-            exchange
-                .entries
+        let reader = Timeline::run(&stores, &paths, View::Prose).unwrap();
+        let texts = |page: Page| {
+            page.items
                 .into_iter()
-                .filter_map(|entry| {
-                    if let Body::Message(message) = entry.body {
-                        Some(message.text)
-                    } else {
-                        None
-                    }
-                })
+                .map(|item| item.text)
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            texts(stores.read_run(&paths, Limits::default()).unwrap()),
+            texts(reader.newest(40).unwrap()),
             ["initial prefix message"]
         );
-        let mut cursor = RunCursor::default();
-        assert_eq!(
-            texts(
-                stores
-                    .read_updates(&paths, Limits::default(), &mut cursor)
-                    .unwrap()
-            ),
-            ["initial prefix message"]
-        );
+        let first = reader.after(None, 40).unwrap();
+        let mark = first.end.clone();
+        assert_eq!(texts(first), ["initial prefix message"]);
         fixture.append(&fixture.message("second", "assistant", "appended prefix message"));
         assert_eq!(
-            texts(
-                stores
-                    .read_updates(&paths, Limits::default(), &mut cursor)
-                    .unwrap()
-            ),
+            texts(reader.after(Some(&mark), 40).unwrap()),
             ["appended prefix message"]
         );
     }
@@ -940,21 +925,15 @@ fn legacy_prefix_captures_resume_and_fork_boundaries_for_every_file_backend() {
                 fs::metadata(&fixture.recording).unwrap().len()
             );
             assert_eq!(endpoint["end_path"], fixture.recording.to_str().unwrap());
-            let exchange = Stores::rooted(harness, root)
-                .unwrap()
-                .read_run(&paths, Default::default())
-                .unwrap();
-            let messages: Vec<_> = exchange
-                .entries
-                .iter()
-                .filter_map(|entry| {
-                    if let agent_delegate::exchange::Body::Message(message) = &entry.body {
-                        Some(message.text.as_str())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let stores = Stores::rooted(harness, root).unwrap();
+            let reader = agent_delegate::timeline::Timeline::run(
+                &stores,
+                &paths,
+                agent_delegate::timeline::View::Prose,
+            )
+            .unwrap();
+            let page = reader.newest(40).unwrap();
+            let messages: Vec<_> = page.items.iter().map(|item| item.text.as_str()).collect();
             assert_eq!(messages, ["run message"]);
 
             if mode == agent_delegate::RunMode::Fork {
@@ -1160,9 +1139,15 @@ fn resume_capture_and_reader_reject_conflicting_claude_tail_identity() {
     fixture.append(&conflicting);
     fixture.add_run("conflicting-tail", 0, None, false);
     let stores = Stores::rooted("claude", fixture.root.join("claude/projects")).unwrap();
-    let reader = stores
-        .read("claude", SESSION, Default::default())
-        .unwrap_err();
+    let reader = agent_delegate::timeline::Timeline::conversation(
+        &stores,
+        "claude",
+        SESSION,
+        agent_delegate::timeline::View::Prose,
+    )
+    .map_err(|state| anyhow::anyhow!(state.to_string()))
+    .and_then(|reader| reader.newest(40))
+    .unwrap_err();
     assert!(format!("{reader:#}").contains("native session ID"));
     let capture = stores
         .record_start(&fixture.paths("conflicting-tail"))
@@ -1239,11 +1224,17 @@ fn conflicting_fork_header(harness: &str) {
         fs::metadata(&fixture.recording).unwrap().len()
             < agent_tapes_core::backend::DEFAULT_READ_BYTES
     );
-    let reader = stores
-        .read(harness, SESSION, Default::default())
-        .unwrap_err();
+    let reader = agent_delegate::timeline::Timeline::conversation(
+        &stores,
+        harness,
+        SESSION,
+        agent_delegate::timeline::View::Prose,
+    )
+    .map_err(|state| anyhow::anyhow!(state.to_string()))
+    .and_then(|reader| reader.newest(40))
+    .unwrap_err();
     assert!(
-        format!("{reader:#}").contains("identity"),
+        format!("{reader:#}").contains("native session ID"),
         "{harness}: {reader:#}"
     );
     let capture = stores.record_start(&paths).unwrap_err();
@@ -1319,71 +1310,6 @@ impl RecordingReads {
             }
         }
         counts
-    }
-}
-
-#[test]
-#[ignore]
-fn isolated_exchange_header_lookup() {
-    use agent_delegate::exchange::{Limits, Stores};
-    let fixture = Fixture::new("claude");
-    fixture.append(&fixture.message("selected", "assistant", "selected message"));
-    let renamed = fixture.recording.with_file_name("header-identity.jsonl");
-    fs::rename(&fixture.recording, &renamed).unwrap();
-    for index in 2..18 {
-        let id = format!("00000000-0000-4000-8000-{index:012}");
-        let text = (fixture.message("opening", "assistant", "other recording")
-            + &fixture.message("other", "assistant", &"x".repeat(512 * 1024)))
-            .replace(SESSION, &id);
-        fs::write(renamed.with_file_name(format!("other-{index}.jsonl")), text).unwrap();
-    }
-    fixture.add_run("run", 0, None, false);
-    let stores = Stores::rooted("claude", fixture.root.join("claude/projects")).unwrap();
-    let before = bytes_read();
-    let exchange = stores
-        .read_run(&fixture.paths("run"), Limits::default())
-        .unwrap();
-    let read = bytes_read() - before;
-    assert_eq!(exchange.entries.len(), 1);
-    eprintln!("header identity lookup: {read} bytes for one short selected recording and 16 unrelated 512 KiB recordings");
-    assert!(
-        read < 2 * 1024 * 1024,
-        "exchange exceeded the candidate-header read budget: {read} bytes"
-    );
-}
-
-/// A bounded diagnostic of the estimated shared-session snapshot reader.
-#[test]
-#[ignore]
-fn estimated_shared_session_read_cost() {
-    use agent_delegate::exchange::{Limits, Stores};
-    for mib in [2, 12] {
-        let fixture = Fixture::new("codex");
-        let mut body = fixture.header.clone();
-        let filler = "fixture text ".repeat(80);
-        let mut records = 0;
-        while body.len() < mib * 1024 * 1024 {
-            body.push_str(&fixture.message(&format!("row-{records}"), "assistant", &filler));
-            records += 1;
-        }
-        fs::write(&fixture.recording, body).unwrap();
-        fixture.add_run("run", 0, None, false);
-        fixture.add_run("peer", 0, None, false);
-        fixture.end("run");
-        let stores = Stores::rooted("codex", fixture.root.join("codex/sessions")).unwrap();
-        let before = bytes_read();
-        let started = Instant::now();
-        let exchange = stores
-            .read_run(&fixture.paths("run"), Limits::default())
-            .unwrap();
-        eprintln!(
-            "estimated snapshot: {mib} MiB, {records} records, {:?}, {} bytes read, {} entries",
-            started.elapsed(),
-            bytes_read() - before,
-            exchange.entries.len()
-        );
-        assert!(exchange.estimated);
-        assert_eq!(exchange.entries.len(), 200);
     }
 }
 
@@ -2085,5 +2011,139 @@ fn subscription_preserves_literal_string_tool_input() {
                 "literal input must retain its string type: {harness} custom={custom}"
             );
         }
+    }
+}
+
+/// Claim: native follow yields the same newest page and subsequent timeline
+/// items as exchange --follow, in either view, including shared spans without
+/// captured boundaries. Rejects assistant-only, clipped and tools-ignoring readers.
+#[test]
+fn native_follow_yields_the_items_exchange_follow_yields_in_each_view() {
+    for harness in ["claude", "codex", "pi"] {
+        for tools in [false, true] {
+            let fixture = Fixture::new(harness);
+            for index in 0..65 {
+                fixture.append(&fixture.message(
+                    &format!("message-{index}"),
+                    if index % 2 == 0 { "user" } else { "assistant" },
+                    &format!(
+                        "complete message {index}: {} end",
+                        "long prose\n".repeat(200)
+                    ),
+                ));
+                if index == 60 {
+                    fixture.append(&fixture.tool(false));
+                    fixture.append(&fixture.tool(true));
+                }
+            }
+            fixture.add_run("run", 0, None, false);
+            fixture.add_run("peer", 0, None, false);
+            fixture.end("run");
+            let mut native = fixture.command_for("follow", "run");
+            native.args(["--json", "--consumer", "timeline-parity"]);
+            if tools {
+                native.arg("--tools");
+            }
+            let native = native.output().unwrap();
+            assert_eq!(
+                native.status.code(),
+                Some(42),
+                "{}",
+                String::from_utf8_lossy(&native.stderr)
+            );
+            let native: Vec<Value> = rows(&String::from_utf8(native.stdout).unwrap())
+                .into_iter()
+                .filter_map(|row| row.get("item").cloned())
+                .collect();
+            let mut exchange = fixture.command("run");
+            exchange.args(["--follow", "--page"]);
+            if tools {
+                exchange.arg("--tools");
+            }
+            let exchange = exchange.output().unwrap();
+            assert!(exchange.status.success());
+            let expected: Vec<Value> = rows(&String::from_utf8(exchange.stdout).unwrap())
+                .into_iter()
+                .flat_map(|page| page["items"].as_array().cloned().unwrap_or_default())
+                .collect();
+            assert_eq!(native, expected, "{harness}, tools={tools}");
+            assert_eq!(native.len(), 40);
+            assert!(native.iter().any(|item| item["kind"] == "user"));
+            assert_eq!(native.iter().any(|item| item["kind"] == "tool-call"), tools);
+            assert!(native
+                .iter()
+                .filter_map(|item| item["text"].as_str())
+                .any(|text| text.len() > 2000));
+        }
+    }
+}
+
+/// Claim: a live native task and exchange --follow emit identical initial and
+/// appended items in either view. Rejects a follower that loses the append,
+/// repeats the initial page, clips text or ends before its final drain.
+#[test]
+fn native_follow_and_exchange_follow_append_the_same_timeline_items() {
+    for tools in [false, true] {
+        let fixture = Fixture::new("claude");
+        fixture.append(&fixture.message("initial", "assistant", "initial message"));
+        fixture.add_run("run", 0, None, true);
+        let native_path = fixture.root.join("native.jsonl");
+        let exchange_path = fixture.root.join("page.jsonl");
+        let mut native_cmd = fixture.command_for("follow", "run");
+        native_cmd.args(["--json", "--consumer", "live-parity"]);
+        let mut exchange_cmd = fixture.command("run");
+        exchange_cmd.args(["--follow", "--page"]);
+        if tools {
+            native_cmd.arg("--tools");
+            exchange_cmd.arg("--tools");
+        }
+        let mut native = Follower(
+            native_cmd
+                .stdout(fs::File::create(&native_path).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let mut exchange = Follower(
+            exchange_cmd
+                .stdout(fs::File::create(&exchange_path).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        await_text(&native_path, "initial message");
+        await_text(&exchange_path, "initial message");
+        fixture.append(&fixture.message("next-user", "user", "next prompt"));
+        fixture.append(&fixture.tool(false));
+        fixture.append(&fixture.tool(true));
+        fixture.append(&fixture.message(
+            "last",
+            "assistant",
+            &format!("{}final appended answer", "complete line\n".repeat(250)),
+        ));
+        await_text(&native_path, "final appended answer");
+        await_text(&exchange_path, "final appended answer");
+        fixture.end("run");
+        exchange.finish();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = native.0.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(42));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "native follow did not drain and end"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let actual: Vec<Value> = rows(&fs::read_to_string(native_path).unwrap())
+            .into_iter()
+            .filter_map(|row| row.get("item").cloned())
+            .collect();
+        let expected: Vec<Value> = rows(&fs::read_to_string(exchange_path).unwrap())
+            .into_iter()
+            .flat_map(|page| page["items"].as_array().cloned().unwrap_or_default())
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), if tools { 5 } else { 3 });
     }
 }

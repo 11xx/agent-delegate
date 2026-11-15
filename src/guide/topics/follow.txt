@@ -1,7 +1,7 @@
 NATIVE TASKS: ATTACH AND FOLLOW
 Harness adapters surface runs with native tasks:
   agent-delegate attach --caller-session SESSION [--caller-harness HARNESS] --consumer NAME [--follow]
-  agent-delegate follow HANDLE [--consumer NAME] [--json]
+  agent-delegate follow HANDLE [--consumer NAME] [--tools] [--json]
 attach emits agent-delegate-attach/1 JSON lines for live runs and unacknowledged
 terminal runs assigned to the matching explicit consumer, regardless of completion
 time. Terminal runs without an explicit consumer must have completed at or after
@@ -9,48 +9,36 @@ that adapter consumer's first attach, recorded by a persistent watermark.
 A held follow claim excludes the run for that adapter consumer. Each handle is
 emitted once per invocation with a native task title and exact follow argv.
 --follow watches new dispatches.
-follow interleaves the run's assistant messages with compact lifecycle
-progress. The shared exchange reader applies captured spans or its legacy
-attribution and advances through complete records without reparsing session
-history on each update. An update reads nothing while the recording's length
-and modification time are unchanged, and each other run of the store is
-checked for a shared session once per reader, again only when its meta.json
-changes. Sharing is settled from the run's recorded session id and captured
-boundary; only an abbreviated id that its boundary leaves open is resolved
-through the session stores, again on every update, since a recording added
-later can make it ambiguous. The store's session-keys/<handle> symlink names
-the backend and session id of the meta.json version it was taken from; a run
-whose current key cannot name the session is ruled out without reading its
-meta.json, and a reader records the key of any run whose key is missing or
-out of date. Claude recording lookup falls back to the file status
-locates when the observer's configured store cannot locate the run's session.
-Messages are sanitized, carry a time and role header,
-and retain at most 12 text lines or 2000 characters plus an elision marker.
-Legacy live sessions keep streaming through exclusive or estimated attribution.
-Missing sessions and pending confirmed turns print no failure notice. A failed
-exchange prints one sanitized, bounded reason; lifecycle progress continues.
-Terminal absence is reported when no messages were recorded. Lifecycle lines
-use source timestamps when present, and the event log drains after exchange
-reads before messages print. First output appears once before the first
-assistant message or when output activity is observed.
-Tool calls are coalesced at most once per 10 seconds. Counts flush before
-turn end when permitted; throttled counts for closed turns stay in the summary. Its header carries
-label, model#effort, backend, Arc change
-and repo. Observing termination drains the final exchange before the summary
-and consumer acknowledgement. The terminal summary carries status, duration, report, warnings
-and pending background work, plus retained automatic follow-up outcomes and
-rejection reasons. Terminal collection waits for queued automatic follow-up
-launch attempts. It acknowledges the named consumer (default
-collect) and exits using the terminal-kind mapping. An already terminal run
-prints only the summary. --json emits agent-delegate-follow/1 JSON lines; message rows
-carry kind=message, time, role and sanitized bounded text. The time is an
-RFC 3339 timestamp or null when unrecorded. Exchange absence has
-kind=exchange-unavailable with reason and text. A rerouted run has
-kind=forwarded with to, the run follow continues on. Lifecycle timestamp uses
-source time when present; first output derived from a message has seq=null. A per-run,
-per-consumer flock is held for the process lifetime; a stale file is not a
-live claim. Each adapter runs follow as its harness's native background task
-or extension task, with one agent-delegate process beneath that task.
+follow opens the newest 40 Timeline items and follows the subscription's
+items from there. Prose is the default: operator prompts and assistant
+messages, complete and terminal-safe. --tools adds reasoning, tool calls and
+results, exactly as exchange --tools selects them. It accepts the same
+captured, whole-conversation and estimated spans as exchange.
+Lifecycle observations retain log order and source timestamps, separately
+from recording order. Queue events carry reason and position. The streams
+have no shared transaction or total causal clock. Tool counts are coalesced
+at most once per ten seconds, flush at turn end when permitted, and retain
+closed turns' throttled counts in the summary. First output appears once.
+Unchanged recordings are not reread. New peer runs and their boundary
+notifications reopen an open Timeline span before its next read. Pending
+recordings remain pending; failed recordings emit a typed availability notice
+while lifecycle completion stays authoritative. An already terminal run
+replays its newest page or states the recording's absence before its summary.
+The final drain precedes the summary and consumer acknowledgement. Collection
+waits for queued automatic follow-up launch attempts. The summary carries
+status, duration, report path, warnings, pending background work, follow-up
+outcomes and usage. Terminal kind exited returns the child's status; every
+other terminal kind returns 126. A kindless legacy exit uses exited.
+--json emits agent-delegate-follow/1 lines. Conversation rows carry id,
+time (RFC 3339 or null), role, complete sanitized text and item (the typed
+Timeline item, including complete tool arguments/output). Kinds are message,
+thought, tool-call, tool-result and any additional kind Timeline names.
+header carries view; lifecycle carries event, seq, source timestamp, turn
+and retained data; note carries text. exchange-unavailable carries typed
+state, reason and text. forwarded carries to and follows that continuation.
+A per-run/per-consumer flock is held until completion or follower exit;
+a retained file alone is not a live claim. Stopping a follower cancels and
+acknowledges no unfinished work. Each harness runs it as a native task.
 activity records turn starts and ends, tool calls and results, messages and
 coalesced usage with bounded metadata; raw content stays in backend files.
 The oldest unanswered tool call, paired with results by call_id, emits stalled

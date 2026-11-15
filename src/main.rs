@@ -199,7 +199,7 @@ enum Command {
     Exchange(ExchangeArgs),
     /// Surface one run as a native task with progress and assistant messages.
     #[command(
-        after_help = "Harness adapters discover runs with attach and register follow as a native task. While live, follow interleaves sanitized assistant messages from the run-scoped exchange with lifecycle progress. Each message has a time and role header and at most 12 text lines or 2000 characters, plus an elision marker. Exchange reads advance through complete records, including legacy live sessions with unambiguous session-ID prefixes. A wake reads nothing of a recording whose length and modification time are unchanged, and each other run is checked for a shared session once per follower, except that an abbreviated session id its boundary leaves open is resolved through the stores on every wake. Missing sessions and pending turns print no failure notice; a failed exchange produces one bounded, sanitized reason while lifecycle progress continues. Lifecycle lines use source timestamps, and the event log drains after exchange reads before messages print. First output appears once before the first assistant message or when output activity is observed. Tool counts remain coalesced at most once per 10 seconds and flush before turn end when permitted; throttled counts for closed turns stay in the summary. --json emits agent-delegate-follow/1 lines, including message kind, time, role and bounded text. follow holds a consumer claim, drains the final exchange after observing termination, waits for queued automatic follow-up launch attempts, prints their outcomes and rejection reasons in the terminal summary, and acknowledges the consumer. It exits with the child's status for terminal kind exited (including legacy kindless records), or 126 for every other terminal kind, including cancelled, executor-lost and launch-failed. Summary and JSON status remain the child's status. A hosted run is followed by reading its provider session every --poll-seconds with the adapter's session observe: a header, a line per kept observe answer, then the terminal summary and the consumer's acknowledgement. It exits 0 for turn-ended, 1 for turn-failed and 126 for archived, refused and not-created, and 69 with an unobservable line when the run cannot be observed."
+        after_help = "Harness adapters discover runs with attach and run follow as a native task. follow reads the newest 40 Timeline items and then the subscription's new items: operator prompts and assistant messages by default, complete and terminal-safe. --tools adds reasoning, tool calls and results, exactly as exchange --tools selects them. Lifecycle observations retain log order separately from recording order. Queued events include reason and position. Unchanged recordings are not read again. Failed recordings produce a typed availability notice while lifecycle completion remains authoritative. The final timeline drain precedes the summary, queued automatic follow-up outcomes and acknowledgement. --json emits agent-delegate-follow/1 lines with typed item data. Terminal kind exited returns the child's status; other terminal kinds return 126. Hosted runs use provider observations every --poll-seconds, returning 0 for turn-ended, 1 for turn-failed, 126 for archived/refused/not-created and 69 for unobservable."
     )]
     Follow(NativeFollowArgs),
     /// Discover live and pending terminal runs needing native harness tasks.
@@ -1062,6 +1062,9 @@ struct NativeFollowArgs {
     /// Emit agent-delegate-follow/1 JSON lines instead of compact text.
     #[arg(long)]
     json: bool,
+    /// Include reasoning, tool calls and tool results.
+    #[arg(long)]
+    tools: bool,
     #[command(flatten)]
     hosted: HostedWatchArgs,
 }
@@ -1806,13 +1809,14 @@ fn run_cli() -> Result<Option<i32>> {
             if hosted_meta(&paths).is_none() {
                 refuse_hosted_options(&paths.handle, &args.hosted)?;
             }
-            agent_delegate::follow::follow(
+            agent_delegate::follow::follow_in_view(
                 &store,
                 &paths.handle,
                 &args.consumer,
                 args.json,
                 &mut CliStdout::lock(),
                 args.hosted.options(),
+                agent_delegate::timeline::View::tools(args.tools),
             )
             .map(Some)
         }

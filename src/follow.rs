@@ -8,9 +8,11 @@ use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 use crate::events::{self, EventMonitor, RunEvent};
-use crate::exchange::{self, Body, Entry, Limits, RunCursor, Speaker, Stores};
+use crate::exchange::{self, Stores};
 use crate::hosted::HostedState;
 use crate::hosted_watch;
+use crate::subscription::{Item as Observation, Options, Outcome, Subscription};
+use crate::timeline::{self, Timeline, View};
 use crate::{RunMeta, RunPaths, RunStore};
 
 pub const FOLLOW_SCHEMA: &str = "agent-delegate-follow/1";
@@ -241,6 +243,15 @@ impl Progress {
                 self.closed_turns.insert(self.turn);
                 format!("turn {} ended", self.turn)
             }
+            "dispatched" => "dispatched".into(),
+            "admission-queued" => format!(
+                "queued #{} · {}",
+                event.data["position"],
+                event.data["reason"]
+                    .as_str()
+                    .unwrap_or("waiting for admission")
+            ),
+            "admission-admitted" => "admitted".into(),
             "started" => "started".into(),
             "stalled" => "stalled".into(),
             "stall-cleared" => "stall cleared".into(),
@@ -256,7 +267,7 @@ impl Progress {
             json_output,
             "lifecycle",
             &event.handle,
-            json!({"event": kind, "seq": event.seq, "timestamp": event_time(event), "turn": self.turn}),
+            json!({"event": kind, "seq": event.seq, "timestamp": event_time(event), "turn": self.turn,"data":event.data}),
             &text,
         )
     }
@@ -275,88 +286,31 @@ fn event_time(event: &RunEvent) -> chrono::DateTime<chrono::Utc> {
         .map_or(event.ts, |time| time.with_timezone(&chrono::Utc))
 }
 
-const MESSAGE_LINES: usize = 12;
-const MESSAGE_CHARS: usize = 2000;
-
-#[derive(Default)]
-struct Messages {
-    cursor: RunCursor,
-    seen: BTreeSet<String>,
-    unavailable: bool,
-}
-
-impl Messages {
-    fn read(
-        &mut self,
-        stores: &Stores,
-        paths: &RunPaths,
-        out: &mut impl Write,
-        json_output: bool,
-    ) -> Result<Vec<Entry>> {
-        let limits = Limits {
-            tail: usize::MAX,
-            message_chars: MESSAGE_CHARS,
-        };
-        match stores.read_updates(paths, limits, &mut self.cursor) {
-            Ok(exchange) => Ok(exchange
-                .entries
-                .into_iter()
-                .filter(|entry| {
-                    matches!(&entry.body, Body::Message(message) if message.speaker == Speaker::Assistant)
-                        && self.seen.insert(entry.id.clone())
-                })
-                .collect()),
-            Err(error) => {
-                let terminal_without_messages = paths.read_exit()?.is_some() && self.seen.is_empty();
-                if !self.unavailable && (!exchange::is_pending(&error) || terminal_without_messages) {
-                    let reason: String = exchange::collapse(&format!("{error:#}")).chars().take(240).collect();
-                    let text = format!("exchange unavailable: {reason}");
-                    emit(
-                        out,
-                        json_output,
-                        "exchange-unavailable",
-                        &paths.handle,
-                        json!({"text":text,"reason":reason}),
-                        &text,
-                    )?;
-                    self.unavailable = true;
-                }
-                Ok(Vec::new())
-            }
-        }
-    }
-}
-
-fn message(out: &mut impl Write, json_output: bool, handle: &str, entry: &Entry) -> Result<()> {
-    let Body::Message(message) = &entry.body else {
-        return Ok(());
+fn timeline_item(
+    out: &mut impl Write,
+    json_output: bool,
+    handle: &str,
+    item: &timeline::Item,
+    text: &mut crate::exchange_cli::Text,
+) -> Result<()> {
+    let rendered = text.render(item);
+    let role = match item.kind.as_str() {
+        "user" => "operator",
+        other => other,
     };
-    let safe = exchange::sanitize(&message.text);
-    let clipped: String = safe.chars().take(MESSAGE_CHARS).collect();
-    let mut lines = clipped.lines();
-    let mut text = lines
-        .by_ref()
-        .take(MESSAGE_LINES)
-        .collect::<Vec<_>>()
-        .join("\n");
-    if lines.next().is_some() || safe.chars().count() > MESSAGE_CHARS || message.omitted_chars > 0 {
-        text.push_str("\n… [message elided]");
-    }
-    let time = entry.ts.map(|ts| ts.to_rfc3339());
+    let kind = match item.kind.as_str() {
+        "user" | "assistant" => "message",
+        "reasoning" => "thought",
+        other => other,
+    };
     emit(
         out,
         json_output,
-        "message",
+        kind,
         handle,
-        json!({"time":time,"role":message.speaker.label(),"text":text}),
-        &format!(
-            "{} · {}\n{text}",
-            entry
-                .ts
-                .map(|ts| ts.format("%H:%M:%S").to_string())
-                .unwrap_or_else(|| "unknown time".into()),
-            message.speaker.label()
-        ),
+        json!({"id":item.id, "time":item.ts, "role":role,
+            "text":exchange::sanitize(&item.text), "item":item}),
+        &rendered,
     )
 }
 
@@ -436,6 +390,27 @@ pub fn follow(
     out: &mut impl Write,
     hosted: hosted_watch::WatchOptions,
 ) -> Result<i32> {
+    follow_in_view(
+        store,
+        handle,
+        consumer,
+        json_output,
+        out,
+        hosted,
+        View::Prose,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn follow_in_view(
+    store: &RunStore,
+    handle: &str,
+    consumer: &str,
+    json_output: bool,
+    out: &mut impl Write,
+    hosted: hosted_watch::WatchOptions,
+    view: View,
+) -> Result<i32> {
     let paths = store.paths(handle)?;
     if paths
         .read_meta()
@@ -449,174 +424,186 @@ pub fn follow(
         consumer,
         json_output,
         out,
-        &mut Stores::from_env(),
+        Stores::from_env(),
+        view,
     )
 }
 
-/// Where following one run ended.
-enum Step {
-    /// The run's end, with the follow's exit status.
-    Ended(i32),
-    /// The run was rerouted; the work continues in this run.
-    Forwarded(String),
-}
-
+/// Follow the same newest page and subsequent items as `exchange --follow`.
+/// Lifecycle observations remain a separate status stream.
 fn follow_with_stores(
     store: &RunStore,
     handle: &str,
     consumer: &str,
     json_output: bool,
     out: &mut impl Write,
-    stores: &mut Stores,
+    stores: Stores,
+    view: View,
 ) -> Result<i32> {
-    let mut handle = handle.to_owned();
+    let mut paths = store.paths(handle)?;
+    let mut claims = vec![claim(&paths, consumer)?];
+    let mut meta = paths.read_meta()?;
+    let mut progress = Progress::default();
+    let mut text = crate::exchange_cli::Text::default();
+    let mut options = Options::timeline(view);
+    let mut initial_items = Vec::new();
+    if let Ok(reader) = Timeline::run(&stores, &paths, view) {
+        if let Ok(page) = reader.newest(timeline::PAGE_ITEMS) {
+            initial_items = page.items;
+            options = options.from_mark(page.end);
+        }
+    }
+    let already_terminal = paths.read_exit()?.is_some();
+    if !already_terminal {
+        let arc = meta.arc.as_ref().and_then(|arc| arc.change.as_deref());
+        emit(
+            out,
+            json_output,
+            "header",
+            handle,
+            json!({"label":meta.label,"model":crate::route::named(&meta.route.model),
+                "effort":crate::route::named(&meta.route.effort),"unrouted":meta.route.unrouted,
+                "backend":meta.backend,"arc_change":arc,"repo":meta.repo,"view":view}),
+            &format!(
+                "{} · {} · {}\nArc change: {} · repo: {}",
+                meta.label,
+                route_shown(&meta.route),
+                meta.backend,
+                arc.unwrap_or("none"),
+                meta.repo.display()
+            ),
+        )?;
+    }
+    let mut subscription = Subscription::open(paths.clone(), stores, options, None)?;
+    let mut failed = false;
+    let mut unavailable_notice = false;
+    let mut first_tools = None;
+    let mut event_seq = 0;
     loop {
-        match follow_one(store, &handle, consumer, json_output, out, stores)? {
-            Step::Ended(status) => return Ok(status),
-            Step::Forwarded(next) => {
+        let observation = subscription.next(Duration::from_millis(250));
+        if !matches!(observation, Some(Observation::Event(_))) {
+            for item in std::mem::take(&mut initial_items) {
+                if item.is_assistant() && !already_terminal {
+                    progress.first_output(out, json_output, &paths.handle, item.ts, None)?;
+                }
+                timeline_item(out, json_output, &paths.handle, &item, &mut text)?;
+            }
+        }
+        match observation {
+            Some(Observation::Timeline(item)) => {
+                if item.is_assistant() {
+                    progress.first_output(out, json_output, &paths.handle, item.ts, None)?;
+                }
+                timeline_item(out, json_output, &paths.handle, &item, &mut text)?;
+            }
+            Some(Observation::Event(event)) => {
+                event_seq = event.seq;
+                if !already_terminal && !events::is_terminal(&event.kind) {
+                    progress.event(out, json_output, &event)?;
+                    if progress.has_active_tools() {
+                        first_tools.get_or_insert_with(Instant::now);
+                    } else {
+                        first_tools = None;
+                    }
+                }
+            }
+            Some(Observation::Note(note)) => {
+                emit(
+                    out,
+                    json_output,
+                    "note",
+                    &paths.handle,
+                    json!({"text":note}),
+                    &format!("({})", exchange::sanitize(&note)),
+                )?;
+            }
+            Some(Observation::Unreadable(state)) => {
+                // A missing live recording can still appear before the run ends.
+                if !state.is_pending() {
+                    unavailable_notice = true;
+                    emit(
+                        out,
+                        json_output,
+                        "exchange-unavailable",
+                        &paths.handle,
+                        json!({"state":state.state(),"reason":state.reason(),"text":format!("exchange unavailable: {state}")}),
+                        &format!(
+                            "exchange unavailable: {}",
+                            exchange::sanitize(&state.to_string())
+                        ),
+                    )?;
+                }
+            }
+            Some(Observation::Forwarded { from, to }) => {
+                paths = store.paths(&to)?;
+                claims.push(claim(&paths, consumer)?);
+                meta = paths.read_meta()?;
+                progress = Progress::default();
+                text = crate::exchange_cli::Text::default();
                 emit(
                     out,
                     json_output,
                     "forwarded",
-                    &handle,
-                    json!({"to": next}),
-                    &format!("{handle} was rerouted; following {next}"),
+                    &from,
+                    json!({"to":to}),
+                    &format!("{from} was rerouted; following {to}"),
                 )?;
-                handle = next;
             }
-        }
-    }
-}
-
-/// The run an ended run's work continues in, once a forward of it settles.
-fn continued(store: &RunStore, paths: &RunPaths) -> Result<Option<String>> {
-    Ok(crate::reroute::continuation(store, paths, None)?.map(|next| next.handle))
-}
-
-fn follow_one(
-    store: &RunStore,
-    handle: &str,
-    consumer: &str,
-    json_output: bool,
-    out: &mut impl Write,
-    stores: &mut Stores,
-) -> Result<Step> {
-    let paths = store.paths(handle)?;
-    let _claim = claim(&paths, consumer)?;
-    let monitor = EventMonitor::new(&store.runs_dir())?;
-    monitor.watch(&paths.dir)?;
-    let meta = paths.read_meta()?;
-    let initial = events::read(&paths)?;
-    let mut progress = Progress::default();
-    if let Some(terminal) = initial
-        .iter()
-        .find(|event| events::is_terminal(&event.kind))
-    {
-        if let Some(next) = continued(store, &paths)? {
-            return Ok(Step::Forwarded(next));
-        }
-        let status = summary(out, stores, &paths, &meta, terminal, &progress, json_output)?;
-        crate::delivery::take(&paths, consumer, "follow")?;
-        return Ok(Step::Ended(status));
-    }
-    let arc = meta.arc.as_ref().and_then(|arc| arc.change.as_deref());
-    emit(
-        out,
-        json_output,
-        "header",
-        handle,
-        json!({"label": meta.label, "model": crate::route::named(&meta.route.model),
-            "effort": crate::route::named(&meta.route.effort), "unrouted": meta.route.unrouted,
-            "backend": meta.backend, "arc_change": arc, "repo": meta.repo}),
-        &format!(
-            "{} · {} · {}\nArc change: {} · repo: {}",
-            meta.label,
-            route_shown(&meta.route),
-            meta.backend,
-            arc.unwrap_or("none"),
-            meta.repo.display()
-        ),
-    )?;
-    let mut cursor = Cursor::default();
-    let mut messages = Messages::default();
-    let mut first_tools = None;
-    loop {
-        let _ = crate::reconcile_lost_executor(&paths);
-        // Recover a terminal event published separately from its exit record.
-        if paths.exit.exists() {
-            events::read(&paths)?;
-        }
-        stores.reopen();
-        let mut entries = messages.read(stores, &paths, out, json_output)?;
-        entries.sort_by_key(|entry| entry.ts);
-        let mut batch = Vec::new();
-        if paths.events.exists() {
-            while let Some(event) = cursor.next(&paths)? {
-                batch.push(event);
-            }
-        } else {
-            batch = events::read(&paths)?
-                .into_iter()
-                .filter(|event| event.seq > cursor.seq)
-                .collect();
-            if let Some(last) = batch.last() {
-                cursor.seq = last.seq;
-            }
-        }
-        batch.sort_by_key(|event| (event_time(event), event.seq));
-        let mut entries = entries.into_iter().peekable();
-        for event in batch {
-            let time = event_time(&event);
-            let closes_turn = events::is_terminal(&event.kind)
-                || event.kind == "turn-end"
-                || event.data["type"] == "turn-end";
-            while entries.peek().is_some_and(|entry| {
-                entry
-                    .ts
-                    .is_none_or(|ts| ts < time || (ts == time && closes_turn))
-            }) {
-                let entry = entries.next().unwrap();
-                progress.first_output(out, json_output, handle, entry.ts, None)?;
-                message(out, json_output, handle, &entry)?;
-            }
-            if events::is_terminal(&event.kind) {
-                for entry in entries {
-                    progress.first_output(out, json_output, handle, entry.ts, None)?;
-                    message(out, json_output, handle, &entry)?;
+            Some(Observation::Terminal(Outcome::Failed { reason })) => {
+                if !unavailable_notice {
+                    emit(
+                        out,
+                        json_output,
+                        "exchange-unavailable",
+                        &paths.handle,
+                        json!({"state":"failed","reason":reason,"text":reason}),
+                        &format!("exchange unavailable: {}", exchange::sanitize(&reason)),
+                    )?;
+                    unavailable_notice = true;
                 }
-                let mut final_entries = messages.read(stores, &paths, out, json_output)?;
-                final_entries.sort_by_key(|entry| entry.ts);
-                for entry in final_entries {
-                    progress.first_output(out, json_output, handle, entry.ts, None)?;
-                    message(out, json_output, handle, &entry)?;
+                if paths.read_exit()?.is_none() {
+                    if failed {
+                        bail!("{reason}");
+                    }
+                    failed = true;
+                    // The lifecycle still owns completion when the recording fails.
+                    subscription = Subscription::open(
+                        paths.clone(),
+                        Stores::from_env(),
+                        Options::event_log(event_seq),
+                        None,
+                    )?;
+                    continue;
                 }
-                progress.tools(out, json_output, handle)?;
-                if let Some(next) = continued(store, &paths)? {
-                    return Ok(Step::Forwarded(next));
-                }
-                let status = summary(out, stores, &paths, &meta, &event, &progress, json_output)?;
-                crate::delivery::take(&paths, consumer, "follow")?;
-                return Ok(Step::Ended(status));
+                break;
             }
-            progress.event(out, json_output, &event)?;
-            if progress.has_active_tools() {
-                first_tools.get_or_insert_with(Instant::now);
-            } else {
-                first_tools = None;
-            }
-        }
-        for entry in entries {
-            progress.first_output(out, json_output, handle, entry.ts, None)?;
-            message(out, json_output, handle, &entry)?;
+            Some(Observation::Terminal(Outcome::Ended { .. })) => break,
+            None => {}
         }
         if first_tools.is_some_and(|first: Instant| first.elapsed() >= TOOL_INTERVAL) {
-            progress.tools(out, json_output, handle)?;
+            progress.tools(out, json_output, &paths.handle)?;
             if !progress.has_active_tools() {
                 first_tools = None;
             }
         }
-        monitor.wait_until(Some(Instant::now() + Duration::from_secs(1)))?;
     }
+    progress.tools(out, json_output, &paths.handle)?;
+    let all = events::read(&paths)?;
+    let terminal = all
+        .iter()
+        .find(|event| events::is_terminal(&event.kind))
+        .context("terminal run has no terminal event")?;
+    let status = summary(
+        out,
+        &Stores::from_env(),
+        &paths,
+        &meta,
+        terminal,
+        &progress,
+        json_output,
+    )?;
+    crate::delivery::take(&paths, consumer, "follow")?;
+    Ok(status)
 }
 
 /// Follow a hosted run: a line per kept observe answer until a final state,
@@ -971,148 +958,5 @@ mod tests {
             progress.calls,
             BTreeMap::from([(1, BTreeMap::from([("read".into(), 1)]))])
         );
-    }
-}
-
-#[cfg(test)]
-mod final_drain_tests {
-    use super::*;
-    use agent_tapes_core::{backend, model};
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    struct FinishingRecording {
-        backend: backend::claude::ClaudeBackend,
-        paths: RunPaths,
-        recording: PathBuf,
-        finished: AtomicBool,
-    }
-
-    impl backend::Backend for FinishingRecording {
-        fn harness(&self) -> &'static str {
-            "claude"
-        }
-        fn available(&self) -> bool {
-            self.backend.available()
-        }
-        fn list(&self, query: &backend::Query) -> Result<backend::Listing> {
-            self.backend.list(query)
-        }
-        fn locate(&self, id: &str) -> Result<Option<model::Session>> {
-            self.backend.locate(id)
-        }
-        fn kinds(&self) -> model::KindDeclaration {
-            self.backend.kinds()
-        }
-        fn transcript(&self, session: &model::Session, tail: usize) -> Result<model::Transcript> {
-            let snapshot = self.backend.transcript(session, tail)?;
-            if !self.finished.swap(true, Ordering::SeqCst) {
-                OpenOptions::new()
-                    .append(true)
-                    .open(&self.recording)?
-                    .write_all(record("final assistant message").as_bytes())?;
-                self.paths.write_exit(&crate::ExitRecord {
-                    kind: Some("exited".into()),
-                    signal: None,
-                    status: 0,
-                    end_timestamp: chrono::Utc::now(),
-                    reason: None,
-                })?;
-                events::read(&self.paths)?;
-            }
-            Ok(snapshot)
-        }
-    }
-
-    fn record(text: &str) -> String {
-        format!(
-            "{}\n",
-            json!({"type":"assistant","sessionId":"fixture-session","uuid":text,
-            "timestamp":chrono::Utc::now(),"cwd":"/fixtures/project",
-            "message":{"role":"assistant","content":[{"type":"text","text":text}]}})
-        )
-    }
-
-    fn assert_final_drain(json_output: bool) {
-        {
-            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
-                "target/follow-final-drain-{}-{json_output}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&root);
-            let store = RunStore::new(root.join("state"));
-            let paths = store.create_run(Some("final-drain"), "claude").unwrap();
-            let project = root.join("recordings/project");
-            fs::create_dir_all(&project).unwrap();
-            let recording = project.join("fixture-session.jsonl");
-            fs::write(&recording, record("initial assistant message")).unwrap();
-            let time = chrono::Utc::now();
-            fs::write(&paths.meta, json!({
-                "route":{"backend":"claude","model":"fixture-model","provider":"fixture","profile":"implement","effort":"low","route_version":"fixture","stability":"stable"},
-                "backend":"claude","mode":"resume","program":"claude","argv":[],"cwd":"/fixtures/project",
-                "brief_path":paths.brief,"brief_source":"fixture","label":"final-drain","session_id":"fixture-session",
-                "pid":std::process::id(),"start_timestamp":time,"first_output_deadline":time
-            }).to_string()).unwrap();
-            events::append(&paths, "dispatched", json!({})).unwrap();
-            let mut stores = Stores::with_backend(Box::new(FinishingRecording {
-                backend: backend::claude::ClaudeBackend::new(root.join("recordings")),
-                paths: paths.clone(),
-                recording,
-                finished: AtomicBool::new(false),
-            }));
-            let mut output = Vec::new();
-            assert_eq!(
-                follow_with_stores(
-                    &store,
-                    &paths.handle,
-                    "fixture-consumer",
-                    json_output,
-                    &mut output,
-                    &mut stores
-                )
-                .unwrap(),
-                0
-            );
-            let output = String::from_utf8(output).unwrap();
-            assert!(output.contains("final assistant message"), "{output}");
-            if json_output {
-                let rows: Vec<Value> = output
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect();
-                let messages: Vec<_> = rows
-                    .iter()
-                    .filter(|row| row["kind"] == "message")
-                    .map(|row| row["text"].as_str().unwrap())
-                    .collect();
-                assert_eq!(
-                    messages,
-                    ["initial assistant message", "final assistant message"]
-                );
-                assert_eq!(rows.last().unwrap()["kind"], "summary");
-            } else {
-                assert!(
-                    output.find("initial assistant message").unwrap()
-                        < output.find("final assistant message").unwrap()
-                );
-                assert!(
-                    output.find("final assistant message").unwrap()
-                        < output.find("status:").unwrap()
-                );
-            }
-            assert!(events::pending(&paths, "fixture-consumer")
-                .unwrap()
-                .is_none());
-            fs::remove_dir_all(root).unwrap();
-        }
-    }
-    #[test]
-    fn terminal_after_exchange_snapshot_drains_text_before_summary_and_ack() {
-        assert_final_drain(false);
-    }
-
-    #[test]
-    fn terminal_after_exchange_snapshot_drains_json_before_summary_and_ack() {
-        assert_final_drain(true);
     }
 }

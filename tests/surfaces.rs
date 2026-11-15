@@ -612,8 +612,16 @@ fn await_text(path: &Path, needle: &str) {
     {
         assert!(
             Instant::now() < deadline,
-            "missing {needle} in {}",
-            path.display()
+            "missing {needle} in {}: {:?}",
+            path.display(),
+            fs::read_to_string(path)
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains("unavailable")
+                    || line.starts_with("turn ")
+                    || line.contains("forwarded"))
+                .take(20)
+                .collect::<Vec<_>>()
         );
         thread::sleep(Duration::from_millis(20));
     }
@@ -727,6 +735,11 @@ fn native_follow_terminal_json_is_immediate_and_versioned() {
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(rows.iter().any(|row| row["kind"] == "exchange-unavailable"));
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|row| row["kind"] == "summary")
         .collect();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["schema"], "agent-delegate-follow/1");
@@ -1106,7 +1119,7 @@ fn exchange_record(harness: &str, id: &str, text: &str) -> String {
 }
 
 #[test]
-fn native_follow_recorded_messages_are_ordered_sanitized_bounded_and_scoped() {
+fn native_follow_recorded_messages_are_ordered_sanitized_complete_and_scoped() {
     use std::io::Write;
     for harness in ["claude", "codex"] {
         for json_output in [false, true] {
@@ -1266,7 +1279,9 @@ fn native_follow_recorded_messages_are_ordered_sanitized_bounded_and_scoped() {
                 "{text}"
             );
             assert!(
-                text.contains("…") && !text.contains("detail 99") && !text.contains("wide-end"),
+                text.contains("detail 99")
+                    && text.contains("wide-end")
+                    && !text.contains("[message elided]"),
                 "{text}"
             );
             assert!(
@@ -1300,7 +1315,7 @@ fn native_follow_recorded_messages_are_ordered_sanitized_bounded_and_scoped() {
                     assert_eq!(row["schema"], "agent-delegate-follow/1");
                     assert_eq!(row["role"], "assistant");
                     assert!(row["time"].is_string());
-                    assert!(row["text"].as_str().unwrap().lines().count() <= 13);
+                    assert!(!row["text"].as_str().unwrap().contains("[message elided]"));
                 }
             } else {
                 assert_eq!(text.matches("intermediate").count(), 1);
@@ -1356,9 +1371,7 @@ fn native_follow_unavailable_exchange_notice_is_once() {
         let text = fs::read_to_string(&output_path).unwrap();
         assert_eq!(text.matches("exchange unavailable").count(), 1);
         assert!(
-            text.contains(
-                "exchange unavailable: run recording was truncated or its boundary is invalid"
-            ),
+            text.contains("exchange unavailable: the run's recording was replaced"),
             "{text}"
         );
         assert!(text.contains("exited"));
@@ -1372,124 +1385,16 @@ fn native_follow_unavailable_exchange_notice_is_once() {
                 .filter(|row| row["kind"] == "exchange-unavailable")
                 .collect();
             assert_eq!(notices.len(), 1);
-            assert_eq!(
-                notices[0]["reason"],
-                "run recording was truncated or its boundary is invalid"
-            );
+            assert_eq!(notices[0]["state"], "replaced");
             assert_eq!(notices[0]["schema"], "agent-delegate-follow/1");
         }
     }
 }
 
 #[test]
-fn follow_exchange_cursor_advances_only_through_complete_records() {
-    use agent_delegate::exchange::{Body, Limits, RunCursor, Stores};
-    use std::io::Write;
-    for (harness, legacy) in [
-        ("claude", false),
-        ("claude", true),
-        ("codex", false),
-        ("codex", true),
-    ] {
-        let fixture = Fixture::new();
-        let gate = fixture.root.join("follow-gate");
-        let handle = fixture.launch(&[], Some(&gate));
-        let paths = fixture.paths(&handle);
-        let root = fixture.root.join("recordings");
-        fs::create_dir_all(root.join("fixture")).unwrap();
-        let id = "00000000-0000-4000-8000-000000000002";
-        let recording = root.join(if harness == "codex" {
-            format!("fixture/rollout-2026-01-01T10-00-00-{id}.jsonl")
-        } else {
-            format!("fixture/{id}.jsonl")
-        });
-        let header = if harness == "codex" {
-            format!(
-                "{}\n",
-                json!({"type":"session_meta", "timestamp":chrono::Utc::now().to_rfc3339(), "payload":{"id":id,"cwd":"/fixtures/project"}})
-            )
-        } else {
-            String::new()
-        };
-        let first = header + &exchange_record(harness, id, "first message");
-        fs::write(&recording, &first).unwrap();
-        paths
-            .modify_meta(|meta| {
-                meta.backend = harness.into();
-                meta.session_id = Some(id.into());
-            })
-            .unwrap();
-        if legacy {
-            fs::remove_file(paths.dir.join("exchange-boundary.json")).unwrap();
-        } else {
-            fs::write(paths.dir.join("exchange-boundary.json"), json!({
-                "schema":"agent-delegate-exchange-boundary/1", "backend":harness, "session_id":id,
-                "path":recording,"offset":0
-            }).to_string()).unwrap();
-        }
-        let stores = Stores::rooted(harness, &root).unwrap();
-        let mut cursor = RunCursor::default();
-        let initial = stores
-            .read_updates(&paths, Limits::default(), &mut cursor)
-            .unwrap();
-        assert!(initial.entries.iter().any(
-            |entry| matches!(&entry.body, Body::Message(message) if message.text == "first message")
-        ));
-        let second = exchange_record(harness, id, "second message");
-        let split = second.len() / 2;
-        fs::OpenOptions::new()
-            .append(true)
-            .open(&recording)
-            .unwrap()
-            .write_all(&second.as_bytes()[..split])
-            .unwrap();
-        assert!(stores
-            .read_updates(&paths, Limits::default(), &mut cursor)
-            .is_err());
-        // Consumed source bytes are never decoded again. This timestamp would
-        // terminate a fresh span scan before it reached the second message.
-        let poisoned = first.replace("\"timestamp\":\"2026", "\"timestamp\":\"9999");
-        assert_eq!(first.len(), poisoned.len());
-        fs::write(&recording, poisoned + &second[..split]).unwrap();
-        if !legacy {
-            let boundary_path = paths.dir.join("exchange-boundary.json");
-            let mut boundary: Value =
-                serde_json::from_slice(&fs::read(&boundary_path).unwrap()).unwrap();
-            boundary["ended_at"] = json!(chrono::Utc::now() + chrono::Duration::seconds(60));
-            fs::write(boundary_path, boundary.to_string()).unwrap();
-        }
-        fs::OpenOptions::new()
-            .append(true)
-            .open(&recording)
-            .unwrap()
-            .write_all(&second.as_bytes()[split..])
-            .unwrap();
-        let next = stores
-            .read_updates(&paths, Limits::default(), &mut cursor)
-            .unwrap();
-        let messages: Vec<_> = next
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                if let Body::Message(message) = &entry.body {
-                    Some(&message.text)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        assert_eq!(messages, [&"second message".to_string()]);
-        assert!(stores
-            .read_updates(&paths, Limits::default(), &mut cursor)
-            .is_err());
-        fs::write(&gate, "").unwrap();
-        fixture.finish(&handle);
-    }
-}
-
-#[test]
 fn legacy_claude_dot_directory_uses_status_recording() {
-    use agent_delegate::exchange::{Body, Limits, RunCursor, Stores};
+    use agent_delegate::exchange::Stores;
+    use agent_delegate::timeline::{Timeline, View};
     use std::io::Write;
     if std::env::var_os("EXCHANGE_DOT_DIRECTORY_CHILD").is_none() {
         let fixture = Fixture::new();
@@ -1561,46 +1466,34 @@ fn legacy_claude_dot_directory_uses_status_recording() {
     );
     let stores = Stores::from_env();
     assert!(stores.session_file("claude", id).is_none());
-    let texts = |exchange: agent_delegate::exchange::Exchange| {
-        exchange
-            .entries
-            .into_iter()
-            .filter_map(|entry| {
-                if let Body::Message(message) = entry.body {
-                    Some(message.text)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-    };
-    let full = stores.read_run(&paths, Limits::default());
-    let mut cursor = RunCursor::default();
-    let initial = stores.read_updates(&paths, Limits::default(), &mut cursor);
-    assert!(
-        full.is_ok() && initial.is_ok(),
-        "read_run: {:?}; read_updates: {:?}",
-        full.as_ref().err(),
-        initial.as_ref().err()
+    let reader = Timeline::run(&stores, &paths, View::Prose).unwrap();
+    assert!(matches!(
+        reader.scope(),
+        agent_delegate::timeline::Scope::Conversation | agent_delegate::timeline::Scope::Run
+    ));
+    let initial = reader.newest(40).unwrap();
+    assert_eq!(
+        initial
+            .items
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect::<Vec<_>>(),
+        ["legacy dot-directory message"]
     );
-    let full = full.unwrap();
-    assert!(!full.estimated);
-    assert_eq!(texts(full), ["legacy dot-directory message"]);
-    let initial = initial.unwrap();
-    assert!(!initial.estimated);
-    assert_eq!(texts(initial), ["legacy dot-directory message"]);
+    let mark = initial.end;
     fs::OpenOptions::new()
         .append(true)
         .open(&recording)
         .unwrap()
         .write_all(record("appended dot-directory message").as_bytes())
         .unwrap();
+    let appended = reader.after(Some(&mark), 40).unwrap();
     assert_eq!(
-        texts(
-            stores
-                .read_updates(&paths, Limits::default(), &mut cursor)
-                .unwrap()
-        ),
+        appended
+            .items
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect::<Vec<_>>(),
         ["appended dot-directory message"]
     );
     fs::write(&gate, "").unwrap();
@@ -1609,7 +1502,8 @@ fn legacy_claude_dot_directory_uses_status_recording() {
 
 #[test]
 fn legacy_live_app_server_exchange_keeps_growing() {
-    use agent_delegate::exchange::{Body, Limits, RunCursor, Stores};
+    use agent_delegate::exchange::Stores;
+    use agent_delegate::timeline::{Timeline, View};
     use std::io::Write;
     for shared in [false, true] {
         let fixture = Fixture::new();
@@ -1651,11 +1545,12 @@ fn legacy_live_app_server_exchange_keeps_growing() {
             fs::remove_file(peer_paths.dir.join("exchange-boundary.json")).unwrap();
         }
         let stores = Stores::rooted("codex", &root).unwrap();
-        let mut cursor = RunCursor::default();
-        let initial = stores
-            .read_updates(&paths, Limits::default(), &mut cursor)
-            .unwrap();
-        assert_eq!(initial.estimated, shared);
+        let reader = Timeline::run(&stores, &paths, View::Prose).unwrap();
+        assert_eq!(
+            reader.scope() == agent_delegate::timeline::Scope::Estimated,
+            shared
+        );
+        let mut mark = reader.newest(40).unwrap().end;
         for index in 0..5 {
             let text = format!("legacy update {index}");
             fs::OpenOptions::new()
@@ -1664,22 +1559,16 @@ fn legacy_live_app_server_exchange_keeps_growing() {
                 .unwrap()
                 .write_all(exchange_record("codex", id, &text).as_bytes())
                 .unwrap();
-            let update = stores
-                .read_updates(&paths, Limits::default(), &mut cursor)
-                .unwrap();
-            assert_eq!(update.estimated, shared);
-            let messages: Vec<_> = update
-                .entries
-                .into_iter()
-                .filter_map(|entry| {
-                    if let Body::Message(message) = entry.body {
-                        Some(message.text)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            assert_eq!(messages, [text]);
+            let update = reader.after(Some(&mark), 40).unwrap();
+            mark = update.end;
+            assert_eq!(
+                update
+                    .items
+                    .iter()
+                    .map(|item| item.text.as_str())
+                    .collect::<Vec<_>>(),
+                [text]
+            );
         }
         let output_path = fixture.root.join("growing-legacy-output");
         let mut child = fixture
@@ -1847,7 +1736,7 @@ fn native_follow_waits_for_a_recording_that_appears_after_startup() {
 }
 
 #[test]
-fn native_follow_merges_source_time_and_closes_tool_counts_before_turn_end() {
+fn native_follow_keeps_lifecycle_order_separate_from_recording_order() {
     let fixture = Fixture::new();
     let gate = fixture.root.join("follow-gate");
     let handle = fixture.launch(&[], Some(&gate));
@@ -1898,22 +1787,14 @@ fn native_follow_merges_source_time_and_closes_tool_counts_before_turn_end() {
     fs::write(&gate, "").unwrap();
     assert!(child.wait().unwrap().success());
     let text = fs::read_to_string(output_path).unwrap();
-    let order = [
-        "turn 1 started",
-        "first output",
-        "timeline intermediate",
-        "timeline final",
-        "1 calls (read 1)",
-        "turn 1 ended",
-    ];
-    let positions: Vec<_> = order
+    let event_order = ["turn 1 started", "1 calls (read 1)", "turn 1 ended"];
+    let positions: Vec<_> = event_order
         .iter()
-        .map(|needle| {
-            text.find(needle)
-                .unwrap_or_else(|| panic!("missing {needle}: {text}"))
-        })
+        .map(|needle| text.find(needle).unwrap())
         .collect();
     assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
+    assert!(text.find("timeline intermediate").unwrap() < text.find("timeline final").unwrap());
+    assert!(text.find("timeline final").unwrap() < text.find("exited · status:").unwrap());
     assert_eq!(text.matches("first output").count(), 1);
 }
 

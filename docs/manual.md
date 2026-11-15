@@ -3601,82 +3601,56 @@ one snapshot. With it, discovery watches new dispatches until stopped. One
 invocation emits each handle at most once and uses its own event-log cursors;
 retained activity from past runs does not need replaying.
 
-`follow HANDLE [--consumer NAME] [--json]` holds a per-run, per-consumer flock
+`follow HANDLE [--consumer NAME] [--tools] [--json]` holds a per-run, per-consumer flock
 for its lifetime. A retained lock file alone is not a live claim. Two followers
 for the same run and consumer cannot hold the claim together; different
 consumers have independent claims. The consumer defaults to `collect`.
 
-While the run is live, compact progress comes from retained events. A header
-shows label, model and effort, backend, Arc change and repository. Lifecycle
-lines show startup, first output, turn boundaries, stall episodes, rerouting
-and cancellation requests. Lifecycle lines use source timestamps when recorded;
-the event log is drained after each exchange read and before messages print.
-First output appears once, before the first assistant message or when output
-activity is observed. Tool counts by name are coalesced into at most one line
-per ten seconds, with counts grouped by turn. Counts flush before turn end
-when the interval permits; throttled counts for closed turns stay in the
-terminal summary. Observing termination triggers a final exchange read before
-the summary and consumer acknowledgement. The terminal summary shows
-terminal kind, exit status, duration, report path, Arc change, warnings and
-pending background work, retained automatic follow-up outcomes, including
-rejection reasons, and the run's `usage:` line. Terminal summaries wait for queued follow-up launch attempts
-to finish. Counts waiting behind the ten-second limit appear
-in the summary.
+`follow` opens the newest 40 items of the run's Timeline, then reads the
+subscription's timeline items as they arrive. Prose is the default: operator
+prompts and assistant messages, complete and terminal-safe. `--tools` adds
+reasoning, tool calls and results with the same selection as `exchange`.
+Captured spans, whole-conversation or estimated attribution and typed
+unreadable states have the meaning [`exchange`](#exchange) defines.
 
-Assistant messages from this run's shared exchange reader appear between
-lifecycle lines, with a short time and role header. Captured run boundaries
-and legacy attribution keep messages scoped to their handle. Claude recordings
-located by `status` remain readable when the observer's configured store differs
-from the run's. Every message
-is sanitized and limited to 12 text lines or 2000 characters, followed by
-`… [message elided]` when cut. Reads advance through complete records rather
-than reparsing session history on each update. While the recording's length
-and modification time are unchanged, an update reads nothing of it, and each
-other run in the store is checked for a shared session once per follower,
-again only when its `meta.json` changes. Its recorded session id and captured
-boundary settle the question; only an abbreviated id that the boundary leaves
-open is resolved through the session stores, so no other run's recording is
-read to rule it out. That resolution is repeated on every update, because a
-recording added later can make the abbreviation ambiguous, and an update then
-fails as a fresh read would. The symlink `session-keys/<handle>` beside the
-store's `runs/` names the backend and session id of one version of that run's
-`meta.json`, by the file's length, modification and change times and inode.
-Metadata writers keep it current, and a reader records it for any run whose
-key is missing or names an older version; no read writes a run directory.
-A reader rules out a run whose current key names another backend, or a
-session id that cannot name the followed session, without reading its
-metadata, so once every run's key is current the bytes a first read takes do
-not grow with the store; each run still costs one `stat` and one `readlink`.
-Legacy live sessions retain
-streaming through their exclusive or estimated attribution. A missing session
-or a recording waiting for its confirmed turn is pending and prints no failure
-notice. A failed exchange prints `exchange unavailable: REASON` once, with a
-sanitized, bounded reason; lifecycle progress continues. A run that terminates
-without recorded messages reports that absence.
+Lifecycle observations are a separate status stream. They retain log order
+and source timestamps; timeline items retain recording order. These streams
+have no shared transaction or total causal clock. The header names the run's
+label, route, backend, Arc change and repository. Queue events include the
+reason and position. Startup, first output, turn boundaries, stalls, reroutes
+and cancellation requests appear as lifecycle lines. Tool counts are
+coalesced at most once per ten seconds and flush at turn end when permitted;
+closed turns' throttled counts remain in the summary.
 
-At termination, the follower acknowledges the consumer exactly as `wait-any`
-does. Terminal kind `exited` returns the child's status; every other terminal
-kind, including `cancelled`, `executor-lost` and `launch-failed`, returns `126`.
-Legacy exit records without a kind use `exited`. Summary and JSON `status`
-preserve the child's status. An already terminal run prints only its
-summary after queued automatic follow-up launch attempts finish, acknowledges
-and exits. `--json` emits versioned
-`agent-delegate-follow/1` objects, one per line, with `kind` equal to `header`,
-`lifecycle`, `message`, `exchange-unavailable`, `forwarded`, `tools` or
-`summary`. `forwarded` carries `to`, the run a reroute continued the work in,
-which `follow` follows from there to its own summary.
-Message fields are `time` (RFC 3339 or null when unrecorded), `role` and
-sanitized, bounded `text`; the same limits and elision marker apply.
-Lifecycle `timestamp` uses source time when present. First output derived from
-a message has `seq: null`; event-backed lifecycle rows retain their event
-sequence. Exchange failures carry `reason` and `text`.
-Summary fields include `terminal`, `status`,
+Unchanged recordings are not reread. Notifications of newly created peer
+runs and their boundaries reopen an open Timeline span before the next
+read. Pending recordings remain pending; a failed recording emits a typed
+`exchange unavailable` notice while lifecycle completion remains authoritative.
+A terminal run replays its newest page or states why its recording is
+unavailable, then prints its summary. The final subscription drain precedes
+that summary and the acknowledgement. The summary includes status, duration,
+report path, Arc change, warnings, pending background work, retained automatic
+follow-up outcomes and usage. Collection waits for queued follow-up launch
+attempts to finish.
+
+Terminal kind `exited` returns the child's status; other terminal kinds
+return 126. Kindless legacy exits use `exited`. Summary `status` remains the
+child's status. A reroute yields `forwarded` with `to`; the follower claims
+and follows that continuation. Stopping the follower releases its claims
+without cancelling or acknowledging unfinished work.
+
+`--json` emits `agent-delegate-follow/1` lines. Every row has `schema`, `kind`
+and `handle`. Conversation kinds are `message` (operator or assistant),
+`thought`, `tool-call`, `tool-result` and any additional kind Timeline names.
+They carry `id`, nullable `time`, `role`, complete terminal-safe `text`, and
+`item`, the typed Timeline item with complete tool arguments/output.
+`header` also carries `view`. `lifecycle` carries `event`, `seq`, source
+`timestamp`, `turn` and retained event `data`. `note` carries text;
+`exchange-unavailable` carries typed `state`, `reason` and `text`.
+`tools` carries per-turn counts. `summary` carries `terminal`, `status`,
 `signal`, `reason`, `duration_secs`, `report_path`, `arc_change`, `warnings`,
-`pending_background_work`, `remaining_tool_calls`, `follow_up` (retained
-automatic follow-up outcomes) and `usage`, the object `status --json` carries;
-the text summary ends with its `usage:` line. `tools` carries counts
-in `turns`, keyed by turn and then tool name. Stopping a follower releases its
-claim without cancelling the backend or acknowledging unfinished work.
+`pending_background_work`, `remaining_tool_calls`, `follow_up`, `usage` and
+any abandoned-reroute notice.
 
 ### `log`
 
