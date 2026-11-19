@@ -61,8 +61,8 @@ pub use invocation::{
     build_pi_invocation, build_pi_invocation_with_steering, codex_images, codex_sandbox,
     extract_claude_session_id, extract_codex_session_id, instructs_read_only,
     profile_is_write_shaped, resolve_codex_images, sandbox_for_profile, Backend,
-    ClaudeBashTimeouts, ClaudeMode, CodexMode, CodexSandbox, CodexSession, Invocation,
-    OpenCodeMode, PiContext, PiMode, PiOperation, PiOperationOptions, StdinSource,
+    ClaudeBashTimeouts, ClaudeMode, CodexMode, CodexSandbox, CodexServiceTier, CodexSession,
+    Invocation, OpenCodeMode, PiContext, PiMode, PiOperation, PiOperationOptions, StdinSource,
     CLAUDE_HEADLESS_INSTRUCTION, OPENCODE_PROGRAM, READ_ONLY_INSTRUCTION,
 };
 pub use process::{

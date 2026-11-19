@@ -43,7 +43,8 @@ ACP FRONT (T3 CODE)
   defaulting to the session's cwd (T3's diff view follows the thread's
   workspace, not --repo); a first line `agent-delegate: run <flags>` adds
   run's flags, refusing route and brief flags (unrouted, --model, --effort,
-  --provider and --reason are taken as given), and `agent-delegate: handle
+  --provider and --reason are taken as given). A Codex run accepts
+  --service-tier default|priority|ultrafast. `agent-delegate: handle
   HANDLE` fronts an existing run. Refusals are agent messages. Later prompts
   go to the latest run: a steer while it is live and accepts it, a queued
   resume once it ended; text a live run cannot take or refuses is held by the

@@ -1406,6 +1406,24 @@ Codex resume or fork. Only a lead on the daemon with `multi_agent_v2` can
 use its native thread waiting; completion watches remain available to other
 leads.
 
+### Codex service tiers
+
+`run`, `resume`, and `fork` accept `--service-tier default|priority|ultrafast`
+for Codex. These values request Standard, Fast, and Ultrafast respectively.
+`fast` is an alias for `priority`.
+The Codex model and account determine availability. A retained handle
+carries its requested tier into follow-ups unless one is specified on the
+new command. Omit the option on a fresh run to use Codex's configuration.
+
+In T3 Code's agent-delegate provider, put
+`agent-delegate: run --service-tier ultrafast` on the first line of the
+task. The selected route still determines the model and reasoning effort.
+
+`status --json` reports an explicit request as `service_tier_requested`.
+For steerable and shared daemon runs, the app-server must confirm the tier
+before it gets the brief. For exec runs, the tier is passed as a Codex
+configuration override and Codex controls its availability.
+
 Ordinary local Codex, Claude and Pi runs accept live input by default. `--no-steerable`
 selects plain stdin; it conflicts with `--steerable`. This default applies to
 `run`, `resume`, `fork`, `rerun` and automatic follow-ups. OpenCode, hosted

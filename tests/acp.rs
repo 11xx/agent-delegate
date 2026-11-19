@@ -1108,7 +1108,7 @@ fn the_run_directive_yields_arguments_run_accepts() {
     front.select(&accepted, "codex/implement:deep");
     front.prompt(
         &accepted,
-        text_prompt("agent-delegate: run --repo '/srv/a checkout' --arc --change acp-front --memory-max 4G --no-steerable\n\nDo it."),
+        text_prompt("agent-delegate: run --repo '/srv/a checkout' --arc --change acp-front --memory-max 4G --no-steerable --service-tier ultrafast\n\nDo it."),
     );
     let turns = fixture.turns();
     let plan = launch_plan(&turns[0]);
@@ -1133,6 +1133,8 @@ fn the_run_directive_yields_arguments_run_accepts() {
             "--memory-max",
             "4G",
             "--no-steerable",
+            "--service-tier",
+            "ultrafast",
             "--brief",
             brief,
             "--consumer",

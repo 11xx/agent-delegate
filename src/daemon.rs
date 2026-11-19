@@ -171,12 +171,13 @@ pub(crate) fn supervise(paths: &RunPaths) -> Result<()> {
     let result = run(paths, &mut connection);
     drop(connection);
     match result {
-        Ok(status) => finish(paths, if status == "interrupted" { "cancelled" } else { "exited" }, Some(&status), None),
+        Ok(Some(status)) => finish(paths, if status == "interrupted" { "cancelled" } else { "exited" }, Some(&status), None),
+        Ok(None) => Ok(()),
         Err(error) => finish(paths, "executor-lost", None, Some(format!("executor-lost: daemon observation ended; turn and tool outcomes are unknown: {error:#}"))),
     }
 }
 
-fn run(paths: &RunPaths, connection: &mut Connection) -> Result<String> {
+fn run(paths: &RunPaths, connection: &mut Connection) -> Result<Option<String>> {
     let started = Instant::now();
     let version = connection.initialize()?;
     paths.modify_meta(|meta| {
@@ -204,6 +205,9 @@ fn run(paths: &RunPaths, connection: &mut Connection) -> Result<String> {
         if let Some(model) = crate::route::named(&meta.route.model) {
             params["model"] = json!(model);
         }
+        if let Some(tier) = crate::CodexServiceTier::recorded(&meta.argv) {
+            params["serviceTier"] = json!(tier.as_str());
+        }
         params
     })?;
     let response = connection.reply(2)?;
@@ -214,6 +218,10 @@ fn run(paths: &RunPaths, connection: &mut Connection) -> Result<String> {
     let confirmed = paths.modify_meta(|meta| {
         meta.session_id = Some(thread_id.clone());
     })?;
+    if let Err(error) = crate::codex::confirm_service_tier(&meta, &response) {
+        finish(paths, "launch-failed", None, Some(error.to_string()))?;
+        return Ok(None);
+    }
     crate::activity::capture_codex_thread(
         paths,
         &confirmed,
@@ -343,7 +351,7 @@ fn run(paths: &RunPaths, connection: &mut Connection) -> Result<String> {
                         meta.codex_daemon.as_mut().unwrap().turn_status = Some(status.into());
                     })?;
                     crate::control::close_codex_input(paths)?;
-                    return Ok(status.into());
+                    return Ok(Some(status.into()));
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {

@@ -179,6 +179,8 @@ for line in sys.stdin:
             rollout = advertised
         tid = 'turn-1' if sid.endswith('002') else 'turn-' + sid[-1]
         result = {'thread':{'id':sid,'path':rollout}}
+        if 'serviceTier' in r['params'] and scenario != 'drop-service-tier':
+            result['serviceTier'] = r['params']['serviceTier']
     elif method == 'turn/start':
         if scenario == 'turn-refused':
             emit({'id':r['id'],'error':{'code':-32600,'message':'initial turn refused'}})
@@ -869,10 +871,14 @@ fn terminal_steer_rejects_and_names_resume() {
 #[test]
 fn codex_opt_out_rejects_without_delivery() {
     let fixture = Fixture::new("codex");
-    let handle = fixture.run_with("codex", &["--no-steerable"]);
+    let handle = fixture.run_with("codex", &["--no-steerable", "--service-tier", "priority"]);
     assert!(fs::read_to_string(fixture.root.join("last-receipt"))
         .unwrap()
         .contains("steering: disabled"));
+    fixture.wait_for(|| {
+        fs::read_to_string(fixture.root.join("launch.jsonl"))
+            .is_ok_and(|argv| argv.contains(r#"service_tier=\"priority\""#))
+    });
     assert_eq!(
         fixture.control(&["status", &handle])["signals"]["steering"]["enabled"],
         false
@@ -1328,7 +1334,7 @@ fn terminal_follow_up_resumes_now_and_deduplicates() {
 #[test]
 fn fake_codex_app_server_delivers_mid_turn_and_reads_its_native_result() {
     let fixture = Fixture::new("codex");
-    let handle = fixture.run("codex", true);
+    let handle = fixture.run_with("codex", &["--service-tier", "ultrafast"]);
     fixture.wait_for(|| {
         fs::read_to_string(fixture.root.join("input.jsonl")).is_ok_and(|s| s.contains("turn/start"))
             && fs::read_to_string(
@@ -1372,6 +1378,7 @@ fn fake_codex_app_server_delivers_mid_turn_and_reads_its_native_result() {
         .unwrap();
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["message"], "steered report", "{result}");
+    assert_eq!(result["service_tier_requested"], "ultrafast");
     assert_eq!(
         paths.read_meta().unwrap().session_id.as_deref(),
         Some("00000000-0000-4000-8000-000000000002")
@@ -1403,6 +1410,7 @@ fn fake_codex_app_server_delivers_mid_turn_and_reads_its_native_result() {
         .find(|m| m["method"] == "thread/start")
         .unwrap();
     assert_eq!(start["params"]["model"], "fixture-model");
+    assert_eq!(start["params"]["serviceTier"], "ultrafast");
     assert_eq!(start["params"]["approvalPolicy"], "never");
     let terminal = fixture.control(&[
         "steer",
@@ -1417,6 +1425,26 @@ fn fake_codex_app_server_delivers_mid_turn_and_reads_its_native_result() {
         .unwrap()
         .iter()
         .any(|e| e.kind == "steer" && e.data["outcome"] == "accepted"));
+}
+
+/// Claim: A requested tier must be confirmed before Codex sees the brief.
+/// Rejects starting a Standard turn after Codex drops an Ultrafast request.
+#[test]
+fn codex_refuses_to_start_when_the_thread_drops_the_service_tier() {
+    let fixture = Fixture::new("codex");
+    fs::write(fixture.root.join("scenario"), "drop-service-tier").unwrap();
+    let handle = fixture.run_with("codex", &["--service-tier", "ultrafast"]);
+    let paths = fixture.paths(&handle);
+    fixture.wait_for(|| paths.read_exit().unwrap().is_some());
+    let exit = paths.read_exit().unwrap().unwrap();
+    assert_ne!(exit.status, 0);
+    let log = fs::read_to_string(&paths.log).unwrap();
+    assert!(
+        log.contains("did not accept requested service tier ultrafast"),
+        "{log}"
+    );
+    let input = fs::read_to_string(fixture.root.join("input.jsonl")).unwrap();
+    assert!(!input.contains("turn/start"), "{input}");
 }
 
 #[test]
@@ -1693,7 +1721,7 @@ fn codex_fork_activity_uses_own_thread_and_excludes_inherited_history() {
         ("resume", "00000000-0000-4000-8000-000000000003", "turn-3"),
     ] {
         let fixture = Fixture::new("codex");
-        let parent = fixture.run("codex", true);
+        let parent = fixture.run_with("codex", &["--service-tier", "ultrafast"]);
         let store = RunStore::new(fixture.state.join("agent-delegate"));
         let parent_paths = store.paths(&parent).unwrap();
         fixture.wait_for(|| {
@@ -1709,13 +1737,17 @@ fn codex_fork_activity_uses_own_thread_and_excludes_inherited_history() {
             "parent",
         ]);
         fixture.wait_for(|| parent_paths.read_exit().unwrap().is_some());
-        let output = fixture
-            .command()
+        let mut follow = fixture.command();
+        follow
             .args([operation, &parent, "--brief"])
-            .arg(&fixture.brief)
-            .arg("--steerable")
-            .output()
-            .unwrap();
+            .arg(&fixture.brief);
+        let expected_tier = if operation == "fork" {
+            follow.args(["--service-tier", "default"]);
+            "default"
+        } else {
+            "ultrafast"
+        };
+        let output = follow.arg("--steerable").output().unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -1730,6 +1762,13 @@ fn codex_fork_activity_uses_own_thread_and_excludes_inherited_history() {
         fixture.wait_for(|| {
             fs::read_to_string(paths.dir.join("controls.json")).is_ok_and(|s| s.contains(own_turn))
         });
+        let input = fs::read_to_string(fixture.root.join("input.jsonl")).unwrap();
+        let request = input
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|record| record["method"] == format!("thread/{operation}"))
+            .unwrap();
+        assert_eq!(request["params"]["serviceTier"], expected_tier);
         fixture.control(&[
             "steer",
             handle,
@@ -2527,7 +2566,7 @@ fn small_pi_follow_up_briefs_use_stdin() {
 #[test]
 fn queued_codex_follow_up_keeps_its_images_and_deduplicates_the_receipt() {
     let fixture = Fixture::new("codex");
-    let handle = fixture.run("codex", false);
+    let handle = fixture.run_with("codex", &["--no-steerable", "--service-tier", "priority"]);
     let image = fixture.root.join("reference image.png");
     fs::write(&image, "fixture image").unwrap();
     let output = fixture
@@ -2562,6 +2601,10 @@ fn queued_codex_follow_up_keeps_its_images_and_deduplicates_the_receipt() {
     assert_eq!(
         agent_delegate::codex_images(&child.read_meta().unwrap().argv),
         [fs::canonicalize(&image).unwrap()]
+    );
+    assert_eq!(
+        fixture.control(&["status", &child.handle])["service_tier_requested"],
+        "priority"
     );
     fs::remove_file(&image).unwrap();
     let output = fixture

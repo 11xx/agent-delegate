@@ -29,13 +29,13 @@ use agent_delegate::{
     resolve_route, run_completion_watcher, run_queued_follow_up, run_supervisor,
     sandbox_for_profile, sanitize_label, settle_first_artifact, spawn_detached, spawn_queue_keeper,
     validate_selection, with_computer_use_context, ArcMeta, ArcOptions, Backend, ClaudeMode,
-    CodexMode, CodexSandbox, CodexSession, CompletionWatchEvidence, ComputerUseContext,
-    ComputerUseFollowUp, ComputerUseLifecycle, ComputerUseQueueEntry, DirectedRequest, ExitRecord,
-    FirstArtifactObservation, Invocation, NotificationTarget, OpenCodeMode, OptIn, PiContext,
-    PiMode, PiOperation, PiOperationOptions, PlaygroundResource, PlaygroundRetention,
-    PlaygroundState, Route, RouteRequest, Routing, RoutingSetting, RunMeta, RunMode, RunPaths,
-    RunStore, StdinSource, UnroutedCause, WatchArmResult, WorkerLifecycleState, WorkerRoundState,
-    WorkerTerminationReason, COMPUTER_USE_QUEUE_VERSION, OPENCODE_PROGRAM,
+    CodexMode, CodexSandbox, CodexServiceTier, CodexSession, CompletionWatchEvidence,
+    ComputerUseContext, ComputerUseFollowUp, ComputerUseLifecycle, ComputerUseQueueEntry,
+    DirectedRequest, ExitRecord, FirstArtifactObservation, Invocation, NotificationTarget,
+    OpenCodeMode, OptIn, PiContext, PiMode, PiOperation, PiOperationOptions, PlaygroundResource,
+    PlaygroundRetention, PlaygroundState, Route, RouteRequest, Routing, RoutingSetting, RunMeta,
+    RunMode, RunPaths, RunStore, StdinSource, UnroutedCause, WatchArmResult, WorkerLifecycleState,
+    WorkerRoundState, WorkerTerminationReason, COMPUTER_USE_QUEUE_VERSION, OPENCODE_PROGRAM,
 };
 use cli_stdout::CliStdout;
 
@@ -501,6 +501,9 @@ struct LaunchOptions {
     /// Run a fresh Codex thread on the existing shared daemon. Cancellation is logical.
     #[arg(long, conflicts_with = "no_steerable")]
     codex_daemon: bool,
+    /// Codex service tier for this run. Omit to use the backend's default.
+    #[arg(long, value_enum)]
+    service_tier: Option<CodexServiceTier>,
     /// Diff author model#effort for review profiles and variants. Without it,
     /// review independence is unverified. Cannot accompany a directed tuple.
     #[arg(long, value_name = "MODEL#EFFORT")]
@@ -608,6 +611,9 @@ struct LaunchOptions {
 
 #[derive(Debug, Args, Clone)]
 struct FollowOptions {
+    /// Override the Codex service tier. A retained handle carries its prior override.
+    #[arg(long, value_enum)]
+    service_tier: Option<CodexServiceTier>,
     /// Attach an image to this Codex exec prompt; repeat for multiple images.
     #[arg(long = "attach", value_name = "FILE", conflicts_with = "steerable")]
     attachments: Vec<PathBuf>,
@@ -1472,6 +1478,7 @@ enum AdmissionCommand {
 struct LaunchPlan {
     attachments: Vec<PathBuf>,
     codex_daemon: bool,
+    service_tier: Option<CodexServiceTier>,
     memory: MemoryLimit,
     /// The configured budget `memory` was resolved from, so admission reads
     /// the configuration once per launch.
@@ -2047,6 +2054,7 @@ fn command_run(args: RunArgs) -> Result<Option<i32>> {
     let plan = LaunchPlan {
         attachments: args.options.attachments.clone(),
         codex_daemon: args.options.codex_daemon,
+        service_tier: args.options.service_tier,
         memory,
         budget,
         memory_overcommit: args.options.memory_overcommit,
@@ -2103,6 +2111,7 @@ fn refuse_local_options(options: &LaunchOptions) -> Result<()> {
     let local = [
         ("--attach", !options.attachments.is_empty()),
         ("--codex-daemon", options.codex_daemon),
+        ("--service-tier", options.service_tier.is_some()),
         ("--memory-max", options.memory_max.is_some()),
         ("--memory-overcommit", options.memory_overcommit),
         ("--no-wait", options.no_wait),
@@ -2358,6 +2367,9 @@ fn command_rerun(args: RerunArgs) -> Result<()> {
     let plan = LaunchPlan {
         attachments,
         codex_daemon: false,
+        service_tier: (backend == Backend::Codex && same_backend)
+            .then(|| CodexServiceTier::recorded(&original_meta.argv))
+            .flatten(),
         memory,
         budget,
         memory_overcommit: args.memory_overcommit,
@@ -2601,6 +2613,10 @@ fn start_from_handle(store: &RunStore, args: &FollowArgs, mode: RunMode) -> Resu
     let plan = LaunchPlan {
         attachments: args.options.attachments.clone(),
         codex_daemon: false,
+        service_tier: args
+            .options
+            .service_tier
+            .or_else(|| CodexServiceTier::recorded(&parent.argv)),
         memory,
         budget,
         memory_overcommit: args.options.memory_overcommit,
@@ -2711,6 +2727,7 @@ fn start_from_raw_session(store: &RunStore, args: &FollowArgs, mode: RunMode) ->
     let plan = LaunchPlan {
         attachments: args.options.attachments.clone(),
         codex_daemon: false,
+        service_tier: args.options.service_tier,
         memory,
         budget,
         memory_overcommit: args.options.memory_overcommit,
@@ -2759,6 +2776,9 @@ fn start_plan(
     brief: String,
     brief_source: String,
 ) -> Result<RunPaths> {
+    if plan.service_tier.is_some() && plan.backend != Backend::Codex {
+        bail!("--service-tier requires the Codex backend");
+    }
     if plan.steerable
         && (!matches!(plan.backend, Backend::Claude | Backend::Pi | Backend::Codex)
             || plan.round_timeout_secs.is_some())
@@ -3141,17 +3161,6 @@ fn build_invocation(
 ) -> Result<Invocation> {
     match plan.backend {
         Backend::Codex => {
-            if plan.codex_daemon {
-                let mut invocation = build_codex_steerable_invocation(
-                    &plan.route,
-                    &plan.repo,
-                    plan.sandbox.context("Codex needs a sandbox")?,
-                    CodexMode::Fresh,
-                    brief,
-                )?;
-                invocation.args.insert(1, "proxy".into());
-                return Ok(invocation);
-            }
             let sandbox = plan
                 .sandbox
                 .context("codex invocation requires a sandbox mode")?;
@@ -3164,11 +3173,21 @@ fn build_invocation(
                     session_id: session_id.clone(),
                 },
             };
-            if plan.steerable {
+            let mut invocation = if plan.steerable || plan.codex_daemon {
                 build_codex_steerable_invocation(&plan.route, &plan.repo, sandbox, mode, brief)
             } else {
                 build_codex_invocation(&plan.route, &plan.repo, sandbox, mode, brief)
+            }?;
+            if let Some(tier) = plan.service_tier {
+                invocation.args.splice(
+                    1..1,
+                    ["-c".into(), format!("service_tier=\"{}\"", tier.as_str())],
+                );
             }
+            if plan.codex_daemon {
+                invocation.args.insert(1, "proxy".into());
+            }
+            Ok(invocation)
         }
         Backend::Claude => {
             let sandbox = plan
@@ -3300,6 +3319,9 @@ fn print_started(
     );
     outln!("log: {}", one_line(&paths.log.display().to_string()));
     outln!("brief: {}", one_line(&paths.brief.display().to_string()));
+    if let Some(tier) = CodexServiceTier::recorded(&meta.argv) {
+        outln!("requested service tier: {}", tier.as_str());
+    }
     // A directed run's route line names the backend model; the roster identity
     // and the claimed instruction are the rest of what the caller selected.
     if meta.route.selection_kind.is_directed() {
@@ -3501,6 +3523,7 @@ fn command_status(args: StatusArgs) -> Result<()> {
             "unreadable": admission.unreadable,
             "host": host,
         });
+        let meta = paths.read_meta()?;
         let mut object = serde_json::json!({
             "schema": "agent-delegate-status/6",
             "capacity": capacity,
@@ -3511,8 +3534,11 @@ fn command_status(args: StatusArgs) -> Result<()> {
             "backend_session_file": signals.backend_session,
             "state": state,
             "usage": usage,
-            "route": route_status(&paths, &paths.read_meta()?),
+            "route": route_status(&paths, &meta),
         });
+        if let Some(tier) = CodexServiceTier::recorded(&meta.argv) {
+            object["service_tier_requested"] = serde_json::json!(tier.as_str());
+        }
         if paths.read_exit_stored()?.is_some() {
             let result = agent_delegate::timeline::RunResult::read(
                 &agent_delegate::exchange::Stores::from_env(),
@@ -3560,8 +3586,13 @@ fn command_status(args: StatusArgs) -> Result<()> {
             Ok(signals) => out!("{}", render_status(&signals)),
             Err(error) => outln!("handle: {}\nstatus: unavailable ({error:#})", paths.handle),
         }
-        if let Some(route) = render_route_status(&paths) {
-            outln!("{route}");
+        if let Ok(meta) = paths.read_meta() {
+            if let Some(route) = render_route_status(&paths, &meta) {
+                outln!("{route}");
+            }
+            if let Some(tier) = CodexServiceTier::recorded(&meta.argv) {
+                outln!("requested service tier: {}", tier.as_str());
+            }
         }
         if let Some(usage) = agent_delegate::usage::run_usage(&paths) {
             outln!("{}", agent_delegate::usage::render_run_usage(&usage));
@@ -3789,9 +3820,8 @@ fn handoff_state(paths: &RunPaths) -> &'static str {
 }
 
 /// The human lines of [`route_status`], when the run's route ever changed.
-fn render_route_status(paths: &RunPaths) -> Option<String> {
+fn render_route_status(paths: &RunPaths, meta: &RunMeta) -> Option<String> {
     let record = agent_delegate::reroute::read(paths).ok()?;
-    let meta = paths.read_meta().ok()?;
     let unrouted = meta
         .route
         .describe_unrouted()
@@ -4540,6 +4570,7 @@ fn continuation_plan(
     let plan = LaunchPlan {
         attachments: Vec::new(),
         codex_daemon: false,
+        service_tier: CodexServiceTier::recorded(&meta.argv),
         memory,
         budget,
         // Admission was checked before the run was interrupted; the

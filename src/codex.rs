@@ -99,6 +99,9 @@ fn thread_request(meta: &RunMeta, requested_thread: Option<&str>) -> Result<Valu
     if let Some(effort) = crate::route::named(&meta.route.effort) {
         params["config"]["model_reasoning_effort"] = json!(effort);
     }
+    if let Some(tier) = crate::CodexServiceTier::recorded(&meta.argv) {
+        params["serviceTier"] = json!(tier.as_str());
+    }
     if auto_review {
         params["approvalsReviewer"] = json!("auto_review");
     }
@@ -325,6 +328,7 @@ fn drive(
                             send(stdin, &thread_request(&meta, requested_thread.as_deref())?)?;
                         }
                         2 => {
+                            confirm_service_tier(&meta, &record["result"])?;
                             let id = record["result"]["thread"]["id"]
                                 .as_str()
                                 .context("thread response has no id")?;
@@ -425,6 +429,22 @@ fn drive(
             bail!("app-server steering receipt timed out");
         }
     }
+}
+
+/// Check the app-server's thread settings before sending the brief.
+pub(crate) fn confirm_service_tier(meta: &RunMeta, result: &Value) -> Result<()> {
+    let Some(requested) = crate::CodexServiceTier::recorded(&meta.argv) else {
+        return Ok(());
+    };
+    let reported = result["serviceTier"].as_str();
+    if reported == Some(requested.as_str()) {
+        return Ok(());
+    }
+    bail!(
+        "Codex did not accept requested service tier {} (reported {})",
+        requested.as_str(),
+        reported.unwrap_or("no tier")
+    )
 }
 
 /// A `turn/start` request's parameters, naming the effort only when the

@@ -58,7 +58,8 @@ for line in sys.stdin:
     if method == 'initialize': emit({'id':q['id'],'result':{'userAgent':'codex-fixture/1'}})
     elif method == 'thread/start':
         assert q['params']['threadSource'] == 'agent-delegate'
-        emit({'id':q['id'],'result':{'thread':{'id':thread_id}}})
+        tier = None if mode == 'drop-service-tier' else q['params'].get('serviceTier')
+        emit({'id':q['id'],'result':{'thread':{'id':thread_id},'serviceTier':tier}})
     elif method == 'turn/start':
         assert q['params']['turnTrigger'] == 'delegation'
         assert q['params']['approvalPolicy'] if 'approvalPolicy' in q['params'] else True
@@ -105,6 +106,10 @@ if mode == 'held-linger': time.sleep(30)
     }
 
     fn launch_with_timeout(&self, timeout: &str) -> String {
+        self.launch_with_flags(&["--first-output-timeout", timeout])
+    }
+
+    fn launch_with_flags(&self, flags: &[&str]) -> String {
         let output = self
             .command()
             .args([
@@ -119,7 +124,7 @@ if mode == 'held-linger': time.sleep(30)
             .arg(&self.root)
             .arg("--brief")
             .arg(self.root.join("brief.md"))
-            .args(["--first-output-timeout", timeout])
+            .args(flags)
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -160,7 +165,7 @@ impl Drop for Fixture {
 #[test]
 fn completion_uses_turn_evidence_and_archives_only_at_collection() {
     let fixture = Fixture::new("unrelated");
-    let handle = fixture.launch();
+    let handle = fixture.launch_with_flags(&["--service-tier", "ultrafast"]);
     let paths = fixture.paths(&handle);
     let waited = fixture.wait(&handle);
     assert!(waited.status.success(), "{waited:?}");
@@ -184,6 +189,12 @@ fn completion_uses_turn_evidence_and_archives_only_at_collection() {
     assert!(result["message"].is_null());
     assert_eq!(result["message_unreadable"]["state"], "missing");
     assert_eq!(result["status"], 0);
+    let requests = fixture.requests();
+    let start = requests
+        .iter()
+        .find(|r| r["method"] == "thread/start")
+        .unwrap();
+    assert_eq!(start["params"]["serviceTier"], "ultrafast");
     assert_eq!(
         fixture
             .requests()
@@ -201,6 +212,30 @@ fn completion_uses_turn_evidence_and_archives_only_at_collection() {
             .count(),
         1
     );
+}
+
+/// Claim: The daemon refuses the launch when it cannot honor the requested tier.
+/// Rejects starting a turn or treating a known refusal as executor loss.
+#[test]
+fn daemon_reports_a_dropped_service_tier_as_launch_failure() {
+    let fixture = Fixture::new("drop-service-tier");
+    let handle = fixture.launch_with_flags(&["--service-tier", "ultrafast"]);
+    let output = fixture.wait(&handle);
+    assert!(!output.status.success(), "{output:?}");
+    let exit = fixture.paths(&handle).read_exit().unwrap().unwrap();
+    assert_eq!(exit.kind.as_deref(), Some("launch-failed"));
+    assert!(exit
+        .reason
+        .unwrap()
+        .contains("did not accept requested service tier ultrafast"));
+    assert!(!fixture
+        .requests()
+        .iter()
+        .any(|r| r["method"] == "turn/start"));
+    assert!(fixture
+        .requests()
+        .iter()
+        .any(|r| r["method"] == "thread/archive"));
 }
 
 #[test]

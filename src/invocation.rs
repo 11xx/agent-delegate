@@ -275,6 +275,35 @@ pub enum CodexMode {
     Fork { session_id: String },
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq, clap::ValueEnum)]
+pub enum CodexServiceTier {
+    Default,
+    #[value(alias = "fast")]
+    Priority,
+    Ultrafast,
+}
+
+impl CodexServiceTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Priority => "priority",
+            Self::Ultrafast => "ultrafast",
+        }
+    }
+
+    /// The per-run override in the retained Codex invocation.
+    pub fn recorded(argv: &[String]) -> Option<Self> {
+        argv.windows(2).find_map(|pair| {
+            if pair[0] != "-c" {
+                return None;
+            }
+            let value = pair[1].strip_prefix("service_tier=")?.trim_matches('"');
+            <Self as clap::ValueEnum>::from_str(value, false).ok()
+        })
+    }
+}
+
 /// Build a Codex invocation with its required OS sandbox and stdin prompt.
 pub fn build_codex_invocation(
     route: &Route,

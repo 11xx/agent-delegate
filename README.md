@@ -66,6 +66,10 @@ validated, and `--variant` picks another route of the profile
 `--arc --change ID` records the dispatch in [arc](https://github.com/11xx/arc),
 and `cancel HANDLE` stops a run.
 
+For Codex, `--service-tier ultrafast` requests Ultrafast for one run.
+Use `priority` for Fast or `default` for Standard. See
+[Codex service tiers](docs/manual.md#codex-service-tiers).
+
 A run's result is its last assistant message in the backend's native recording.
 `status --json`, `follow`, completion hooks and swarm reports read it through
 Timeline when asked; an unavailable recording carries a typed reason beside
