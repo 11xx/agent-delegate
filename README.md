@@ -99,6 +99,10 @@ dashboard (`dash`), the T3 front and the run store.
 
 Session recordings are read through [tapes](https://github.com/11xx/tapes).
 
+For development, `arc begin <slug> --slot` leases the project's reusable
+checkout. The slot keeps its Cargo `target/` between changes and discards
+it when the Rust or Cargo toolchain changes.
+
 ## License
 
 Public domain, under the [Unlicense](UNLICENSE).

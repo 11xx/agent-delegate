@@ -1,0 +1,5 @@
+[slots]
+size = 1
+default = false
+identity = "rustc -vV && cargo -V"
+retain = ["target"]
