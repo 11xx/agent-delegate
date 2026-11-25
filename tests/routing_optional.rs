@@ -123,6 +123,7 @@ impl Fixture {
             "CODEX_THREAD_ID",
             "PI_SESSION_ID",
             "OPENCODE_SESSION",
+            "ANTIGRAVITY_CONVERSATION_ID",
             "T3CODE_THREAD_ID",
             "ARC_HARNESS",
             "ARC_SESSION",

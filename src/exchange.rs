@@ -50,25 +50,29 @@ impl Stores {
         }
     }
 
-    /// One file-backed store: Claude's `projects` directory, or the
-    /// `sessions` directory of Codex or Pi.
+    /// One file-backed store: Claude's `projects` directory, the `sessions`
+    /// directory of Codex or Pi, or Antigravity's T3 home root.
     pub fn rooted(harness: &str, root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         let opened = Opened::Rooted(harness.to_owned(), root.clone());
         let native_store = match harness {
+            "antigravity" => agent_tapes_discovery::NativeStore::antigravity(&root),
             "claude" => agent_tapes_discovery::NativeStore::claude(&root),
             "codex" => agent_tapes_discovery::NativeStore::codex(&root),
             "pi" => agent_tapes_discovery::NativeStore::pi(&root),
             other => bail!("{other} has no file-backed session store"),
         };
-        let backend: Box<dyn Backend> = match harness {
-            "claude" => Box::new(backend::claude::ClaudeBackend::new(root)),
-            "codex" => Box::new(backend::codex::CodexBackend::new(root)),
-            "pi" => Box::new(backend::pi::PiBackend::new(root)),
+        let backends: Vec<Box<dyn Backend>> = match harness {
+            "antigravity" => {
+                backend::backends_from_stores([native_store.clone()], backend::DEFAULT_READ_BYTES)?
+            }
+            "claude" => vec![Box::new(backend::claude::ClaudeBackend::new(root))],
+            "codex" => vec![Box::new(backend::codex::CodexBackend::new(root))],
+            "pi" => vec![Box::new(backend::pi::PiBackend::new(root))],
             other => bail!("{other} has no file-backed session store"),
         };
         Ok(Self {
-            backends: vec![backend],
+            backends,
             native_stores: vec![native_store],
             opened,
         })
@@ -1591,5 +1595,17 @@ mod tests {
             Some("the run's end position could not be captured: native lookup pending")
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rooted_antigravity_store_opens_with_antigravity_backend() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/exchange-antigravity-rooted-{}",
+            std::process::id()
+        ));
+        let stores = Stores::rooted("antigravity", &root).unwrap();
+        assert_eq!(stores.native_stores("antigravity").len(), 1);
+        assert_eq!(stores.backends.len(), 1);
+        assert_eq!(stores.backends[0].harness(), "antigravity");
     }
 }

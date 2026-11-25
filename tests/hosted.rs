@@ -22,12 +22,13 @@ static FIXTURE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 const BRIEF: &str = "Run the declared tasks in order and push the result ref.\n";
 
 /// The variables each harness exports for the session a command runs in.
-const CALLER_VARIABLES: [&str; 5] = [
+const CALLER_VARIABLES: [&str; 6] = [
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_CODE_MESSAGING_SOCKET",
     "CODEX_THREAD_ID",
     "PI_SESSION_ID",
     "OPENCODE_SESSION",
+    "ANTIGRAVITY_CONVERSATION_ID",
 ];
 
 /// Resolves every profile to `fixture-model` at effort `low`.

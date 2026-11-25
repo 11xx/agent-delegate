@@ -156,6 +156,7 @@ pub fn capture_caller(
         ("CODEX_THREAD_ID", "codex"),
         ("PI_SESSION_ID", "pi"),
         ("OPENCODE_SESSION", "opencode"),
+        ("ANTIGRAVITY_CONVERSATION_ID", "antigravity"),
     ]
     .into_iter()
     .filter_map(|(name, harness)| {

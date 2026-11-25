@@ -33,12 +33,13 @@ const CODEX_DAEMON_THREAD: &str = "019f0000-0000-7000-8000-0000000000d1";
 
 /// The variables each harness exports for the session a command runs in,
 /// and the one T3 Code exports for the thread it runs in.
-const CALLER_VARIABLES: [&str; 6] = [
+const CALLER_VARIABLES: [&str; 7] = [
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_CODE_MESSAGING_SOCKET",
     "CODEX_THREAD_ID",
     "PI_SESSION_ID",
     "OPENCODE_SESSION",
+    "ANTIGRAVITY_CONVERSATION_ID",
     "T3CODE_THREAD_ID",
 ];
 
@@ -989,5 +990,24 @@ fn streamed_and_proxied_prompts_open_with_the_callers_marker() {
     assert_eq!(
         turn["params"]["input"][0]["text"],
         marked("codex", CODEX_CALLER, BRIEF)
+    );
+}
+
+/// Claim: an Antigravity caller (`ANTIGRAVITY_CONVERSATION_ID`) writes
+/// `tapes-parent: antigravity:<id>` at the start of the delegated prompt.
+#[test]
+fn an_antigravity_caller_emits_its_launch_parent_marker() {
+    let fixture = Fixture::new();
+    let antigravity_caller = "a0000000-0000-4000-8000-000000000099";
+    let handle = fixture.launch(
+        fixture
+            .run("pi")
+            .env("ANTIGRAVITY_CONVERSATION_ID", antigravity_caller),
+    );
+    fixture.wait(&handle);
+    let [received] = <[Received; 1]>::try_from(fixture.received("pi", 1)).unwrap();
+    assert_eq!(
+        received.stdin,
+        marked("antigravity", antigravity_caller, BRIEF)
     );
 }

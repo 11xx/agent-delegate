@@ -126,6 +126,7 @@ impl Fixture {
             "CODEX_THREAD_ID",
             "PI_SESSION_ID",
             "OPENCODE_SESSION",
+            "ANTIGRAVITY_CONVERSATION_ID",
         ] {
             command.env_remove(name);
         }
@@ -372,16 +373,20 @@ fn runs_that_state_no_launch_write_nothing_and_are_counted_by_reason() {
         ..Run::default()
     });
     fixture.launch("good", Some(("claude", LEAD)), 30);
+    fixture.launch("good-ag", Some(("antigravity", OTHER_LEAD)), 29);
 
     let export = fixture.evidence(&["--all"]);
 
     assert_eq!(
         export.pairs(),
-        vec![pair(("claude", LEAD), ("claude", "session-good"))]
+        vec![
+            pair(("claude", LEAD), ("claude", "session-good")),
+            pair(("antigravity", OTHER_LEAD), ("claude", "session-good-ag")),
+        ]
     );
     for expected in [
-        "runs selected: 5",
-        "records written: 1",
+        "runs selected: 6",
+        "records written: 2",
         "runs skipped: 4",
         "  no-caller: 1",
         "  no-executor-session: 1",

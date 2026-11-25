@@ -164,6 +164,7 @@ print(json.dumps({{'type':'result','session_id':'{SESSION}','result':'done'}}), 
             "CODEX_THREAD_ID",
             "PI_SESSION_ID",
             "OPENCODE_SESSION",
+            "ANTIGRAVITY_CONVERSATION_ID",
             "CLAUDE_CODE_MESSAGING_SOCKET",
             "CLAUDE_CODE_MESSAGING_TOKEN",
         ] {

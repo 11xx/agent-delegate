@@ -97,6 +97,7 @@ esac
             "CLAUDE_CODE_MESSAGING_SOCKET",
             "PI_SESSION_ID",
             "OPENCODE_SESSION",
+            "ANTIGRAVITY_CONVERSATION_ID",
         ] {
             command.env_remove(variable);
         }

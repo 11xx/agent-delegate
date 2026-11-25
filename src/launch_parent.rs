@@ -6,7 +6,7 @@
 //! tapes-parent: <harness>:<session-id>
 //! ```
 //!
-//! `<harness>` is `claude`, `codex`, `pi` or `opencode`; `<session-id>` is 1
+//! `<harness>` is `antigravity`, `claude`, `codex`, `pi` or `opencode`; `<session-id>` is 1
 //! to 128 ASCII letters, digits, `-`, `_` or `.`. A caller the marker cannot
 //! name gets no marker, since tapes reads any other `tapes-parent:` line as
 //! malformed.
@@ -15,7 +15,7 @@ use crate::events::Caller;
 
 const PREFIX: &str = "tapes-parent: ";
 
-const HARNESSES: [&str; 4] = ["claude", "codex", "pi", "opencode"];
+const HARNESSES: [&str; 5] = ["antigravity", "claude", "codex", "pi", "opencode"];
 
 const MAX_ID_BYTES: usize = 128;
 

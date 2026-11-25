@@ -7,7 +7,7 @@ This holds for every backend and launch shape: run, resume, fork, rerun,
 follow-up batches, steerable stream input and the shared Codex daemon's turn.
 A resume or fork names the session that dispatched it, and a rerun names its
 own caller in place of the original's. A null caller, or one whose harness is
-not claude, codex, pi or opencode or whose id is not 1 to 128 ASCII letters,
+not antigravity, claude, codex, pi or opencode or whose id is not 1 to 128 ASCII letters,
 digits, -, _ or ., leaves the prompt the brief as written. tapes reads the
 marker from a session's first prompt only and ranks a recorded fork origin
 above it, so a resumed session stays under its first launcher.
@@ -24,7 +24,7 @@ selected run. A resumed run keeps its executor session and repeats no pair. Reco
 child, so exports of an unchanged store differ only in written_at. The
 selection is list's, but evidence only reads: it never reconciles, repairs or
 acknowledges a run. A run with no caller, no executor session, an executor that
-is its caller, a caller harness other than claude, codex, pi or opencode, or an
+is its caller, a caller harness other than antigravity, claude, codex, pi or opencode, or an
 unreadable record writes nothing. When different parents claim one child
 session, both records are written and the conflict is reported. stderr carries
 the summary: runs selected, records written, runs skipped by reason and

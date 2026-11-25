@@ -207,6 +207,7 @@ impl Fixture {
             "CODEX_THREAD_ID",
             "PI_SESSION_ID",
             "OPENCODE_SESSION",
+            "ANTIGRAVITY_CONVERSATION_ID",
             "CU_SESSION",
         ] {
             command.env_remove(name);

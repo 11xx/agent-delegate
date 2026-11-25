@@ -37,7 +37,12 @@ fn stores() -> &'static Path {
         std::env::set_var("CODEX_HOME", root.join("codex"));
         std::env::set_var("PI_CODING_AGENT_DIR", root.join("pi"));
         std::env::set_var("PI_CODING_AGENT_SESSION_DIR", root.join("pi/sessions"));
-        for name in ["PI_SESSION_ID", "PI_SESSION_FILE", "CODEX_THREAD_ID"] {
+        for name in [
+            "PI_SESSION_ID",
+            "PI_SESSION_FILE",
+            "CODEX_THREAD_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+        ] {
             std::env::remove_var(name);
         }
         root

@@ -16,7 +16,7 @@ use crate::store::RunMeta;
 
 pub const SCHEMA: &str = "tapes-attribution-evidence/1";
 
-const HARNESSES: [&str; 4] = ["claude", "codex", "pi", "opencode"];
+const HARNESSES: [&str; 5] = ["antigravity", "claude", "codex", "pi", "opencode"];
 
 #[derive(Debug, Clone, Serialize)]
 struct Header<'a> {

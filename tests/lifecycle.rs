@@ -5672,7 +5672,7 @@ fn watch_refuses_a_codex_cli_without_queue_capability() {
 }
 
 /// Caller-private variables a launch must not pass to a delegated child.
-const CALLER_PRIVATE_ENV: [&str; 23] = [
+const CALLER_PRIVATE_ENV: [&str; 33] = [
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_SESSION_ID",
     "CLAUDE_CODE_MESSAGING_SOCKET",
@@ -5687,6 +5687,16 @@ const CALLER_PRIVATE_ENV: [&str; 23] = [
     "CODEX_THREAD_ID",
     "OPENCODE_SESSION",
     "PI_SESSION_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_TRAJECTORY_ID",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_AGENTAPI_EXE",
+    "ANTIGRAVITY_APP_DATA_DIR",
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "ANTIGRAVITY_LS_ADDRESS",
+    "ANTIGRAVITY_LS_VERSION",
+    "ANTIGRAVITY_PROJECT_ID",
+    "ANTIGRAVITY_SOURCE_METADATA",
     "T3CODE_THREAD_ID",
     "ARC_HARNESS",
     "ARC_SESSION",
@@ -5827,6 +5837,31 @@ fn a_backend_child_does_not_inherit_the_callers_private_environment() {
         .env("CODEX_THREAD_ID", "sentinel-codex-thread-id")
         .env("OPENCODE_SESSION", "sentinel-opencode-session")
         .env("PI_SESSION_ID", "sentinel-pi-session-id")
+        .env(
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "sentinel-antigravity-conversation-id",
+        )
+        .env(
+            "ANTIGRAVITY_TRAJECTORY_ID",
+            "sentinel-antigravity-trajectory-id",
+        )
+        .env("ANTIGRAVITY_AGENT", "sentinel-antigravity-agent")
+        .env(
+            "ANTIGRAVITY_AGENTAPI_EXE",
+            "sentinel-antigravity-agentapi-exe",
+        )
+        .env(
+            "ANTIGRAVITY_APP_DATA_DIR",
+            "sentinel-antigravity-app-data-dir",
+        )
+        .env("ANTIGRAVITY_CSRF_TOKEN", "sentinel-antigravity-csrf-token")
+        .env("ANTIGRAVITY_LS_ADDRESS", "sentinel-antigravity-ls-address")
+        .env("ANTIGRAVITY_LS_VERSION", "sentinel-antigravity-ls-version")
+        .env("ANTIGRAVITY_PROJECT_ID", "sentinel-antigravity-project-id")
+        .env(
+            "ANTIGRAVITY_SOURCE_METADATA",
+            "sentinel-antigravity-source-metadata",
+        )
         .env("T3CODE_THREAD_ID", "sentinel-t3code-thread-id")
         .env("ARC_HARNESS", "sentinel-arc-harness")
         .env("ARC_SESSION", "sentinel-arc-session")

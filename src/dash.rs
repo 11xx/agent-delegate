@@ -3443,6 +3443,25 @@ mod tests {
 
     #[test]
     fn exit_signal_arrives_through_the_pipe() {
+        struct RestoreSighup(libc::sigaction);
+        impl Drop for RestoreSighup {
+            fn drop(&mut self) {
+                unsafe { libc::sigaction(libc::SIGHUP, &self.0, std::ptr::null_mut()) };
+            }
+        }
+        let mut original = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        assert_eq!(
+            unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut original) },
+            0
+        );
+        let _restore = RestoreSighup(original);
+        let mut default_action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        default_action.sa_sigaction = libc::SIG_DFL;
+        assert_eq!(
+            unsafe { libc::sigaction(libc::SIGHUP, &default_action, std::ptr::null_mut()) },
+            0
+        );
+
         let signals = SignalPipe::install().unwrap();
         assert_eq!(signals.received(), None);
         unsafe { libc::raise(libc::SIGHUP) };

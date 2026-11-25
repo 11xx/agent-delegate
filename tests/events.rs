@@ -83,6 +83,7 @@ impl Fixture {
             "CODEX_THREAD_ID",
             "PI_SESSION_ID",
             "OPENCODE_SESSION",
+            "ANTIGRAVITY_CONVERSATION_ID",
             "CLAUDE_CODE_MESSAGING_SOCKET",
             "CLAUDE_CODE_MESSAGING_TOKEN",
         ] {
@@ -661,6 +662,36 @@ fn caller_capture_precedence_ambiguity_and_token_exclusion() {
         fixture.events(&explicit)[0].data["caller"]["session"],
         "explicit"
     );
+
+    let mut command = fixture.command();
+    let output = command
+        .env("ANTIGRAVITY_CONVERSATION_ID", "antigravity-caller-id")
+        .args([
+            "run",
+            "--profile",
+            "implement",
+            "--backend",
+            "claude",
+            "--repo",
+        ])
+        .arg(&fixture.repo)
+        .arg("--brief")
+        .arg(&fixture.brief)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let ag_handle = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("handle: "))
+        .unwrap()
+        .to_owned();
+    fixture.finish(&ag_handle);
+    let ag_meta = fixture.paths(&ag_handle).read_meta().unwrap();
+    let ag_caller = ag_meta.caller.as_ref().unwrap();
+    assert_eq!(ag_caller.harness, "antigravity");
+    assert_eq!(ag_caller.session, "antigravity-caller-id");
+    assert!(ag_caller.inbox.is_none());
 }
 
 #[test]

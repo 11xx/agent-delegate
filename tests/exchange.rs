@@ -146,6 +146,7 @@ impl Fixture {
             "PI_SESSION_ID",
             "PI_SESSION_FILE",
             "OPENCODE_SESSION",
+            "ANTIGRAVITY_CONVERSATION_ID",
             "OPENCODE_SERVER_PASSWORD",
         ] {
             command.env_remove(name);

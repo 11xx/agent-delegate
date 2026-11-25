@@ -232,6 +232,7 @@ impl Fixture {
             .env("OPENCODE_DATA_DIR", self.root.join("opencode"))
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env_remove("CODEX_THREAD_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
             .stdout(fs::File::create(output).unwrap())
             .stderr(Stdio::null())
             .spawn()

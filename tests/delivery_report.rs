@@ -19,13 +19,14 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 const THREAD: &str = "019f0000-0000-7000-8000-0000000000d1";
 
-const CALLER_VARIABLES: [&str; 6] = [
+const CALLER_VARIABLES: [&str; 7] = [
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_CODE_MESSAGING_SOCKET",
     "CLAUDE_CODE_MESSAGING_TOKEN",
     "CODEX_THREAD_ID",
     "PI_SESSION_ID",
     "OPENCODE_SESSION",
+    "ANTIGRAVITY_CONVERSATION_ID",
 ];
 
 /// A time `seconds` after 2026-10-24T12:00:00Z.

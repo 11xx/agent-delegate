@@ -39,12 +39,13 @@ pub const T3_VARIABLES: [&str; 5] = [
 /// which `run` would otherwise record as the session dispatching the run.
 /// Runs the front starts are dispatched by its client, so their origin is
 /// recorded only when a directive names one.
-pub const HARNESS_SESSION_VARIABLES: [&str; 5] = [
+pub const HARNESS_SESSION_VARIABLES: [&str; 6] = [
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_CODE_MESSAGING_SOCKET",
     "CODEX_THREAD_ID",
     "PI_SESSION_ID",
     "OPENCODE_SESSION",
+    "ANTIGRAVITY_CONVERSATION_ID",
 ];
 
 /// The variables whose values are credentials.
@@ -331,7 +332,7 @@ mod tests {
             .filter(|(_, value)| value.is_none())
             .map(|(name, _)| name.to_string_lossy().into_owned())
             .collect();
-        for variable in T3_VARIABLES {
+        for variable in T3_VARIABLES.into_iter().chain(HARNESS_SESSION_VARIABLES) {
             assert!(removed.iter().any(|name| name == variable), "{variable}");
         }
     }

@@ -233,7 +233,7 @@ sys.exit(3 if 'scenario: fail' in text else 0)
 "#;
 
 /// Variables a test host may carry that would change what the front sees.
-const HOST_VARIABLES: [&str; 10] = [
+const HOST_VARIABLES: [&str; 11] = [
     "T3CODE_THREAD_ID",
     "T3_ACP_MCP_AUTHORIZATION",
     "T3_ACP_MCP_ENDPOINT",
@@ -244,6 +244,7 @@ const HOST_VARIABLES: [&str; 10] = [
     "CODEX_THREAD_ID",
     "PI_SESSION_ID",
     "OPENCODE_SESSION",
+    "ANTIGRAVITY_CONVERSATION_ID",
 ];
 
 struct Fixture {

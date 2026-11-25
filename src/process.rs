@@ -342,7 +342,7 @@ fn read_oom_kill(events: &mut fs::File) -> Option<u64> {
 /// delegated backend child is its own harness session, so it receives none of
 /// them. Only the backend child is scrubbed; the supervisor keeps the caller's
 /// full environment.
-const CALLER_PRIVATE_ENV: [&str; 23] = [
+const CALLER_PRIVATE_ENV: [&str; 33] = [
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_SESSION_ID",
     "CLAUDE_CODE_MESSAGING_SOCKET",
@@ -357,6 +357,16 @@ const CALLER_PRIVATE_ENV: [&str; 23] = [
     "CODEX_THREAD_ID",
     "OPENCODE_SESSION",
     "PI_SESSION_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_TRAJECTORY_ID",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_AGENTAPI_EXE",
+    "ANTIGRAVITY_APP_DATA_DIR",
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "ANTIGRAVITY_LS_ADDRESS",
+    "ANTIGRAVITY_LS_VERSION",
+    "ANTIGRAVITY_PROJECT_ID",
+    "ANTIGRAVITY_SOURCE_METADATA",
     crate::events::T3_THREAD_VARIABLE,
     "ARC_HARNESS",
     "ARC_SESSION",

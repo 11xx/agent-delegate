@@ -167,6 +167,7 @@ impl Fixture {
         // A Codex caller's dispatch also arms a completion watcher.
         command
             .env_remove("CODEX_THREAD_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
             .envs(self.environment());
         command
     }
