@@ -1,14 +1,43 @@
-OPTIONAL CHAT ON STEROIDS WORKERS
-  agent-delegate cos health
-  agent-delegate cos delegate --request-file job.json
-  agent-delegate cos agents --request-file owner.json
-  agent-delegate cos reports --request-file owner.json
-  agent-delegate cos ack --request-file receipts.json
-  cos delegates through the installed cos-bridge CLI and CoS's local worker
-  broker. It never installs the CLI. Its worker identities, reports and
-  acknowledgements belong to CoS, not to run/swarm handles or Arc dispatches.
-  A worker spawn checks the recently observed ChatGPT model picker and the
-  CoS worker defaults: first non-Pro model offering xhigh, and xhigh effort.
-  If CoS does not match, it refuses before spawning. CoS Settings owns those
-  defaults; its external worker API cannot override them per task. Refresh
-  models when they change. See skills/cos-bridge/SKILL.md.
+OPTIONAL CHAT ON STEROIDS SESSIONS AND WORKERS
+  agent-delegate cos preflight [--scope all|read|ask|delegate] [--tier standard|pro]
+  agent-delegate cos health [--preflight]
+  agent-delegate cos models
+  agent-delegate cos ask --prompt TEXT [--tier pro | --allow-pro] [--model ID] [--effort E] [--timeout SECS] [--json]
+  agent-delegate cos delegate --request-file job.json [--tier pro | --allow-pro] [--model ID] [--effort E]
+  agent-delegate cos agents|reports|ack|message --request-file FILE
+
+  Two paths talk to Chat On Steroids (CoS) over its loopback Local control API
+  without mixing browser sessions into agent-delegate's run store or Arc:
+
+  1. Single-shot consultation (`cos ask`, alias `query`) sends directly to
+     CoS's `POST /v1/inputs` with per-request `model` and `reasoningEffort`,
+     streams session events to completion (recovering untruncated text from
+     CoS's local session store when the API clips at 4,000 chars), and exits
+     124 on timeout with recovery cursors without resending. It needs Local
+     control API, Allow actions, and a fresh model catalog (<72h); it does
+     not need `cos-bridge`, Workers, or changing CoS's global sub-agent
+     defaults.
+
+  2. Multi-agent workers (`delegate`, `message`, `agents`, `reports`, `ack`,
+     and session reads) forward through the separately installed `cos-bridge`
+     CLI. `agent-delegate` never installs `cos-bridge`. Because CoS's worker
+     spawn API uses saved global defaults rather than per-task model fields,
+     `delegate` verifies CoS's Default sub-agent model and reasoning before
+     invoking `cos-bridge`.
+
+  Model policy: default is the first non-Pro model offering `xhigh` in CoS's
+  observed picker order. Pro-tier models or `pro` reasoning always require
+  explicit `--tier pro` or `--allow-pro`.
+
+  Preflight: `cos preflight` (and `cos health --preflight` / `cos status
+  --preflight`) checks all local and runtime gates in one pass—`cos-bridge`,
+  Local control API, Allow actions, Sub-agents (Workers), catalog freshness,
+  and model policy—and returns the complete checklist of CoS Settings steps.
+  `cos health` and `cos status` automatically attach `local_preflight` when
+  the control API returns an error.
+
+  CLI help: `cos-bridge` is an external JSON-lines protocol shim and does not
+  accept `--help` (unknown flags emit `{"error":"bridge_error"}` and exit
+  non-zero). Use `agent-delegate cos --help` and
+  `agent-delegate cos <subcommand> --help` for usage. See
+  skills/cos-bridge/SKILL.md and docs/manual.md.

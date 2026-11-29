@@ -16,25 +16,72 @@ Run metadata, controls, event logs and state snapshots must be regular files.
 Dashboard action validation rejects FIFOs and devices before reading, so a
 damaged run directory cannot occupy the shared validation worker indefinitely.
 
-## Chat On Steroids workers (optional)
+## Chat On Steroids sessions and workers (optional)
 
-`agent-delegate cos` forwards to the separately installed
-[cos-bridge](https://github.com/abdulsalamgs/cos-bridge) CLI. It lets a local
-Claude, Codex or Pi lead create and reuse ChatGPT worker conversations through
-Chat On Steroids's loopback control API. No bridge installation or fallback
-occurs inside `agent-delegate`: a missing executable or disabled control API
-produces a diagnostic. `cos` commands leave cos-bridge's JSON Lines output and
-exit status unchanged.
+`agent-delegate cos` talks to Chat On Steroids (CoS) through its loopback Local
+control API (`127.0.0.1`) and, for multi-agent worker orchestration, through the
+separately installed [cos-bridge](https://github.com/abdulsalamgs/cos-bridge)
+CLI. No bridge installation or fallback occurs inside `agent-delegate`: missing
+prerequisites produce structured diagnostics. Worker commands forwarded to
+`cos-bridge` leave its JSON Lines output and exit status unchanged on success;
+`cos health` and `cos status` automatically attach `local_preflight` on failure
+(and unconditionally with `--preflight`).
 
-Enable **Local control API**, **Allow actions**, and **Workers** in Chat On
-Steroids. The API listens only on loopback, but its bearer token is readable
-by processes running as your user and authorizes reading local chat history;
-the second switch also allows those processes to send messages and spawn
-workers. Do not forward the listener or token to untrusted peers.
+Enable **Local control API** and **Allow actions** in CoS **Settings → General →
+For developers** (plus **Sub-agents / Workers** for multi-agent `delegate`).
+The API listens only on loopback, but its bearer token is readable by processes
+running as your user and authorizes reading local chat history; **Allow actions**
+also allows those processes to send messages and spawn workers. Do not forward
+the listener or token to untrusted peers.
+
+### Single-pass preflight and model inspection
+
+Run `cos preflight` (or `cos health --preflight` / `cos status --preflight`) to
+check every prerequisite in one pass—even when the Local control API is off or
+`cos-bridge` is absent:
+
+```sh
+agent-delegate cos preflight
+agent-delegate cos preflight --scope ask --tier pro
+agent-delegate cos health --preflight
+agent-delegate cos models
+```
+
+Preflight checks `cos-bridge` availability, `config.json` toggles (`controlApi.enabled`,
+`controlApi.allowActions`, `multiAgent.enabled`), `control-api/{endpoint.json,token}`
+and live `/v1/health` reachability, model-catalog existence and 72-hour freshness
+(preferring live `GET /v1/models` with `state/chat-models.json` fallback), and
+both single-shot `ask` and worker `delegate` policy alignment, returning a
+deduplicated `checklist` of exact CoS UI actions required for the chosen `--scope`.
+
+### Single-shot consultation (`cos ask`)
+
+Use `agent-delegate cos ask` (alias `query`) for fast single-turn questions or
+follow-ups against an existing session without worker-broker ceremony:
+
+```sh
+agent-delegate cos ask --prompt "Summarize the architecture tradeoffs."
+agent-delegate cos ask --prompt-file prompt.md --tier pro --timeout 600 --json
+agent-delegate cos ask --model <observed-id> --effort high --prompt "..."
+agent-delegate cos ask --session-id <session-id> --prompt "Follow-up question"
+```
+
+`cos ask` speaks directly to CoS's loopback Local control API (`POST /v1/inputs`
+with explicit `model` and `reasoningEffort`), streams events from
+`/v1/sessions/{id}/events/stream` (falling back to `/events` polling when SSE is
+absent), and recovers full untruncated text from CoS's local session store
+(`<data-dir>/sessions/<id>/messages/*.json`) if the Control API clips responses
+at 4,000 characters. It does not require `cos-bridge`, Workers, or changing CoS's
+global sub-agent defaults. `--no-wait` admits the prompt and returns JSON
+immediately; timeouts exit `124` with `input_id`, `session_id`, and `next_from`
+recovery coordinates without resending.
+
+### Multi-agent workers (`cos delegate` and broker commands)
 
 ```sh
 agent-delegate cos health
 agent-delegate cos delegate --request-file worker-job.json
+agent-delegate cos delegate --tier pro --request-file worker-job.json
 agent-delegate cos agents --request-file owner.json
 agent-delegate cos reports --request-file owner.json
 agent-delegate cos ack --request-file receipts.json
@@ -63,37 +110,53 @@ until acknowledged. If acceptance is uncertain, inspect `agents` and
 accepted work, **not** that the worker finished or that its result passed
 review. Use `message` to continue or wake an existing worker. The read-only
 `sessions`, `session`, `updates` and `inputs` operations inspect ordinary
-chat sessions without asserting worker completion. Ordinary chat creation via
-cos-bridge's `send` is deliberately not exposed here because it cannot impose
-the worker model policy.
+chat sessions without asserting worker completion.
 
-The external worker API cannot select a model or thinking level per spawn.
-For `cos delegate`, the adapter therefore checks the CoS worker settings
-**before** invoking cos-bridge. It reads the recent native model-picker
-observation (at most 72 hours old), selects the **first non-Pro model offering
-`xhigh`** in the picker's observed order, and requires CoS's **Worker model**
-and **Worker reasoning** preferences to name that model and Extra high.
-The adapter contains no model ID or release-specific ranking. The picker
-does not expose release dates, so its order is a preference proxy rather than
-proof of chronological recency. On an unavailable/stale catalogue or mismatched
-defaults the command refuses with the model and the settings to correct; it
-does not silently use Pro, a previous model or another effort. When ChatGPT
-adds a newer model, refresh **Available ChatGPT models** and update the two
-CoS preferences. The initial model choice is still configured in CoS, not by
-this CLI; automatic re-selection is not supported by its worker API.
-Continuing a sleeping worker preserves its existing conversation/model, so
-spawn a new worker rather than reviving an old one when that model changes.
+### Dynamic model policy and Pro-tier opt-in
 
-This is a separate browser-worker lifecycle, **not** `run --backend cos`:
-worker sessions do not have a local executor PID, a native backend recording,
-the `agent-delegate` run-store's wait/cancel/supervision, or automatic Arc
-dispatch/bind. Work remains subject to CoS's existing workspace access and
+The adapter contains no model ID or release-specific ranking. It reads CoS's
+recently observed native model-picker catalog (at most 72 hours old). Because
+the picker does not expose release dates, its order is a preference proxy rather
+than proof of chronological recency:
+
+- **Standard (default):** first non-Pro model offering `xhigh` in observed
+  picker order, at `xhigh` reasoning.
+- **Pro (`--tier pro` or `--allow-pro`):** explicit opt-in required whenever a
+  Pro-tier model or `pro` reasoning effort is selected. Unrequested Pro models
+  are refused rather than entered silently.
+- **Explicit override (`--model <id>` / `--effort <effort>`):** resolved
+  against CoS's observed catalog by ID, alias, or label; Pro models/efforts still
+  require `--allow-pro` or `--tier pro`.
+
+For `cos ask`, the chosen `model` and `reasoningEffort` are sent per request in
+`POST /v1/inputs`. For `cos delegate`, CoS's external worker spawn API cannot
+select a model or thinking level per spawn, so the adapter checks CoS's
+**Default sub-agent model** and **Default sub-agent reasoning** preferences
+**before** invoking `cos-bridge`. On a missing/stale catalog or mismatched
+defaults the command refuses with exact Settings instructions (for single-effort
+Pro models, an explicit matching effort or empty Automatic reasoning is accepted).
+Continuing a sleeping worker preserves its existing conversation/model, so spawn
+a new worker rather than reviving an old one when that model changes.
+
+### External `cos-bridge` shim and CLI help
+
+The external `cos-bridge` executable is an internal JSON-lines protocol shim;
+it does not implement `--help` and emits `{"error":"bridge_error"}` with a
+non-zero exit status on unknown flags. Always inspect usage through
+`agent-delegate cos --help`, `agent-delegate cos <subcommand> --help`, and
+`agent-delegate guide cos`.
+
+This is a separate browser-session and browser-worker lifecycle, **not**
+`run --backend cos`: sessions do not have a local executor PID, a native backend
+recording, the `agent-delegate` run-store's wait/cancel/supervision, or automatic
+Arc dispatch/bind. Work remains subject to CoS's existing workspace access and
 worker-worktree configuration; Arc-managed tasks should leave CoS automatic
 worktree creation off and explicitly name the assigned worktree in the brief.
 This bridge also does not introduce a static `agent-routing` seat: its ChatGPT
 subscription models are discovered by CoS, and they do not have the route,
 quota and review-tier evidence required by the ordinary backend resolver.
-Treat a CoS report as auxiliary evidence until the lead verifies it.
+Treat a CoS reply or worker report as auxiliary evidence until the lead verifies
+it.
 
 For request shapes, follow-up commands and local agent setup, see
 [`skills/cos-bridge/SKILL.md`](../skills/cos-bridge/SKILL.md).

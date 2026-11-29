@@ -127,7 +127,7 @@ pub const GROUPS: &[Group] = &[
             topic!("hosted", "Runs on a provider's hosted sessions"),
             topic!(
                 "cos",
-                "Chat On Steroids workers through the optional bridge"
+                "Chat On Steroids preflight, single-shot ask, and optional broker workers"
             ),
         ],
     },
