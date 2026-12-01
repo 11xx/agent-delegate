@@ -3,19 +3,31 @@
 Launch bounded tasks on coding-agent backends, supervise their runs, and read
 their recordings.
 
-## Prohibited backend integrations
+## Google Antigravity backend policy
 
-- **Do not integrate Google Antigravity (`agy` / `antigravity`) as an execution
-  backend** until further notice or until the Google Antigravity Additional
-  Terms of Service explicitly permit third-party agent orchestration.
-  - This prohibition covers every execution path: headless CLI mode
-    (`agy -p` / `--print` / `--input-format stream-json`), ACP client adapters
-    (`agy acp` / `antigravity acp`), and OAuth or hosted bridges.
-  - Google Antigravity's Additional Terms of Service prohibit accessing the
-    service through third-party software, tools, or services under consumer
-    OAuth credentials; driving Antigravity programmatically from an external
-    delegation harness risks account suspension.
-  - Caller-side interop stays separate and in scope: recognizing Antigravity as
-    an upstream caller environment, scrubbing caller-private `ANTIGRAVITY_*`
-    variables from delegated child processes, recording lineage, and reading
-    native Antigravity recordings through `tapes` for `exchange` and `pickup`.
+Google Antigravity (`agy` / `antigravity`) is permitted as a first-class
+execution backend subject to the Google Antigravity Additional Terms of Service
+(`https://antigravity.google/terms`) and official FAQ
+(`https://antigravity.google/docs/faq`):
+
+- **Permitted integration:** Delegate bounded tasks by invoking the official,
+  unmodified `agy` runtime through its supported headless CLI (`agy -p`,
+  `stream-json` input/output) or ACP interfaces, using native Antigravity
+  authentication exclusively.
+- **Prohibited practices:**
+  - Never extract, forward, pool, or independently consume Antigravity OAuth
+    credentials outside the official runtime.
+  - Never modify or bypass the Antigravity runtime, or repurpose it as a raw
+    model or inference proxy for an external agent loop.
+  - Never query undocumented internal Google service APIs, including internal
+    quota or account endpoints.
+  - Never rotate or pool accounts to circumvent quotas, rate limits, or policy
+    enforcement.
+- **Compliance and circuit breaking:** Respect rate limits, quota exhaustion,
+  authentication failures, and policy suspensions. Stop automated Antigravity
+  dispatch immediately on policy or Terms of Service failures pending manual
+  investigation rather than retrying or switching accounts.
+- **Caller-side interop:** Recognizing Antigravity as an upstream caller
+  environment, scrubbing caller-private environment variables from delegated
+  children, recording lineage, and reading local Antigravity recordings through
+  `tapes` for `exchange` and `pickup` remain in scope.
