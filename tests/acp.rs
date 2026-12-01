@@ -233,8 +233,9 @@ sys.exit(3 if 'scenario: fail' in text else 0)
 "#;
 
 /// Variables a test host may carry that would change what the front sees.
-const HOST_VARIABLES: [&str; 11] = [
+const HOST_VARIABLES: [&str; 12] = [
     "T3CODE_THREAD_ID",
+    "T3CODE_NPM_LAUNCHER_PATH",
     "T3_ACP_MCP_AUTHORIZATION",
     "T3_ACP_MCP_ENDPOINT",
     "T3_ACP_MCP_NODE",
@@ -1830,6 +1831,7 @@ fn no_credential_reaches_a_child_or_the_front_output() {
     let children_dir = children.display().to_string();
     let environment = [
         ("T3CODE_THREAD_ID", "thread:delegated-task:fixture%3Achild"),
+        ("T3CODE_NPM_LAUNCHER_PATH", "/opt/fixture/t3.mjs"),
         ("T3_ACP_MCP_AUTHORIZATION", SECRET),
         ("T3_ACP_MCP_ENDPOINT", "http://127.0.0.1:9/mcp"),
         ("T3_ACP_MCP_NODE", "/opt/fixture/node"),
@@ -2404,6 +2406,7 @@ fn the_backend_sees_no_t3_variable() {
     let thread = "thread:fixture-launch";
     let mut front = fixture.start_launching(&[
         ("T3CODE_THREAD_ID", thread),
+        ("T3CODE_NPM_LAUNCHER_PATH", "/opt/fixture/t3.mjs"),
         ("T3_ACP_MCP_AUTHORIZATION", "Bearer fixture-secret-0123"),
         ("T3_ACP_MCP_ENDPOINT", "http://127.0.0.1:1/mcp"),
         ("T3_ACP_MCP_NODE", "/usr/bin/node"),
@@ -2629,6 +2632,7 @@ fn a_subprocess_started_inside_the_front_inherits_no_t3_variable() {
     let fixture = Fixture::new();
     let mut front = fixture.start(&[
         ("T3CODE_THREAD_ID", "thread:fixture-inside"),
+        ("T3CODE_NPM_LAUNCHER_PATH", "/opt/fixture/t3.mjs"),
         ("T3_ACP_MCP_AUTHORIZATION", "Bearer inside-secret"),
         ("T3_ACP_MCP_ENDPOINT", "http://127.0.0.1:9/mcp"),
         ("T3_ACP_MCP_NODE", "/opt/fixture/node"),

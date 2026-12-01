@@ -156,12 +156,25 @@ impl Stores {
     }
 
     /// One file-backed store: Claude's `projects` directory, the `sessions`
-    /// directory of Codex or Pi, or Antigravity's T3 home root.
+    /// directory of Codex or Pi, or Antigravity's T3 home or standalone CLI
+    /// root.
     pub fn rooted(harness: &str, root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         let opened = Opened::Rooted(harness.to_owned(), root.clone());
         let native_store = match harness {
-            "antigravity" => agent_tapes_discovery::NativeStore::antigravity(&root),
+            "antigravity" => {
+                if root.join("antigravity-cli/conversations").is_dir()
+                    || root.join("antigravity-cli/brain").is_dir()
+                {
+                    agent_tapes_discovery::NativeStore::antigravity_cli(
+                        root.join("antigravity-cli"),
+                    )
+                } else if root.join("conversations").is_dir() || root.join("brain").is_dir() {
+                    agent_tapes_discovery::NativeStore::antigravity_cli(&root)
+                } else {
+                    agent_tapes_discovery::NativeStore::antigravity(&root)
+                }
+            }
             "claude" => agent_tapes_discovery::NativeStore::claude(&root),
             "codex" => agent_tapes_discovery::NativeStore::codex(&root),
             "pi" => agent_tapes_discovery::NativeStore::pi(&root),
@@ -1741,6 +1754,62 @@ mod tests {
         assert_eq!(stores.native_stores("antigravity").len(), 1);
         assert_eq!(stores.backends.len(), 1);
         assert_eq!(stores.backends[0].harness(), "antigravity");
+    }
+
+    #[test]
+    fn rooted_antigravity_cli_store_resolves_standalone_transcript_through_tapes() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-delegate-ag-cli-rooted-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let session_id = "11111111-2222-4333-8444-555555555555";
+        let cli_root = root.join("antigravity-cli");
+        let db = cli_root
+            .join("conversations")
+            .join(format!("{session_id}.db"));
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let status = std::process::Command::new("sqlite3")
+            .arg(&db)
+            .arg(format!(
+                "CREATE TABLE trajectory_meta (cascade_id TEXT); INSERT INTO trajectory_meta VALUES ('{session_id}');"
+            ))
+            .status()
+            .unwrap();
+        assert!(status.success(), "sqlite3 fixture setup failed");
+        let transcript = cli_root
+            .join("brain")
+            .join(session_id)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript,
+            concat!(
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T15:00:00Z","content":"ping"}"#,
+                "\n",
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T15:00:01Z","model":"example-model-1-high","input_tokens":10,"cache_read_tokens":0,"output_tokens":4,"content":"pong"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let from_parent = Stores::rooted("antigravity", &root).unwrap();
+        let resolved = from_parent
+            .resolve_session("antigravity", session_id)
+            .unwrap();
+        assert_eq!(resolved.session.id, session_id);
+        assert_eq!(
+            resolved.session.source.representation,
+            "antigravity-cli-transcript"
+        );
+
+        let from_cli_dir = Stores::rooted("antigravity", root.join("antigravity-cli")).unwrap();
+        let resolved_direct = from_cli_dir
+            .resolve_session("antigravity", session_id)
+            .unwrap();
+        assert_eq!(resolved_direct.session.id, session_id);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

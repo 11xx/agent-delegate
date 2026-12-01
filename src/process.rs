@@ -342,7 +342,7 @@ fn read_oom_kill(events: &mut fs::File) -> Option<u64> {
 /// delegated backend child is its own harness session, so it receives none of
 /// them. Only the backend child is scrubbed; the supervisor keeps the caller's
 /// full environment.
-const CALLER_PRIVATE_ENV: [&str; 34] = [
+const CALLER_PRIVATE_ENV: [&str; 39] = [
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_SESSION_ID",
     "CLAUDE_CODE_MESSAGING_SOCKET",
@@ -368,6 +368,11 @@ const CALLER_PRIVATE_ENV: [&str; 34] = [
     "ANTIGRAVITY_LS_VERSION",
     "ANTIGRAVITY_PROJECT_ID",
     "ANTIGRAVITY_SOURCE_METADATA",
+    "T3_ACP_MCP_AUTHORIZATION",
+    "T3_ACP_MCP_ENDPOINT",
+    "T3_ACP_MCP_NODE",
+    "T3_ACP_MCP_ENTRYPOINT",
+    "T3CODE_NPM_LAUNCHER_PATH",
     crate::events::T3_THREAD_VARIABLE,
     "ARC_HARNESS",
     "ARC_SESSION",
@@ -4851,6 +4856,11 @@ mod tests {
     fn antigravity_env_scrubbing_isolates_t3_profiles_and_preserves_standalone_gemini_home() {
         assert!(CALLER_PRIVATE_ENV.contains(&"AGY_ACP_FORCE_FILE_STORAGE"));
         assert!(CALLER_PRIVATE_ENV.contains(&"ANTIGRAVITY_APP_DATA_DIR"));
+        assert!(CALLER_PRIVATE_ENV.contains(&"T3CODE_NPM_LAUNCHER_PATH"));
+        assert!(CALLER_PRIVATE_ENV.contains(&"T3_ACP_MCP_AUTHORIZATION"));
+        assert!(CALLER_PRIVATE_ENV.contains(&"T3_ACP_MCP_ENDPOINT"));
+        assert!(CALLER_PRIVATE_ENV.contains(&"T3_ACP_MCP_NODE"));
+        assert!(CALLER_PRIVATE_ENV.contains(&"T3_ACP_MCP_ENTRYPOINT"));
 
         // Caller inside an isolated T3 Antigravity profile: scrub GEMINI_HOME and loopback SSH_CONNECTION
         let mut t3_cmd = Command::new("agy");

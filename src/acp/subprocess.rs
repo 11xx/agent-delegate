@@ -25,13 +25,14 @@ use std::time::{Duration, Instant};
 use super::seam::Cancel;
 
 /// The variables T3 gives the process it starts: its MCP endpoint, the
-/// credential for it, the node binary and entry point of its bridge, and the
-/// thread the process serves.
-pub const T3_VARIABLES: [&str; 5] = [
+/// credential for it, the node binary and entry point of its bridge, its npm
+/// launcher path, and the thread the process serves.
+pub const T3_VARIABLES: [&str; 6] = [
     "T3_ACP_MCP_AUTHORIZATION",
     "T3_ACP_MCP_ENDPOINT",
     "T3_ACP_MCP_NODE",
     "T3_ACP_MCP_ENTRYPOINT",
+    "T3CODE_NPM_LAUNCHER_PATH",
     crate::events::T3_THREAD_VARIABLE,
 ];
 
