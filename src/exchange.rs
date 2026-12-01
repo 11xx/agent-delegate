@@ -27,22 +27,36 @@ fn safe_session_component(session_id: &str) -> bool {
 
 /// Candidate standalone `agy` transcript paths for `session_id`:
 /// `$GEMINI_HOME/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`
-/// first (when `GEMINI_HOME` is set), then
+/// first when `GEMINI_HOME` is not bound to an isolated ACP profile, then
 /// `$HOME/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`.
 pub(crate) fn antigravity_standalone_candidates(session_id: &str) -> Vec<PathBuf> {
+    antigravity_standalone_candidates_with(session_id, |key| std::env::var_os(key))
+}
+
+fn antigravity_standalone_candidates_with(
+    session_id: &str,
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
     if !safe_session_component(session_id) {
         return Vec::new();
     }
+    let non_empty = |key: &str| var(key).filter(|v| !v.is_empty()).map(PathBuf::from);
     let suffix = Path::new("antigravity-cli")
         .join("brain")
         .join(session_id)
         .join(".system_generated/logs/transcript_full.jsonl");
     let mut candidates = Vec::new();
-    if let Some(gemini_home) = std::env::var_os("GEMINI_HOME").filter(|v| !v.is_empty()) {
-        candidates.push(PathBuf::from(gemini_home).join(&suffix));
+    if let Some(gemini_home) = non_empty("GEMINI_HOME") {
+        let force_file_storage = non_empty("AGY_ACP_FORCE_FILE_STORAGE").is_some();
+        let foreign_app_data = non_empty("ANTIGRAVITY_APP_DATA_DIR")
+            .as_deref()
+            .is_some_and(|dir| dir != gemini_home.join("antigravity-cli"));
+        if !force_file_storage && !foreign_app_data {
+            candidates.push(gemini_home.join(&suffix));
+        }
     }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let default_path = PathBuf::from(home).join(".gemini").join(&suffix);
+    if let Some(home) = non_empty("HOME") {
+        let default_path = home.join(".gemini").join(&suffix);
         if !candidates.contains(&default_path) {
             candidates.push(default_path);
         }
@@ -1727,5 +1741,37 @@ mod tests {
         assert_eq!(stores.native_stores("antigravity").len(), 1);
         assert_eq!(stores.backends.len(), 1);
         assert_eq!(stores.backends[0].harness(), "antigravity");
+    }
+
+    #[test]
+    fn antigravity_standalone_candidates_ignore_t3_isolated_gemini_home() {
+        let id = "4f7bfda6-e078-4c60-8b0d-15f76a97dc27";
+        let suffix =
+            format!("antigravity-cli/brain/{id}/.system_generated/logs/transcript_full.jsonl");
+        let t3_candidates = antigravity_standalone_candidates_with(id, |key| match key {
+            "GEMINI_HOME" => Some("/t3/profile".into()),
+            "AGY_ACP_FORCE_FILE_STORAGE" => Some("1".into()),
+            "ANTIGRAVITY_APP_DATA_DIR" => Some("/t3/profile/antigravity-acp".into()),
+            "HOME" => Some("/home/u".into()),
+            _ => None,
+        });
+        assert_eq!(
+            t3_candidates,
+            vec![PathBuf::from("/home/u/.gemini").join(&suffix)]
+        );
+
+        let standalone = antigravity_standalone_candidates_with(id, |key| match key {
+            "GEMINI_HOME" => Some("/custom/gemini".into()),
+            "ANTIGRAVITY_APP_DATA_DIR" => Some("/custom/gemini/antigravity-cli".into()),
+            "HOME" => Some("/home/u".into()),
+            _ => None,
+        });
+        assert_eq!(
+            standalone,
+            vec![
+                PathBuf::from("/custom/gemini").join(&suffix),
+                PathBuf::from("/home/u/.gemini").join(&suffix),
+            ]
+        );
     }
 }

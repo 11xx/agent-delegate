@@ -839,6 +839,7 @@ fn reserve(
     let launcher_pid = std::process::id();
     let meta = RunMeta {
         claude_bash_timeouts: None,
+        read_only: None,
         codex_daemon: None,
         memory: None,
         route: request.route.clone(),

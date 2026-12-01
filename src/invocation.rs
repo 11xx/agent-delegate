@@ -929,10 +929,13 @@ pub enum AntigravityMode {
 
 pub const ANTIGRAVITY_PROGRAM: &str = "agy";
 
-/// Whether a recorded Antigravity invocation runs in read-only plan mode.
+/// Whether a recorded Antigravity argv carries the read-only instruction
+/// (one-shot `-p <prompt>`) or a legacy `--mode plan` flag.
 pub fn antigravity_is_read_only(argv: &[String]) -> bool {
-    argv.windows(2)
-        .any(|pair| pair[0] == "--mode" && pair[1] == "plan")
+    argv.windows(2).any(|pair| {
+        (pair[0] == "-p" && pair[1].contains(READ_ONLY_INSTRUCTION))
+            || (pair[0] == "--mode" && pair[1] == "plan")
+    })
 }
 
 /// Append the read-only instruction for read-only Antigravity runs while
@@ -967,11 +970,20 @@ pub fn build_antigravity_invocation_with_steering(
     steerable: bool,
 ) -> Result<Invocation> {
     ensure_backend(route, Backend::Antigravity)?;
+    match sandbox {
+        CodexSandbox::ReadOnly | CodexSandbox::WorkspaceWrite => {}
+        CodexSandbox::DangerFullAccess => bail!("danger-full-access is a Codex-specific mode"),
+        CodexSandbox::AutoReview => bail!("approve-for-me is a Codex-specific mode"),
+    }
     let prompt = prompt.into();
     let mut args = Vec::new();
     if steerable {
         args.extend(["--input-format".to_owned(), "stream-json".to_owned()]);
     }
+    // Every headless `agy` run passes `--disable-slash-commands` and
+    // `--dangerously-skip-permissions`: headless `agy` auto-denies shell
+    // commands without it, and read-only is carried as an instruction in the
+    // prompt (matching Claude and Pi) rather than a permission mode.
     args.extend([
         "--output-format".to_owned(),
         "stream-json".to_owned(),
@@ -982,16 +994,7 @@ pub fn build_antigravity_invocation_with_steering(
             args.extend([flag.to_owned(), value.to_owned()]);
         }
     }
-    match sandbox {
-        CodexSandbox::ReadOnly => {
-            args.extend(["--mode".to_owned(), "plan".to_owned()]);
-        }
-        CodexSandbox::WorkspaceWrite => {
-            args.push("--dangerously-skip-permissions".to_owned());
-        }
-        CodexSandbox::DangerFullAccess => bail!("danger-full-access is a Codex-specific mode"),
-        CodexSandbox::AutoReview => bail!("approve-for-me is a Codex-specific mode"),
-    }
+    args.push("--dangerously-skip-permissions".to_owned());
     match mode {
         AntigravityMode::Fresh => {}
         AntigravityMode::Resume { session_id } => {
@@ -2401,10 +2404,14 @@ mod tests {
         )
         .unwrap();
         assert!(antigravity_is_read_only(&read_only.args));
-        assert!(!read_only
+        assert!(read_only
             .args
             .iter()
             .any(|arg| arg == "--dangerously-skip-permissions"));
+        assert!(read_only
+            .args
+            .iter()
+            .any(|arg| arg == "--disable-slash-commands"));
         let delivered = read_only.args.last().unwrap();
         assert!(delivered.starts_with("tapes-parent: codex:parent-session\n"));
         assert!(delivered.contains(READ_ONLY_INSTRUCTION));

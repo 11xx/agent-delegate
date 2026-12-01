@@ -407,8 +407,16 @@ fn configure_antigravity_env_with<F>(command: &mut Command, backend: &str, looku
 where
     F: Fn(&str) -> Option<String>,
 {
-    let isolated_antigravity_profile = lookup("AGY_ACP_FORCE_FILE_STORAGE").is_some()
-        || lookup("ANTIGRAVITY_APP_DATA_DIR").is_some();
+    let non_empty = |key: &str| lookup(key).filter(|value| !value.is_empty());
+    let force_file_storage = non_empty("AGY_ACP_FORCE_FILE_STORAGE").is_some();
+    let app_data_dir = non_empty("ANTIGRAVITY_APP_DATA_DIR").map(PathBuf::from);
+    let gemini_home = non_empty("GEMINI_HOME").map(PathBuf::from);
+    let foreign_app_data = app_data_dir.as_deref().is_some_and(|dir| {
+        gemini_home
+            .as_deref()
+            .is_none_or(|home| dir != home.join("antigravity-cli"))
+    });
+    let isolated_antigravity_profile = force_file_storage || foreign_app_data;
     if isolated_antigravity_profile {
         command.env_remove("GEMINI_HOME");
     }
@@ -1379,8 +1387,9 @@ fn run_supervisor_round(
         } else if streamed {
             let writer_paths = paths.clone();
             let backend = initial_meta.backend.clone();
-            let read_only_antigravity =
-                backend == "antigravity" && crate::antigravity_is_read_only(&initial_meta.argv);
+            let read_only_antigravity = backend == "antigravity"
+                && (initial_meta.read_only == Some(true)
+                    || crate::antigravity_is_read_only(&initial_meta.argv));
             let stop = Arc::clone(&stream_stop);
             let failed = Arc::clone(&protocol_failed);
             thread::spawn(move || {
@@ -4393,6 +4402,7 @@ mod tests {
         lifecycle.process_group_id = Some(process_group_id);
         RunMeta {
             claude_bash_timeouts: None,
+            read_only: None,
             codex_daemon: None,
             memory: None,
             route: crate::Route {
@@ -4618,6 +4628,7 @@ mod tests {
         paths
             .write_meta(&RunMeta {
                 claude_bash_timeouts: None,
+                read_only: None,
                 codex_daemon: None,
                 memory: None,
                 route: route.clone(),
@@ -4712,6 +4723,7 @@ mod tests {
         child_paths
             .write_meta(&RunMeta {
                 claude_bash_timeouts: None,
+                read_only: None,
                 codex_daemon: None,
                 memory: None,
                 route,

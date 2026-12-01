@@ -2826,8 +2826,11 @@ fn start_plan(
     }
     let claude_bash_timeouts =
         (plan.backend == Backend::Claude).then(agent_delegate::ClaudeBashTimeouts::default);
+    let read_only = (plan.backend == Backend::Antigravity)
+        .then_some(plan.sandbox == Some(CodexSandbox::ReadOnly));
     let meta = RunMeta {
         claude_bash_timeouts,
+        read_only,
         codex_daemon: plan.codex_daemon.then(Default::default),
         memory: Some(plan.memory.clone()),
         route: plan.route.clone(),
@@ -8089,12 +8092,13 @@ fn recorded_sandbox(backend: Backend, meta: &RunMeta) -> Result<Option<CodexSand
         })),
         Backend::OpenCode => Ok(None),
         Backend::Antigravity => {
-            if antigravity_is_read_only(&meta.argv) {
+            if meta.read_only == Some(true) || antigravity_is_read_only(&meta.argv) {
                 Ok(Some(CodexSandbox::ReadOnly))
-            } else if meta
-                .argv
-                .iter()
-                .any(|arg| arg == "--dangerously-skip-permissions")
+            } else if meta.read_only == Some(false)
+                || meta
+                    .argv
+                    .iter()
+                    .any(|arg| arg == "--dangerously-skip-permissions")
             {
                 Ok(Some(CodexSandbox::WorkspaceWrite))
             } else {
@@ -8456,6 +8460,7 @@ mod tests {
         let start_timestamp = Utc::now();
         RunMeta {
             claude_bash_timeouts: None,
+            read_only: None,
             codex_daemon: None,
             memory: None,
             route: resolved_test_route(
@@ -8609,23 +8614,40 @@ mod tests {
         )
         .is_err());
 
-        let ro = recorded_meta(
+        let mut ro = recorded_meta(
+            Backend::Antigravity,
+            "review",
+            &[
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--disable-slash-commands",
+                "--dangerously-skip-permissions",
+            ],
+        );
+        ro.read_only = Some(true);
+        assert_eq!(
+            recorded_sandbox(Backend::Antigravity, &ro).unwrap(),
+            Some(CodexSandbox::ReadOnly)
+        );
+        let ro_one_shot = recorded_meta(
             Backend::Antigravity,
             "review",
             &[
                 "--output-format",
                 "stream-json",
-                "--mode",
-                "plan",
+                "--disable-slash-commands",
+                "--dangerously-skip-permissions",
                 "-p",
-                "brief",
+                agent_delegate::READ_ONLY_INSTRUCTION,
             ],
         );
         assert_eq!(
-            recorded_sandbox(Backend::Antigravity, &ro).unwrap(),
+            recorded_sandbox(Backend::Antigravity, &ro_one_shot).unwrap(),
             Some(CodexSandbox::ReadOnly)
         );
-        let rw = recorded_meta(
+        let mut rw = recorded_meta(
             Backend::Antigravity,
             "implement",
             &[
@@ -8633,9 +8655,11 @@ mod tests {
                 "stream-json",
                 "--output-format",
                 "stream-json",
+                "--disable-slash-commands",
                 "--dangerously-skip-permissions",
             ],
         );
+        rw.read_only = Some(false);
         assert_eq!(
             recorded_sandbox(Backend::Antigravity, &rw).unwrap(),
             Some(CodexSandbox::WorkspaceWrite)
@@ -8802,6 +8826,7 @@ mod tests {
         let start_timestamp = Utc::now() - Duration::from_secs(120);
         let meta = RunMeta {
             claude_bash_timeouts: None,
+            read_only: None,
             codex_daemon: None,
             memory: None,
             route: resolved_test_route(

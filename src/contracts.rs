@@ -214,16 +214,18 @@ antigravity
              refused because agy headless mode has no fork flag
   Fresh: agy --input-format stream-json --output-format stream-json
          --disable-slash-commands [--model <model>] [--effort <effort>]
-         [--mode plan | --dangerously-skip-permissions]
+         --dangerously-skip-permissions
   One-shot (--no-steerable): agy --output-format stream-json
          --disable-slash-commands [--model <model>] [--effort <effort>]
-         [--mode plan | --dangerously-skip-permissions] -p <prompt>
+         --dangerously-skip-permissions -p <prompt>
   Antigravity runs the official, unmodified agy CLI with native authentication
   exclusively. The child cwd is the repository because agy has no -C flag.
-  Write-shaped profiles (implement, execute, computer-use) pass
-  --dangerously-skip-permissions and require --repo; read-only profiles and
-  --sandbox read-only pass --mode plan and append the read-only instruction
-  after any opening tapes-parent: line. Streaming mode omits -p and reads
+  Every headless run passes --disable-slash-commands and
+  --dangerously-skip-permissions because headless agy auto-denies shell commands
+  without it and has no OS sandbox. Write-shaped profiles (implement, execute,
+  computer-use) require --repo; read-only profiles and --sandbox read-only
+  append the read-only instruction after any opening tapes-parent: line.
+  Streaming mode omits -p and reads
   NDJSON user events on stdin. Child processes scrub AGY_ACP_FORCE_FILE_STORAGE,
   ANTIGRAVITY_* caller variables, isolated-profile GEMINI_HOME, and loopback
   SSH_CONNECTION, while setting AGY_CLI_DISABLE_AUTO_UPDATE=true and

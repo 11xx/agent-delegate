@@ -255,6 +255,7 @@ impl Fixture {
         paths
             .write_meta(&RunMeta {
                 claude_bash_timeouts: None,
+                read_only: None,
                 codex_daemon: None,
                 memory: None,
                 route: common::resolved_route(

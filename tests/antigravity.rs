@@ -412,8 +412,8 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": conv_id, "s
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert!(argv.windows(2).any(|pair| pair == ["--mode", "plan"]));
-    assert!(!argv.contains(&"--dangerously-skip-permissions"));
+    assert!(argv.contains(&"--dangerously-skip-permissions"));
+    assert!(argv.contains(&"--disable-slash-commands"));
     assert!(!argv.contains(&"--input-format"));
     let prompt_arg = argv.last().unwrap();
     assert!(prompt_arg.starts_with("tapes-parent: antigravity:caller-conv-123\n"));

@@ -1242,14 +1242,139 @@ fn antigravity_page(
         }
     };
 
-    let scan_limit = match end_key {
-        Some((offset, 0)) => offset,
+    let to_pos = |(offset, sub)| SegmentPosition::Antigravity { offset, sub };
+    let is_backwards = matches!(
+        direction,
+        SegmentDirection::Tail | SegmentDirection::Before(_)
+    );
+
+    if !is_backwards {
+        let from = cursor.unwrap_or(start_key).max(start_key);
+        let scan_start = line_floor(path, from.0).map_err(anyhow::Error::from)?;
+        let scan_limit = match end_key {
+            Some((offset, 0)) => offset,
+            _ => length,
+        };
+        let mut lines = Lines::open(path, scan_start).map_err(anyhow::Error::from)?;
+        let mut at = scan_start;
+        let mut complete_end = scan_start;
+        let mut matching: Vec<PositionedItem> =
+            Vec::with_capacity(wanted.saturating_add(1).min(256));
+        let mut reached_item_limit = false;
+        while at < scan_limit {
+            let Some((line_end, raw_line)) = lines.next_line().map_err(anyhow::Error::from)? else {
+                break;
+            };
+            let line_start = at;
+            at = line_end;
+            if line_end > scan_limit {
+                break;
+            }
+            complete_end = line_end;
+            let Ok(record) = serde_json::from_slice::<Value>(raw_line) else {
+                continue;
+            };
+            let expanded = expand_antigravity_record(&record);
+            let count = expanded.len();
+            for (sub, raw) in expanded.into_iter().enumerate() {
+                let item_start = (line_start, sub);
+                let item_end = if sub + 1 < count {
+                    (line_start, sub + 1)
+                } else {
+                    (line_end, 0)
+                };
+                if item_start < from {
+                    continue;
+                }
+                if end_key.is_some_and(|bound| item_end > bound) {
+                    continue;
+                }
+                let allowed = match view {
+                    View::Prose => matches!(raw.kind.as_str(), "user" | "assistant"),
+                    View::Tools => true,
+                };
+                if !allowed {
+                    continue;
+                }
+                let id = Mark::new(
+                    segment_index,
+                    &SegmentPosition::Antigravity {
+                        offset: item_start.0,
+                        sub: item_start.1,
+                    },
+                );
+                let end = Mark::new(
+                    segment_index,
+                    &SegmentPosition::Antigravity {
+                        offset: item_end.0,
+                        sub: item_end.1,
+                    },
+                );
+                matching.push(PositionedItem {
+                    start: item_start,
+                    end: item_end,
+                    item: Item {
+                        id,
+                        end,
+                        kind: raw.kind,
+                        text: raw.text,
+                        ts: raw.ts,
+                        message_id: raw.message_id,
+                        call_id: raw.call_id,
+                        tool: raw.tool,
+                    },
+                });
+                if matching.len() > wanted {
+                    reached_item_limit = true;
+                    break;
+                }
+            }
+            if reached_item_limit {
+                break;
+            }
+        }
+        let pending = end_key.is_none() && !reached_item_limit && complete_end < length;
+        if matching.len() > wanted {
+            matching.truncate(wanted);
+            let start = matching.first().map_or(from, |entry| entry.start);
+            let end = matching.last().map_or(from, |entry| entry.end);
+            return Ok(SegmentPage {
+                items: matching.into_iter().map(|entry| entry.item).collect(),
+                start: to_pos(start),
+                end: to_pos(end),
+                stop: Stop::Items,
+                pending: false,
+            });
+        }
+        let start = matching.first().map_or(from, |entry| entry.start);
+        let (end, stop) = match end_key {
+            Some(bound) => (bound, Stop::Bound),
+            None => (
+                (complete_end, 0),
+                if pending { Stop::Pending } else { Stop::End },
+            ),
+        };
+        return Ok(SegmentPage {
+            items: matching.into_iter().map(|entry| entry.item).collect(),
+            start: to_pos(start),
+            end: to_pos(end),
+            stop,
+            pending,
+        });
+    }
+
+    let scan_limit = match (cursor, end_key) {
+        (Some((c, 0)), Some((b, 0))) => c.min(b),
+        (Some((c, 0)), None) => c,
+        (None, Some((b, 0))) => b,
         _ => length,
     };
     let mut lines = Lines::open(path, start_key.0).map_err(anyhow::Error::from)?;
     let mut at = start_key.0;
     let mut complete_end = start_key.0;
-    let mut items: Vec<PositionedItem> = Vec::new();
+    let mut ring: std::collections::VecDeque<PositionedItem> =
+        std::collections::VecDeque::with_capacity(wanted.saturating_add(1).min(256));
+    let mut overflowed = false;
     while at < scan_limit {
         let Some((line_end, raw_line)) = lines.next_line().map_err(anyhow::Error::from)? else {
             break;
@@ -1265,6 +1390,12 @@ fn antigravity_page(
         };
         let expanded = expand_antigravity_record(&record);
         let count = expanded.len();
+        let until_bound = match (cursor, end_key) {
+            (Some(c), Some(b)) => Some(c.min(b)),
+            (Some(c), None) => Some(c),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         for (sub, raw) in expanded.into_iter().enumerate() {
             let item_start = (line_start, sub);
             let item_end = if sub + 1 < count {
@@ -1275,7 +1406,7 @@ fn antigravity_page(
             if item_start < start_key {
                 continue;
             }
-            if end_key.is_some_and(|bound| item_end > bound) {
+            if until_bound.is_some_and(|bound| item_end > bound) {
                 continue;
             }
             let allowed = match view {
@@ -1299,7 +1430,15 @@ fn antigravity_page(
                     sub: item_end.1,
                 },
             );
-            items.push(PositionedItem {
+            if ring.len() == wanted {
+                overflowed = true;
+                if wanted > 0 {
+                    ring.pop_front();
+                } else {
+                    continue;
+                }
+            }
+            ring.push_back(PositionedItem {
                 start: item_start,
                 end: item_end,
                 item: Item {
@@ -1316,83 +1455,36 @@ fn antigravity_page(
         }
     }
     let pending = end_key.is_none() && complete_end < length;
-    let to_pos = |(offset, sub)| SegmentPosition::Antigravity { offset, sub };
-
-    match direction {
-        SegmentDirection::Head | SegmentDirection::Forwards(_) => {
-            let from = cursor.unwrap_or(start_key).max(start_key);
-            let matching: Vec<PositionedItem> = items
-                .into_iter()
-                .filter(|entry| entry.start >= from)
-                .collect();
-            if matching.len() > wanted {
-                let taken: Vec<PositionedItem> = matching.into_iter().take(wanted).collect();
-                let start = taken.first().map_or(from, |entry| entry.start);
-                let end = taken.last().map_or(from, |entry| entry.end);
-                Ok(SegmentPage {
-                    items: taken.into_iter().map(|entry| entry.item).collect(),
-                    start: to_pos(start),
-                    end: to_pos(end),
-                    stop: Stop::Items,
-                    pending,
-                })
-            } else {
-                let start = matching.first().map_or(from, |entry| entry.start);
-                let (end, stop) = match end_key {
-                    Some(bound) => (bound, Stop::Bound),
-                    None => (
-                        (complete_end, 0),
-                        if pending { Stop::Pending } else { Stop::End },
-                    ),
-                };
-                Ok(SegmentPage {
-                    items: matching.into_iter().map(|entry| entry.item).collect(),
-                    start: to_pos(start),
-                    end: to_pos(end),
-                    stop,
-                    pending,
-                })
-            }
-        }
-        SegmentDirection::Tail | SegmentDirection::Before(_) => {
-            let until = match (cursor, end_key) {
-                (Some(c), Some(bound)) => c.min(bound),
-                (Some(c), None) => c,
-                (None, Some(bound)) => bound,
-                (None, None) => (complete_end, 0),
-            };
-            let matching: Vec<PositionedItem> = items
-                .into_iter()
-                .filter(|entry| entry.end <= until)
-                .collect();
-            if matching.len() > wanted {
-                let skip = matching.len() - wanted;
-                let taken: Vec<PositionedItem> = matching.into_iter().skip(skip).collect();
-                let start = taken.first().map_or(start_key, |entry| entry.start);
-                let end = taken.last().map_or(until, |entry| entry.end);
-                Ok(SegmentPage {
-                    items: taken.into_iter().map(|entry| entry.item).collect(),
-                    start: to_pos(start),
-                    end: to_pos(end),
-                    stop: Stop::Items,
-                    pending,
-                })
-            } else {
-                let end = matching.last().map_or(until, |entry| entry.end);
-                let (start, stop) = if start_bound.is_some() {
-                    (start_key, Stop::Bound)
-                } else {
-                    ((0, 0), Stop::End)
-                };
-                Ok(SegmentPage {
-                    items: matching.into_iter().map(|entry| entry.item).collect(),
-                    start: to_pos(start),
-                    end: to_pos(end),
-                    stop,
-                    pending,
-                })
-            }
-        }
+    let until = match (cursor, end_key) {
+        (Some(c), Some(bound)) => c.min(bound),
+        (Some(c), None) => c,
+        (None, Some(bound)) => bound,
+        (None, None) => (complete_end, 0),
+    };
+    if overflowed {
+        let start = ring.front().map_or(start_key, |entry| entry.start);
+        let end = ring.back().map_or(until, |entry| entry.end);
+        Ok(SegmentPage {
+            items: ring.into_iter().map(|entry| entry.item).collect(),
+            start: to_pos(start),
+            end: to_pos(end),
+            stop: Stop::Items,
+            pending,
+        })
+    } else {
+        let end = ring.back().map_or(until, |entry| entry.end);
+        let (start, stop) = if start_bound.is_some() {
+            (start_key, Stop::Bound)
+        } else {
+            ((0, 0), Stop::End)
+        };
+        Ok(SegmentPage {
+            items: ring.into_iter().map(|entry| entry.item).collect(),
+            start: to_pos(start),
+            end: to_pos(end),
+            stop,
+            pending,
+        })
     }
 }
 
