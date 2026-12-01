@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::store::{ExitRecord, FirstArtifact, FirstArtifactKind, RunMeta, RunPaths, RunStore};
-use crate::{extract_claude_session_id, extract_codex_session_id};
+use crate::{extract_antigravity_session_id, extract_claude_session_id, extract_codex_session_id};
 
 const HARNESS_STATUS_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -154,11 +154,12 @@ pub fn inspect_status(store: &RunStore, handle: &str) -> Result<StatusSignals> {
     let mut meta = paths.read_meta()?;
     if meta.session_id.is_none()
         && !crate::codex::is_app_server(&meta)
-        && matches!(meta.backend.as_str(), "claude" | "codex")
+        && matches!(meta.backend.as_str(), "antigravity" | "claude" | "codex")
     {
         if let Ok(log) = fs::read(&paths.log) {
             let log = String::from_utf8_lossy(&log);
             let session_id = match meta.backend.as_str() {
+                "antigravity" => extract_antigravity_session_id(&log),
                 "claude" => extract_claude_session_id(&log),
                 "codex" => extract_codex_session_id(&log),
                 _ => None,
@@ -957,6 +958,7 @@ fn locate_session_file_cached(meta: &RunMeta, fresh: bool) -> SessionFileObserva
     };
     let roots: Vec<_> = [
         "HOME",
+        "GEMINI_HOME",
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
         "PI_CODING_AGENT_DIR",
@@ -991,8 +993,16 @@ pub(crate) fn locate_session_file(meta: &RunMeta) -> SessionFileObservation {
         };
     };
 
-    if !matches!(meta.backend.as_str(), "claude" | "pi" | "codex") {
+    if !matches!(
+        meta.backend.as_str(),
+        "antigravity" | "claude" | "pi" | "codex"
+    ) {
         return SessionFileObservation::NotApplicable;
+    }
+    if meta.backend == "antigravity" {
+        if let Some(path) = crate::exchange::locate_antigravity_standalone_transcript(session_id) {
+            return found_session_file(path);
+        }
     }
     let backends: Vec<_> = agent_tapes_core::backend::backends()
         .into_iter()
@@ -1015,6 +1025,17 @@ pub(crate) fn locate_session_file(meta: &RunMeta) -> SessionFileObservation {
         }) => {
             if meta.backend == "claude" {
                 return locate_claude_session(&home, meta, session_id);
+            }
+            if meta.backend == "antigravity" {
+                let expected = crate::exchange::antigravity_standalone_candidates(session_id)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| {
+                        home.join(".gemini/antigravity-cli/brain")
+                            .join(session_id)
+                            .join(".system_generated/logs/transcript_full.jsonl")
+                    });
+                return SessionFileObservation::Missing { expected };
             }
             let discovery = agent_tapes_discovery::Discovery::from_env();
             let root = discovery

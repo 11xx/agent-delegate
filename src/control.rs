@@ -587,6 +587,14 @@ pub fn steer_support(meta: &RunMeta) -> Option<&'static str> {
         {
             Some("claude")
         }
+        "antigravity"
+            if meta
+                .argv
+                .windows(2)
+                .any(|a| a == ["--input-format", "stream-json"]) =>
+        {
+            Some("antigravity")
+        }
         "codex" if crate::codex::is_app_server(meta) => Some("codex"),
         "pi" if meta.argv.windows(2).any(|a| a == ["--mode", "rpc"]) => Some("pi"),
         _ => None,
@@ -870,11 +878,15 @@ fn consumed_user_turn(
             return false;
         };
         let message = record.get("message").unwrap_or(&record);
+        let is_user = message.get("role").and_then(|v| v.as_str()) == Some("user")
+            || (record.get("type").and_then(|v| v.as_str()) == Some("USER_INPUT")
+                && record.get("source").and_then(|v| v.as_str()) == Some("USER_EXPLICIT"));
         let recorded_at = record
             .get("timestamp")
+            .or_else(|| record.get("created_at"))
             .and_then(|v| v.as_str())
             .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok());
-        message.get("role").and_then(|v| v.as_str()) == Some("user")
+        is_user
             && recorded_at.is_some_and(|time| time >= sent_at.fixed_offset())
             && message
                 .get("content")
@@ -888,6 +900,10 @@ pub fn stream_prompt(backend: &str, text: &str) -> Result<String> {
             "{}\n",
             json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":text}]}})
         )),
+        "antigravity" => Ok(format!(
+            "{}\n",
+            json!({"event":"user","message":{"content":text}})
+        )),
         "pi" => Ok(format!("{}\n", json!({"type":"prompt","message":text}))),
         _ => bail!("unsupported streamed backend {backend}"),
     }
@@ -895,7 +911,7 @@ pub fn stream_prompt(backend: &str, text: &str) -> Result<String> {
 
 fn stream_steer(backend: &str, id: &str, text: &str) -> Result<String> {
     match backend {
-        "claude" => stream_prompt(backend, text),
+        "claude" | "antigravity" => stream_prompt(backend, text),
         "pi" => Ok(format!(
             "{}\n",
             json!({"id":id,"type":"steer","message":text})
@@ -983,12 +999,16 @@ pub fn serve_steers(
                             return true;
                         }
                     }
-                    record.get("type").and_then(|v| v.as_str())
-                        == Some(if backend == "pi" {
-                            "agent_settled"
-                        } else {
-                            "result"
-                        })
+                    if backend == "antigravity" {
+                        record.get("event").and_then(|v| v.as_str()) == Some("result")
+                    } else {
+                        record.get("type").and_then(|v| v.as_str())
+                            == Some(if backend == "pi" {
+                                "agent_settled"
+                            } else {
+                                "result"
+                            })
+                    }
                 })
             });
             if finished

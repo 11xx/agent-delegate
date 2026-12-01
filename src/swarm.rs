@@ -326,6 +326,8 @@ fn needs_attention(event: &SwarmEvent) -> bool {
         "held"
             | "admission-held"
             | "quota-stop"
+            | "policy-stop"
+            | "auth-stop"
             | "allowance-stop"
             | "capacity-backoff"
             | "launch-budget-reached"

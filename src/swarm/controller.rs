@@ -835,20 +835,38 @@ fn reconcile(dir: &Path, run_store: &crate::RunStore, manifest: &Manifest) -> Re
             retained.finished_at = Some(exit.end_timestamp);
             retained.freeze_intent = None;
             retained.reason = exit.reason.clone();
-            let quota = exit
-                .reason
-                .as_deref()
-                .is_some_and(|reason| terminal_reason(reason).starts_with("usage-limit:"));
-            let capacity = exit
-                .reason
-                .as_deref()
-                .is_some_and(|reason| terminal_reason(reason).starts_with("capacity:"));
+            let reason_text = exit.reason.as_deref().map(terminal_reason);
+            let quota = reason_text.is_some_and(|reason| reason.starts_with("usage-limit:"));
+            let policy = reason_text.is_some_and(|reason| reason.starts_with("policy:"));
+            let authentication =
+                reason_text.is_some_and(|reason| reason.starts_with("authentication:"));
+            let capacity = reason_text.is_some_and(|reason| reason.starts_with("capacity:"));
             if quota {
                 state.quota_stop = Some(format!("{} exhausted its allowance", lane.id));
                 events.push(store::event(
                     "quota-stop",
                     Some(&lane.id),
                     serde_json::json!({"handle":handle}),
+                ));
+            } else if policy {
+                state.quota_stop = Some(format!(
+                    "{} hit a backend policy error; investigate before resuming",
+                    lane.id
+                ));
+                events.push(store::event(
+                    "policy-stop",
+                    Some(&lane.id),
+                    serde_json::json!({"handle":handle,"reason":exit.reason}),
+                ));
+            } else if authentication {
+                state.quota_stop = Some(format!(
+                    "{} hit a backend authentication error; investigate before resuming",
+                    lane.id
+                ));
+                events.push(store::event(
+                    "auth-stop",
+                    Some(&lane.id),
+                    serde_json::json!({"handle":handle,"reason":exit.reason}),
                 ));
             }
             if capacity

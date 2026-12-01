@@ -25,7 +25,7 @@ use crate::store::{
     WorkerTerminationReason,
 };
 use crate::terminal::detect_backend_terminal_error;
-use crate::{extract_claude_session_id, extract_codex_session_id};
+use crate::{extract_antigravity_session_id, extract_claude_session_id, extract_codex_session_id};
 use chrono::Utc;
 use serde_json::json;
 
@@ -342,7 +342,7 @@ fn read_oom_kill(events: &mut fs::File) -> Option<u64> {
 /// delegated backend child is its own harness session, so it receives none of
 /// them. Only the backend child is scrubbed; the supervisor keeps the caller's
 /// full environment.
-const CALLER_PRIVATE_ENV: [&str; 33] = [
+const CALLER_PRIVATE_ENV: [&str; 34] = [
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_SESSION_ID",
     "CLAUDE_CODE_MESSAGING_SOCKET",
@@ -357,6 +357,7 @@ const CALLER_PRIVATE_ENV: [&str; 33] = [
     "CODEX_THREAD_ID",
     "OPENCODE_SESSION",
     "PI_SESSION_ID",
+    "AGY_ACP_FORCE_FILE_STORAGE",
     "ANTIGRAVITY_CONVERSATION_ID",
     "ANTIGRAVITY_TRAJECTORY_ID",
     "ANTIGRAVITY_AGENT",
@@ -378,11 +379,47 @@ const CALLER_PRIVATE_ENV: [&str; 33] = [
     "CLAUDE_CODE_BRIDGE_SESSION_ID",
 ];
 
+const LOOPBACK_SSH_CONNECTION: &str = "127.0.0.1 0 127.0.0.1 0";
+
 /// Clear the caller's private variables from a backend child's
 /// environment. Variables delegate sets deliberately are applied afterwards.
 fn scrub_caller_private_env(command: &mut Command) {
     for name in CALLER_PRIVATE_ENV {
         command.env_remove(name);
+    }
+}
+
+/// Apply Antigravity-specific child isolation and headless runtime defaults.
+///
+/// When the caller runs inside an isolated Antigravity profile (marked by
+/// `AGY_ACP_FORCE_FILE_STORAGE` or `ANTIGRAVITY_APP_DATA_DIR`), `GEMINI_HOME`
+/// is removed so delegated children resolve their own standalone Antigravity
+/// home (`~/.gemini/antigravity-cli`). An explicit `GEMINI_HOME` set outside
+/// such a profile (for example in test fixtures) is preserved. Loopback
+/// `SSH_CONNECTION` values injected by ACP wrappers are cleared so headless
+/// `agy` does not misdetect a remote SSH session, and Antigravity children pin
+/// `AGY_CLI_DISABLE_AUTO_UPDATE=true` and `BROWSER=false`.
+fn configure_antigravity_env(command: &mut Command, backend: &str) {
+    configure_antigravity_env_with(command, backend, |name| std::env::var(name).ok());
+}
+
+fn configure_antigravity_env_with<F>(command: &mut Command, backend: &str, lookup: F)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let isolated_antigravity_profile = lookup("AGY_ACP_FORCE_FILE_STORAGE").is_some()
+        || lookup("ANTIGRAVITY_APP_DATA_DIR").is_some();
+    if isolated_antigravity_profile {
+        command.env_remove("GEMINI_HOME");
+    }
+    if (backend == "antigravity" || isolated_antigravity_profile)
+        && lookup("SSH_CONNECTION").as_deref() == Some(LOOPBACK_SSH_CONNECTION)
+    {
+        command.env_remove("SSH_CONNECTION");
+    }
+    if backend == "antigravity" {
+        command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+        command.env("BROWSER", "false");
     }
 }
 
@@ -1299,7 +1336,7 @@ fn run_supervisor_round(
         return Ok(());
     }
 
-    let streamed = initial_meta.backend == "claude"
+    let streamed = matches!(initial_meta.backend.as_str(), "claude" | "antigravity")
         && initial_meta
             .argv
             .windows(2)
@@ -1342,6 +1379,8 @@ fn run_supervisor_round(
         } else if streamed {
             let writer_paths = paths.clone();
             let backend = initial_meta.backend.clone();
+            let read_only_antigravity =
+                backend == "antigravity" && crate::antigravity_is_read_only(&initial_meta.argv);
             let stop = Arc::clone(&stream_stop);
             let failed = Arc::clone(&protocol_failed);
             thread::spawn(move || {
@@ -1355,7 +1394,15 @@ fn run_supervisor_round(
                             b"{\"type\":\"get_state\",\"id\":\"delegate-fork-session\"}\n",
                         )?;
                     }
-                    let line = crate::control::stream_prompt(&backend, &prompt)?;
+                    let effective_prompt = if read_only_antigravity {
+                        crate::antigravity_prompt_for_sandbox(
+                            &prompt,
+                            crate::CodexSandbox::ReadOnly,
+                        )
+                    } else {
+                        prompt
+                    };
+                    let line = crate::control::stream_prompt(&backend, &effective_prompt)?;
                     stdin.write_all(line.as_bytes())?;
                     crate::control::serve_steers(writer_paths.clone(), backend.clone(), stdin, stop)
                 })();
@@ -1484,6 +1531,7 @@ pub(crate) fn backend_command(
     });
     scrub_caller_private_env(&mut command);
     scrub_launch_quota_env(&mut command);
+    configure_antigravity_env(&mut command, &meta.backend);
     if let Some(timeouts) = meta.claude_bash_timeouts {
         command.env("BASH_DEFAULT_TIMEOUT_MS", timeouts.default_ms.to_string());
         command.env("BASH_MAX_TIMEOUT_MS", timeouts.max_ms.to_string());
@@ -4090,6 +4138,7 @@ pub fn logged_session_id(paths: &RunPaths) -> Option<String> {
 
 fn extract_backend_session_id(backend: &str, output: &str) -> Option<String> {
     match backend {
+        "antigravity" => extract_antigravity_session_id(output),
         "claude" => extract_claude_session_id(output),
         "codex" => extract_codex_session_id(output),
         "opencode" => extract_opencode_session_id(output),
@@ -4784,5 +4833,79 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn antigravity_env_scrubbing_isolates_t3_profiles_and_preserves_standalone_gemini_home() {
+        assert!(CALLER_PRIVATE_ENV.contains(&"AGY_ACP_FORCE_FILE_STORAGE"));
+        assert!(CALLER_PRIVATE_ENV.contains(&"ANTIGRAVITY_APP_DATA_DIR"));
+
+        // Caller inside an isolated T3 Antigravity profile: scrub GEMINI_HOME and loopback SSH_CONNECTION
+        let mut t3_cmd = Command::new("agy");
+        configure_antigravity_env_with(&mut t3_cmd, "antigravity", |name| match name {
+            "AGY_ACP_FORCE_FILE_STORAGE" => Some("1".into()),
+            "ANTIGRAVITY_APP_DATA_DIR" => Some("/t3/antigravity-acp".into()),
+            "GEMINI_HOME" => Some("/t3/provider-root".into()),
+            "SSH_CONNECTION" => Some(LOOPBACK_SSH_CONNECTION.into()),
+            _ => None,
+        });
+        let envs: std::collections::HashMap<_, _> = t3_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(envs.get("GEMINI_HOME"), Some(&None));
+        assert_eq!(envs.get("SSH_CONNECTION"), Some(&None));
+        assert_eq!(
+            envs.get("AGY_CLI_DISABLE_AUTO_UPDATE"),
+            Some(&Some("true".into()))
+        );
+        assert_eq!(envs.get("BROWSER"), Some(&Some("false".into())));
+
+        // Standalone caller with explicit GEMINI_HOME (not inside T3 profile) and real SSH_CONNECTION:
+        // preserve both GEMINI_HOME and non-loopback SSH_CONNECTION.
+        let mut standalone_cmd = Command::new("agy");
+        configure_antigravity_env_with(&mut standalone_cmd, "antigravity", |name| match name {
+            "GEMINI_HOME" => Some("/tmp/fixture-gemini".into()),
+            "SSH_CONNECTION" => Some("10.0.0.2 50000 10.0.0.1 22".into()),
+            _ => None,
+        });
+        let standalone_envs: std::collections::HashMap<_, _> = standalone_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(!standalone_envs.contains_key("GEMINI_HOME"));
+        assert!(!standalone_envs.contains_key("SSH_CONNECTION"));
+        assert_eq!(
+            standalone_envs.get("AGY_CLI_DISABLE_AUTO_UPDATE"),
+            Some(&Some("true".into()))
+        );
+        assert_eq!(standalone_envs.get("BROWSER"), Some(&Some("false".into())));
+
+        // Non-antigravity backend outside isolated profile does not set AGY_CLI_DISABLE_AUTO_UPDATE or BROWSER
+        let mut claude_cmd = Command::new("claude");
+        configure_antigravity_env_with(&mut claude_cmd, "claude", |_| None);
+        assert_eq!(claude_cmd.get_envs().count(), 0);
+    }
+
+    #[test]
+    fn extract_backend_session_id_handles_antigravity_stream_json() {
+        let id = "4f7bfda6-e078-4c60-8b0d-15f76a97dc27";
+        let log = format!(
+            "{{\"event\":\"init\",\"conversation_id\":\"{id}\",\"init\":{{\"cwd\":\"/tmp\"}}}}\n"
+        );
+        assert_eq!(
+            extract_backend_session_id("antigravity", &log).as_deref(),
+            Some(id)
+        );
     }
 }

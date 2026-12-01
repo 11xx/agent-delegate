@@ -83,6 +83,7 @@ pub enum Backend {
     Claude,
     Pi,
     OpenCode,
+    Antigravity,
 }
 
 impl Backend {
@@ -92,6 +93,7 @@ impl Backend {
             Self::Claude => "claude",
             Self::Pi => "pi",
             Self::OpenCode => "opencode",
+            Self::Antigravity => "antigravity",
         }
     }
 }
@@ -111,8 +113,9 @@ impl FromStr for Backend {
             "claude" => Ok(Self::Claude),
             "pi" => Ok(Self::Pi),
             "opencode" => Ok(Self::OpenCode),
+            "antigravity" => Ok(Self::Antigravity),
             _ => Err(format!(
-                "unknown backend {value:?}; expected codex, claude, pi, or opencode"
+                "unknown backend {value:?}; expected codex, claude, pi, opencode, or antigravity"
             )),
         }
     }
@@ -516,6 +519,43 @@ pub fn extract_claude_session_id(output: &str) -> Option<String> {
     })
 }
 
+/// Extract the Antigravity conversation UUID from `agy --output-format stream-json`.
+///
+/// Prefers the `init` event's top-level `conversation_id`, falling back to a
+/// terminal `result` event's `result.conversation_id` (or top-level
+/// `conversation_id`).
+pub fn extract_antigravity_session_id(output: &str) -> Option<String> {
+    let mut from_result = None;
+    for line in output.lines() {
+        let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        match record["event"].as_str() {
+            Some("init") => {
+                if let Some(id) = record
+                    .get("conversation_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| is_session_id(id))
+                {
+                    return Some(id.to_owned());
+                }
+            }
+            Some("result") if from_result.is_none() => {
+                let candidate = record
+                    .pointer("/result/conversation_id")
+                    .or_else(|| record.get("conversation_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| is_session_id(id));
+                if let Some(id) = candidate {
+                    from_result = Some(id.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    from_result
+}
+
 fn is_session_id(value: &str) -> bool {
     if value.len() != 36 {
         return false;
@@ -878,6 +918,111 @@ pub fn build_opencode_invocation(
         Some(repo.to_path_buf()),
         prompt.into(),
     )
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum AntigravityMode {
+    Fresh,
+    Resume { session_id: String },
+    Fork { session_id: String },
+}
+
+pub const ANTIGRAVITY_PROGRAM: &str = "agy";
+
+/// Whether a recorded Antigravity invocation runs in read-only plan mode.
+pub fn antigravity_is_read_only(argv: &[String]) -> bool {
+    argv.windows(2)
+        .any(|pair| pair[0] == "--mode" && pair[1] == "plan")
+}
+
+/// Append the read-only instruction for read-only Antigravity runs while
+/// preserving any opening `tapes-parent:` marker line at the start of `prompt`.
+pub fn antigravity_prompt_for_sandbox(prompt: &str, sandbox: CodexSandbox) -> String {
+    if sandbox == CodexSandbox::ReadOnly && !prompt.contains(READ_ONLY_INSTRUCTION) {
+        format!("{prompt}\n\n{READ_ONLY_INSTRUCTION}")
+    } else {
+        prompt.to_owned()
+    }
+}
+
+/// Build an official Google Antigravity (`agy`) headless invocation.
+pub fn build_antigravity_invocation(
+    route: &Route,
+    repo: &Path,
+    sandbox: CodexSandbox,
+    mode: AntigravityMode,
+    prompt: impl Into<String>,
+) -> Result<Invocation> {
+    build_antigravity_invocation_with_steering(route, repo, sandbox, mode, prompt, false)
+}
+
+/// Build an official Google Antigravity (`agy`) invocation in one-shot print
+/// mode (`-p`) or streaming JSON input mode (`--input-format stream-json`).
+pub fn build_antigravity_invocation_with_steering(
+    route: &Route,
+    repo: &Path,
+    sandbox: CodexSandbox,
+    mode: AntigravityMode,
+    prompt: impl Into<String>,
+    steerable: bool,
+) -> Result<Invocation> {
+    ensure_backend(route, Backend::Antigravity)?;
+    let prompt = prompt.into();
+    let mut args = Vec::new();
+    if steerable {
+        args.extend(["--input-format".to_owned(), "stream-json".to_owned()]);
+    }
+    args.extend([
+        "--output-format".to_owned(),
+        "stream-json".to_owned(),
+        "--disable-slash-commands".to_owned(),
+    ]);
+    for (flag, value) in [("--model", &route.model), ("--effort", &route.effort)] {
+        if let Some(value) = named(value) {
+            args.extend([flag.to_owned(), value.to_owned()]);
+        }
+    }
+    match sandbox {
+        CodexSandbox::ReadOnly => {
+            args.extend(["--mode".to_owned(), "plan".to_owned()]);
+        }
+        CodexSandbox::WorkspaceWrite => {
+            args.push("--dangerously-skip-permissions".to_owned());
+        }
+        CodexSandbox::DangerFullAccess => bail!("danger-full-access is a Codex-specific mode"),
+        CodexSandbox::AutoReview => bail!("approve-for-me is a Codex-specific mode"),
+    }
+    match mode {
+        AntigravityMode::Fresh => {}
+        AntigravityMode::Resume { session_id } => {
+            required_session_id(&session_id)?;
+            args.extend(["--conversation".to_owned(), session_id]);
+        }
+        AntigravityMode::Fork { .. } => {
+            bail!("antigravity headless CLI does not support forking a conversation");
+        }
+    }
+    let effective_prompt = antigravity_prompt_for_sandbox(&prompt, sandbox);
+    let invocation = if steerable {
+        Invocation {
+            program: ANTIGRAVITY_PROGRAM.into(),
+            args,
+            cwd: Some(repo.to_path_buf()),
+            stdin: StdinSource::StreamPrompt(effective_prompt.clone()),
+        }
+    } else {
+        // `agy -p` requires the prompt as the flag's argument; streaming mode
+        // must omit `-p` because `agy` drops `-p` under `--input-format stream-json`.
+        args.extend(["-p".to_owned(), effective_prompt.clone()]);
+        Invocation {
+            program: ANTIGRAVITY_PROGRAM.into(),
+            args,
+            cwd: Some(repo.to_path_buf()),
+            stdin: StdinSource::Null,
+        }
+    };
+    invocation.validate_prompt_channel(&effective_prompt)?;
+    Ok(invocation)
 }
 
 #[cfg(test)]
@@ -2203,5 +2348,183 @@ mod tests {
                 assert!(!invocation.args.contains(&prompt));
             }
         }
+    }
+
+    #[test]
+    fn antigravity_backend_parses_and_builds_one_shot_and_steerable_invocations() {
+        assert_eq!(
+            Backend::from_str("antigravity").unwrap(),
+            Backend::Antigravity
+        );
+        assert_eq!(Backend::Antigravity.as_str(), "antigravity");
+
+        let repo = Path::new("/fixtures/project");
+        let agy_route = route("antigravity");
+
+        // Write one-shot invocation
+        let write = build_antigravity_invocation(
+            &agy_route,
+            repo,
+            CodexSandbox::WorkspaceWrite,
+            AntigravityMode::Fresh,
+            "implement feature",
+        )
+        .unwrap();
+        assert_eq!(write.program, ANTIGRAVITY_PROGRAM);
+        assert_eq!(write.cwd.as_deref(), Some(repo));
+        assert_eq!(write.stdin, StdinSource::Null);
+        assert_eq!(
+            write.args,
+            [
+                "--output-format",
+                "stream-json",
+                "--disable-slash-commands",
+                "--model",
+                "example-model-1",
+                "--effort",
+                "high",
+                "--dangerously-skip-permissions",
+                "-p",
+                "implement feature",
+            ]
+        );
+        assert!(!antigravity_is_read_only(&write.args));
+
+        // Read-only one-shot invocation preserves opening tapes-parent marker line
+        let marked_prompt = "tapes-parent: codex:parent-session\nreview this patch";
+        let read_only = build_antigravity_invocation(
+            &agy_route,
+            repo,
+            CodexSandbox::ReadOnly,
+            AntigravityMode::Fresh,
+            marked_prompt,
+        )
+        .unwrap();
+        assert!(antigravity_is_read_only(&read_only.args));
+        assert!(!read_only
+            .args
+            .iter()
+            .any(|arg| arg == "--dangerously-skip-permissions"));
+        let delivered = read_only.args.last().unwrap();
+        assert!(delivered.starts_with("tapes-parent: codex:parent-session\n"));
+        assert!(delivered.contains(READ_ONLY_INSTRUCTION));
+
+        // Resume invocation
+        let resumed = build_antigravity_invocation(
+            &agy_route,
+            repo,
+            CodexSandbox::WorkspaceWrite,
+            AntigravityMode::Resume {
+                session_id: "4f7bfda6-e078-4c60-8b0d-15f76a97dc27".into(),
+            },
+            "follow up",
+        )
+        .unwrap();
+        assert!(resumed
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--conversation", "4f7bfda6-e078-4c60-8b0d-15f76a97dc27"]));
+
+        // Steerable invocation omits -p and uses StreamPrompt
+        let steerable = build_antigravity_invocation_with_steering(
+            &agy_route,
+            repo,
+            CodexSandbox::WorkspaceWrite,
+            AntigravityMode::Fresh,
+            "steerable brief",
+            true,
+        )
+        .unwrap();
+        assert!(steerable
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--input-format", "stream-json"]));
+        assert!(steerable
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--output-format", "stream-json"]));
+        assert!(!steerable.args.iter().any(|arg| arg == "-p"));
+        assert_eq!(
+            steerable.stdin,
+            StdinSource::StreamPrompt("steerable brief".into())
+        );
+
+        // Unrouted omits --model and --effort
+        let unrouted_inv = build_antigravity_invocation(
+            &unrouted("antigravity", None, None),
+            repo,
+            CodexSandbox::WorkspaceWrite,
+            AntigravityMode::Fresh,
+            "brief",
+        )
+        .unwrap();
+        assert!(!unrouted_inv.args.iter().any(|arg| arg == "--model"));
+        assert!(!unrouted_inv.args.iter().any(|arg| arg == "--effort"));
+
+        // Fork and Codex-only sandboxes are refused
+        let fork_err = build_antigravity_invocation(
+            &agy_route,
+            repo,
+            CodexSandbox::WorkspaceWrite,
+            AntigravityMode::Fork {
+                session_id: "4f7bfda6-e078-4c60-8b0d-15f76a97dc27".into(),
+            },
+            "fork",
+        )
+        .unwrap_err();
+        assert!(fork_err.to_string().contains("fork"));
+        assert!(build_antigravity_invocation(
+            &agy_route,
+            repo,
+            CodexSandbox::DangerFullAccess,
+            AntigravityMode::Fresh,
+            "brief",
+        )
+        .is_err());
+        assert!(build_antigravity_invocation(
+            &agy_route,
+            repo,
+            CodexSandbox::AutoReview,
+            AntigravityMode::Fresh,
+            "brief",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn extract_antigravity_session_id_reads_init_and_result_events() {
+        let init_id = "c3b66b04-872b-4fbe-a3a4-058a026ef20a";
+        let result_id = "4f7bfda6-e078-4c60-8b0d-15f76a97dc27";
+        let stream = format!(
+            concat!(
+                "{{\"event\":\"init\",\"conversation_id\":\"{init}\",\"init\":{{\"cwd\":\"/tmp\"}}}}\n",
+                "{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"{init}\",\"step_index\":0,\"state\":\"DONE\",\"step_type\":\"user_input\"}}}}\n",
+                "{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"{res}\",\"status\":\"SUCCESS\",\"response\":\"OK\"}}}}\n"
+            ),
+            init = init_id,
+            res = result_id,
+        );
+        assert_eq!(
+            extract_antigravity_session_id(&stream),
+            Some(init_id.to_owned())
+        );
+
+        let result_only = format!(
+            "{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"{result_id}\",\"status\":\"SUCCESS\",\"response\":\"OK\"}}}}\n"
+        );
+        assert_eq!(
+            extract_antigravity_session_id(&result_only),
+            Some(result_id.to_owned())
+        );
+
+        let empty_error =
+            r#"{"event":"result","result":{"conversation_id":"","status":"ERROR","error":"bad"}}"#;
+        assert_eq!(extract_antigravity_session_id(empty_error), None);
+        assert_eq!(
+            extract_antigravity_session_id(
+                "not json\nconversation_id: c3b66b04-872b-4fbe-a3a4-058a026ef20a"
+            ),
+            None
+        );
     }
 }

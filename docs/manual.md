@@ -1665,7 +1665,7 @@ change is applied depends on the backend:
 | Claude, stream-json input | `live` | one `apply_flag_settings` control request with the changed `model` and `effortLevel`, then `get_settings`, whose `applied` model and effort must be the route asked for |
 | Pi, RPC input | `live` | `set_model` when the model changes, `set_thinking_level`, then `get_state`, each sent once the one before it is answered; the state must be the whole route asked for |
 | Codex app-server | `resumed` | `turn/start` takes a model and effort only for the turns after the running one |
-| Codex exec, OpenCode, any `--no-steerable` run | `resumed` | no live input channel |
+| Codex exec, OpenCode, Antigravity, any `--no-steerable` run | `resumed` | no live route-change channel |
 
 A live change keeps the run's handle, process and turn and applies from its
 next model request. It counts only when the state the backend reads back is
@@ -4022,10 +4022,12 @@ A same-backend `rerun` preserves the original images. Other backends and
 
 ## Backend contract
 
-Prompts use stdin with no prompt argument at every size, including ordered
-follow-up batches and computer-use runtime context. Ordinary local Claude
-runs use stream-json, Pi uses RPC and Codex uses app-server. `--no-steerable`,
-OpenCode and computer-use rounds use plain input; Codex `--attach` uses exec.
+Prompts use stdin with no prompt argument at every size on Codex, Claude, Pi,
+OpenCode, and steerable Antigravity runs, including ordered follow-up batches
+and computer-use runtime context. Ordinary local Claude and Antigravity runs use
+stream-json, Pi uses RPC and Codex uses app-server. `--no-steerable`, OpenCode
+and computer-use rounds use plain input (one-shot `-p <prompt>` for Antigravity);
+Codex `--attach` uses exec.
 
 | Backend | Fresh invocation | Repository and isolation | Follow-up and session facts |
 | --- | --- | --- | --- |
@@ -4035,10 +4037,11 @@ OpenCode and computer-use rounds use plain input; Codex `--attach` uses exec.
 | `claude --hosted` | `<hosted-adapter> session create --dispatch <run>/dispatch.json --request-id agent-delegate-<handle> --checkout <repo>` | No local backend process: the adapter runs from an argv in the checkout with stdin closed, in its own process group, under `--hosted-timeout`. The run record is reserved and synced, then the attempt, before it runs. See [Hosted runs](#hosted-runs). | No resume, fork, follow-up, steering or cancellation; `reconcile` runs `session find --request-id <id>` and never creates; `wait`, `follow` and `events --run` run `session observe --session-id <id> --after <cursor>`. |
 | `pi` | `pi --mode rpc --provider <provider> --model <model> --thinking <effort> --session-id <caller-minted-id> [isolation flags] [--append-system-prompt <read-only-instruction>]` | `--no-steerable` and computer-use rounds select `-p` with plain stdin. The child cwd is the repository because Pi has no `-C`. Every run keeps Pi's default tools and has full user access. When `--sandbox` is omitted, `implement`, `execute`, and `computer-use` use write mode and every other profile passes the read-only instruction with `--append-system-prompt`; an explicit `--sandbox` override wins and a profile mismatch is warned before launch. Every invocation excludes the `subagent` tool with `--exclude-tools subagent` while retaining default extensions for registry reporting. Write mode requires an explicit `--repo`; clean-room mode adds `--no-extensions`, `--no-skills`, and `--no-context-files`. A record carrying a tool allowlist drawn only from `read`, `grep`, `find` and `ls` reads as read-only, and its follow-ups launch with the instruction and no allowlist. | Resume uses `--session`; fork uses `--fork`; the provider is always explicit. |
 | `opencode` | `opencode2 run -m <provider>/<model> --` | OpenCode v2 has no `--dir` flag, so the child working directory is the repository; it has no OS sandbox. The `OpenCode Go` auth entry from `opencode2 auth list` is required before launch. The provider declares no variants, so a `default` route omits `#variant`; every effort currently resolved by `agent-routing` is concrete (`low` or `max`) and is refused before launch. No routing profile names this backend; reinstating one needs the provider to declare those variants, `agent-routing` to add a variant with `backends = ["opencode"]`, and an unattended-approval answer, because a permission prompt ends a non-interactive run with exit 0 and no verdict. The brief is on stdin with no message argument, so OpenCode records it as written; `opencode2 run` wraps each message argument holding a space in quotes. | Resume uses `--session <id>`; fork uses `--session <id> --fork`. |
+| `antigravity` | `agy --input-format stream-json --output-format stream-json --disable-slash-commands [--model <model>] [--effort <effort>] [--mode plan \| --dangerously-skip-permissions]` | Runs the official, unmodified `agy` CLI with native authentication exclusively. The child cwd is the repository because `agy` has no `-C` flag. Write-shaped profiles (`implement`, `execute`, `computer-use`) pass `--dangerously-skip-permissions` and require `--repo`; read-only profiles and `--sandbox read-only` pass `--mode plan` and append the read-only instruction after any opening `tapes-parent:` line. `--no-steerable` and computer-use rounds use one-shot `-p <prompt>` without `--input-format stream-json`. Child processes scrub `AGY_ACP_FORCE_FILE_STORAGE`, `ANTIGRAVITY_*` caller variables, isolated-profile `GEMINI_HOME`, and loopback `SSH_CONNECTION`, and set `AGY_CLI_DISABLE_AUTO_UPDATE=true` and `BROWSER=false`. | Resume uses `--conversation <id>`; fork is refused because headless `agy` has no fork flag; `conversation_id` comes from stream-json `init` or `result`, and standalone transcripts are read under `$GEMINI_HOME` or `~/.gemini` (`antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`). |
 
 ## Deliberate omissions
 
-This tool does not retry a usage-limit, authentication, or capacity failure, kill another
+This tool does not retry a policy, usage-limit, authentication, or capacity failure, kill another
 agent's run on an ordinary wait timeout, provide a general task scheduler or
 recipe engine, or express an opinion about which model should do the work.
 The ordered queue exists only to serialize explicitly requested computer-use

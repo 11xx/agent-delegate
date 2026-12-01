@@ -62,6 +62,15 @@ fn truncate_utf8(text: &mut String, limit: usize) {
 }
 
 fn record_text(record: &serde_json::Value) -> String {
+    if record["event"].as_str() == Some("result") {
+        let result = &record["result"];
+        if let Some(error) = result["error"].as_str().filter(|s| !s.is_empty()) {
+            return error.to_owned();
+        }
+        if let Some(response) = result["response"].as_str().filter(|s| !s.is_empty()) {
+            return response.to_owned();
+        }
+    }
     match record["type"].as_str() {
         Some("result") => record["result"].as_str().unwrap_or_default().to_owned(),
         Some("error") => record["message"].as_str().unwrap_or_default().to_owned(),
@@ -112,9 +121,17 @@ pub fn detect_terminal_error(output: &str) -> Option<TerminalError> {
         }
         let message = structured_error_message(raw).unwrap_or_else(|| raw.to_owned());
         let lower = message.to_ascii_lowercase();
-        let kind = if lower.contains("refresh_token_invalidated")
+        let kind = if lower.contains("tos_violation")
+            || lower.contains("violation of terms of service")
+            || lower.contains("terms of service")
+            || lower.contains("account suspended")
+            || lower.contains("disabled for violation")
+        {
+            Some("policy")
+        } else if lower.contains("refresh_token_invalidated")
             || lower.contains("authentication failed")
             || lower.contains("authentication error")
+            || lower.contains("authentication required")
             || lower.contains("unauthorized")
             || lower.contains("invalid api key")
             || lower.contains("invalid_api_key")
@@ -134,6 +151,8 @@ pub fn detect_terminal_error(output: &str) -> Option<TerminalError> {
             || lower.contains("rate limit")
             || lower.contains("quota exceeded")
             || lower.contains("quota exhausted")
+            || lower.contains("quota_exhausted")
+            || lower.contains("resource_exhausted")
             || lower.contains("too many requests")
             || lower.contains("429")
         {
@@ -178,10 +197,10 @@ pub fn detect_backend_terminal_error(
         // Computer-use rounds can supply native message evidence. Ordinary
         // runs use the backend's error log. Both require a failed exit.
         "codex" => format!("{message_output}\n{}", trailing_output(log_output)),
-        // Claude, Pi, and OpenCode merge stdout and stderr in this store. Their
-        // non-interactive commands report failure with a non-zero exit and put
-        // the terminal error at the end of that stream.
-        "claude" | "pi" | "opencode" => trailing_output(log_output),
+        // Claude, Pi, OpenCode, and Antigravity merge stdout and stderr in this
+        // store. Their non-interactive commands report failure with a non-zero
+        // exit and put the terminal error at the end of that stream.
+        "claude" | "pi" | "opencode" | "antigravity" => trailing_output(log_output),
         _ => trailing_output(log_output),
     };
     detect_terminal_error(&output)
@@ -207,6 +226,7 @@ fn is_error_line(line: &str) -> bool {
         || lower.starts_with("failed")
         || lower.starts_with("authentication failed")
         || lower.starts_with("authentication error")
+        || lower.starts_with("authentication required")
         || lower.starts_with("credential error")
         || lower.starts_with("credentials error")
         || lower.starts_with("unauthorized")
@@ -217,19 +237,45 @@ fn is_error_line(line: &str) -> bool {
         || lower.starts_with("token expired")
         || lower.starts_with("token has expired")
         || lower.starts_with("refresh_token_invalidated")
+        || lower.starts_with("tos_violation")
+        || lower.starts_with("account suspended")
         || lower.starts_with("you've hit your usage limit")
         || lower.starts_with("you have hit your usage limit")
         || lower.starts_with("usage limit")
         || lower.starts_with("rate limit")
         || lower.starts_with("quota exceeded")
         || lower.starts_with("quota exhausted")
+        || lower.starts_with("quota_exhausted")
+        || lower.starts_with("resource_exhausted")
         || lower.starts_with("too many requests")
         || lower.starts_with("{\"error\"")
         || (lower.starts_with('{')
-            && (lower.contains("\"is_error\":true") || lower.contains("\"subtype\":\"error")))
+            && (lower.contains("\"is_error\":true")
+                || lower.contains("\"subtype\":\"error")
+                || antigravity_error_message(line).is_some()))
+}
+
+fn antigravity_error_message(line: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    if value["event"] == "result" && value["result"]["status"] == "ERROR" {
+        return value["result"]["error"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    if value["status"] == "ERROR" {
+        return value["error"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    None
 }
 
 fn structured_error_message(line: &str) -> Option<String> {
+    if let Some(message) = antigravity_error_message(line) {
+        return Some(message);
+    }
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
     value
         .get("errors")
@@ -381,5 +427,73 @@ mod tests {
             detect_terminal_error("working on the requested change\n"),
             None
         );
+    }
+
+    #[test]
+    fn detects_antigravity_policy_quota_and_auth_errors() {
+        // Policy takes precedence over generic 403 authentication matching
+        let tos_envelope = r#"{"event":"result","result":{"conversation_id":"4f7bfda6-e078-4c60-8b0d-15f76a97dc27","status":"ERROR","response":"","error":"HTTP 403 TOS_VIOLATION: account disabled for violation of terms of service"}}"#;
+        let policy = detect_backend_terminal_error("antigravity", 1, tos_envelope, "").unwrap();
+        assert_eq!(policy.kind, "policy");
+        assert!(policy.message.contains("TOS_VIOLATION"));
+
+        let suspended = "Error: account suspended due to terms of service violation\n";
+        assert_eq!(
+            detect_backend_terminal_error("antigravity", 1, suspended, "")
+                .unwrap()
+                .kind,
+            "policy"
+        );
+
+        // Quota/rate-limit codes
+        let resource_exhausted = r#"{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"RESOURCE_EXHAUSTED: model quota reached"}}"#;
+        assert_eq!(
+            detect_backend_terminal_error("antigravity", 1, resource_exhausted, "")
+                .unwrap()
+                .kind,
+            "usage-limit"
+        );
+        let quota_exhausted = r#"{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"QUOTA_EXHAUSTED"}}"#;
+        assert_eq!(
+            detect_backend_terminal_error("antigravity", 1, quota_exhausted, "")
+                .unwrap()
+                .kind,
+            "usage-limit"
+        );
+
+        // Authentication required
+        let auth_req = "Authentication required. Please visit the URL to log in:\n";
+        assert_eq!(
+            detect_backend_terminal_error("antigravity", 1, auth_req, "")
+                .unwrap()
+                .kind,
+            "authentication"
+        );
+
+        // Successful Antigravity result mentioning policy/auth prose is ignored
+        let success = r#"{"event":"result","result":{"conversation_id":"4f7bfda6-e078-4c60-8b0d-15f76a97dc27","status":"SUCCESS","response":"Audited TOS_VIOLATION and Authentication required handling."}}"#;
+        assert_eq!(
+            detect_backend_terminal_error("antigravity", 0, success, ""),
+            None
+        );
+        assert_eq!(
+            detect_backend_terminal_error("antigravity", 1, success, ""),
+            None
+        );
+    }
+
+    #[test]
+    fn record_text_reads_antigravity_result_response_and_error() {
+        let ok: serde_json::Value = serde_json::from_str(
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"Final answer"}}"#,
+        )
+        .unwrap();
+        assert_eq!(record_text(&ok), "Final answer");
+
+        let err: serde_json::Value = serde_json::from_str(
+            r#"{"event":"result","result":{"status":"ERROR","response":"","error":"TOS_VIOLATION"}}"#,
+        )
+        .unwrap();
+        assert_eq!(record_text(&err), "TOS_VIOLATION");
     }
 }

@@ -18,7 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_delegate::memory::{self, MemoryLimit};
 use agent_delegate::{
-    arm_completion_watch, arm_completion_watch_for, backend_contracts, bind_identified_executor,
+    antigravity_is_read_only, arm_completion_watch, arm_completion_watch_for, backend_contracts,
+    bind_identified_executor, build_antigravity_invocation_with_steering,
     build_claude_invocation_with_steering, build_codex_invocation,
     build_codex_steerable_invocation, build_opencode_invocation, build_pi_invocation_with_steering,
     close_computer_use_playground, completion_notification_message, computer_use_contract,
@@ -28,8 +29,8 @@ use agent_delegate::{
     record_supervisor_failure, render_completion_watch, render_status, resolve_codex_caller,
     resolve_route, run_completion_watcher, run_queued_follow_up, run_supervisor,
     sandbox_for_profile, sanitize_label, settle_first_artifact, spawn_detached, spawn_queue_keeper,
-    validate_selection, with_computer_use_context, ArcMeta, ArcOptions, Backend, ClaudeMode,
-    CodexMode, CodexSandbox, CodexServiceTier, CodexSession, CompletionWatchEvidence,
+    validate_selection, with_computer_use_context, AntigravityMode, ArcMeta, ArcOptions, Backend,
+    ClaudeMode, CodexMode, CodexSandbox, CodexServiceTier, CodexSession, CompletionWatchEvidence,
     ComputerUseContext, ComputerUseFollowUp, ComputerUseLifecycle, ComputerUseQueueEntry,
     DirectedRequest, ExitRecord, FirstArtifactObservation, Invocation, NotificationTarget,
     OpenCodeMode, OptIn, PiContext, PiMode, PiOperation, PiOperationOptions, PlaygroundResource,
@@ -2715,14 +2716,23 @@ fn start_plan(
     if plan.service_tier.is_some() && plan.backend != Backend::Codex {
         bail!("--service-tier requires the Codex backend");
     }
+    if plan.backend == Backend::Antigravity && matches!(plan.operation, OperationPlan::Fork { .. })
+    {
+        bail!("antigravity headless CLI does not support forking a conversation");
+    }
     if plan.steerable
-        && (!matches!(plan.backend, Backend::Claude | Backend::Pi | Backend::Codex)
-            || plan.round_timeout_secs.is_some())
+        && (!matches!(
+            plan.backend,
+            Backend::Claude | Backend::Pi | Backend::Codex | Backend::Antigravity
+        ) || plan.round_timeout_secs.is_some())
     {
         bail!("live steering is unsupported for this backend or computer-use round");
     }
     plan.steerable |= !plan.no_steerable
-        && matches!(plan.backend, Backend::Claude | Backend::Codex | Backend::Pi)
+        && matches!(
+            plan.backend,
+            Backend::Claude | Backend::Codex | Backend::Pi | Backend::Antigravity
+        )
         && plan.round_timeout_secs.is_none()
         && plan.attachments.is_empty();
     plan.attachments =
@@ -3186,6 +3196,28 @@ fn build_invocation(
                 },
             };
             build_opencode_invocation(&plan.route, &plan.repo, mode, brief)
+        }
+        Backend::Antigravity => {
+            let sandbox = plan
+                .sandbox
+                .context("antigravity invocation requires an access mode")?;
+            let mode = match &plan.operation {
+                OperationPlan::Fresh => AntigravityMode::Fresh,
+                OperationPlan::Resume { session_id } => AntigravityMode::Resume {
+                    session_id: session_id.clone(),
+                },
+                OperationPlan::Fork { session_id } => AntigravityMode::Fork {
+                    session_id: session_id.clone(),
+                },
+            };
+            build_antigravity_invocation_with_steering(
+                &plan.route,
+                &plan.repo,
+                sandbox,
+                mode,
+                brief,
+                plan.steerable,
+            )
         }
     }
 }
@@ -7825,7 +7857,9 @@ fn sandbox_for_backend(
         bail!("Codex computer-use requires full access; omit --sandbox or pass danger-full-access");
     }
     match backend {
-        Backend::Claude | Backend::Pi => Ok(Some(sandbox_for_profile(profile, explicit))),
+        Backend::Claude | Backend::Pi | Backend::Antigravity => {
+            Ok(Some(sandbox_for_profile(profile, explicit)))
+        }
         // Codex runs with the same unfenced user access every Claude and Pi
         // run has; only an explicit read-only or workspace-write narrows it.
         Backend::Codex => Ok(Some(explicit.unwrap_or(CodexSandbox::DangerFullAccess))),
@@ -7926,6 +7960,16 @@ fn check_preconditions(
                 bail!("refused: --clean-room is only supported for pi")
             }
             check_opencode_auth()?;
+        }
+        Backend::Antigravity => {
+            if sandbox == Some(CodexSandbox::WorkspaceWrite) && !repo_supplied {
+                bail!(
+                    "refused: a write-capable antigravity run requires --repo because antigravity has no OS sandbox"
+                )
+            }
+            if clean_room {
+                bail!("refused: --clean-room is only supported for pi")
+            }
         }
     }
     Ok(())
@@ -8044,6 +8088,19 @@ fn recorded_sandbox(backend: Backend, meta: &RunMeta) -> Result<Option<CodexSand
             PiMode::Write => CodexSandbox::WorkspaceWrite,
         })),
         Backend::OpenCode => Ok(None),
+        Backend::Antigravity => {
+            if antigravity_is_read_only(&meta.argv) {
+                Ok(Some(CodexSandbox::ReadOnly))
+            } else if meta
+                .argv
+                .iter()
+                .any(|arg| arg == "--dangerously-skip-permissions")
+            {
+                Ok(Some(CodexSandbox::WorkspaceWrite))
+            } else {
+                bail!("recorded antigravity run has no valid access mode")
+            }
+        }
     }
 }
 
@@ -8239,7 +8296,12 @@ mod tests {
             Some(SandboxArg::WorkspaceWrite)
         )
         .is_err());
-        for backend in [Backend::Pi, Backend::Claude, Backend::OpenCode] {
+        for backend in [
+            Backend::Pi,
+            Backend::Claude,
+            Backend::OpenCode,
+            Backend::Antigravity,
+        ] {
             assert!(
                 sandbox_for_backend(backend, "implement", Some(SandboxArg::DangerFullAccess))
                     .is_err()
@@ -8510,6 +8572,80 @@ mod tests {
         }
         let unknown = recorded_meta(Backend::Claude, "review", &["-p", "--", "brief"]);
         assert!(recorded_sandbox(Backend::Claude, &unknown).is_err());
+    }
+
+    #[test]
+    fn recorded_antigravity_access_reads_plan_mode_and_skip_permissions() {
+        assert_eq!(
+            sandbox_for_backend(Backend::Antigravity, "implement", None).unwrap(),
+            Some(CodexSandbox::WorkspaceWrite)
+        );
+        assert_eq!(
+            sandbox_for_backend(Backend::Antigravity, "review", None).unwrap(),
+            Some(CodexSandbox::ReadOnly)
+        );
+        assert!(check_preconditions(
+            Backend::Antigravity,
+            Some(CodexSandbox::WorkspaceWrite),
+            Path::new("/repo"),
+            false,
+            false
+        )
+        .is_err());
+        assert!(check_preconditions(
+            Backend::Antigravity,
+            Some(CodexSandbox::ReadOnly),
+            Path::new("/repo"),
+            false,
+            false
+        )
+        .is_ok());
+        assert!(check_preconditions(
+            Backend::Antigravity,
+            Some(CodexSandbox::ReadOnly),
+            Path::new("/repo"),
+            true,
+            true
+        )
+        .is_err());
+
+        let ro = recorded_meta(
+            Backend::Antigravity,
+            "review",
+            &[
+                "--output-format",
+                "stream-json",
+                "--mode",
+                "plan",
+                "-p",
+                "brief",
+            ],
+        );
+        assert_eq!(
+            recorded_sandbox(Backend::Antigravity, &ro).unwrap(),
+            Some(CodexSandbox::ReadOnly)
+        );
+        let rw = recorded_meta(
+            Backend::Antigravity,
+            "implement",
+            &[
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--dangerously-skip-permissions",
+            ],
+        );
+        assert_eq!(
+            recorded_sandbox(Backend::Antigravity, &rw).unwrap(),
+            Some(CodexSandbox::WorkspaceWrite)
+        );
+        let unknown = recorded_meta(
+            Backend::Antigravity,
+            "review",
+            &["--output-format", "stream-json", "-p", "brief"],
+        );
+        assert!(recorded_sandbox(Backend::Antigravity, &unknown).is_err());
     }
 
     #[test]

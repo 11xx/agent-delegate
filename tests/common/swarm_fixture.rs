@@ -86,6 +86,10 @@ if mode=='capacity' and n<=3:
     print('ERROR: Selected model is at capacity.',file=sys.stderr,flush=True); sys.exit(1)
 if mode=='quota':
     print('Error: You\'ve hit your usage limit',file=sys.stderr,flush=True); sys.exit(1)
+if mode=='policy':
+    print('Error: HTTP 403 TOS_VIOLATION: account disabled for violation of terms of service',file=sys.stderr,flush=True); sys.exit(1)
+if mode=='auth':
+    print('Authentication required. Please log in again.',file=sys.stderr,flush=True); sys.exit(1)
 if mode=='fail': sys.exit(7)
 with open(os.path.join(root,'activity.jsonl'),'a') as out:
     out.write(json.dumps({'lane':name,'kind':'finished','time':time.monotonic()})+'\n')

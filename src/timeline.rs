@@ -32,8 +32,7 @@
 use std::path::{Path, PathBuf};
 
 use agent_tapes_core::recording::{
-    Direction, Kind, Limits, NativeCoordinate, Page as TapesPage, Position, Recording, Refusal,
-    Status, Stop,
+    Direction, Kind, Limits, NativeCoordinate, Position, Recording, Refusal, Status, Stop,
 };
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
@@ -234,14 +233,55 @@ impl std::fmt::Display for Unreadable {
 
 impl std::error::Error for Unreadable {}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SegmentPosition {
+    Tapes(Position),
+    Antigravity { offset: u64, sub: usize },
+}
+
+impl SegmentPosition {
+    fn encode(&self) -> String {
+        match self {
+            Self::Tapes(position) => position.as_str().to_owned(),
+            Self::Antigravity { offset, sub } => format!("ag:{offset}:{sub}"),
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        if let Some(rest) = text.strip_prefix("ag:") {
+            let (offset, sub) = rest
+                .split_once(':')
+                .ok_or_else(|| anyhow!("not a timeline position"))?;
+            return Ok(Self::Antigravity {
+                offset: offset
+                    .parse()
+                    .map_err(|_| anyhow!("not a timeline position"))?,
+                sub: sub
+                    .parse()
+                    .map_err(|_| anyhow!("not a timeline position"))?,
+            });
+        }
+        Ok(Self::Tapes(Position::parse(text)?))
+    }
+
+    fn antigravity_key(&self) -> Result<(u64, usize)> {
+        match self {
+            Self::Antigravity { offset, sub } => Ok((*offset, *sub)),
+            Self::Tapes(_) => Err(anyhow!(
+                "position does not belong to an Antigravity timeline"
+            )),
+        }
+    }
+}
+
 /// An opaque position between two items of a timeline. Store it verbatim.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Mark(String);
 
 impl Mark {
-    fn new(segment: usize, position: &Position) -> Self {
-        Self(format!("{segment}.{}", position.as_str()))
+    fn new(segment: usize, position: &SegmentPosition) -> Self {
+        Self(format!("{segment}.{}", position.encode()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -254,7 +294,7 @@ impl Mark {
         Ok(mark)
     }
 
-    fn split(&self) -> Result<(usize, Position)> {
+    fn split(&self) -> Result<(usize, SegmentPosition)> {
         let (segment, position) = self
             .0
             .split_once('.')
@@ -263,7 +303,7 @@ impl Mark {
             segment
                 .parse()
                 .map_err(|_| anyhow!("not a timeline position"))?,
-            Position::parse(position)?,
+            SegmentPosition::parse(position)?,
         ))
     }
 }
@@ -374,8 +414,8 @@ impl Item {
             (tool, _) => tool,
         };
         Self {
-            id: Mark::new(segment, &item.start),
-            end: Mark::new(segment, &item.end),
+            id: Mark::new(segment, &SegmentPosition::Tapes(item.start)),
+            end: Mark::new(segment, &SegmentPosition::Tapes(item.end)),
             kind,
             text: item.text,
             ts: item.ts,
@@ -449,15 +489,37 @@ impl RunResult {
     }
 }
 
+/// Backing reader for one timeline segment.
+#[derive(Clone, Debug)]
+enum SegmentSource {
+    Tapes(Recording),
+    Antigravity(PathBuf),
+}
+
+enum SegmentDirection<'a> {
+    Head,
+    Tail,
+    Forwards(&'a SegmentPosition),
+    Before(&'a SegmentPosition),
+}
+
+struct SegmentPage {
+    items: Vec<Item>,
+    start: SegmentPosition,
+    end: SegmentPosition,
+    stop: Stop,
+    pending: bool,
+}
+
 /// One file's part of a timeline.
 #[derive(Clone, Debug)]
 struct Segment {
-    recording: Recording,
+    recording: SegmentSource,
     path: Option<PathBuf>,
     /// None reads from the recording's beginning.
-    start: Option<Position>,
+    start: Option<SegmentPosition>,
     /// None reads to the recording's end, however far it grows.
-    end: Option<Position>,
+    end: Option<SegmentPosition>,
 }
 
 /// A run's span, or a conversation, ready to page.
@@ -674,43 +736,92 @@ impl Timeline {
         }
     }
 
-    fn page(&self, segment: &Segment, direction: Direction<'_>, items: usize) -> Result<TapesPage> {
-        let backwards = matches!(direction, Direction::Tail | Direction::Before(_));
-        let mut bytes = ITEM_BYTES;
-        let mut scan = SCAN_BYTES;
-        loop {
-            let mut limits = Limits::default()
-                .with_items(items)
-                .with_bytes(bytes)
-                .with_scan_bytes(scan)
-                .with_kinds(self.view.kinds());
-            let bound = if backwards {
-                &segment.start
-            } else {
-                &segment.end
-            };
-            if let Some(bound) = bound {
-                limits = limits.with_bound(bound.clone());
-            }
-            match segment.recording.page(direction, &limits) {
-                Ok(page) => return Ok(page),
-                Err(error) => match error.downcast_ref::<Refusal>() {
-                    Some(Refusal::Oversized { needed, .. })
-                        if *needed > bytes && *needed <= MAX_ITEM_BYTES =>
-                    {
-                        bytes = *needed;
+    fn page(
+        &self,
+        index: usize,
+        segment: &Segment,
+        direction: SegmentDirection<'_>,
+        items: usize,
+    ) -> Result<SegmentPage> {
+        match &segment.recording {
+            SegmentSource::Tapes(recording) => {
+                let backwards = matches!(
+                    direction,
+                    SegmentDirection::Tail | SegmentDirection::Before(_)
+                );
+                let tapes_direction = match direction {
+                    SegmentDirection::Head => Direction::Head,
+                    SegmentDirection::Tail => Direction::Tail,
+                    SegmentDirection::Forwards(SegmentPosition::Tapes(pos)) => {
+                        Direction::Forwards(pos)
                     }
-                    Some(Refusal::ScanBudget { needed, .. })
-                        if scan < agent_tapes_core::recording::MAX_SCAN_BYTES =>
-                    {
-                        scan = needed
-                            .unwrap_or(scan * 4)
-                            .max(scan * 2)
-                            .min(agent_tapes_core::recording::MAX_SCAN_BYTES);
+                    SegmentDirection::Before(SegmentPosition::Tapes(pos)) => Direction::Before(pos),
+                    SegmentDirection::Forwards(SegmentPosition::Antigravity { .. })
+                    | SegmentDirection::Before(SegmentPosition::Antigravity { .. }) => {
+                        return Err(anyhow!(
+                            "Antigravity position used against a Tapes recording"
+                        ));
                     }
-                    _ => return Err(error),
-                },
+                };
+                let mut bytes = ITEM_BYTES;
+                let mut scan = SCAN_BYTES;
+                loop {
+                    let mut limits = Limits::default()
+                        .with_items(items)
+                        .with_bytes(bytes)
+                        .with_scan_bytes(scan)
+                        .with_kinds(self.view.kinds());
+                    let bound = if backwards {
+                        &segment.start
+                    } else {
+                        &segment.end
+                    };
+                    if let Some(SegmentPosition::Tapes(bound)) = bound {
+                        limits = limits.with_bound(bound.clone());
+                    }
+                    match recording.page(tapes_direction, &limits) {
+                        Ok(page) => {
+                            let pending = page.pending_bytes > 0 || page.pending.is_some();
+                            return Ok(SegmentPage {
+                                items: page
+                                    .items
+                                    .into_iter()
+                                    .map(|item| Item::of(index, item))
+                                    .collect(),
+                                start: SegmentPosition::Tapes(page.start),
+                                end: SegmentPosition::Tapes(page.end),
+                                stop: page.stop,
+                                pending,
+                            });
+                        }
+                        Err(error) => match error.downcast_ref::<Refusal>() {
+                            Some(Refusal::Oversized { needed, .. })
+                                if *needed > bytes && *needed <= MAX_ITEM_BYTES =>
+                            {
+                                bytes = *needed;
+                            }
+                            Some(Refusal::ScanBudget { needed, .. })
+                                if scan < agent_tapes_core::recording::MAX_SCAN_BYTES =>
+                            {
+                                scan = needed
+                                    .unwrap_or(scan * 4)
+                                    .max(scan * 2)
+                                    .min(agent_tapes_core::recording::MAX_SCAN_BYTES);
+                            }
+                            _ => return Err(error),
+                        },
+                    }
+                }
             }
+            SegmentSource::Antigravity(path) => antigravity_page(
+                path,
+                index,
+                self.view,
+                segment.start.as_ref(),
+                segment.end.as_ref(),
+                direction,
+                items,
+            ),
         }
     }
 
@@ -745,11 +856,11 @@ impl Timeline {
         loop {
             let segment = &self.segments[index];
             let direction = match (&at, &segment.end) {
-                (Some(position), _) => Direction::Before(position),
-                (None, Some(end)) => Direction::Before(end),
-                (None, None) => Direction::Tail,
+                (Some(position), _) => SegmentDirection::Before(position),
+                (None, Some(end)) => SegmentDirection::Before(end),
+                (None, None) => SegmentDirection::Tail,
             };
-            let page = match self.page(segment, direction, wanted - items.len()) {
+            let page = match self.page(index, segment, direction, wanted - items.len()) {
                 Ok(page) => page,
                 // A record that cannot be read ends the page before it; the
                 // next page before this one meets it again.
@@ -761,13 +872,12 @@ impl Timeline {
             };
             if end.is_none() {
                 end = Some(Mark::new(index, &page.end));
-                pending = page.pending_bytes > 0 || page.pending.is_some();
+                pending = page.pending;
             }
             start = Some(Mark::new(index, &page.start));
             let mut older = false;
             let mut taken: Vec<Item> = Vec::new();
             for item in page.items.into_iter().rev() {
-                let item = Item::of(index, item);
                 if let (Some(from), Some(ts)) = (self.from, item.ts) {
                     if ts < from {
                         older = true;
@@ -841,18 +951,17 @@ impl Timeline {
         loop {
             let segment = &self.segments[index];
             let direction = match &at {
-                Some(position) => Direction::Forwards(position),
-                None => Direction::Head,
+                Some(position) => SegmentDirection::Forwards(position),
+                None => SegmentDirection::Head,
             };
-            let page = self.page(segment, direction, wanted - items.len())?;
+            let page = self.page(index, segment, direction, wanted - items.len())?;
             if start.is_none() {
                 start = Some(Mark::new(index, &page.start));
             }
             end = Mark::new(index, &page.end);
-            pending = page.pending_bytes > 0 || page.pending.is_some();
+            pending = page.pending;
             let mut beyond = false;
             for item in page.items {
-                let item = Item::of(index, item);
                 if let (Some(until), Some(ts)) = (self.until, item.ts) {
                     if ts > until {
                         end = item.id.clone();
@@ -944,11 +1053,11 @@ fn resolve(
     harness: &str,
     session: &str,
     meta: Option<&RunMeta>,
-) -> Result<(Recording, Option<PathBuf>), Unreadable> {
+) -> Result<(SegmentSource, Option<PathBuf>), Unreadable> {
     let native = stores.native_stores(harness);
     if harness == "opencode" {
         return Recording::resolve(&native, session)
-            .map(|recording| (recording, None))
+            .map(|recording| (SegmentSource::Tapes(recording), None))
             .map_err(|error| match error.downcast_ref::<Refusal>() {
                 Some(Refusal::Unavailable { .. }) | None if not_found(&error) => {
                     Unreadable::missing(format!("no {harness} session {session} was found"))
@@ -967,11 +1076,18 @@ fn resolve(
     };
     let path = match path {
         Some(path) => path,
-        None => meta.and_then(claude_fallback).ok_or_else(|| {
-            Unreadable::missing(format!(
-                "no {harness} recording of session {session} was found"
-            ))
-        })?,
+        None => meta
+            .and_then(claude_fallback)
+            .or_else(|| {
+                (harness == "antigravity")
+                    .then(|| crate::exchange::locate_antigravity_standalone_transcript(session))
+                    .flatten()
+            })
+            .ok_or_else(|| {
+                Unreadable::missing(format!(
+                    "no {harness} recording of session {session} was found"
+                ))
+            })?,
     };
     let recording = recording_at(harness, session, &path)?;
     Ok((recording, Some(path)))
@@ -999,7 +1115,16 @@ fn claude_fallback(meta: &RunMeta) -> Option<PathBuf> {
 }
 
 /// The recording of `session` that is the file at `path`.
-fn recording_at(harness: &str, session: &str, path: &Path) -> Result<Recording, Unreadable> {
+fn recording_at(harness: &str, session: &str, path: &Path) -> Result<SegmentSource, Unreadable> {
+    if harness == "antigravity" {
+        if !path.exists() {
+            return Err(Unreadable::missing(format!(
+                "{} no longer exists",
+                path.display()
+            )));
+        }
+        return Ok(SegmentSource::Antigravity(path.to_path_buf()));
+    }
     use agent_tapes_discovery::{Discovery, NativeStore};
     let store = match harness {
         "claude" => NativeStore::claude_file(path),
@@ -1034,7 +1159,9 @@ fn recording_at(harness: &str, session: &str, path: &Path) -> Result<Recording, 
         .map_err(|error| Unreadable::Failed {
             reason: format!("{} is not session {session}: {error}", path.display()),
         })?;
-    Recording::from_native(&native, &stores).map_err(|error| Unreadable::of(&error))
+    Recording::from_native(&native, &stores)
+        .map(SegmentSource::Tapes)
+        .map_err(|error| Unreadable::of(&error))
 }
 
 fn io(error: std::io::Error) -> Unreadable {
@@ -1042,10 +1169,343 @@ fn io(error: std::io::Error) -> Unreadable {
 }
 
 /// The canonical position at `offset` in `recording`, which must hold it.
-fn position(recording: &Recording, offset: u64) -> Result<Position, Unreadable> {
-    recording
-        .position_from_native(NativeCoordinate::ByteOffset(offset))
-        .map_err(|error| Unreadable::of(&error))
+fn position(recording: &SegmentSource, offset: u64) -> Result<SegmentPosition, Unreadable> {
+    match recording {
+        SegmentSource::Tapes(recording) => recording
+            .position_from_native(NativeCoordinate::ByteOffset(offset))
+            .map(SegmentPosition::Tapes)
+            .map_err(|error| Unreadable::of(&error)),
+        SegmentSource::Antigravity(path) => {
+            let length = std::fs::metadata(path).map_err(io)?.len();
+            if offset > length {
+                return Err(Unreadable::Replaced {
+                    reason: format!(
+                        "the recording is {length} bytes, shorter than the run's recorded position {offset} ({})",
+                        path.display()
+                    ),
+                });
+            }
+            Ok(SegmentPosition::Antigravity { offset, sub: 0 })
+        }
+    }
+}
+
+struct PositionedItem {
+    start: (u64, usize),
+    end: (u64, usize),
+    item: Item,
+}
+
+fn antigravity_page(
+    path: &Path,
+    segment_index: usize,
+    view: View,
+    start_bound: Option<&SegmentPosition>,
+    end_bound: Option<&SegmentPosition>,
+    direction: SegmentDirection<'_>,
+    wanted: usize,
+) -> Result<SegmentPage> {
+    let length = std::fs::metadata(path)
+        .map_err(io)
+        .map_err(anyhow::Error::from)?
+        .len();
+    let start_key = match start_bound {
+        Some(pos) => pos.antigravity_key()?,
+        None => (0, 0),
+    };
+    let end_key = match end_bound {
+        Some(pos) => Some(pos.antigravity_key()?),
+        None => None,
+    };
+    let check_offset = |offset: u64| -> Result<()> {
+        if offset > length {
+            return Err(Unreadable::Replaced {
+                reason: format!(
+                    "the recording is {length} bytes, shorter than the requested position {offset} ({})",
+                    path.display()
+                ),
+            }
+            .into());
+        }
+        Ok(())
+    };
+    check_offset(start_key.0)?;
+    if let Some((offset, _)) = end_key {
+        check_offset(offset)?;
+    }
+    let cursor = match direction {
+        SegmentDirection::Head | SegmentDirection::Tail => None,
+        SegmentDirection::Forwards(pos) | SegmentDirection::Before(pos) => {
+            let key = pos.antigravity_key()?;
+            check_offset(key.0)?;
+            Some(key)
+        }
+    };
+
+    let scan_limit = match end_key {
+        Some((offset, 0)) => offset,
+        _ => length,
+    };
+    let mut lines = Lines::open(path, start_key.0).map_err(anyhow::Error::from)?;
+    let mut at = start_key.0;
+    let mut complete_end = start_key.0;
+    let mut items: Vec<PositionedItem> = Vec::new();
+    while at < scan_limit {
+        let Some((line_end, raw_line)) = lines.next_line().map_err(anyhow::Error::from)? else {
+            break;
+        };
+        let line_start = at;
+        at = line_end;
+        if line_end > scan_limit {
+            break;
+        }
+        complete_end = line_end;
+        let Ok(record) = serde_json::from_slice::<Value>(raw_line) else {
+            continue;
+        };
+        let expanded = expand_antigravity_record(&record);
+        let count = expanded.len();
+        for (sub, raw) in expanded.into_iter().enumerate() {
+            let item_start = (line_start, sub);
+            let item_end = if sub + 1 < count {
+                (line_start, sub + 1)
+            } else {
+                (line_end, 0)
+            };
+            if item_start < start_key {
+                continue;
+            }
+            if end_key.is_some_and(|bound| item_end > bound) {
+                continue;
+            }
+            let allowed = match view {
+                View::Prose => matches!(raw.kind.as_str(), "user" | "assistant"),
+                View::Tools => true,
+            };
+            if !allowed {
+                continue;
+            }
+            let id = Mark::new(
+                segment_index,
+                &SegmentPosition::Antigravity {
+                    offset: item_start.0,
+                    sub: item_start.1,
+                },
+            );
+            let end = Mark::new(
+                segment_index,
+                &SegmentPosition::Antigravity {
+                    offset: item_end.0,
+                    sub: item_end.1,
+                },
+            );
+            items.push(PositionedItem {
+                start: item_start,
+                end: item_end,
+                item: Item {
+                    id,
+                    end,
+                    kind: raw.kind,
+                    text: raw.text,
+                    ts: raw.ts,
+                    message_id: raw.message_id,
+                    call_id: raw.call_id,
+                    tool: raw.tool,
+                },
+            });
+        }
+    }
+    let pending = end_key.is_none() && complete_end < length;
+    let to_pos = |(offset, sub)| SegmentPosition::Antigravity { offset, sub };
+
+    match direction {
+        SegmentDirection::Head | SegmentDirection::Forwards(_) => {
+            let from = cursor.unwrap_or(start_key).max(start_key);
+            let matching: Vec<PositionedItem> = items
+                .into_iter()
+                .filter(|entry| entry.start >= from)
+                .collect();
+            if matching.len() > wanted {
+                let taken: Vec<PositionedItem> = matching.into_iter().take(wanted).collect();
+                let start = taken.first().map_or(from, |entry| entry.start);
+                let end = taken.last().map_or(from, |entry| entry.end);
+                Ok(SegmentPage {
+                    items: taken.into_iter().map(|entry| entry.item).collect(),
+                    start: to_pos(start),
+                    end: to_pos(end),
+                    stop: Stop::Items,
+                    pending,
+                })
+            } else {
+                let start = matching.first().map_or(from, |entry| entry.start);
+                let (end, stop) = match end_key {
+                    Some(bound) => (bound, Stop::Bound),
+                    None => (
+                        (complete_end, 0),
+                        if pending { Stop::Pending } else { Stop::End },
+                    ),
+                };
+                Ok(SegmentPage {
+                    items: matching.into_iter().map(|entry| entry.item).collect(),
+                    start: to_pos(start),
+                    end: to_pos(end),
+                    stop,
+                    pending,
+                })
+            }
+        }
+        SegmentDirection::Tail | SegmentDirection::Before(_) => {
+            let until = match (cursor, end_key) {
+                (Some(c), Some(bound)) => c.min(bound),
+                (Some(c), None) => c,
+                (None, Some(bound)) => bound,
+                (None, None) => (complete_end, 0),
+            };
+            let matching: Vec<PositionedItem> = items
+                .into_iter()
+                .filter(|entry| entry.end <= until)
+                .collect();
+            if matching.len() > wanted {
+                let skip = matching.len() - wanted;
+                let taken: Vec<PositionedItem> = matching.into_iter().skip(skip).collect();
+                let start = taken.first().map_or(start_key, |entry| entry.start);
+                let end = taken.last().map_or(until, |entry| entry.end);
+                Ok(SegmentPage {
+                    items: taken.into_iter().map(|entry| entry.item).collect(),
+                    start: to_pos(start),
+                    end: to_pos(end),
+                    stop: Stop::Items,
+                    pending,
+                })
+            } else {
+                let end = matching.last().map_or(until, |entry| entry.end);
+                let (start, stop) = if start_bound.is_some() {
+                    (start_key, Stop::Bound)
+                } else {
+                    ((0, 0), Stop::End)
+                };
+                Ok(SegmentPage {
+                    items: matching.into_iter().map(|entry| entry.item).collect(),
+                    start: to_pos(start),
+                    end: to_pos(end),
+                    stop,
+                    pending,
+                })
+            }
+        }
+    }
+}
+
+struct RawAntigravityItem {
+    kind: String,
+    text: String,
+    ts: Option<DateTime<Utc>>,
+    message_id: Option<String>,
+    call_id: Option<String>,
+    tool: Option<Tool>,
+}
+
+fn expand_antigravity_record(record: &Value) -> Vec<RawAntigravityItem> {
+    let ts = record["created_at"]
+        .as_str()
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+    let message_id = record["step_index"].as_u64().map(|idx| idx.to_string());
+    let mut items = Vec::new();
+    match (record["type"].as_str(), record["source"].as_str()) {
+        (Some("USER_INPUT"), Some("USER_EXPLICIT")) => {
+            if let Some(text) = record["content"].as_str().filter(|text| !text.is_empty()) {
+                items.push(RawAntigravityItem {
+                    kind: "user".to_owned(),
+                    text: text.to_owned(),
+                    ts,
+                    message_id,
+                    call_id: None,
+                    tool: None,
+                });
+            }
+        }
+        (Some("PLANNER_RESPONSE"), Some("MODEL")) => {
+            if let Some(thinking) = record["thinking"].as_str().filter(|text| !text.is_empty()) {
+                items.push(RawAntigravityItem {
+                    kind: "reasoning".to_owned(),
+                    text: thinking.to_owned(),
+                    ts,
+                    message_id: message_id.clone(),
+                    call_id: None,
+                    tool: None,
+                });
+            }
+            if let Some(content) = record["content"].as_str().filter(|text| !text.is_empty()) {
+                items.push(RawAntigravityItem {
+                    kind: "assistant".to_owned(),
+                    text: content.to_owned(),
+                    ts,
+                    message_id: message_id.clone(),
+                    call_id: None,
+                    tool: None,
+                });
+            }
+            if let Some(calls) = record["tool_calls"].as_array() {
+                for call in calls {
+                    if let Some(name) = call["name"].as_str().filter(|name| !name.is_empty()) {
+                        items.push(RawAntigravityItem {
+                            kind: "tool-call".to_owned(),
+                            text: String::new(),
+                            ts,
+                            message_id: message_id.clone(),
+                            call_id: call["id"].as_str().map(str::to_owned),
+                            tool: Some(Tool {
+                                name: Some(name.to_owned()),
+                                arguments: call.get("args").cloned(),
+                                output: None,
+                                status: None,
+                            }),
+                        });
+                    }
+                }
+            }
+        }
+        (Some("GENERIC"), Some("MODEL")) => {
+            if let Some(content) = record["content"].as_str().filter(|text| !text.is_empty()) {
+                let status = match record["status"].as_str() {
+                    Some("DONE") => Some("completed".to_owned()),
+                    Some("ERROR") => Some("failed".to_owned()),
+                    Some("RUNNING" | "ACTIVE") => Some("running".to_owned()),
+                    _ => None,
+                };
+                items.push(RawAntigravityItem {
+                    kind: "tool-result".to_owned(),
+                    text: String::new(),
+                    ts,
+                    message_id,
+                    call_id: None,
+                    tool: Some(Tool {
+                        name: None,
+                        arguments: None,
+                        output: Some(Value::String(content.to_owned())),
+                        status,
+                    }),
+                });
+            }
+        }
+        _ => {}
+    }
+    if record["status"] == "ERROR" && record["source"] == "MODEL" {
+        let error_text = record["error"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .unwrap_or("Antigravity recorded an error");
+        items.push(RawAntigravityItem {
+            kind: "notice".to_owned(),
+            text: error_text.to_owned(),
+            ts,
+            message_id: record["step_index"].as_u64().map(|idx| idx.to_string()),
+            call_id: None,
+            tool: None,
+        });
+    }
+    items
 }
 
 /// The byte after the newline at or before `offset`, so a position captured
@@ -1249,7 +1709,7 @@ fn joined_span(
     session: &str,
     boundary: &RunBoundary,
     started_in: &Path,
-    recording: Recording,
+    recording: SegmentSource,
     current: &Path,
     captured_end: Option<u64>,
 ) -> Result<Vec<Segment>, Unreadable> {

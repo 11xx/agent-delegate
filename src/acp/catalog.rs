@@ -193,6 +193,7 @@ impl Catalog {
             (crate::Backend::Codex, "codex"),
             (crate::Backend::Pi, "pi"),
             (crate::Backend::OpenCode, crate::OPENCODE_PROGRAM),
+            (crate::Backend::Antigravity, crate::ANTIGRAVITY_PROGRAM),
         ]
         .into_iter()
         .filter(|(_, program)| crate::program_present(std::ffi::OsStr::new(program)))
@@ -553,11 +554,31 @@ mod tests {
 
     #[test]
     fn route_values_round_trip() {
-        for value in ["claude/implement", "codex/review:deep-high"] {
+        for value in [
+            "claude/implement",
+            "codex/review:deep-high",
+            "antigravity/implement",
+        ] {
             assert_eq!(RouteId::parse(value).unwrap().to_string(), value);
         }
         for value in ["claude", "/implement", "claude/", "claude/implement:"] {
             assert_eq!(RouteId::parse(value), None, "{value}");
         }
+    }
+
+    #[test]
+    fn catalog_accepts_antigravity_routes() {
+        let json = r#"{"schema":"agent-routing-routes/1","route_version":"v2",
+          "routes":[
+            {"profile":"implement","variant":null,"backend":"antigravity","provider":"lab-g","model":"model-g","effort":"high","stability":"stable","default":true}
+          ],
+          "prohibited":[]}"#;
+        let catalog = Catalog::from_routes_json(json).unwrap();
+        let values: Vec<String> = catalog
+            .routes
+            .iter()
+            .map(|route| route.id().to_string())
+            .collect();
+        assert_eq!(values, ["antigravity/implement"]);
     }
 }

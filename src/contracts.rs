@@ -206,16 +206,42 @@ opencode
   OpenCode Go precondition is that `opencode2 auth list` contains OpenCode Go.
   OpenCode has no OS sandbox; an unfenced write run has full user access.
 
+antigravity
+  steer: enabled by default for ordinary local runs (stream-json input);
+         --no-steerable and computer-use rounds select one-shot -p <prompt>
+  reroute: interrupt and resume (stream-json input refuses control requests)
+  follow-up: supported (supervised resume via --conversation <id>); fork is
+             refused because agy headless mode has no fork flag
+  Fresh: agy --input-format stream-json --output-format stream-json
+         --disable-slash-commands [--model <model>] [--effort <effort>]
+         [--mode plan | --dangerously-skip-permissions]
+  One-shot (--no-steerable): agy --output-format stream-json
+         --disable-slash-commands [--model <model>] [--effort <effort>]
+         [--mode plan | --dangerously-skip-permissions] -p <prompt>
+  Antigravity runs the official, unmodified agy CLI with native authentication
+  exclusively. The child cwd is the repository because agy has no -C flag.
+  Write-shaped profiles (implement, execute, computer-use) pass
+  --dangerously-skip-permissions and require --repo; read-only profiles and
+  --sandbox read-only pass --mode plan and append the read-only instruction
+  after any opening tapes-parent: line. Streaming mode omits -p and reads
+  NDJSON user events on stdin. Child processes scrub AGY_ACP_FORCE_FILE_STORAGE,
+  ANTIGRAVITY_* caller variables, isolated-profile GEMINI_HOME, and loopback
+  SSH_CONNECTION, while setting AGY_CLI_DISABLE_AUTO_UPDATE=true and
+  BROWSER=false. Stream-json supplies conversation_id from init or result;
+  standalone transcripts are read from GEMINI_HOME or ~/.gemini under
+  antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl.
+
 cross-cutting
   computer-use steer: unsupported (round input is bounded)
   computer-use reroute: refused while a round is in flight
   computer-use follow-up: supported after round cleanup
-  Usage-limit and authentication failures are terminal: relay the error and
-  stop without retrying or switching providers or models. Detection requires a
-  failed child exit plus a backend error channel, never arbitrary successful
-  run prose. Codex contributes its failed exit and final report/error lines;
-  Claude, Pi, and OpenCode contribute their failed exit and trailing merged log lines
-  because their non-interactive output has no separate retained error channel.
+  Policy, usage-limit, and authentication failures are terminal: relay the error
+  and stop without retrying or switching providers, models, or accounts.
+  Detection requires a failed child exit plus a backend error channel, never
+  arbitrary successful run prose. Codex contributes its failed exit and final
+  report/error lines; Claude, Pi, OpenCode, and Antigravity contribute their
+  failed exit and trailing merged log lines because their non-interactive output
+  has no separate retained error channel.
   CPU time and process state are not liveness signals because healthy
   network-bound runs can idle;
   the first artifact is any log bytes, backend session file, or agent-status

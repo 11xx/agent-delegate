@@ -20,6 +20,7 @@ pub const CLAUDE_FIRST_OUTPUT_TIMEOUT: u64 = 90;
 pub const CODEX_FIRST_OUTPUT_TIMEOUT: u64 = 90;
 pub const PI_FIRST_OUTPUT_TIMEOUT: u64 = 90;
 pub const OPENCODE_FIRST_OUTPUT_TIMEOUT: u64 = 90;
+pub const ANTIGRAVITY_FIRST_OUTPUT_TIMEOUT: u64 = 90;
 
 static HANDLE_COUNTER: AtomicU64 = AtomicU64::new(0);
 static KEY_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -2241,6 +2242,7 @@ pub fn default_first_output_timeout(backend: &str) -> u64 {
         "codex" => CODEX_FIRST_OUTPUT_TIMEOUT,
         "pi" => PI_FIRST_OUTPUT_TIMEOUT,
         "opencode" => OPENCODE_FIRST_OUTPUT_TIMEOUT,
+        "antigravity" => ANTIGRAVITY_FIRST_OUTPUT_TIMEOUT,
         _ => DEFAULT_FIRST_OUTPUT_TIMEOUT,
     }
 }
@@ -2307,6 +2309,7 @@ mod tests {
         assert_eq!(default_first_output_timeout("codex"), 90);
         assert_eq!(default_first_output_timeout("pi"), 90);
         assert_eq!(default_first_output_timeout("opencode"), 90);
+        assert_eq!(default_first_output_timeout("antigravity"), 90);
         assert_eq!(
             default_first_output_timeout("unknown"),
             DEFAULT_FIRST_OUTPUT_TIMEOUT

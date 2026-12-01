@@ -4,7 +4,7 @@
 //! native recording coordinates; terminal safety and wrapping are shared by
 //! the command-line and dashboard renderers.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agent_tapes_core::backend::{self, Backend};
 use agent_tapes_core::model::{AccountingBasis, Transcript};
@@ -15,6 +15,97 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+fn safe_session_component(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id != "."
+        && session_id != ".."
+        && !session_id.contains('/')
+        && !session_id.contains('\\')
+        && !session_id.contains('\0')
+}
+
+/// Candidate standalone `agy` transcript paths for `session_id`:
+/// `$GEMINI_HOME/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`
+/// first (when `GEMINI_HOME` is set), then
+/// `$HOME/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`.
+pub(crate) fn antigravity_standalone_candidates(session_id: &str) -> Vec<PathBuf> {
+    if !safe_session_component(session_id) {
+        return Vec::new();
+    }
+    let suffix = Path::new("antigravity-cli")
+        .join("brain")
+        .join(session_id)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    let mut candidates = Vec::new();
+    if let Some(gemini_home) = std::env::var_os("GEMINI_HOME").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(gemini_home).join(&suffix));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let default_path = PathBuf::from(home).join(".gemini").join(&suffix);
+        if !candidates.contains(&default_path) {
+            candidates.push(default_path);
+        }
+    }
+    candidates
+}
+
+/// Locate a standalone `agy` transcript file under `$GEMINI_HOME` or `$HOME/.gemini`.
+pub(crate) fn locate_antigravity_standalone_transcript(session_id: &str) -> Option<PathBuf> {
+    antigravity_standalone_candidates(session_id)
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+/// Locate a standalone `agy` transcript under an explicit root directory.
+pub(crate) fn locate_antigravity_rooted_transcript(
+    root: &Path,
+    session_id: &str,
+) -> Option<PathBuf> {
+    if !safe_session_component(session_id) {
+        return None;
+    }
+    let rel = Path::new("brain")
+        .join(session_id)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    [root.join("antigravity-cli").join(&rel), root.join(&rel)]
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+fn antigravity_transcript_for_locator(session_id: &str, locator: PathBuf) -> Option<PathBuf> {
+    if locator.extension().is_some_and(|ext| ext == "jsonl") && locator.is_file() {
+        return Some(locator);
+    }
+    let acp = locator.parent().and_then(Path::parent)?;
+    let transcript = acp
+        .join("brain")
+        .join(session_id)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    transcript.is_file().then_some(transcript)
+}
+
+fn antigravity_session_shared(paths: &crate::RunPaths, canonical: &str) -> Result<bool> {
+    for candidate in store_of(paths)?.list_paths()? {
+        if candidate.handle == paths.handle {
+            continue;
+        }
+        let other = match candidate.read_meta() {
+            Ok(other) => other,
+            Err(_) if candidate.meta.exists() => return Ok(true),
+            Err(_) => continue,
+        };
+        if other.backend == "antigravity"
+            && other
+                .session_id
+                .as_deref()
+                .is_some_and(|id| canonical.starts_with(id) || id.starts_with(canonical))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 /// Runs found sharing one session, and what kept the scan from being complete.
 #[derive(Default)]
@@ -110,15 +201,29 @@ impl Stores {
         harness: &str,
         query: &str,
     ) -> Result<(String, Option<PathBuf>), ResolveError> {
+        if harness == "antigravity" {
+            let standalone = match &self.opened {
+                Opened::Env => locate_antigravity_standalone_transcript(query),
+                Opened::Rooted(_, root) => locate_antigravity_rooted_transcript(root, query),
+                #[cfg(test)]
+                Opened::Given => None,
+            };
+            if let Some(path) = standalone {
+                return Ok((query.to_owned(), Some(path)));
+            }
+        }
         if self.native_stores.is_empty() {
             let session = self.resolve_session(harness, query)?.session;
-            return Ok((
-                session.id,
-                session
-                    .source
-                    .location
-                    .map(|location| PathBuf::from(location.locator)),
-            ));
+            let locator = session
+                .source
+                .location
+                .map(|location| PathBuf::from(location.locator));
+            let locator = if harness == "antigravity" {
+                locator.and_then(|path| antigravity_transcript_for_locator(&session.id, path))
+            } else {
+                locator
+            };
+            return Ok((session.id, locator));
         }
         let discovery = agent_tapes_discovery::Discovery::new(
             self.native_stores
@@ -127,10 +232,14 @@ impl Stores {
                 .cloned(),
         );
         let session = discovery.resolve(query)?;
-        Ok((
-            session.id().to_owned(),
-            session.locator().map(PathBuf::from),
-        ))
+        let id = session.id().to_owned();
+        let locator = session.locator().map(PathBuf::from);
+        let locator = if harness == "antigravity" {
+            locator.and_then(|path| antigravity_transcript_for_locator(&id, path))
+        } else {
+            locator
+        };
+        Ok((id, locator))
     }
 
     /// The native stores of `harness` these stores read, as discovery names
@@ -151,6 +260,15 @@ impl Stores {
         paths: &crate::RunPaths,
         meta: &crate::RunMeta,
     ) -> Result<(PathBuf, bool)> {
+        if meta.backend == "antigravity" {
+            let id = meta.session_id.as_deref().ok_or(NoExchangeRecorded)?;
+            if let Ok((canonical, Some(path))) = self.boundary_session("antigravity", id) {
+                if path.is_file() {
+                    let shared = antigravity_session_shared(paths, &canonical)?;
+                    return Ok((path, shared));
+                }
+            }
+        }
         let located = locate_run_session(self.run_backends(meta)?, meta)?;
         let path = located
             .session
@@ -1064,7 +1182,7 @@ impl Stores {
                 .find(|pair| {
                     matches!(
                         pair[0].as_str(),
-                        "--resume" | "--session" | "--fork" | "resume" | "fork"
+                        "--resume" | "--session" | "--fork" | "--conversation" | "resume" | "fork"
                     )
                 })
                 .map(|pair| pair[1].clone())
@@ -1093,7 +1211,9 @@ impl Stores {
         let mut missing_record_identity = false;
         let mut source_found = path.is_some();
         if let Some((id, locator)) = resolved {
-            let transcript = if let Some(path) = locator.filter(|_| !record_mode) {
+            let transcript = if meta.backend == "antigravity" {
+                None
+            } else if let Some(path) = locator.filter(|_| !record_mode) {
                 read_selected_recording(
                     paths,
                     &meta.backend,

@@ -1,7 +1,7 @@
 agent-delegate starts a bounded task on another agent backend (Claude Code,
-Codex, Pi, OpenCode) and keeps it as a run. You choose the profile, the
-backend and the follow-up shape; the handle a launch prints is the authority
-for that run from then on.
+Codex, Pi, OpenCode, Antigravity) and keeps it as a run. You choose the
+profile, the backend and the follow-up shape; the handle a launch prints is the
+authority for that run from then on.
 
 This map is complete in under 80 lines: read all of it. Depth comes one topic
 at a time. `agent-delegate guide` lists the topics; `agent-delegate <command>

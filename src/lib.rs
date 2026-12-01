@@ -56,14 +56,16 @@ pub use arc::{
 };
 pub use contracts::{backend_contracts, computer_use_brief_template, computer_use_contract};
 pub use invocation::{
-    attach_codex_images, build_claude_invocation, build_claude_invocation_with_steering,
-    build_codex_invocation, build_codex_steerable_invocation, build_opencode_invocation,
-    build_pi_invocation, build_pi_invocation_with_steering, codex_images, codex_sandbox,
+    antigravity_is_read_only, antigravity_prompt_for_sandbox, attach_codex_images,
+    build_antigravity_invocation, build_antigravity_invocation_with_steering,
+    build_claude_invocation, build_claude_invocation_with_steering, build_codex_invocation,
+    build_codex_steerable_invocation, build_opencode_invocation, build_pi_invocation,
+    build_pi_invocation_with_steering, codex_images, codex_sandbox, extract_antigravity_session_id,
     extract_claude_session_id, extract_codex_session_id, instructs_read_only,
-    profile_is_write_shaped, resolve_codex_images, sandbox_for_profile, Backend,
+    profile_is_write_shaped, resolve_codex_images, sandbox_for_profile, AntigravityMode, Backend,
     ClaudeBashTimeouts, ClaudeMode, CodexMode, CodexSandbox, CodexServiceTier, CodexSession,
     Invocation, OpenCodeMode, PiContext, PiMode, PiOperation, PiOperationOptions, StdinSource,
-    CLAUDE_HEADLESS_INSTRUCTION, OPENCODE_PROGRAM, READ_ONLY_INSTRUCTION,
+    ANTIGRAVITY_PROGRAM, CLAUDE_HEADLESS_INSTRUCTION, OPENCODE_PROGRAM, READ_ONLY_INSTRUCTION,
 };
 pub use process::{
     cancel_computer_use_run, cancel_run, close_computer_use_playground, hand_off_playground,
@@ -93,9 +95,9 @@ pub use store::{
     NotificationTarget, PendingException, PlaygroundResource, PlaygroundRetention, PlaygroundState,
     RunMeta, RunMode, RunPaths, RunStore, VerifiedCompletedEffect, WorkerCleanupState,
     WorkerLifecycleState, WorkerOutcome, WorkerRoundState, WorkerTerminationReason,
-    CODEX_FIRST_OUTPUT_TIMEOUT, COMPLETION_WATCH_VERSION, COMPUTER_USE_CONTEXT_VERSION,
-    COMPUTER_USE_QUEUE_VERSION, DEFAULT_FIRST_OUTPUT_TIMEOUT, OPENCODE_FIRST_OUTPUT_TIMEOUT,
-    PI_FIRST_OUTPUT_TIMEOUT,
+    ANTIGRAVITY_FIRST_OUTPUT_TIMEOUT, CODEX_FIRST_OUTPUT_TIMEOUT, COMPLETION_WATCH_VERSION,
+    COMPUTER_USE_CONTEXT_VERSION, COMPUTER_USE_QUEUE_VERSION, DEFAULT_FIRST_OUTPUT_TIMEOUT,
+    OPENCODE_FIRST_OUTPUT_TIMEOUT, PI_FIRST_OUTPUT_TIMEOUT,
 };
 pub use terminal::{
     detect_backend_terminal_error, detect_terminal_error, log_excerpt, TerminalError,

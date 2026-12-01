@@ -202,6 +202,50 @@ pub fn normalize(backend: &str, line: &str) -> Vec<Activity> {
                 }
             }
         }
+        "antigravity" => match record["event"].as_str() {
+            Some("init") => result.push(Activity::new("turn-start", &record)),
+            Some("result") => {
+                if let Some(tokens) = record
+                    .pointer("/result/usage")
+                    .and_then(|u| usage(u, "cache_read_tokens", "output_tokens", "input_tokens"))
+                {
+                    let mut event = Activity::new("usage", &record);
+                    event.data["tokens"] = tokens;
+                    result.push(event);
+                }
+                result.push(Activity::new("turn-end", &record));
+            }
+            Some("step_update") => {
+                let step = &record["step_update"];
+                let step_id = step["step_index"].as_u64().map(|idx| idx.to_string());
+                match (step["step_type"].as_str(), step["state"].as_str()) {
+                    (Some("tool"), Some("ACTIVE")) => result.push(
+                        Activity::new("tool-call", &record)
+                            .tool(step["tool_name"].as_str(), step_id.as_deref()),
+                    ),
+                    (Some("tool"), Some("DONE")) => result.push(
+                        Activity::new("tool-result", &record)
+                            .tool(step["tool_name"].as_str(), step_id.as_deref()),
+                    ),
+                    (Some("agent_response"), state) => {
+                        if let Some(delta) = step["text_delta"].as_str().filter(|s| !s.is_empty()) {
+                            result.push(Activity::new("message", &record).message(Some(delta)));
+                        }
+                        if state == Some("DONE") {
+                            if let Some(tokens) = step.get("usage").and_then(|u| {
+                                usage(u, "cache_read_tokens", "output_tokens", "input_tokens")
+                            }) {
+                                let mut event = Activity::new("usage", &record);
+                                event.data["tokens"] = tokens;
+                                result.push(event);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        },
         _ => {}
     }
     result
@@ -441,7 +485,7 @@ impl Tailer {
                 return Some(path.clone());
             }
         }
-        if self.backend == "claude" {
+        if matches!(self.backend.as_str(), "claude" | "antigravity") {
             return Some(paths.log.clone());
         }
         let now = Instant::now();
@@ -481,7 +525,7 @@ impl Tailer {
         if self.backend == "opencode" {
             return;
         }
-        if self.backend == "claude" && !self.claude_identified {
+        if matches!(self.backend.as_str(), "claude" | "antigravity") && !self.claude_identified {
             self.identify_claude(paths);
         }
         let Some(path) = self.source(paths) else {
@@ -492,7 +536,7 @@ impl Tailer {
             let offset = match &self.codex_boundary {
                 Some(boundary) if boundary.path.as_ref() == Some(&path) => boundary.offset,
                 Some(_) => 0,
-                None if self.backend == "claude" => 0,
+                None if matches!(self.backend.as_str(), "claude" | "antigravity") => 0,
                 None => match crate::exchange::activity_start(paths, &path) {
                     Ok(offset) => offset,
                     Err(_) => return,
@@ -514,7 +558,7 @@ impl Tailer {
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
             return;
         }
-        let limit = if self.backend == "claude" {
+        let limit = if matches!(self.backend.as_str(), "claude" | "antigravity") {
             MAX_LINE as u64
         } else {
             match crate::exchange::activity_end(paths, &path) {
@@ -720,7 +764,12 @@ impl Tailer {
             .rposition(|byte| *byte == b'\n')?
             + 1;
         let lines: Vec<u8> = self.claude_partial.drain(..complete).collect();
-        crate::extract_claude_session_id(&String::from_utf8_lossy(&lines))
+        let text = String::from_utf8_lossy(&lines);
+        if self.backend == "antigravity" {
+            crate::extract_antigravity_session_id(&text)
+        } else {
+            crate::extract_claude_session_id(&text)
+        }
     }
 }
 

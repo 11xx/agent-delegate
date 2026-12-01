@@ -360,7 +360,9 @@ pub fn view() -> Result<Ledger> {
 
 pub fn retune(kind: &str, key: &str, limit: Option<usize>) -> Result<Ledger> {
     let key = match kind {
-        "backend" if matches!(key, "codex" | "claude" | "pi" | "opencode") => key.to_owned(),
+        "backend" if matches!(key, "codex" | "claude" | "pi" | "opencode" | "antigravity") => {
+            key.to_owned()
+        }
         "repository" => fs::canonicalize(key)?.to_string_lossy().into_owned(),
         _ => bail!("cap kind must be backend or repository; name a supported backend kind"),
     };

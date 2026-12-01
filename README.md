@@ -5,10 +5,11 @@ Hand a bounded task to another coding agent, keep the run, and read what it did.
 A task handed from one coding agent to another usually lives and dies with
 the session that started it, and nobody else can tell whether it is still
 running or what it found. `agent-delegate` launches a coding-agent CLI
-(Claude Code, Codex, Pi or OpenCode) as a detached run and prints a handle.
-Another session on the same machine can use that handle to wait for the run,
-read its conversation, resume it or cancel it, change its model or effort
-while it works, and steer it while it runs on Claude Code, Codex or Pi.
+(Claude Code, Codex, Pi, OpenCode or Google Antigravity) as a detached run and
+prints a handle. Another session on the same machine can use that handle to wait
+for the run, read its conversation, resume it or cancel it, change its model or
+effort while it works, and steer it while it runs on Claude Code, Codex, Pi or
+Antigravity.
 
 The caller names the model and effort, or leaves them to the backend's
 default. With `agent-routing` on `PATH`, a routing profile picks them

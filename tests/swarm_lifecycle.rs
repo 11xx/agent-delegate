@@ -149,6 +149,46 @@ fn quota_refusal_stops_admission_without_retrying_or_changing_harness() {
     assert!(String::from_utf8_lossy(&resume.stderr).contains("--clear-quota"));
 }
 
+/// A policy or authentication failure halts further swarm admission immediately.
+#[test]
+fn policy_and_auth_errors_halt_swarm_admission_immediately() {
+    for (mode, expected_event) in [("policy", "policy-stop"), ("auth", "auth-stop")] {
+        let f = Fixture::new();
+        let mut a = f.lane("a", mode);
+        a["priority"] = json!(100);
+        let mut m = f.write(vec![a, f.lane("b", "success")]);
+        m["guards"]["max_running"] = json!(1);
+        f.write_value(&m);
+        succeeded(&f.start());
+        let state = f.state();
+        assert!(
+            state["quota_stop"].is_string(),
+            "mode={mode}: expected quota_stop to halt admission, got {state}"
+        );
+        assert_eq!(state["lanes"]["a"]["phase"], "failed");
+        assert_eq!(state["lanes"]["a"]["attempt"], 1);
+        assert_eq!(state["lanes"]["b"]["phase"], "queued");
+        assert!(!f.root.join("b.started").exists());
+
+        let attention = f.invoke(&["swarm", "events", "fixture", "--attention"]);
+        succeeded(&attention);
+        let attention: Vec<Value> = String::from_utf8(attention.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(
+            attention
+                .iter()
+                .any(|event| event["kind"] == expected_event),
+            "mode={mode}: missing {expected_event} in {attention:?}"
+        );
+        let resume = f.invoke(&["swarm", "resume", "fixture"]);
+        assert!(!resume.status.success());
+        assert!(String::from_utf8_lossy(&resume.stderr).contains("--clear-quota"));
+    }
+}
+
 /// A killed controller can be replaced without launching a second copy of its lane.
 #[test]
 fn controller_recovery_keeps_the_existing_supervised_run() {
