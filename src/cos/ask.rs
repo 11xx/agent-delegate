@@ -1088,11 +1088,38 @@ fn catch_up_after_turn_end(
 
 fn extract_live_turn_outcome(detail: &Value) -> Option<&str> {
     detail
-        .get("live")
-        .and_then(|live| live.get("lastTurnOutcome"))
+        .get("session")
+        .and_then(|session| session.get("lastTurnOutcome"))
         .and_then(Value::as_str)
+        .or_else(|| {
+            detail
+                .get("live")
+                .and_then(|live| live.get("lastTurnOutcome"))
+                .and_then(Value::as_str)
+        })
         .or_else(|| detail.get("lastTurnOutcome").and_then(Value::as_str))
         .filter(|s| !s.is_empty())
+}
+
+/// Inspect a `GET /v1/sessions/{id}?live=1` payload and return `Some(true)` if
+/// an active turn is confirmed, `Some(false)` if the payload carries `live` or
+/// `session` state and confirms no active turn, or `None` if neither object is
+/// present (so callers do not misread an empty/unexpected payload as idle).
+fn live_turn_active(detail: &Value) -> Option<bool> {
+    let live = detail.get("live").and_then(Value::as_object);
+    let session = detail.get("session").and_then(Value::as_object);
+    if live.is_none() && session.is_none() {
+        return None;
+    }
+    let live_active = live
+        .and_then(|obj| obj.get("activeTurnId"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    let session_active = session
+        .and_then(|obj| obj.get("activeTurnId"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    Some(live_active || session_active)
 }
 
 fn check_completed_via_live(
@@ -1109,11 +1136,7 @@ fn check_completed_via_live(
     }
     let route = format!("/v1/sessions/{}?live=1", state.session_id);
     if let Ok(detail) = client.get_json(&route, remaining.min(Duration::from_secs(3))) {
-        let active_turn = detail
-            .get("live")
-            .and_then(|live| live.get("activeTurnId"))
-            .and_then(Value::as_str);
-        if active_turn.is_none() {
+        if live_turn_active(&detail) == Some(false) {
             let outcome = extract_live_turn_outcome(&detail).unwrap_or("completed");
             state.turn_end_outcome = Some(outcome.to_owned());
             return true;
@@ -1134,11 +1157,7 @@ fn check_session_liveness(
     let route = format!("/v1/sessions/{}?live=1", state.session_id);
     match client.get_json(&route, remaining.min(Duration::from_secs(3))) {
         Ok(detail) => {
-            let active_turn = detail
-                .get("live")
-                .and_then(|live| live.get("activeTurnId"))
-                .and_then(Value::as_str);
-            if active_turn.is_none() {
+            if live_turn_active(&detail) == Some(false) {
                 if let Some(outcome) = extract_live_turn_outcome(&detail) {
                     if !is_success_outcome(outcome) || state.has_final_answer() {
                         state.turn_end_outcome = Some(outcome.to_owned());
@@ -1351,5 +1370,24 @@ mod tests {
         }));
         assert!(s3.fatal_error.is_none());
         assert_eq!(s3.warnings, vec!["transient_retry"]);
+    }
+
+    #[test]
+    fn live_session_detail_reads_nested_session_outcome_and_requires_live_or_session_object() {
+        let cos_real_shape = json!({
+            "live": { "activeTurnId": null, "stopPending": false },
+            "session": { "id": "2026-12-01-da40320c", "activeTurnId": null, "lastTurnOutcome": "error" }
+        });
+        assert_eq!(live_turn_active(&cos_real_shape), Some(false));
+        assert_eq!(extract_live_turn_outcome(&cos_real_shape), Some("error"));
+
+        let session_active = json!({
+            "live": { "activeTurnId": null },
+            "session": { "activeTurnId": "turn-42", "lastTurnOutcome": "completed" }
+        });
+        assert_eq!(live_turn_active(&session_active), Some(true));
+
+        let empty_payload = json!({});
+        assert_eq!(live_turn_active(&empty_payload), None);
     }
 }

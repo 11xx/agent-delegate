@@ -971,8 +971,8 @@ impl CosFront {
             return;
         };
         let turn = {
-            let active = self.active_turns();
-            active.get(session_id).cloned()
+            let mut active = self.active_turns();
+            active.remove(session_id)
         };
         let Some(turn) = turn else {
             return;
@@ -1280,6 +1280,9 @@ impl CosFront {
             &mut wait_state,
             &mut || turn.cancelled.load(Ordering::SeqCst),
             &mut |event, st| {
+                if turn.cancelled.load(Ordering::SeqCst) {
+                    return;
+                }
                 // Keep cancel handle and persisted binding synced with redirects and turn IDs.
                 if st.session_id != last_bound_sid {
                     last_bound_sid = st.session_id.clone();
