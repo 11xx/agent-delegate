@@ -48,11 +48,15 @@ agent-delegate cos models
 ```
 
 Preflight checks `cos-bridge` availability, `config.json` toggles (`controlApi.enabled`,
-`controlApi.allowActions`, `multiAgent.enabled`), `control-api/{endpoint.json,token}`
-and live `/v1/health` reachability, model-catalog existence and 72-hour freshness
-(preferring live `GET /v1/models` with `state/chat-models.json` fallback), and
-both single-shot `ask` and worker `delegate` policy alignment, returning a
-deduplicated `checklist` of exact CoS UI actions required for the chosen `--scope`.
+`controlApi.allowActions`, `multiAgent.enabled`), `control-api/{endpoint.json,token}`,
+live `/v1/health` reachability, browser extension bridge liveness (`GET /v1/status`
+`bridge.present` / `running` / `paired`), model-catalog existence and 72-hour freshness
+(preferring live `GET /v1/models` merged with local `state/chat-models.json` aliases
+when `observedAt` matches), alias-collision detection, non-fatal advisories for
+background-window model-picker timeouts (`ui.backgroundChats=true` with
+`ui.backgroundPlacement="window"`), and both single-shot `ask` and worker `delegate`
+policy alignment, returning a deduplicated `checklist` of exact CoS UI actions required
+for the chosen `--scope`.
 
 ### Single-shot consultation (`cos ask`)
 
@@ -63,18 +67,68 @@ follow-ups against an existing session without worker-broker ceremony:
 agent-delegate cos ask --prompt "Summarize the architecture tradeoffs."
 agent-delegate cos ask --prompt-file prompt.md --tier pro --timeout 600 --json
 agent-delegate cos ask --model <observed-id> --effort high --prompt "..."
+agent-delegate cos ask --use-chatgpt-default --prompt "Use active picker model"
 agent-delegate cos ask --session-id <session-id> --prompt "Follow-up question"
 ```
 
 `cos ask` speaks directly to CoS's loopback Local control API (`POST /v1/inputs`
-with explicit `model` and `reasoningEffort`), streams events from
+with explicit `model` and `reasoningEffort`, or omitting both when
+`--use-chatgpt-default` is passed so ChatGPT uses its active picker setting
+without triggering browser picker switching), checks `GET /v1/status` for
+browser bridge liveness before submitting, streams events from
 `/v1/sessions/{id}/events/stream` (falling back to `/events` polling when SSE is
 absent), and recovers full untruncated text from CoS's local session store
 (`<data-dir>/sessions/<id>/messages/*.json`) if the Control API clips responses
 at 4,000 characters. It does not require `cos-bridge`, Workers, or changing CoS's
-global sub-agent defaults. `--no-wait` admits the prompt and returns JSON
-immediately; timeouts exit `124` with `input_id`, `session_id`, and `next_from`
-recovery coordinates without resending.
+global sub-agent defaults.
+
+A fail-fast watchdog runs periodically inside both open SSE streams (on every
+read-slice timeout and keepalive comment) and polling cycles:
+- Pre-delivery (`!saw_user_message`): checks `GET /v1/inputs` for immediate
+  `failed`/`cancelled` states, follows `deliveredSessionId` redirects cleanly,
+  and enforces `--delivery-timeout` (default `90`s) with best-effort
+  `POST /v1/inputs/{id}/cancel` if the prompt never reaches ChatGPT.
+- Completion without `turn_end`: once a final `assistant_message` arrives,
+  probes `GET /v1/sessions/{id}?live=1` so sessions that finish without emitting
+  `turn_end` complete immediately.
+- Periodic liveness: checks `?live=1` during long turns so disappeared sessions
+  or failed turns surface promptly instead of waiting for the full timeout.
+- Strict outcomes: any non-success `turn_end` outcome (anything other than
+  `completed` / `success` / `ok`) and blocking non-recoverable `chat_error`
+  events exit `1` with `"status": "error"` (preserving any partial assistant
+  text under `"partial_answer"`).
+
+`--no-wait` admits the prompt and returns JSON immediately; overall timeouts
+exit `124` with `input_id`, `session_id`, and `next_from` recovery coordinates
+without resending.
+
+### Dedicated ACP v1 server for T3 Code (`cos acp`)
+
+`agent-delegate cos acp` runs a dedicated ACP v1 JSON-RPC 2.0 stdio server
+backed by CoS's Local control API, keeping CoS browser sessions cleanly
+isolated from `agent-delegate`'s run store, admission caps, and Arc dispatch.
+Print a ready-to-paste T3 Code `acpRegistry` local provider entry with:
+
+```sh
+agent-delegate cos acp t3-provider
+```
+
+The server implements `initialize`, health-probe-safe `session/new`,
+`session/set_config_option`, `session/prompt`, `session/cancel`, `session/list`,
+and `session/load`:
+- Config options expose a `model` select (`"default"` for ChatGPT's active
+  picker setting without switching models, plus every unambiguous
+  `<model>/<effort>` pair from CoS's observed catalog) and a `tools` select
+  (`"off"` / `"on"`) to toggle streaming CoS `tool_call` / `page_tool` events.
+- Prompts bind ACP sessions and T3 threads to CoS session IDs in a lightweight
+  index for multi-turn reuse, prepend a compact `[Workspace: <cwd>]` header on
+  the first turn (noting when `cwd` falls outside CoS's configured `roots`),
+  stream incremental assistant text deltas, recover >4,000-character replies
+  from CoS's local message store, and enforce the same fail-fast watchdog as
+  `cos ask`.
+- `session/cancel` cancels pending pre-delivery inputs via
+  `POST /v1/inputs/{id}/cancel` or stops active turns via
+  `POST /v1/sessions/{id}/stop`.
 
 ### Multi-agent workers (`cos delegate` and broker commands)
 

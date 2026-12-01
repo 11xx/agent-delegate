@@ -1580,6 +1580,13 @@ fn run_cli() -> Result<Option<i32>> {
     };
     match command {
         Command::Cos(args) => {
+            if matches!(
+                &args.command,
+                agent_delegate::cos::CosCommand::Acp(acp_args) if acp_args.action.is_none()
+            ) {
+                agent_delegate::cos::acp::serve_stdio(args.data_dir.as_deref());
+                return Ok(None);
+            }
             let mut stdout = cli_stdout::CliStdout::lock();
             agent_delegate::cos::run(&args, &mut stdout).map(Some)
         }

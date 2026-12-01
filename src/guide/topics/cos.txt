@@ -1,40 +1,56 @@
-OPTIONAL CHAT ON STEROIDS SESSIONS AND WORKERS
+OPTIONAL CHAT ON STEROIDS SESSIONS, WORKERS, AND ACP
   agent-delegate cos preflight [--scope all|read|ask|delegate] [--tier standard|pro]
   agent-delegate cos health [--preflight]
   agent-delegate cos models
-  agent-delegate cos ask --prompt TEXT [--tier pro | --allow-pro] [--model ID] [--effort E] [--timeout SECS] [--json]
+  agent-delegate cos ask --prompt TEXT [--tier pro | --allow-pro | --use-chatgpt-default] [--model ID] [--effort E] [--timeout SECS] [--delivery-timeout SECS] [--json]
+  agent-delegate cos acp [t3-provider]
   agent-delegate cos delegate --request-file job.json [--tier pro | --allow-pro] [--model ID] [--effort E]
   agent-delegate cos agents|reports|ack|message --request-file FILE
 
-  Two paths talk to Chat On Steroids (CoS) over its loopback Local control API
+  Three paths talk to Chat On Steroids (CoS) over its loopback Local control API
   without mixing browser sessions into agent-delegate's run store or Arc:
 
   1. Single-shot consultation (`cos ask`, alias `query`) sends directly to
-     CoS's `POST /v1/inputs` with per-request `model` and `reasoningEffort`,
-     streams session events to completion (recovering untruncated text from
-     CoS's local session store when the API clips at 4,000 chars), and exits
-     124 on timeout with recovery cursors without resending. It needs Local
-     control API, Allow actions, and a fresh model catalog (<72h); it does
-     not need `cos-bridge`, Workers, or changing CoS's global sub-agent
-     defaults.
+     CoS's `POST /v1/inputs` with per-request `model` and `reasoningEffort`
+     (or omits both with `--use-chatgpt-default` to use ChatGPT's active picker
+     setting without switching models). It checks browser extension liveness
+     (`bridge.present`) before submitting, streams session events with a
+     fail-fast watchdog across delivery, session redirects, final-without-
+     `turn_end` completion, and non-success outcomes, recovers untruncated text
+     from CoS's local session store when the API clips at 4,000 chars, and
+     exits 124 on overall timeout with recovery cursors without resending. It
+     needs Local control API, Allow actions, a connected browser bridge, and a
+     fresh model catalog (<72h); it does not need `cos-bridge`, Workers, or
+     changing CoS's global sub-agent defaults.
 
-  2. Multi-agent workers (`delegate`, `message`, `agents`, `reports`, `ack`,
+  2. Dedicated ACP v1 server (`cos acp`) fronts CoS's Local control API over
+     JSON-RPC 2.0 stdio for ACP clients such as T3 Code, with live streaming,
+     multi-turn session binding, `session/list`, `session/load`, `session/cancel`,
+     and `cos acp t3-provider` to print the ready-to-paste T3 Code provider
+     entry. It exposes a `"default"` option (no picker switch) alongside every
+     unambiguous `<model>/<effort>` pair in CoS's catalog and a `tools` toggle.
+
+  3. Multi-agent workers (`delegate`, `message`, `agents`, `reports`, `ack`,
      and session reads) forward through the separately installed `cos-bridge`
      CLI. `agent-delegate` never installs `cos-bridge`. Because CoS's worker
      spawn API uses saved global defaults rather than per-task model fields,
      `delegate` verifies CoS's Default sub-agent model and reasoning before
      invoking `cos-bridge`.
 
-  Model policy: default is the first non-Pro model offering `xhigh` in CoS's
-  observed picker order. Pro-tier models or `pro` reasoning always require
-  explicit `--tier pro` or `--allow-pro`.
+  Model policy: default is the first unambiguous non-Pro model offering `xhigh`
+  in CoS's observed picker order. Pro-tier models or `pro` reasoning always
+  require explicit `--tier pro` or `--allow-pro`. Live `/v1/models` snapshots
+  merge aliases from local `state/chat-models.json` when timestamps match so
+  ambiguous IDs that CoS rejects with `409 model_unknown` are skipped in favor
+  of unambiguous entries.
 
   Preflight: `cos preflight` (and `cos health --preflight` / `cos status
   --preflight`) checks all local and runtime gates in one pass—`cos-bridge`,
-  Local control API, Allow actions, Sub-agents (Workers), catalog freshness,
-  and model policy—and returns the complete checklist of CoS Settings steps.
-  `cos health` and `cos status` automatically attach `local_preflight` when
-  the control API returns an error.
+  Local control API, Allow actions, browser extension bridge liveness
+  (`bridge.present`), Sub-agents (Workers), catalog freshness, alias collisions,
+  background-window picker advisories, and model policy—and returns the
+  complete checklist of CoS Settings steps. `cos health` and `cos status`
+  automatically attach `local_preflight` when the control API returns an error.
 
   CLI help: `cos-bridge` is an external JSON-lines protocol shim and does not
   accept `--help` (unknown flags emit `{"error":"bridge_error"}` and exit

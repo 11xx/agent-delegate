@@ -4,7 +4,7 @@
 //! observed order is read from CoS's live `/v1/models` endpoint or its persisted
 //! `state/chat-models.json` catalog.
 
-use super::http::read_bounded_file;
+use super::http::{read_bounded_file, ControlClient};
 use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
 use serde::Serialize;
@@ -117,10 +117,22 @@ pub struct ResolvedTarget {
     pub label: String,
     pub effort: String,
     pub is_pro: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     #[serde(skip_serializing)]
     pub single_effort: bool,
     #[serde(skip_serializing)]
     pub aliases: Vec<String>,
+}
+
+/// A catalog entry whose ID collides with another entry's aliases in CoS's
+/// `resolveChatModel` matcher (which rejects ambiguous IDs with `409 model_unknown`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AliasCollision {
+    pub model_id: String,
+    pub colliding_entries: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unambiguous_alternative: Option<String>,
 }
 
 /// Worker default settings read from CoS's `config.json`.
@@ -233,6 +245,96 @@ pub fn load_local_catalog(data_dir: &Path) -> Result<ModelCatalog> {
     parse_catalog(&value, CatalogSource::LocalState)
 }
 
+/// Merge `aliases` from `local` into `live` whenever both snapshots share the
+/// same `observedAt` timestamp.
+///
+/// CoS's live `GET /v1/models` strips `aliases`, while `POST /v1/inputs` matches
+/// both `id` and `aliases` and rejects any ambiguous ID with `409 model_unknown`.
+pub fn merge_aliases_from_catalog(live: &mut ModelCatalog, local: &ModelCatalog) {
+    if live.observed_at_ms.is_none() || live.observed_at_ms != local.observed_at_ms {
+        return;
+    }
+    for model in &mut live.models {
+        if let Some(local_entry) = local.models.iter().find(|entry| entry.id == model.id) {
+            for alias in &local_entry.aliases {
+                if !model.aliases.iter().any(|existing| existing == alias) {
+                    model.aliases.push(alias.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Merge `aliases` from `<data-dir>/state/chat-models.json` into a live catalog
+/// snapshot when `observedAt` matches; gracefully skips if absent or mismatched.
+pub fn merge_local_aliases(live: &mut ModelCatalog, data_dir: &Path) {
+    if let Ok(local) = load_local_catalog(data_dir) {
+        merge_aliases_from_catalog(live, &local);
+    }
+}
+
+/// Load CoS's model catalog, preferring live `GET /v1/models` (with local alias
+/// merging when `observedAt` matches) and falling back to local `state/chat-models.json`.
+pub fn load_catalog_prefer_live(
+    client: Option<&ControlClient>,
+    has_models_route: bool,
+    data_dir: &Path,
+    timeout: Duration,
+) -> Result<ModelCatalog> {
+    if let (Some(client), true) = (client, has_models_route) {
+        if let Ok(val) = client.get_json("/v1/models", timeout) {
+            if let Ok(mut live) = parse_catalog(&val, CatalogSource::LiveApi) {
+                if !live.models.is_empty() {
+                    merge_local_aliases(&mut live, data_dir);
+                    return Ok(live);
+                }
+            }
+        }
+    }
+    load_local_catalog(data_dir)
+}
+
+/// Whether CoS's `resolveChatModel` matcher considers `id` ambiguous.
+///
+/// CoS matches `choice.id === value || choice.aliases?.includes(value)` and
+/// returns `409 model_unknown` whenever more than one catalog entry matches.
+pub fn is_ambiguous_in_cos(catalog: &ModelCatalog, id: &str) -> bool {
+    catalog
+        .models
+        .iter()
+        .filter(|entry| entry.id == id || entry.aliases.iter().any(|alias| alias == id))
+        .count()
+        > 1
+}
+
+/// Return all model IDs in `catalog` that collide with another entry's aliases
+/// in CoS's `resolveChatModel` matcher.
+pub fn alias_collisions(catalog: &ModelCatalog) -> Vec<AliasCollision> {
+    let mut collisions = Vec::new();
+    for model in &catalog.models {
+        let matching: Vec<&CatalogModel> = catalog
+            .models
+            .iter()
+            .filter(|entry| {
+                entry.id == model.id || entry.aliases.iter().any(|alias| alias == &model.id)
+            })
+            .collect();
+        if matching.len() > 1 {
+            let colliding_entries = matching.iter().map(|entry| entry.id.clone()).collect();
+            let unambiguous_alternative = matching
+                .iter()
+                .find(|entry| entry.id != model.id && !is_ambiguous_in_cos(catalog, &entry.id))
+                .map(|entry| entry.id.clone());
+            collisions.push(AliasCollision {
+                model_id: model.id.clone(),
+                colliding_entries,
+                unambiguous_alternative,
+            });
+        }
+    }
+    collisions
+}
+
 /// Evaluate whether `observed_at_ms` is within [`MODEL_FRESHNESS`] of `now_ms`.
 pub fn evaluate_freshness(observed_at_ms: Option<u64>, now_ms: u64) -> CatalogFreshness {
     let Some(observed_at_ms) = observed_at_ms else {
@@ -255,58 +357,80 @@ pub fn evaluate_freshness(observed_at_ms: Option<u64>, now_ms: u64) -> CatalogFr
     }
 }
 
-/// First non-Pro model offering `xhigh` in observed picker order.
+/// First non-Pro model offering `xhigh` in observed picker order, preferring
+/// entries whose ID is unambiguous in CoS's `resolveChatModel` matcher.
 pub fn first_standard_target(catalog: &ModelCatalog) -> Option<ResolvedTarget> {
-    catalog.models.iter().find_map(|model| {
-        let has_xhigh = model.efforts.iter().any(|e| e == STANDARD_EFFORT);
-        (!model.is_pro && has_xhigh).then(|| ResolvedTarget {
-            id: model.id.clone(),
-            label: model.label.clone(),
-            effort: STANDARD_EFFORT.to_owned(),
-            is_pro: false,
-            single_effort: model.efforts.len() == 1,
-            aliases: model.aliases.clone(),
-        })
-    })
-}
-
-/// First Pro-tier model in observed picker order.
-///
-/// Prefers models named Pro (selecting `pro` effort when offered, else `xhigh`,
-/// else their sole offered effort) and falls back to the first model offering
-/// the `pro` reasoning tier.
-pub fn first_pro_target(catalog: &ModelCatalog) -> Option<ResolvedTarget> {
-    if let Some(target) = catalog.models.iter().find_map(|model| {
-        if !model.is_pro {
-            return None;
-        }
-        let effort = preferred_pro_effort(model)?;
-        Some(ResolvedTarget {
-            id: model.id.clone(),
-            label: model.label.clone(),
-            effort: effort.to_owned(),
-            is_pro: true,
-            single_effort: model.efforts.len() == 1,
-            aliases: model.aliases.clone(),
-        })
-    }) {
-        return Some(target);
-    }
-
-    catalog.models.iter().find_map(|model| {
-        model
-            .efforts
-            .iter()
-            .any(|e| e == PRO_EFFORT)
-            .then(|| ResolvedTarget {
+    let pick = |require_unambiguous: bool| {
+        catalog.models.iter().find_map(|model| {
+            let has_xhigh = model.efforts.iter().any(|e| e == STANDARD_EFFORT);
+            let allowed = !require_unambiguous || !is_ambiguous_in_cos(catalog, &model.id);
+            (!model.is_pro && has_xhigh && allowed).then(|| ResolvedTarget {
                 id: model.id.clone(),
                 label: model.label.clone(),
-                effort: PRO_EFFORT.to_owned(),
-                is_pro: true,
+                effort: STANDARD_EFFORT.to_owned(),
+                is_pro: false,
+                note: None,
                 single_effort: model.efforts.len() == 1,
                 aliases: model.aliases.clone(),
             })
-    })
+        })
+    };
+    pick(true).or_else(|| pick(false))
+}
+
+/// First Pro-tier model in observed picker order, preferring entries whose ID
+/// is unambiguous in CoS's `resolveChatModel` matcher.
+///
+/// Prefers unambiguous Pro-named models, then unambiguous models offering the
+/// `pro` reasoning tier, and only falls back to ambiguous entries if no
+/// unambiguous Pro target exists in the catalog.
+pub fn first_pro_target(catalog: &ModelCatalog) -> Option<ResolvedTarget> {
+    let pick_pro_named = |require_unambiguous: bool| {
+        catalog.models.iter().find_map(|model| {
+            if !model.is_pro {
+                return None;
+            }
+            if require_unambiguous && is_ambiguous_in_cos(catalog, &model.id) {
+                return None;
+            }
+            let effort = preferred_pro_effort(model)?;
+            Some(ResolvedTarget {
+                id: model.id.clone(),
+                label: model.label.clone(),
+                effort: effort.to_owned(),
+                is_pro: true,
+                note: None,
+                single_effort: model.efforts.len() == 1,
+                aliases: model.aliases.clone(),
+            })
+        })
+    };
+
+    let pick_pro_effort = |require_unambiguous: bool| {
+        catalog.models.iter().find_map(|model| {
+            if require_unambiguous && is_ambiguous_in_cos(catalog, &model.id) {
+                return None;
+            }
+            model
+                .efforts
+                .iter()
+                .any(|e| e == PRO_EFFORT)
+                .then(|| ResolvedTarget {
+                    id: model.id.clone(),
+                    label: model.label.clone(),
+                    effort: PRO_EFFORT.to_owned(),
+                    is_pro: true,
+                    note: None,
+                    single_effort: model.efforts.len() == 1,
+                    aliases: model.aliases.clone(),
+                })
+        })
+    };
+
+    pick_pro_named(true)
+        .or_else(|| pick_pro_effort(true))
+        .or_else(|| pick_pro_named(false))
+        .or_else(|| pick_pro_effort(false))
 }
 
 fn preferred_pro_effort(model: &CatalogModel) -> Option<&str> {
@@ -444,11 +568,49 @@ pub fn resolve_target(
             );
         }
 
+        if is_ambiguous_in_cos(catalog, &model.id) {
+            let colliding_alt = catalog.models.iter().find(|entry| {
+                entry.id != model.id
+                    && entry.aliases.iter().any(|alias| alias == &model.id)
+                    && !is_ambiguous_in_cos(catalog, &entry.id)
+            });
+            if let Some(alt) = colliding_alt {
+                if alt.efforts.iter().any(|e| e == &effort) {
+                    return Ok(ResolvedTarget {
+                        id: alt.id.clone(),
+                        label: alt.label.clone(),
+                        effort: effort.clone(),
+                        is_pro: target_is_pro || alt.is_pro,
+                        note: Some(format!(
+                            "model {:?} collides with {} ({})'s aliases in CoS (which rejects it with 409 model_unknown); resolved to unambiguous {} ({}) at {}",
+                            model.id, alt.label, alt.id, alt.label, alt.id, effort
+                        )),
+                        single_effort: alt.efforts.len() == 1,
+                        aliases: alt.aliases.clone(),
+                    });
+                }
+                bail!(
+                    "model {:?} collides with {} ({})'s aliases in CoS and is rejected by POST /v1/inputs with 409 model_unknown; use --model {} with one of its offered efforts ({})",
+                    model.id,
+                    alt.label,
+                    alt.id,
+                    alt.id,
+                    alt.efforts.join(", ")
+                );
+            }
+            bail!(
+                "model {:?} matches multiple entries in CoS's catalog and is rejected by POST /v1/inputs with 409 model_unknown; choose an unambiguous model ID (observed: {})",
+                model.id,
+                format_available_models(catalog)
+            );
+        }
+
         return Ok(ResolvedTarget {
             id: model.id.clone(),
             label: model.label.clone(),
             effort,
             is_pro: target_is_pro,
+            note: None,
             single_effort: model.efforts.len() == 1,
             aliases: model.aliases.clone(),
         });
@@ -752,5 +914,81 @@ mod tests {
             &sel
         )
         .is_ok());
+    }
+
+    #[test]
+    fn alias_collision_skips_ambiguous_pro_entry_and_merges_local_aliases() {
+        let mut live = parse_catalog(
+            &serde_json::json!({
+                "observedAt": 2_000_000u64,
+                "models": [
+                    {"id":"alpha-pro","label":"Alpha","efforts":["pro"]},
+                    {"id":"alpha","label":"Alpha","efforts":["none","medium","high","xhigh","pro"]}
+                ]
+            }),
+            CatalogSource::LiveApi,
+        )
+        .unwrap();
+        let local = parse_catalog(
+            &serde_json::json!({
+                "observedAt": 2_000_000u64,
+                "models": [
+                    {"id":"alpha-pro","label":"Alpha","efforts":["pro"],"aliases":["alpha-pro"]},
+                    {"id":"alpha","label":"Alpha","efforts":["none","medium","high","xhigh","pro"],"aliases":["alpha-instant","alpha-pro"]}
+                ]
+            }),
+            CatalogSource::LocalState,
+        )
+        .unwrap();
+
+        merge_aliases_from_catalog(&mut live, &local);
+        assert!(is_ambiguous_in_cos(&live, "alpha-pro"));
+        assert!(!is_ambiguous_in_cos(&live, "alpha"));
+
+        let collisions = alias_collisions(&live);
+        assert_eq!(collisions.len(), 1);
+        assert_eq!(collisions[0].model_id, "alpha-pro");
+        assert_eq!(
+            collisions[0].unambiguous_alternative.as_deref(),
+            Some("alpha")
+        );
+
+        let pro = first_pro_target(&live).unwrap();
+        assert_eq!(pro.id, "alpha");
+        assert_eq!(pro.effort, "pro");
+        assert!(pro.is_pro);
+
+        // Explicit --model alpha-pro with --allow-pro resolves cleanly to unambiguous `alpha` with a note.
+        let explicit = resolve_target(
+            &live,
+            &ModelSelection {
+                model: Some("alpha-pro".into()),
+                allow_pro: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(explicit.id, "alpha");
+        assert_eq!(explicit.effort, "pro");
+        assert!(explicit.is_pro);
+        assert!(explicit
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("409 model_unknown")));
+
+        // Mismatched observedAt skips alias merge.
+        let mut stale_live = parse_catalog(
+            &serde_json::json!({
+                "observedAt": 9_999_999u64,
+                "models": [
+                    {"id":"alpha-pro","label":"Alpha","efforts":["pro"]},
+                    {"id":"alpha","label":"Alpha","efforts":["xhigh","pro"]}
+                ]
+            }),
+            CatalogSource::LiveApi,
+        )
+        .unwrap();
+        merge_aliases_from_catalog(&mut stale_live, &local);
+        assert!(!is_ambiguous_in_cos(&stale_live, "alpha-pro"));
     }
 }

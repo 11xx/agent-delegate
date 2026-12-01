@@ -6,6 +6,7 @@
 //! `cos-bridge` CLI, while `preflight`, `models`, and single-shot `ask` speak
 //! directly to CoS's loopback Local control API and local settings files.
 
+pub mod acp;
 pub mod ask;
 pub mod http;
 pub mod policy;
@@ -65,9 +66,25 @@ impl CosPolicyArgs {
     }
 }
 
+/// Arguments for `agent-delegate cos acp`.
+#[derive(Debug, Args)]
+pub struct CosAcpArgs {
+    #[command(subcommand)]
+    pub action: Option<CosAcpAction>,
+}
+
+/// Subcommands under `agent-delegate cos acp`.
+#[derive(Debug, Subcommand)]
+pub enum CosAcpAction {
+    /// Print the T3 Code `acpRegistry` local provider JSON entry for `agent-delegate cos acp`.
+    T3Provider,
+}
+
 /// Subcommands under `agent-delegate cos`.
 #[derive(Debug, Subcommand)]
 pub enum CosCommand {
+    /// Serve ACP v1 over stdin/stdout backed by CoS's Local control API (or print T3 provider config).
+    Acp(CosAcpArgs),
     /// Check all CoS prerequisites in a single pass and print exact UI steps needed.
     Preflight {
         /// Which workflow readiness determines exit status (`all`, `read`, `ask`, `delegate`).
@@ -117,6 +134,9 @@ pub enum CosCommand {
         prompt_file: Option<PathBuf>,
         #[command(flatten)]
         policy: CosPolicyArgs,
+        /// Omit `model` and `reasoningEffort` so ChatGPT uses its active picker setting without switching models.
+        #[arg(long, conflicts_with_all = ["tier", "model", "effort"])]
+        use_chatgpt_default: bool,
         /// Continue an existing CoS chat session instead of opening a new chat.
         #[arg(long, value_name = "ID", conflicts_with = "project_id")]
         session_id: Option<String>,
@@ -132,6 +152,9 @@ pub enum CosCommand {
         /// Maximum seconds to wait for the reply (default: 300s standard, 900s Pro).
         #[arg(long, value_name = "SECS")]
         timeout: Option<u64>,
+        /// Maximum seconds to wait for pre-delivery submission before failing fast (default: 90s).
+        #[arg(long, value_name = "SECS")]
+        delivery_timeout: Option<u64>,
         /// Admit the prompt and return immediately with JSON metadata instead of waiting.
         #[arg(long)]
         no_wait: bool,
@@ -222,6 +245,18 @@ fn missing_bridge_error() -> anyhow::Error {
 pub fn run(args: &CosArgs, stdout: &mut dyn Write) -> Result<i32> {
     let data_dir = args.data_dir.as_deref();
     match &args.command {
+        CosCommand::Acp(acp_args) => match &acp_args.action {
+            None => {
+                acp::serve_stdio(data_dir);
+                Ok(0)
+            }
+            Some(CosAcpAction::T3Provider) => {
+                let executable = env::current_exe().context("resolve this executable's path")?;
+                let entry = acp::t3_provider_entry(&executable, data_dir);
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&entry)?)?;
+                Ok(0)
+            }
+        },
         CosCommand::Preflight { scope, policy } => {
             let report = preflight::run_preflight(data_dir, &policy.to_selection(), *scope);
             writeln!(stdout, "{}", serde_json::to_string(&report)?)?;
@@ -260,11 +295,13 @@ pub fn run(args: &CosArgs, stdout: &mut dyn Write) -> Result<i32> {
             prompt,
             prompt_file,
             policy,
+            use_chatgpt_default,
             session_id,
             project_id,
             input_id,
             interrupt,
             timeout,
+            delivery_timeout,
             no_wait,
             json,
         } => {
@@ -272,11 +309,13 @@ pub fn run(args: &CosArgs, stdout: &mut dyn Write) -> Result<i32> {
             let opts = AskOptions {
                 prompt: prompt_text,
                 selection: policy.to_selection(),
+                use_chatgpt_default: *use_chatgpt_default,
                 session_id: session_id.clone(),
                 project_id: project_id.clone(),
                 input_id: input_id.clone(),
                 interrupt: *interrupt,
                 timeout_secs: *timeout,
+                delivery_timeout_secs: *delivery_timeout,
                 no_wait: *no_wait,
                 json: *json,
                 data_dir: args.data_dir.clone(),

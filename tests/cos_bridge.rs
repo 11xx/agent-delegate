@@ -169,41 +169,51 @@ impl MockCosServer {
         let expected_auth = format!("Bearer {token}");
 
         let thread = thread::spawn(move || {
+            let mut conns: Vec<thread::JoinHandle<()>> = Vec::new();
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                        if let Some(req) = read_request(&mut stream) {
-                            let auth_ok = req
-                                .headers
-                                .get("authorization")
-                                .is_some_and(|v| v == &expected_auth);
-                            let has_origin = req.headers.contains_key("origin");
-                            requests_bg.lock().unwrap().push(req.clone());
-                            if has_origin {
-                                write_json_response(
-                                    &mut stream,
-                                    403,
-                                    &json!({"error": "origin_forbidden"}),
-                                );
-                            } else if !auth_ok {
-                                write_json_response(
-                                    &mut stream,
-                                    401,
-                                    &json!({"error": "unauthorized"}),
-                                );
-                            } else {
-                                handler(&req, &mut stream);
+                        let handler = Arc::clone(&handler);
+                        let requests_conn = Arc::clone(&requests_bg);
+                        let expected_auth = expected_auth.clone();
+                        conns.push(thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                            if let Some(req) = read_request(&mut stream) {
+                                let auth_ok = req
+                                    .headers
+                                    .get("authorization")
+                                    .is_some_and(|v| v == &expected_auth);
+                                let has_origin = req.headers.contains_key("origin");
+                                requests_conn.lock().unwrap().push(req.clone());
+                                if has_origin {
+                                    write_json_response(
+                                        &mut stream,
+                                        403,
+                                        &json!({"error": "origin_forbidden"}),
+                                    );
+                                } else if !auth_ok {
+                                    write_json_response(
+                                        &mut stream,
+                                        401,
+                                        &json!({"error": "unauthorized"}),
+                                    );
+                                } else {
+                                    handler(&req, &mut stream);
+                                }
                             }
-                        }
+                        }));
+                        conns.retain(|h| !h.is_finished());
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
                     }
                     Err(_) => break,
                 }
+            }
+            for conn in conns {
+                let _ = conn.join();
             }
         });
 
@@ -1287,6 +1297,1394 @@ fn cos_help_subcommand_help_and_guide_document_usage_and_shim_boundary() {
     let guide_text = String::from_utf8(guide.stdout).unwrap();
     assert!(guide_text.contains("cos preflight"), "{guide_text}");
     assert!(guide_text.contains("cos ask"), "{guide_text}");
+    assert!(guide_text.contains("cos acp"), "{guide_text}");
     assert!(guide_text.contains("--allow-pro"), "{guide_text}");
     assert!(guide_text.contains("bridge_error"), "{guide_text}");
+}
+
+// ---------------------------------------------------------------------------
+// Reliability & Fail-Fast Watchdog tests
+// ---------------------------------------------------------------------------
+
+fn write_keepalive_sse_stream(
+    stream: &mut TcpStream,
+    initial_frames: &[String],
+    max_keepalives: usize,
+    interval: Duration,
+) {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    for frame in initial_frames {
+        let chunk = format!("{:x}\r\n{frame}\r\n", frame.len());
+        if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
+            return;
+        }
+    }
+    let ka = ": keep-alive\n";
+    let ka_chunk = format!("{:x}\r\n{ka}\r\n", ka.len());
+    for _ in 0..max_keepalives {
+        if stream.write_all(ka_chunk.as_bytes()).is_err() || stream.flush().is_err() {
+            return;
+        }
+        thread::sleep(interval);
+    }
+    let _ = stream.write_all(b"0\r\n\r\n");
+    let _ = stream.flush();
+}
+
+#[test]
+fn alias_collision_merging_selects_unambiguous_pro_target_and_surfaces_in_models_and_preflight() {
+    let fixture = Fixture::new(false);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    // Local catalog carries aliases (including `omega-pro` on `omega`), while live /v1/models strips aliases.
+    fs::write(
+        fixture.data.join("state/chat-models.json"),
+        json!({
+            "observedAt": now_ms,
+            "models": [
+                {"id": "omega-pro", "label": "Omega", "efforts": ["pro"], "aliases": ["omega-pro"]},
+                {"id": "omega", "label": "Omega", "efforts": ["none", "high", "xhigh", "pro"], "aliases": ["omega-instant", "omega-pro"]},
+                {"id": "delta", "label": "Delta", "efforts": ["high", "xhigh"], "aliases": ["delta"]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fixture.full_settings(true, true, false, "", "");
+
+    let server = MockCosServer::start(
+        "tok_alias",
+        Arc::new(move |req, stream| match req.path.as_str() {
+            "/v1/health" => write_json_response(stream, 200, &health_payload(true, true, false)),
+            "/v1/status" => write_json_response(
+                stream,
+                200,
+                &json!({"bridge": {"running": true, "paired": true, "present": true}}),
+            ),
+            "/v1/models" => write_json_response(
+                stream,
+                200,
+                &json!({
+                    "state": "ready",
+                    "observedAt": now_ms,
+                    "models": [
+                        {"id": "omega-pro", "label": "Omega", "efforts": ["pro"]},
+                        {"id": "omega", "label": "Omega", "efforts": ["none", "high", "xhigh", "pro"]},
+                        {"id": "delta", "label": "Delta", "efforts": ["high", "xhigh"]}
+                    ]
+                }),
+            ),
+            "/v1/inputs" if req.method == "POST" => {
+                let body: Value = serde_json::from_str(&req.body).unwrap();
+                let id = body["id"].as_str().unwrap();
+                // Simulate CoS rejecting ambiguous `omega-pro` with 409 model_unknown.
+                if body["model"].as_str() == Some("omega-pro") {
+                    write_json_response(stream, 409, &json!({"error": "model_unknown"}));
+                    return;
+                }
+                write_json_response(
+                    stream,
+                    202,
+                    &json!({"replayed": false, "input": {"id": id, "sessionId": id}}),
+                );
+            }
+            _ if req.path.contains("/events/stream") => {
+                let frames = vec![
+                    format!(
+                        "id: 1\nevent: user_message\ndata: {}\n\n",
+                        json!({"seq":1,"kind":"user_message","turnId":"t-1","message":{"text":"q","chars":1,"truncated":false}})
+                    ),
+                    format!(
+                        "id: 2\nevent: assistant_message\ndata: {}\n\n",
+                        json!({"seq":2,"kind":"assistant_message","turnId":"t-1","messageId":"m-1","final":true,"message":{"text":"Unambiguous Pro answer","chars":22,"truncated":false}})
+                    ),
+                    format!(
+                        "id: 3\nevent: turn_end\ndata: {}\n\n",
+                        json!({"seq":3,"kind":"turn_end","turnId":"t-1","outcome":"completed"})
+                    ),
+                ];
+                write_chunked_sse_frames(stream, &frames);
+            }
+            _ => write_json_response(stream, 200, &json!({"events": [], "nextFrom": 4})),
+        }),
+    );
+    fixture.write_control_credentials(server.port, "tok_alias");
+
+    // 1. `cos models` merges aliases and surfaces the collision while selecting `omega` for pro_default.
+    let models_out = fixture.run(&[
+        "cos",
+        "models",
+        "--data-dir",
+        fixture.data.to_str().unwrap(),
+    ]);
+    assert!(models_out.status.success(), "{:?}", models_out);
+    let models_json: Value = serde_json::from_slice(&models_out.stdout).unwrap();
+    assert_eq!(models_json["source"], "live_api");
+    assert_eq!(models_json["pro_default"]["id"], "omega");
+    assert_eq!(models_json["pro_default"]["effort"], "pro");
+    assert_eq!(models_json["alias_collisions"][0]["model_id"], "omega-pro");
+    assert_eq!(
+        models_json["alias_collisions"][0]["unambiguous_alternative"],
+        "omega"
+    );
+
+    // 2. `cos preflight --scope ask --tier pro` surfaces collision warning and resolves to `omega`.
+    let pf_out = fixture.run(&[
+        "cos",
+        "preflight",
+        "--scope",
+        "ask",
+        "--tier",
+        "pro",
+        "--data-dir",
+        fixture.data.to_str().unwrap(),
+    ]);
+    assert_eq!(pf_out.status.code(), Some(0));
+    let pf_json: Value = serde_json::from_slice(&pf_out.stdout).unwrap();
+    assert_eq!(pf_json["ask_policy"]["target"]["id"], "omega");
+    assert_eq!(pf_json["ask_policy"]["target"]["effort"], "pro");
+    assert_eq!(
+        pf_json["models"]["alias_collisions"][0]["model_id"],
+        "omega-pro"
+    );
+
+    // 3. `cos ask --tier pro` sends unambiguous `omega` at `pro`.
+    let ask_out = fixture.run(&[
+        "cos",
+        "ask",
+        "--tier",
+        "pro",
+        "--prompt",
+        "Pro prompt",
+        "--json",
+        "--data-dir",
+        fixture.data.to_str().unwrap(),
+    ]);
+    assert!(
+        ask_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&ask_out.stderr)
+    );
+    let ask_json: Value = serde_json::from_slice(&ask_out.stdout).unwrap();
+    assert_eq!(ask_json["model"], "omega");
+    assert_eq!(ask_json["reasoning_effort"], "pro");
+    assert_eq!(ask_json["answer"], "Unambiguous Pro answer");
+
+    // 4. Explicit `--model omega-pro --allow-pro` resolves cleanly to `omega` at `pro`.
+    let explicit_out = fixture.run(&[
+        "cos",
+        "ask",
+        "--model",
+        "omega-pro",
+        "--allow-pro",
+        "--prompt",
+        "Explicit colliding model",
+        "--json",
+        "--data-dir",
+        fixture.data.to_str().unwrap(),
+    ]);
+    assert!(
+        explicit_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&explicit_out.stderr)
+    );
+    let explicit_json: Value = serde_json::from_slice(&explicit_out.stdout).unwrap();
+    assert_eq!(explicit_json["model"], "omega");
+    assert_eq!(explicit_json["reasoning_effort"], "pro");
+    assert!(String::from_utf8_lossy(&explicit_out.stderr).contains("409 model_unknown"));
+}
+
+#[test]
+fn pre_submit_refuses_disconnected_browser_bridge_and_preflight_warns_on_background_window() {
+    let fixture = Fixture::new(false);
+    fs::write(
+        fixture.data.join("config.json"),
+        json!({
+            "controlApi": {"enabled": true, "allowActions": true},
+            "multiAgent": {"enabled": false, "defaultModel": "", "defaultReasoning": ""},
+            "ui": {"backgroundChats": true, "backgroundPlacement": "window"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let bridge_present = Arc::new(AtomicBool::new(false));
+    let bridge_bg = Arc::clone(&bridge_present);
+
+    let server = MockCosServer::start(
+        "tok_bridge_live",
+        Arc::new(move |req, stream| match req.path.as_str() {
+            "/v1/health" => write_json_response(stream, 200, &health_payload(true, true, false)),
+            "/v1/models" => write_json_response(stream, 200, &fresh_models_payload()),
+            "/v1/status" => {
+                let present = bridge_bg.load(Ordering::SeqCst);
+                write_json_response(
+                    stream,
+                    200,
+                    &json!({
+                        "bridge": {"running": true, "paired": true, "present": present},
+                        "connection": {"state": if present { "connected" } else { "disconnected" }}
+                    }),
+                );
+            }
+            _ => write_json_response(stream, 404, &json!({"error": "not_found"})),
+        }),
+    );
+    fixture.write_control_credentials(server.port, "tok_bridge_live");
+
+    // 1. Preflight fails when bridge.present == false, and also emits background_window_advisory.
+    let pf_fail = fixture.run(&[
+        "cos",
+        "preflight",
+        "--scope",
+        "ask",
+        "--data-dir",
+        fixture.data.to_str().unwrap(),
+    ]);
+    assert_eq!(pf_fail.status.code(), Some(1));
+    let pf_json: Value = serde_json::from_slice(&pf_fail.stdout).unwrap();
+    assert_eq!(pf_json["ok"], false);
+    assert_eq!(pf_json["ready"]["ask"], false);
+    assert_eq!(pf_json["control_api"]["browser_bridge"]["present"], false);
+    let checks = pf_json["checks"].as_array().unwrap();
+    assert!(checks
+        .iter()
+        .any(|c| c["id"] == "browser_bridge" && c["ok"] == false));
+    assert!(checks
+        .iter()
+        .any(|c| c["id"] == "background_window_advisory"
+            && c["ok"] == true
+            && c["status"] == "warning"));
+    assert!(pf_json["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a.as_str().unwrap().contains("--use-chatgpt-default")));
+
+    // 2. `cos ask` refuses before sending any POST /v1/inputs.
+    let ask_refused = fixture.run(&[
+        "cos",
+        "ask",
+        "--prompt",
+        "Should not submit",
+        "--data-dir",
+        fixture.data.to_str().unwrap(),
+    ]);
+    assert!(!ask_refused.status.success());
+    let stderr = String::from_utf8_lossy(&ask_refused.stderr);
+    assert!(stderr.contains("browser_bridge_disconnected"), "{stderr}");
+    assert!(
+        !server
+            .requests()
+            .iter()
+            .any(|r| r.method == "POST" && r.path == "/v1/inputs"),
+        "disconnected bridge must block before POST /v1/inputs"
+    );
+
+    // 3. When bridge connects, background_window_advisory stays non-fatal (ok: true).
+    bridge_present.store(true, Ordering::SeqCst);
+    let pf_ok = fixture.run(&[
+        "cos",
+        "preflight",
+        "--scope",
+        "ask",
+        "--data-dir",
+        fixture.data.to_str().unwrap(),
+    ]);
+    assert_eq!(pf_ok.status.code(), Some(0));
+    let pf_ok_json: Value = serde_json::from_slice(&pf_ok.stdout).unwrap();
+    assert_eq!(pf_ok_json["ok"], true);
+    assert_eq!(pf_ok_json["ready"]["ask"], true);
+}
+
+#[test]
+fn use_chatgpt_default_omits_model_and_effort_from_post_inputs() {
+    let fixture = Fixture::new(false);
+    // Intentionally stale catalog: --use-chatgpt-default should not require catalog selection.
+    fixture.catalog(10 * 24 * 60 * 60 * 1000);
+
+    let server = MockCosServer::start(
+        "tok_default_model",
+        Arc::new(|req, stream| {
+            if req.path == "/v1/health" {
+                write_json_response(stream, 200, &health_payload(true, true, false));
+            } else if req.path == "/v1/status" {
+                write_json_response(
+                    stream,
+                    200,
+                    &json!({"bridge": {"running": true, "paired": true, "present": true}}),
+                );
+            } else if req.method == "POST" && req.path == "/v1/inputs" {
+                let body: Value = serde_json::from_str(&req.body).unwrap();
+                let id = body["id"].as_str().unwrap();
+                write_json_response(
+                    stream,
+                    202,
+                    &json!({"replayed": false, "input": {"id": id, "sessionId": id}}),
+                );
+            } else if req.path.contains("/events/stream") {
+                let frames = vec![
+                    format!(
+                        "id: 1\nevent: user_message\ndata: {}\n\n",
+                        json!({"seq":1,"kind":"user_message","turnId":"t-1","message":{"text":"hi","chars":2,"truncated":false}})
+                    ),
+                    format!(
+                        "id: 2\nevent: assistant_message\ndata: {}\n\n",
+                        json!({"seq":2,"kind":"assistant_message","turnId":"t-1","messageId":"m-1","final":true,"message":{"text":"Active picker reply","chars":19,"truncated":false}})
+                    ),
+                    format!(
+                        "id: 3\nevent: turn_end\ndata: {}\n\n",
+                        json!({"seq":3,"kind":"turn_end","turnId":"t-1","outcome":"completed"})
+                    ),
+                ];
+                write_chunked_sse_frames(stream, &frames);
+            } else {
+                write_json_response(stream, 200, &json!({"events": [], "nextFrom": 4}));
+            }
+        }),
+    );
+    fixture.write_control_credentials(server.port, "tok_default_model");
+
+    let out = fixture.run(&[
+        "cos",
+        "ask",
+        "--use-chatgpt-default",
+        "--prompt",
+        "No picker switch",
+        "--json",
+        "--data-dir",
+        fixture.data.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["status"], "completed");
+    assert_eq!(payload["use_chatgpt_default"], true);
+    assert!(payload["model"].is_null());
+    assert!(payload["reasoning_effort"].is_null());
+    assert_eq!(payload["answer"], "Active picker reply");
+
+    let post_body: Value = server
+        .requests()
+        .iter()
+        .find(|r| r.method == "POST" && r.path == "/v1/inputs")
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .unwrap();
+    assert!(post_body.get("model").is_none());
+    assert!(post_body.get("reasoningEffort").is_none());
+
+    // Conflicts with --tier / --model / --effort.
+    let conflict = fixture.run(&[
+        "cos",
+        "ask",
+        "--use-chatgpt-default",
+        "--tier",
+        "pro",
+        "--prompt",
+        "conflict",
+    ]);
+    assert!(!conflict.status.success());
+}
+
+#[test]
+fn fail_fast_during_open_keepalive_sse_stream_on_outbox_failure() {
+    let fixture = Fixture::new(false);
+    let input_id = "00000000-0000-4000-8000-000000000101";
+
+    let server = MockCosServer::start(
+        "tok_sse_failfast",
+        Arc::new(move |req, stream| {
+            if req.path == "/v1/health" {
+                write_json_response(stream, 200, &health_payload(true, true, false));
+            } else if req.path == "/v1/models" {
+                write_json_response(stream, 200, &fresh_models_payload());
+            } else if req.path == "/v1/status" {
+                write_json_response(
+                    stream,
+                    200,
+                    &json!({"bridge": {"running": true, "paired": true, "present": true}}),
+                );
+            } else if req.method == "POST" && req.path == "/v1/inputs" {
+                write_json_response(
+                    stream,
+                    202,
+                    &json!({"replayed": false, "input": {"id": input_id, "sessionId": input_id, "state": "queued"}}),
+                );
+            } else if req.path.contains("/events/stream") {
+                // Keep SSE open emitting keepalive comments indefinitely (until client disconnects).
+                write_keepalive_sse_stream(stream, &[], 120, Duration::from_millis(200));
+            } else if req.path.starts_with("/v1/inputs") {
+                write_json_response(
+                    stream,
+                    200,
+                    &json!({
+                        "inputs": [{
+                            "id": input_id,
+                            "state": "failed",
+                            "delivery": "not_sent",
+                            "error": "picker failed"
+                        }]
+                    }),
+                );
+            } else {
+                write_json_response(stream, 404, &json!({"error": "not_found"}));
+            }
+        }),
+    );
+    fixture.write_control_credentials(server.port, "tok_sse_failfast");
+
+    let start = std::time::Instant::now();
+    let out = fixture.run(&[
+        "cos",
+        "ask",
+        "--input-id",
+        input_id,
+        "--prompt",
+        "Will fail during keepalive SSE",
+        "--timeout",
+        "60",
+        "--json",
+        "--data-dir",
+        fixture.data.to_str().unwrap(),
+    ]);
+    let elapsed = start.elapsed();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "expected fail-fast <5s, took {elapsed:?}"
+    );
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["status"], "error");
+    assert!(
+        payload["error"].as_str().unwrap().contains("picker failed"),
+        "{payload}"
+    );
+}
+
+#[test]
+fn fail_fast_during_polling_fallback_when_events_returns_200_empty() {
+    let fixture = Fixture::new(false);
+    let input_id = "00000000-0000-4000-8000-000000000102";
+
+    let server = MockCosServer::start(
+        "tok_poll_failfast",
+        Arc::new(move |req, stream| {
+            if req.path == "/v1/health" {
+                // No /events/stream -> forces polling fallback.
+                write_json_response(stream, 200, &health_payload(true, false, false));
+            } else if req.path == "/v1/models" {
+                write_json_response(stream, 200, &fresh_models_payload());
+            } else if req.path == "/v1/status" {
+                write_json_response(
+                    stream,
+                    200,
+                    &json!({"bridge": {"running": true, "paired": true, "present": true}}),
+                );
+            } else if req.method == "POST" && req.path == "/v1/inputs" {
+                write_json_response(
+                    stream,
+                    202,
+                    &json!({"replayed": false, "input": {"id": input_id, "sessionId": input_id}}),
+                );
+            } else if req.path.contains("/events?") {
+                // 200 OK empty events page while outbox has failed!
+                write_json_response(
+                    stream,
+                    200,
+                    &json!({"events": [], "total": 0, "nextFrom": 0}),
+                );
+            } else if req.path.starts_with("/v1/inputs") {
+                write_json_response(
+                    stream,
+                    200,
+                    &json!({
+                        "inputs": [{
+                            "id": input_id,
+                            "state": "failed",
+                            "delivery": "not_sent",
+                            "error": "model-unconfirmed"
+                        }]
+                    }),
+                );
+            } else {
+                write_json_response(stream, 404, &json!({"error": "not_found"}));
+            }
+        }),
+    );
+    fixture.write_control_credentials(server.port, "tok_poll_failfast");
+
+    let start = std::time::Instant::now();
+    let out = fixture.run(&[
+        "cos",
+        "ask",
+        "--input-id",
+        input_id,
+        "--prompt",
+        "Polling 200 empty fail-fast",
+        "--timeout",
+        "60",
+        "--json",
+        "--data-dir",
+        fixture.data.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["status"], "error");
+    assert!(payload["error"]
+        .as_str()
+        .unwrap()
+        .contains("model-unconfirmed"));
+}
+
+#[test]
+fn session_redirect_via_delivered_session_id_reconnects_sse_and_collects_answer() {
+    let fixture = Fixture::new(false);
+    let input_id = "00000000-0000-4000-8000-000000000103";
+    let real_sid = "2026-12-01-redirected";
+
+    let server = MockCosServer::start(
+        "tok_redirect",
+        Arc::new(move |req, stream| {
+            if req.path == "/v1/health" {
+                write_json_response(stream, 200, &health_payload(true, true, false));
+            } else if req.path == "/v1/models" {
+                write_json_response(stream, 200, &fresh_models_payload());
+            } else if req.path == "/v1/status" {
+                write_json_response(
+                    stream,
+                    200,
+                    &json!({"bridge": {"running": true, "paired": true, "present": true}}),
+                );
+            } else if req.method == "POST" && req.path == "/v1/inputs" {
+                write_json_response(
+                    stream,
+                    202,
+                    &json!({"replayed": false, "input": {"id": input_id, "sessionId": input_id}}),
+                );
+            } else if req.path.contains(input_id) && req.path.contains("/events/stream") {
+                // Placeholder session emits keepalives until watchdog redirects to real_sid.
+                write_keepalive_sse_stream(stream, &[], 60, Duration::from_millis(200));
+            } else if req.path.contains(real_sid) && req.path.contains("/events/stream") {
+                let frames = vec![
+                    format!(
+                        "id: 1\nevent: user_message\ndata: {}\n\n",
+                        json!({"seq":1,"kind":"user_message","inputId":input_id,"turnId":"t-red","message":{"text":"redirect","chars":8,"truncated":false}})
+                    ),
+                    format!(
+                        "id: 2\nevent: assistant_message\ndata: {}\n\n",
+                        json!({"seq":2,"kind":"assistant_message","turnId":"t-red","messageId":"m-red","final":true,"message":{"text":"Arrived on redirected session","chars":29,"truncated":false}})
+                    ),
+                    format!(
+                        "id: 3\nevent: turn_end\ndata: {}\n\n",
+                        json!({"seq":3,"kind":"turn_end","turnId":"t-red","outcome":"completed"})
+                    ),
+                ];
+                write_chunked_sse_frames(stream, &frames);
+            } else if req.path.starts_with("/v1/inputs") {
+                write_json_response(
+                    stream,
+                    200,
+                    &json!({
+                        "inputs": [{
+                            "id": input_id,
+                            "state": "sent",
+                            "delivery": "sent",
+                            "deliveredSessionId": real_sid
+                        }]
+                    }),
+                );
+            } else {
+                write_json_response(stream, 200, &json!({"events": [], "nextFrom": 4}));
+            }
+        }),
+    );
+    fixture.write_control_credentials(server.port, "tok_redirect");
+
+    let out = fixture.run(&[
+        "cos",
+        "ask",
+        "--input-id",
+        input_id,
+        "--prompt",
+        "Redirect me",
+        "--timeout",
+        "30",
+        "--json",
+        "--data-dir",
+        fixture.data.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["status"], "completed");
+    assert_eq!(payload["session_id"], real_sid);
+    assert_eq!(payload["answer"], "Arrived on redirected session");
+}
+
+#[test]
+fn delivery_timeout_cancels_stuck_input_and_fails_fast() {
+    let fixture = Fixture::new(false);
+    let input_id = "00000000-0000-4000-8000-000000000104";
+
+    let server = MockCosServer::start(
+        "tok_delivery_to",
+        Arc::new(move |req, stream| {
+            if req.path == "/v1/health" {
+                write_json_response(stream, 200, &health_payload(true, true, false));
+            } else if req.path == "/v1/models" {
+                write_json_response(stream, 200, &fresh_models_payload());
+            } else if req.path == "/v1/status" {
+                write_json_response(
+                    stream,
+                    200,
+                    &json!({"bridge": {"running": true, "paired": true, "present": true}}),
+                );
+            } else if req.method == "POST" && req.path == "/v1/inputs" {
+                write_json_response(
+                    stream,
+                    202,
+                    &json!({"replayed": false, "input": {"id": input_id, "sessionId": input_id}}),
+                );
+            } else if req.method == "POST" && req.path == format!("/v1/inputs/{input_id}/cancel") {
+                write_json_response(stream, 200, &json!({"ok": true, "cancelled": true}));
+            } else if req.path.contains("/events/stream") {
+                write_keepalive_sse_stream(stream, &[], 60, Duration::from_millis(250));
+            } else if req.path.starts_with("/v1/inputs") {
+                write_json_response(
+                    stream,
+                    200,
+                    &json!({
+                        "inputs": [{
+                            "id": input_id,
+                            "state": "queued",
+                            "delivery": "pending"
+                        }]
+                    }),
+                );
+            } else {
+                write_json_response(stream, 404, &json!({"error": "not_found"}));
+            }
+        }),
+    );
+    fixture.write_control_credentials(server.port, "tok_delivery_to");
+
+    let start = std::time::Instant::now();
+    let out = fixture.run(&[
+        "cos",
+        "ask",
+        "--input-id",
+        input_id,
+        "--prompt",
+        "Stuck queued prompt",
+        "--delivery-timeout",
+        "2",
+        "--timeout",
+        "30",
+        "--json",
+        "--data-dir",
+        fixture.data.to_str().unwrap(),
+    ]);
+    let elapsed = start.elapsed();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        elapsed < Duration::from_secs(7),
+        "expected delivery timeout <7s, took {elapsed:?}"
+    );
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["status"], "error");
+    let err = payload["error"].as_str().unwrap();
+    assert!(err.contains("delivery timeout"), "{err}");
+    assert!(err.contains("state=queued"), "{err}");
+    assert!(err.contains("delivery=pending"), "{err}");
+    assert!(err.contains("bridge.present=true"), "{err}");
+
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|r| r.method == "POST" && r.path == format!("/v1/inputs/{input_id}/cancel")),
+        "expected best-effort POST /v1/inputs/{input_id}/cancel"
+    );
+}
+
+#[test]
+fn final_answer_without_turn_end_completes_immediately_via_live_probe() {
+    let fixture = Fixture::new(false);
+    let input_id = "00000000-0000-4000-8000-000000000105";
+
+    let server = MockCosServer::start(
+        "tok_no_turn_end",
+        Arc::new(move |req, stream| {
+            if req.path == "/v1/health" {
+                write_json_response(stream, 200, &health_payload(true, true, false));
+            } else if req.path == "/v1/models" {
+                write_json_response(stream, 200, &fresh_models_payload());
+            } else if req.path == "/v1/status" {
+                write_json_response(
+                    stream,
+                    200,
+                    &json!({"bridge": {"running": true, "paired": true, "present": true}}),
+                );
+            } else if req.method == "POST" && req.path == "/v1/inputs" {
+                write_json_response(
+                    stream,
+                    202,
+                    &json!({"replayed": false, "input": {"id": input_id, "sessionId": input_id}}),
+                );
+            } else if req.path.contains("/events/stream") {
+                // Emits final assistant_message WITHOUT turn_end, then keeps stream open with keepalives!
+                let frames = vec![
+                    format!(
+                        "id: 1\nevent: user_message\ndata: {}\n\n",
+                        json!({"seq":1,"kind":"user_message","inputId":input_id,"turnId":"t-noend","message":{"text":"hi","chars":2,"truncated":false}})
+                    ),
+                    format!(
+                        "id: 2\nevent: assistant_message\ndata: {}\n\n",
+                        json!({"seq":2,"kind":"assistant_message","turnId":"t-noend","messageId":"m-noend","final":true,"state":"final","message":{"text":"Done without turn_end!","chars":22,"truncated":false}})
+                    ),
+                ];
+                write_keepalive_sse_stream(stream, &frames, 80, Duration::from_millis(250));
+            } else if req.path == format!("/v1/sessions/{input_id}?live=1") {
+                write_json_response(
+                    stream,
+                    200,
+                    &json!({"id": input_id, "live": {"activeTurnId": Value::Null}}),
+                );
+            } else {
+                write_json_response(stream, 200, &json!({"events": [], "nextFrom": 3}));
+            }
+        }),
+    );
+    fixture.write_control_credentials(server.port, "tok_no_turn_end");
+
+    let start = std::time::Instant::now();
+    let out = fixture.run(&[
+        "cos",
+        "ask",
+        "--input-id",
+        input_id,
+        "--prompt",
+        "No turn_end test",
+        "--timeout",
+        "60",
+        "--json",
+        "--data-dir",
+        fixture.data.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "expected completion <5s, took {:?}",
+        start.elapsed()
+    );
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["status"], "completed");
+    assert_eq!(payload["answer"], "Done without turn_end!");
+}
+
+#[test]
+fn non_completed_turn_end_with_partial_text_exits_1_and_preserves_partial_answer() {
+    let fixture = Fixture::new(false);
+
+    for (idx, outcome) in ["error", "cancelled"].iter().enumerate() {
+        let input_id = format!("00000000-0000-4000-8000-00000000011{idx}");
+        let outcome_str = (*outcome).to_owned();
+        let id_bg = input_id.clone();
+
+        let server = MockCosServer::start(
+            "tok_bad_outcome",
+            Arc::new(move |req, stream| {
+                if req.path == "/v1/health" {
+                    write_json_response(stream, 200, &health_payload(true, true, false));
+                } else if req.path == "/v1/models" {
+                    write_json_response(stream, 200, &fresh_models_payload());
+                } else if req.path == "/v1/status" {
+                    write_json_response(
+                        stream,
+                        200,
+                        &json!({"bridge": {"running": true, "paired": true, "present": true}}),
+                    );
+                } else if req.method == "POST" && req.path == "/v1/inputs" {
+                    write_json_response(
+                        stream,
+                        202,
+                        &json!({"replayed": false, "input": {"id": id_bg, "sessionId": id_bg}}),
+                    );
+                } else if req.path.contains("/events/stream") {
+                    let frames = vec![
+                        format!(
+                            "id: 1\nevent: user_message\ndata: {}\n\n",
+                            json!({"seq":1,"kind":"user_message","inputId":id_bg,"turnId":"t-bad","message":{"text":"hi","chars":2,"truncated":false}})
+                        ),
+                        format!(
+                            "id: 2\nevent: assistant_message\ndata: {}\n\n",
+                            json!({"seq":2,"kind":"assistant_message","turnId":"t-bad","messageId":"m-bad","final":false,"message":{"text":"Partial draft text","chars":18,"truncated":false}})
+                        ),
+                        format!(
+                            "id: 3\nevent: turn_end\ndata: {}\n\n",
+                            json!({"seq":3,"kind":"turn_end","turnId":"t-bad","outcome":outcome_str})
+                        ),
+                    ];
+                    write_chunked_sse_frames(stream, &frames);
+                } else {
+                    write_json_response(stream, 200, &json!({"events": [], "nextFrom": 4}));
+                }
+            }),
+        );
+        fixture.write_control_credentials(server.port, "tok_bad_outcome");
+
+        let out = fixture.run(&[
+            "cos",
+            "ask",
+            "--input-id",
+            &input_id,
+            "--prompt",
+            "Partial failure",
+            "--json",
+            "--data-dir",
+            fixture.data.to_str().unwrap(),
+        ]);
+        assert_eq!(out.status.code(), Some(1), "outcome={outcome}");
+        let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(payload["status"], "error");
+        assert_eq!(payload["outcome"], *outcome);
+        assert_eq!(payload["partial_answer"], "Partial draft text");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `agent-delegate cos acp` (+ `t3-provider`) end-to-end JSON-RPC stdio tests
+// ---------------------------------------------------------------------------
+
+struct AcpClient {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: BufReader<std::process::ChildStdout>,
+}
+
+impl AcpClient {
+    fn spawn(data_dir: &Path, state_file: &Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_agent-delegate"))
+            .args(["cos", "--data-dir", data_dir.to_str().unwrap(), "acp"])
+            .env("AGENT_DELEGATE_COS_ACP_STATE", state_file)
+            .env_remove("T3CODE_THREAD_ID")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    fn send(&mut self, msg: &Value) {
+        writeln!(self.stdin, "{msg}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn read_msg(&mut self) -> Value {
+        let mut line = String::new();
+        let n = self.stdout.read_line(&mut line).unwrap();
+        assert!(n > 0, "unexpected EOF from cos acp");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn read_until_id(&mut self, expected_id: i64) -> (Value, Vec<Value>) {
+        let mut notifications = Vec::new();
+        loop {
+            let msg = self.read_msg();
+            if msg.get("id").and_then(Value::as_i64) == Some(expected_id) {
+                return (msg, notifications);
+            }
+            notifications.push(msg);
+        }
+    }
+
+    fn close(mut self) {
+        drop(self.stdin);
+        let status = self.child.wait().unwrap();
+        assert!(status.success(), "cos acp exited with {status:?}");
+    }
+}
+
+#[test]
+fn cos_acp_t3_provider_outputs_valid_local_registry_entry() {
+    let fixture = Fixture::new(false);
+    let out = fixture.run(&["cos", "acp", "t3-provider"]);
+    assert!(out.status.success(), "{:?}", out);
+    let entry: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(entry["driver"], "acpRegistry");
+    assert_eq!(entry["displayName"], "Chat On Steroids");
+    assert_eq!(entry["enabled"], true);
+    assert_eq!(entry["config"]["source"], "local");
+    assert!(entry["config"]["commandPath"]
+        .as_str()
+        .unwrap()
+        .contains("agent-delegate"));
+    assert_eq!(entry["config"]["commandArgs"], json!(["cos", "acp"]));
+}
+
+#[test]
+fn cos_acp_end_to_end_session_lifecycle_streaming_cancel_list_load() {
+    let fixture = Fixture::new(false);
+    let state_file = fixture.root.join("cos-acp-state.json");
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    // Seed config with roots that do NOT cover /tmp/outside-workspace, plus colliding local aliases.
+    fs::write(
+        fixture.data.join("config.json"),
+        json!({
+            "roots": ["/srv/configured-root"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        fixture.data.join("state/chat-models.json"),
+        json!({
+            "observedAt": now_ms,
+            "models": [
+                {"id": "omega-pro", "label": "Omega", "efforts": ["pro"], "aliases": ["omega-pro"]},
+                {"id": "omega", "label": "Omega", "efforts": ["high", "xhigh", "pro"], "aliases": ["omega-pro"]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Pre-seed untruncated message for turn 1 (>4000-char recovery test).
+    let turn1_sid = "2026-12-01-acpsess1";
+    let full_turn1 = format!("Hello, {}!", "Z".repeat(4_100));
+    let clipped_turn1 = full_turn1[..4_000].to_owned();
+    let msg_dir = fixture
+        .data
+        .join("sessions")
+        .join(turn1_sid)
+        .join("messages");
+    fs::create_dir_all(&msg_dir).unwrap();
+    fs::write(
+        msg_dir.join("msg-1.json"),
+        json!({
+            "kind": "assistant_message",
+            "messageId": "m-turn1",
+            "seq": 4,
+            "final": true,
+            "message": {
+                "text": full_turn1,
+                "truncated": false,
+                "chars": full_turn1.len()
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let prompt_count = Arc::new(AtomicUsize::new(0));
+    let prompt_count_bg = Arc::clone(&prompt_count);
+    let last_input_id = Arc::new(Mutex::new(String::new()));
+    let last_input_bg = Arc::clone(&last_input_id);
+    let clipped_bg = clipped_turn1.clone();
+    let full_turn1_len = full_turn1.len();
+
+    let server = MockCosServer::start(
+        "tok_acp_e2e",
+        Arc::new(move |req, stream| {
+            if req.path == "/v1/health" {
+                write_json_response(stream, 200, &health_payload(true, true, false));
+            } else if req.path == "/v1/status" {
+                write_json_response(
+                    stream,
+                    200,
+                    &json!({"bridge": {"running": true, "paired": true, "present": true}}),
+                );
+            } else if req.path == "/v1/models" {
+                write_json_response(
+                    stream,
+                    200,
+                    &json!({
+                        "state": "ready",
+                        "observedAt": now_ms,
+                        "models": [
+                            {"id": "omega-pro", "label": "Omega", "efforts": ["pro"]},
+                            {"id": "omega", "label": "Omega", "efforts": ["high", "xhigh", "pro"]}
+                        ]
+                    }),
+                );
+            } else if req.method == "POST" && req.path == "/v1/inputs" {
+                let body: Value = serde_json::from_str(&req.body).unwrap();
+                let id = body["id"].as_str().unwrap().to_owned();
+                *last_input_bg.lock().unwrap() = id.clone();
+                let turn_no = prompt_count_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                let sid = match turn_no {
+                    1 | 2 => turn1_sid.to_owned(),
+                    3 => "2026-12-01-acpfail".to_owned(),
+                    _ => "2026-12-01-acpcancel".to_owned(),
+                };
+                write_json_response(
+                    stream,
+                    202,
+                    &json!({"replayed": false, "input": {"id": id, "sessionId": sid}}),
+                );
+            } else if req.method == "POST" && req.path == "/v1/sessions/2026-12-01-acpcancel/stop" {
+                write_json_response(stream, 200, &json!({"ok": true, "stopped": true}));
+            } else if req.path == format!("/v1/sessions/{turn1_sid}/events?limit=1") {
+                write_json_response(
+                    stream,
+                    200,
+                    &json!({"events": [], "total": 5, "nextFrom": 10}),
+                );
+            } else if req.path.contains(turn1_sid) && req.path.contains("/events/stream?from=0") {
+                // Turn 1: streaming delta + tool_call + clipped final message (>4k local recovery).
+                let id = last_input_bg.lock().unwrap().clone();
+                let frames = vec![
+                    format!(
+                        "id: 1\nevent: user_message\ndata: {}\n\n",
+                        json!({"seq":1,"kind":"user_message","inputId":id,"turnId":"t-1","message":{"text":"turn 1","chars":6,"truncated":false}})
+                    ),
+                    format!(
+                        "id: 2\nevent: tool_call\ndata: {}\n\n",
+                        json!({"seq":2,"kind":"tool_call","turnId":"t-1","toolCallId":"tc-1","name":"search_files","status":"in_progress","input":{"q":"cos"}})
+                    ),
+                    format!(
+                        "id: 3\nevent: tool_call\ndata: {}\n\n",
+                        json!({"seq":3,"kind":"tool_call","turnId":"t-1","toolCallId":"tc-1","name":"search_files","status":"completed","output":"3 matches"})
+                    ),
+                    format!(
+                        "id: 4\nevent: assistant_message\ndata: {}\n\n",
+                        json!({"seq":4,"kind":"assistant_message","turnId":"t-1","messageId":"m-turn1","final":false,"state":"streaming","message":{"text":"Hello, ","chars":7,"truncated":false}})
+                    ),
+                    format!(
+                        "id: 5\nevent: assistant_message\ndata: {}\n\n",
+                        json!({"seq":5,"kind":"assistant_message","turnId":"t-1","messageId":"m-turn1","final":true,"state":"final","message":{"text":clipped_bg,"chars":full_turn1_len,"truncated":true}})
+                    ),
+                    format!(
+                        "id: 6\nevent: turn_end\ndata: {}\n\n",
+                        json!({"seq":6,"kind":"turn_end","turnId":"t-1","outcome":"completed"})
+                    ),
+                ];
+                write_chunked_sse_frames(stream, &frames);
+            } else if req.path.contains(turn1_sid) && req.path.contains("/events/stream?from=10") {
+                // Turn 2 follow-up on the same CoS session.
+                let id = last_input_bg.lock().unwrap().clone();
+                let frames = vec![
+                    format!(
+                        "id: 10\nevent: user_message\ndata: {}\n\n",
+                        json!({"seq":10,"kind":"user_message","inputId":id,"turnId":"t-2","message":{"text":"follow up","chars":9,"truncated":false}})
+                    ),
+                    format!(
+                        "id: 11\nevent: assistant_message\ndata: {}\n\n",
+                        json!({"seq":11,"kind":"assistant_message","turnId":"t-2","messageId":"m-turn2","final":true,"state":"final","message":{"text":"Follow-up reply","chars":15,"truncated":false}})
+                    ),
+                    format!(
+                        "id: 12\nevent: turn_end\ndata: {}\n\n",
+                        json!({"seq":12,"kind":"turn_end","turnId":"t-2","outcome":"completed"})
+                    ),
+                ];
+                write_chunked_sse_frames(stream, &frames);
+            } else if req.path.contains("2026-12-01-acpfail") && req.path.contains("/events/stream")
+            {
+                write_keepalive_sse_stream(stream, &[], 60, Duration::from_millis(200));
+            } else if req.path.contains("2026-12-01-acpcancel")
+                && req.path.contains("/events/stream")
+            {
+                let id = last_input_bg.lock().unwrap().clone();
+                let frames = vec![format!(
+                    "id: 1\nevent: user_message\ndata: {}\n\n",
+                    json!({"seq":1,"kind":"user_message","inputId":id,"turnId":"turn-cancel","message":{"text":"long","chars":4,"truncated":false}})
+                )];
+                write_keepalive_sse_stream(stream, &frames, 80, Duration::from_millis(200));
+            } else if req.path.starts_with("/v1/inputs") {
+                let id = last_input_bg.lock().unwrap().clone();
+                let turn_no = prompt_count_bg.load(Ordering::SeqCst);
+                if turn_no == 3 {
+                    write_json_response(
+                        stream,
+                        200,
+                        &json!({"inputs": [{"id": id, "state": "failed", "delivery": "not_sent", "error": "model-unconfirmed"}]}),
+                    );
+                } else {
+                    write_json_response(
+                        stream,
+                        200,
+                        &json!({"inputs": [{"id": id, "state": "sent", "delivery": "sent"}]}),
+                    );
+                }
+            } else if req.path.starts_with("/v1/sessions?limit=") {
+                write_json_response(
+                    stream,
+                    200,
+                    &json!({
+                        "sessions": [{
+                            "id": "2026-12-01-history",
+                            "title": "Prior CoS Research",
+                            "updatedAt": now_ms
+                        }]
+                    }),
+                );
+            } else if req
+                .path
+                .starts_with("/v1/sessions/2026-12-01-history/events")
+            {
+                write_json_response(
+                    stream,
+                    200,
+                    &json!({
+                        "events": [
+                            {"seq": 1, "kind": "user_message", "message": {"text": "Saved question", "chars": 14, "truncated": false}},
+                            {"seq": 2, "kind": "assistant_message", "messageId": "m-h1", "final": false, "message": {"text": "Draft", "chars": 5, "truncated": false}},
+                            {"seq": 3, "kind": "assistant_message", "messageId": "m-h1", "final": true, "message": {"text": "Saved final answer", "chars": 18, "truncated": false}}
+                        ],
+                        "nextFrom": 4,
+                        "hasMore": false
+                    }),
+                );
+            } else {
+                write_json_response(stream, 200, &json!({"events": [], "nextFrom": 100}));
+            }
+        }),
+    );
+    fixture.write_control_credentials(server.port, "tok_acp_e2e");
+
+    let mut client = AcpClient::spawn(&fixture.data, &state_file);
+
+    // 1. initialize
+    client.send(
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}),
+    );
+    let (init_resp, _) = client.read_until_id(1);
+    assert_eq!(init_resp["result"]["protocolVersion"], 1);
+    assert_eq!(
+        init_resp["result"]["agentCapabilities"]["loadSession"],
+        true
+    );
+    assert!(init_resp["result"]["agentCapabilities"]["sessionCapabilities"]["list"].is_object());
+
+    // 2. session/new (health-probe safe, filters ambiguous omega-pro, includes default + omega/*)
+    client.send(&json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp/outside-workspace"}}));
+    let (new_resp, _) = client.read_until_id(2);
+    let sid1 = new_resp["result"]["sessionId"].as_str().unwrap().to_owned();
+    let cfg_opts = new_resp["result"]["configOptions"].as_array().unwrap();
+    let model_opt = cfg_opts.iter().find(|c| c["id"] == "model").unwrap();
+    assert_eq!(model_opt["currentValue"], "default");
+    let offered_values: Vec<&str> = model_opt["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["value"].as_str().unwrap())
+        .collect();
+    assert!(offered_values.contains(&"default"));
+    assert!(offered_values.contains(&"omega/pro"));
+    assert!(
+        !offered_values.iter().any(|v| v.starts_with("omega-pro/")),
+        "ambiguous colliding ID must be excluded: {offered_values:?}"
+    );
+
+    // 3. session/set_config_option (select omega/pro and tools=on)
+    client.send(&json!({"jsonrpc":"2.0","id":3,"method":"session/set_config_option","params":{"sessionId":sid1,"configId":"model","value":"omega/pro"}}));
+    let (set_model, _) = client.read_until_id(3);
+    assert_eq!(
+        set_model["result"]["configOptions"][0]["currentValue"],
+        "omega/pro"
+    );
+
+    client.send(&json!({"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"sessionId":sid1,"configId":"tools","value":"on"}}));
+    let (set_tools, _) = client.read_until_id(4);
+    assert_eq!(
+        set_tools["result"]["configOptions"][1]["currentValue"],
+        "on"
+    );
+
+    // 4. session/prompt turn 1 (streaming delta + tool_call/update + >4k local recovery + workspace header)
+    client.send(&json!({"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":sid1,"prompt":[{"type":"text","text":"First turn question"}]}}));
+    let (p1_resp, p1_notifs) = client.read_until_id(5);
+    assert_eq!(p1_resp["result"]["stopReason"], "end_turn");
+
+    let mut combined_text = String::new();
+    let mut saw_tool_call = false;
+    let mut saw_tool_update = false;
+    for notif in &p1_notifs {
+        let upd = &notif["params"]["update"];
+        match upd["sessionUpdate"].as_str() {
+            Some("agent_message_chunk") => {
+                combined_text.push_str(upd["content"]["text"].as_str().unwrap());
+            }
+            Some("tool_call") => saw_tool_call = true,
+            Some("tool_call_update") => saw_tool_update = true,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_tool_call,
+        "expected tool_call notification when tools=on"
+    );
+    assert!(
+        saw_tool_update,
+        "expected tool_call_update notification when tools=on"
+    );
+    assert_eq!(
+        combined_text.len(),
+        full_turn1.len(),
+        "expected exact untruncated streaming + suffix recovery without duplication"
+    );
+    assert_eq!(combined_text, full_turn1);
+
+    // Verify POST /v1/inputs on turn 1 included workspace header + outside-roots note + omega/pro.
+    let posts: Vec<Value> = server
+        .requests()
+        .iter()
+        .filter(|r| r.method == "POST" && r.path == "/v1/inputs")
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .collect();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0]["model"], "omega");
+    assert_eq!(posts[0]["reasoningEffort"], "pro");
+    let turn1_text = posts[0]["text"].as_str().unwrap();
+    assert!(
+        turn1_text.contains("[Workspace: /tmp/outside-workspace"),
+        "{turn1_text}"
+    );
+    assert!(
+        turn1_text.contains("outside CoS configured roots"),
+        "{turn1_text}"
+    );
+
+    // 5. session/prompt turn 2 on same session -> reuses turn1_sid!
+    client.send(&json!({"jsonrpc":"2.0","id":6,"method":"session/prompt","params":{"sessionId":sid1,"prompt":[{"type":"text","text":"Second turn follow-up"}]}}));
+    let (p2_resp, p2_notifs) = client.read_until_id(6);
+    assert_eq!(p2_resp["result"]["stopReason"], "end_turn");
+    let p2_text: String = p2_notifs
+        .iter()
+        .filter_map(|n| {
+            let upd = &n["params"]["update"];
+            (upd["sessionUpdate"] == "agent_message_chunk")
+                .then(|| upd["content"]["text"].as_str().unwrap())
+        })
+        .collect();
+    assert_eq!(p2_text, "Follow-up reply");
+    let post2: Value = server
+        .requests()
+        .iter()
+        .filter(|r| r.method == "POST" && r.path == "/v1/inputs")
+        .nth(1)
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .unwrap();
+    assert_eq!(post2["sessionId"], turn1_sid);
+
+    // 6. Fail-fast delivery failure on a fresh session -> stopReason: "refusal" with diagnostic message.
+    client.send(&json!({"jsonrpc":"2.0","id":7,"method":"session/new","params":{"cwd":"/srv/configured-root"}}));
+    let (new2, _) = client.read_until_id(7);
+    let sid2 = new2["result"]["sessionId"].as_str().unwrap().to_owned();
+    client.send(&json!({"jsonrpc":"2.0","id":8,"method":"session/prompt","params":{"sessionId":sid2,"prompt":[{"type":"text","text":"Will fail delivery"}]}}));
+    let (p3_resp, p3_notifs) = client.read_until_id(8);
+    assert_eq!(p3_resp["result"]["stopReason"], "refusal");
+    let p3_text: String = p3_notifs
+        .iter()
+        .filter_map(|n| n["params"]["update"]["content"]["text"].as_str())
+        .collect();
+    assert!(p3_text.contains("model-unconfirmed"), "{p3_text}");
+
+    // 7. session/cancel while turn is active -> POST /v1/sessions/{id}/stop + stopReason: "cancelled".
+    client.send(&json!({"jsonrpc":"2.0","id":9,"method":"session/new","params":{"cwd":"/srv/configured-root"}}));
+    let (new3, _) = client.read_until_id(9);
+    let sid3 = new3["result"]["sessionId"].as_str().unwrap().to_owned();
+    client.send(&json!({"jsonrpc":"2.0","id":10,"method":"session/prompt","params":{"sessionId":sid3,"prompt":[{"type":"text","text":"Cancel me"}]}}));
+    // Give the prompt worker time to receive user_message (which records turn-cancel) before cancelling.
+    thread::sleep(Duration::from_millis(350));
+    client.send(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid3}}));
+    let (p4_resp, _) = client.read_until_id(10);
+    assert_eq!(p4_resp["result"]["stopReason"], "cancelled");
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|r| r.method == "POST" && r.path == "/v1/sessions/2026-12-01-acpcancel/stop"),
+        "expected POST /v1/sessions/2026-12-01-acpcancel/stop on session/cancel"
+    );
+
+    // 8. session/list
+    client.send(&json!({"jsonrpc":"2.0","id":11,"method":"session/list","params":{}}));
+    let (list_resp, _) = client.read_until_id(11);
+    let sessions = list_resp["result"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["sessionId"], "2026-12-01-history");
+    assert_eq!(sessions[0]["title"], "Prior CoS Research");
+
+    // 9. session/load replays collapsed user + final assistant messages
+    client.send(&json!({"jsonrpc":"2.0","id":12,"method":"session/load","params":{"sessionId":"2026-12-01-history"}}));
+    let (load_resp, load_notifs) = client.read_until_id(12);
+    assert!(load_resp["result"]["configOptions"].is_array());
+    assert_eq!(
+        load_notifs.len(),
+        2,
+        "draft snapshot must collapse on replay: {load_notifs:?}"
+    );
+    assert_eq!(
+        load_notifs[0]["params"]["update"]["sessionUpdate"],
+        "user_message_chunk"
+    );
+    assert_eq!(
+        load_notifs[0]["params"]["update"]["content"]["text"],
+        "Saved question"
+    );
+    assert_eq!(
+        load_notifs[1]["params"]["update"]["sessionUpdate"],
+        "agent_message_chunk"
+    );
+    assert_eq!(
+        load_notifs[1]["params"]["update"]["content"]["text"],
+        "Saved final answer"
+    );
+
+    client.close();
+}
+
+#[test]
+fn cos_acp_session_new_is_health_probe_safe_when_cos_is_offline() {
+    let fixture = Fixture::new(false);
+    let state_file = fixture.root.join("cos-acp-offline.json");
+    // No credentials and no local catalog -> CoS completely offline.
+    let mut client = AcpClient::spawn(&fixture.data, &state_file);
+    client.send(
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}),
+    );
+    let (init_resp, _) = client.read_until_id(1);
+    assert_eq!(init_resp["result"]["protocolVersion"], 1);
+
+    client.send(&json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}));
+    let (new_resp, _) = client.read_until_id(2);
+    assert!(new_resp["result"]["sessionId"].as_str().is_some());
+    let model_opt = &new_resp["result"]["configOptions"][0];
+    assert_eq!(model_opt["currentValue"], "default");
+    assert_eq!(model_opt["options"][0]["value"], "default");
+
+    client.send(&json!({"jsonrpc":"2.0","id":3,"method":"session/list","params":{}}));
+    let (list_resp, _) = client.read_until_id(3);
+    assert_eq!(list_resp["result"]["sessions"], json!([]));
+
+    client.close();
 }

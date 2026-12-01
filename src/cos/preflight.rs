@@ -8,10 +8,10 @@
 use super::bridge_path;
 use super::http::{inspect_credentials, resolve_data_dir, ControlClient, CredentialStatus};
 use super::policy::{
-    check_worker_policy, effort_label, evaluate_freshness, first_pro_target, first_standard_target,
-    load_local_catalog, now_unix_ms, parse_catalog, read_local_json, read_worker_defaults,
-    resolve_target, CatalogFreshness, CatalogModel, CatalogSource, ModelCatalog, ModelSelection,
-    ResolvedTarget, MODEL_FRESHNESS,
+    alias_collisions, check_worker_policy, effort_label, evaluate_freshness, first_pro_target,
+    first_standard_target, load_catalog_prefer_live, now_unix_ms, read_local_json,
+    read_worker_defaults, resolve_target, AliasCollision, CatalogFreshness, CatalogModel,
+    CatalogSource, ModelCatalog, ModelSelection, ResolvedTarget, MODEL_FRESHNESS,
 };
 use anyhow::Result;
 use clap::ValueEnum;
@@ -50,6 +50,77 @@ pub struct BridgePreflight {
     pub path: Option<String>,
 }
 
+/// Browser extension bridge status reported by `GET /v1/status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct BrowserBridgeStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paired: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub present: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_state: Option<String>,
+}
+
+impl BrowserBridgeStatus {
+    /// Parse `bridge` and `connection` status fields from a `GET /v1/status` payload.
+    pub fn from_status_json(value: &Value) -> Option<Self> {
+        let bridge = value.get("bridge")?;
+        let status = Self {
+            running: bridge.get("running").and_then(Value::as_bool),
+            paired: bridge.get("paired").and_then(Value::as_bool),
+            present: bridge.get("present").and_then(Value::as_bool),
+            connection_state: value
+                .get("connection")
+                .and_then(|c| c.get("state"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        };
+        if status.running.is_none()
+            && status.paired.is_none()
+            && status.present.is_none()
+            && status.connection_state.is_none()
+        {
+            return None;
+        }
+        Some(status)
+    }
+
+    /// True when CoS explicitly reports the browser extension bridge is not connected.
+    pub fn is_disconnected(&self) -> bool {
+        self.present == Some(false) || self.running == Some(false) || self.paired == Some(false)
+    }
+
+    /// Human-readable summary of bridge flags.
+    pub fn describe(&self) -> String {
+        let fmt_opt = |v: Option<bool>| match v {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        };
+        let mut parts = vec![
+            format!("present={}", fmt_opt(self.present)),
+            format!("running={}", fmt_opt(self.running)),
+            format!("paired={}", fmt_opt(self.paired)),
+        ];
+        if let Some(state) = &self.connection_state {
+            parts.push(format!("connection={state}"));
+        }
+        parts.join(", ")
+    }
+}
+
+/// Probe `GET /v1/status` for browser extension liveness; returns `None` when
+/// the endpoint is absent or omits `bridge` fields.
+pub fn probe_browser_bridge(
+    client: &ControlClient,
+    timeout: Duration,
+) -> Option<BrowserBridgeStatus> {
+    let status = client.get_json("/v1/status", timeout).ok()?;
+    BrowserBridgeStatus::from_status_json(&status)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ControlApiPreflight {
     pub config_enabled: Option<bool>,
@@ -66,6 +137,8 @@ pub struct ControlApiPreflight {
     pub has_inputs_action: bool,
     pub has_worker_routes: bool,
     pub has_models_route: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_bridge: Option<BrowserBridgeStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -89,6 +162,8 @@ pub struct ModelsPreflight {
     pub fresh: bool,
     pub count: usize,
     pub available: Vec<CatalogModel>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub alias_collisions: Vec<AliasCollision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -137,6 +212,8 @@ pub struct PreflightReport {
     pub worker_policy: PolicySummary,
     pub checks: Vec<PreflightCheck>,
     pub checklist: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub advisories: Vec<String>,
 }
 
 /// Evaluate all CoS prerequisites in a single pass.
@@ -156,6 +233,7 @@ pub fn run_preflight_at(
 ) -> PreflightReport {
     let mut checks = Vec::new();
     let mut checklist = Vec::new();
+    let mut advisories = Vec::new();
     let mut push_check = |check: PreflightCheck| {
         if !check.ok && check_applies_to_scope(&check, scope) {
             if let Some(action) = &check.action {
@@ -222,6 +300,7 @@ pub fn run_preflight_at(
                     has_inputs_action: false,
                     has_worker_routes: false,
                     has_models_route: false,
+                    browser_bridge: None,
                     error: Some(error.to_string()),
                 },
                 workers: WorkersPreflight {
@@ -238,6 +317,7 @@ pub fn run_preflight_at(
                     fresh: false,
                     count: 0,
                     available: Vec::new(),
+                    alias_collisions: Vec::new(),
                     error: Some(error.to_string()),
                 },
                 ask_policy: PolicySummary {
@@ -252,6 +332,7 @@ pub fn run_preflight_at(
                 },
                 checks,
                 checklist,
+                advisories,
             };
         }
     };
@@ -292,6 +373,7 @@ pub fn run_preflight_at(
         has_inputs_action: false,
         has_worker_routes: false,
         has_models_route: false,
+        browser_bridge: None,
         error: None,
     };
 
@@ -330,6 +412,7 @@ pub fn run_preflight_at(
                         list.iter()
                             .any(|r| r.as_str() == Some("POST /v1/workers/{ownerId}/spawn"))
                     });
+                    control_api.browser_bridge = probe_browser_bridge(&client, PROBE_TIMEOUT);
                     live_client = Some(client);
                 }
                 Err(error) => {
@@ -452,6 +535,66 @@ pub fn run_preflight_at(
         });
     }
 
+    let browser_bridge_ok = match &control_api.browser_bridge {
+        Some(status) if status.is_disconnected() => {
+            push_check(PreflightCheck {
+                id: "browser_bridge",
+                scopes: &["ask", "delegate"],
+                ok: false,
+                status: "disconnected",
+                detail: format!(
+                    "CoS browser extension bridge is not connected ({})",
+                    status.describe()
+                ),
+                action: Some(
+                    "Open Chrome/Chromium with the Chat On Steroids browser extension enabled, paired, and signed in to chatgpt.com so GET /v1/status reports bridge.present=true".to_owned(),
+                ),
+            });
+            false
+        }
+        Some(status) => {
+            push_check(PreflightCheck {
+                id: "browser_bridge",
+                scopes: &["ask", "delegate"],
+                ok: true,
+                status: "ok",
+                detail: format!(
+                    "CoS browser extension bridge is connected ({})",
+                    status.describe()
+                ),
+                action: None,
+            });
+            true
+        }
+        None => true,
+    };
+
+    // Background-window advisory for minimized/unfocused Chrome windows on Wayland/Linux.
+    let bg_chats = config_value
+        .as_ref()
+        .and_then(|c| c.get("ui"))
+        .and_then(|ui| ui.get("backgroundChats"))
+        .and_then(Value::as_bool);
+    let bg_placement = config_value
+        .as_ref()
+        .and_then(|c| c.get("ui"))
+        .and_then(|ui| ui.get("backgroundPlacement"))
+        .and_then(Value::as_str);
+    if bg_chats == Some(true) && bg_placement == Some("window") {
+        let advisory = "CoS is configured with ui.backgroundChats=true and ui.backgroundPlacement=\"window\"; minimized or unfocused background Chrome windows can cause Radix model-picker timeouts on Wayland/Linux when switching models. Consider foreground tabs (backgroundChats=false), tab groups (backgroundPlacement=\"group\"), or `cos ask --use-chatgpt-default`.".to_owned();
+        advisories.push(advisory.clone());
+        push_check(PreflightCheck {
+            id: "background_window_advisory",
+            scopes: &["ask", "delegate"],
+            ok: true,
+            status: "warning",
+            detail: advisory,
+            action: Some(
+                "Set CoS background chat placement to tab groups or disable background chats, or pass --use-chatgpt-default on `cos ask`".to_owned(),
+            ),
+        });
+    }
+
     // 4. Workers (multiAgent) config toggle
     let workers_enabled_ok = workers_config_enabled.unwrap_or(false);
     let workers = WorkersPreflight {
@@ -480,18 +623,14 @@ pub fn run_preflight_at(
         }),
     });
 
-    // 5. Model catalog (prefer live /v1/models when reachable; fall back to local state/chat-models.json)
+    // 5. Model catalog (prefer live /v1/models with local alias merging; fall back to state/chat-models.json)
     let catalog_path = data_dir.join("state/chat-models.json");
-    let catalog_result: Result<ModelCatalog> = match (&live_client, control_api.has_models_route) {
-        (Some(client), true) => match client.get_json("/v1/models", PROBE_TIMEOUT) {
-            Ok(val) => match parse_catalog(&val, CatalogSource::LiveApi) {
-                Ok(cat) if !cat.models.is_empty() => Ok(cat),
-                _ => load_local_catalog(&data_dir),
-            },
-            Err(_) => load_local_catalog(&data_dir),
-        },
-        _ => load_local_catalog(&data_dir),
-    };
+    let catalog_result: Result<ModelCatalog> = load_catalog_prefer_live(
+        live_client.as_ref(),
+        control_api.has_models_route,
+        &data_dir,
+        PROBE_TIMEOUT,
+    );
 
     let mut models_fresh = false;
     let mut models_preflight = ModelsPreflight {
@@ -503,6 +642,7 @@ pub fn run_preflight_at(
         fresh: false,
         count: 0,
         available: Vec::new(),
+        alias_collisions: Vec::new(),
         error: None,
     };
 
@@ -511,6 +651,7 @@ pub fn run_preflight_at(
             // Sample wall clock after live /v1/models retrieval so fresh observations never look future-dated.
             let now_ms = now_override_ms.unwrap_or_else(|| now_unix_ms().unwrap_or(0));
             let freshness = evaluate_freshness(catalog.observed_at_ms, now_ms);
+            let collisions = alias_collisions(&catalog);
             models_fresh = freshness.is_fresh() && !catalog.models.is_empty();
             models_preflight.source = Some(catalog.source);
             models_preflight.observed_at_ms = catalog.observed_at_ms;
@@ -518,6 +659,30 @@ pub fn run_preflight_at(
             models_preflight.fresh = models_fresh;
             models_preflight.count = catalog.models.len();
             models_preflight.available = catalog.models.clone();
+            models_preflight.alias_collisions = collisions.clone();
+
+            if !collisions.is_empty() {
+                let summary = collisions
+                    .iter()
+                    .map(|c| match &c.unambiguous_alternative {
+                        Some(alt) => format!("{} (use {})", c.model_id, alt),
+                        None => c.model_id.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let detail = format!(
+                    "CoS model catalog has alias collisions that CoS rejects with 409 model_unknown: {summary}; agent-delegate automatically prefers unambiguous IDs"
+                );
+                advisories.push(detail.clone());
+                push_check(PreflightCheck {
+                    id: "model_alias_collisions",
+                    scopes: &["ask", "delegate"],
+                    ok: true,
+                    status: "warning",
+                    detail,
+                    action: None,
+                });
+            }
 
             let (status, detail, action) = if catalog.models.is_empty() {
                 (
@@ -718,12 +883,14 @@ pub fn run_preflight_at(
     let ask_ready = read_ready
         && allow_actions_ok
         && control_api.has_inputs_action
+        && browser_bridge_ok
         && models_fresh
         && ask_policy.ok;
     let delegate_ready = bridge.installed
         && read_ready
         && allow_actions_ok
         && control_api.has_worker_routes
+        && browser_bridge_ok
         && workers_enabled_ok
         && models_fresh
         && worker_policy.ok;
@@ -753,6 +920,7 @@ pub fn run_preflight_at(
         worker_policy,
         checks,
         checklist,
+        advisories,
     }
 }
 
@@ -778,24 +946,17 @@ fn suggested_worker_action(
 pub fn list_models_json(explicit_data_dir: Option<&Path>) -> Result<Value> {
     let data_dir = resolve_data_dir(explicit_data_dir)?;
 
-    let catalog = match inspect_credentials(&data_dir) {
-        CredentialStatus::Ready(creds) => {
-            let client = ControlClient::new(creds);
-            match client.get_json("/v1/models", PROBE_TIMEOUT) {
-                Ok(val) => match parse_catalog(&val, CatalogSource::LiveApi) {
-                    Ok(cat) if !cat.models.is_empty() => cat,
-                    _ => load_local_catalog(&data_dir)?,
-                },
-                Err(_) => load_local_catalog(&data_dir)?,
-            }
-        }
-        _ => load_local_catalog(&data_dir)?,
+    let live_client = match inspect_credentials(&data_dir) {
+        CredentialStatus::Ready(creds) => Some(ControlClient::new(creds)),
+        _ => None,
     };
+    let catalog = load_catalog_prefer_live(live_client.as_ref(), true, &data_dir, PROBE_TIMEOUT)?;
 
     let now_ms = now_unix_ms()?;
     let freshness = evaluate_freshness(catalog.observed_at_ms, now_ms);
     let standard = first_standard_target(&catalog);
     let pro = first_pro_target(&catalog);
+    let collisions = alias_collisions(&catalog);
 
     Ok(json!({
         "schema": "agent-delegate-cos-models/1",
@@ -806,6 +967,7 @@ pub fn list_models_json(explicit_data_dir: Option<&Path>) -> Result<Value> {
         "freshness_limit_hours": MODEL_FRESHNESS.as_secs() / 3600,
         "standard_default": standard,
         "pro_default": pro,
+        "alias_collisions": collisions,
         "models": catalog.models,
     }))
 }

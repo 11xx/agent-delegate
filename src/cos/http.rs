@@ -22,8 +22,8 @@ const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SSE_FRAME_BYTES: usize = 1024 * 1024;
 /// Upper bound on a chunked transfer size line.
 const MAX_CHUNK_LINE_BYTES: usize = 1_024;
-/// Maximum socket read slice while streaming SSE, so deadlines stay responsive.
-const SSE_READ_SLICE: Duration = Duration::from_secs(2);
+/// Maximum socket read slice while streaming SSE, so deadlines and watchdogs stay responsive.
+const SSE_READ_SLICE: Duration = Duration::from_millis(1_200);
 
 /// CoS Local control API loopback credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,7 +385,20 @@ impl ControlClient {
         &self,
         path: &str,
         deadline: Instant,
+        on_event: impl FnMut(SseEvent) -> SseControl,
+    ) -> Result<SseEnd, ApiError> {
+        self.stream_sse_with_tick(path, deadline, on_event, || SseControl::Continue)
+    }
+
+    /// Open a Server-Sent Events stream, yielding parsed JSON events to `on_event`
+    /// and invoking `on_tick` on every read-slice timeout, idle keepalive comment
+    /// (`: ...`), and periodic streaming interval so watchdogs never sit blind.
+    pub fn stream_sse_with_tick(
+        &self,
+        path: &str,
+        deadline: Instant,
         mut on_event: impl FnMut(SseEvent) -> SseControl,
+        mut on_tick: impl FnMut() -> SseControl,
     ) -> Result<SseEnd, ApiError> {
         let now = Instant::now();
         if now >= deadline {
@@ -440,9 +453,21 @@ impl ControlClient {
         })?;
         if head.chunked {
             let mut chunked = BufReader::new(ChunkedReader::new(reader));
-            read_sse_loop(&mut chunked, &stream_ref, deadline, &mut on_event)
+            read_sse_loop(
+                &mut chunked,
+                &stream_ref,
+                deadline,
+                &mut on_event,
+                &mut on_tick,
+            )
         } else {
-            read_sse_loop(&mut reader, &stream_ref, deadline, &mut on_event)
+            read_sse_loop(
+                &mut reader,
+                &stream_ref,
+                deadline,
+                &mut on_event,
+                &mut on_tick,
+            )
         }
     }
 }
@@ -617,12 +642,14 @@ fn read_sse_loop<R: BufRead>(
     socket: &TcpStream,
     deadline: Instant,
     on_event: &mut impl FnMut(SseEvent) -> SseControl,
+    on_tick: &mut impl FnMut() -> SseControl,
 ) -> Result<SseEnd, ApiError> {
     let mut line = String::new();
     let mut frame_bytes = 0usize;
     let mut event_name: Option<String> = None;
     let mut event_id: Option<String> = None;
     let mut data_lines: Vec<String> = Vec::new();
+    let mut last_tick = Instant::now();
 
     loop {
         let now = Instant::now();
@@ -677,7 +704,25 @@ fn read_sse_loop<R: BufRead>(
                         event_name = None;
                         event_id = None;
                     }
-                } else if !trimmed.starts_with(':') {
+                    if last_tick.elapsed() >= SSE_READ_SLICE {
+                        last_tick = Instant::now();
+                        if on_tick() == SseControl::Stop {
+                            return Ok(SseEnd::StoppedByCaller);
+                        }
+                    }
+                } else if trimmed.starts_with(':') {
+                    // SSE comment / keepalive line (e.g. `: keep-alive`): never accumulate frame_bytes
+                    // across comments and always wake the watchdog tick callback.
+                    if data_lines.is_empty() {
+                        frame_bytes = 0;
+                    }
+                    line.clear();
+                    last_tick = Instant::now();
+                    if on_tick() == SseControl::Stop {
+                        return Ok(SseEnd::StoppedByCaller);
+                    }
+                    continue;
+                } else {
                     if let Some(rest) = trimmed.strip_prefix("data:") {
                         data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
                     } else if let Some(rest) = trimmed.strip_prefix("event:") {
@@ -696,6 +741,10 @@ fn read_sse_loop<R: BufRead>(
             {
                 if Instant::now() >= deadline {
                     return Ok(SseEnd::Deadline);
+                }
+                last_tick = Instant::now();
+                if on_tick() == SseControl::Stop {
+                    return Ok(SseEnd::StoppedByCaller);
                 }
                 continue;
             }

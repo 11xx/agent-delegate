@@ -1,21 +1,25 @@
 //! Single-shot ChatGPT consultation (`agent-delegate cos ask`) over CoS's Local control API.
 //!
 //! Uses `POST /v1/inputs` with explicit per-request `model` and `reasoningEffort`
-//! so one-off prompts do not depend on CoS's worker broker or global
-//! `multiAgent` defaults. Streams session events (falling back to polling when
-//! SSE is unavailable) and recovers full untruncated replies from CoS's local
-//! session message store when the Control API clips responses at 4,000 chars.
+//! (or omits them when `--use-chatgpt-default` is requested) so one-off prompts
+//! do not depend on CoS's worker broker or global `multiAgent` defaults. Streams
+//! session events (falling back to polling when SSE is unavailable), runs a
+//! fail-fast watchdog across delivery and generation phases, and recovers full
+//! untruncated replies from CoS's local session message store when the Control
+//! API clips responses at 4,000 chars.
 
 use super::http::{
     generate_uuid_v4, is_lower_uuid, is_valid_session_id, read_bounded_file, require_credentials,
     resolve_data_dir, ControlClient, SseControl, SseEnd,
 };
 use super::policy::{
-    evaluate_freshness, load_local_catalog, now_unix_ms, parse_catalog, resolve_target,
-    CatalogSource, ModelSelection,
+    evaluate_freshness, load_catalog_prefer_live, now_unix_ms, resolve_target, ModelSelection,
+    ResolvedTarget,
 };
+use super::preflight::probe_browser_bridge;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,13 +27,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// CoS `POST /v1/inputs` maximum prompt length.
-const MAX_PROMPT_CHARS: usize = 64_000;
+pub(crate) const MAX_PROMPT_CHARS: usize = 64_000;
 /// Default wait timeout for standard single-shot prompts (5 minutes).
-const DEFAULT_STANDARD_TIMEOUT_SECS: u64 = 300;
+pub(crate) const DEFAULT_STANDARD_TIMEOUT_SECS: u64 = 300;
 /// Default wait timeout for Pro-tier prompts (15 minutes).
-const DEFAULT_PRO_TIMEOUT_SECS: u64 = 900;
+pub(crate) const DEFAULT_PRO_TIMEOUT_SECS: u64 = 900;
+/// Default pre-delivery watchdog timeout while waiting for the browser to submit the prompt.
+pub(crate) const DEFAULT_DELIVERY_TIMEOUT_SECS: u64 = 90;
 /// Per-request HTTP timeout matching `cos-bridge`.
-const HTTP_TIMEOUT: Duration = Duration::from_secs(25);
+pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(25);
+/// Minimum interval between outbox (`GET /v1/inputs`) watchdog polls.
+const OUTBOX_POLL_INTERVAL: Duration = Duration::from_millis(800);
+/// Minimum interval between `?live=1` checks after a final assistant message arrives without `turn_end`.
+const FINAL_LIVE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// Periodic session liveness check interval during long-running answers.
+const LIVENESS_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 /// Maximum size of a single local session message JSON file read during truncation recovery.
 const MAX_STORED_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Event kinds requested when watching a single-shot chat turn.
@@ -40,52 +52,99 @@ const EVENT_KINDS: &str = "user_message,assistant_message,turn_start,turn_end,ch
 pub struct AskOptions {
     pub prompt: String,
     pub selection: ModelSelection,
+    pub use_chatgpt_default: bool,
     pub session_id: Option<String>,
     pub project_id: Option<String>,
     pub input_id: Option<String>,
     pub interrupt: bool,
     pub timeout_secs: Option<u64>,
+    pub delivery_timeout_secs: Option<u64>,
     pub no_wait: bool,
     pub json: bool,
     pub data_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
-struct AssistantSnapshot {
-    message_id: Option<String>,
-    seq: u64,
-    text: String,
-    truncated: bool,
-    chars: usize,
-    is_final: bool,
-    resolved_model: Option<String>,
+pub(crate) struct AssistantSnapshot {
+    pub(crate) message_id: Option<String>,
+    pub(crate) seq: u64,
+    pub(crate) text: String,
+    pub(crate) truncated: bool,
+    pub(crate) chars: usize,
+    pub(crate) is_final: bool,
+    pub(crate) resolved_model: Option<String>,
 }
 
 #[derive(Debug)]
-struct AskWaitState {
-    input_id: String,
-    session_id: String,
-    is_new_chat: bool,
-    next_from: u64,
-    saw_user_message: bool,
-    our_turn_id: Option<String>,
-    latest_assistant: Option<AssistantSnapshot>,
-    turn_end_outcome: Option<String>,
-    fatal_error: Option<String>,
+pub(crate) struct AskWaitState {
+    pub(crate) input_id: String,
+    pub(crate) session_id: String,
+    pub(crate) is_new_chat: bool,
+    pub(crate) next_from: u64,
+    pub(crate) saw_user_message: bool,
+    pub(crate) input_sent: bool,
+    pub(crate) last_input_state: Option<String>,
+    pub(crate) last_input_delivery: Option<String>,
+    pub(crate) session_redirected: bool,
+    pub(crate) our_turn_id: Option<String>,
+    pub(crate) latest_assistant: Option<AssistantSnapshot>,
+    pub(crate) turn_end_outcome: Option<String>,
+    pub(crate) fatal_error: Option<String>,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) cancelled: bool,
+    last_outbox_check: Option<Instant>,
+    last_final_live_check: Option<Instant>,
+    last_liveness_check: Option<Instant>,
+}
+
+/// Whether a `turn_end` or `lastTurnOutcome` value represents successful completion.
+pub(crate) fn is_success_outcome(outcome: &str) -> bool {
+    matches!(
+        outcome.trim().to_ascii_lowercase().as_str(),
+        "completed" | "success" | "ok"
+    )
 }
 
 impl AskWaitState {
-    fn is_terminal(&self) -> bool {
-        self.turn_end_outcome.is_some() || self.fatal_error.is_some()
+    pub(crate) fn new(
+        input_id: String,
+        session_id: String,
+        is_new_chat: bool,
+        start_from: u64,
+    ) -> Self {
+        Self {
+            input_id,
+            session_id,
+            is_new_chat,
+            next_from: start_from,
+            saw_user_message: false,
+            input_sent: false,
+            last_input_state: None,
+            last_input_delivery: None,
+            session_redirected: false,
+            our_turn_id: None,
+            latest_assistant: None,
+            turn_end_outcome: None,
+            fatal_error: None,
+            warnings: Vec::new(),
+            cancelled: false,
+            last_outbox_check: None,
+            last_final_live_check: None,
+            last_liveness_check: None,
+        }
     }
 
-    fn has_final_answer(&self) -> bool {
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.turn_end_outcome.is_some() || self.fatal_error.is_some() || self.cancelled
+    }
+
+    pub(crate) fn has_final_answer(&self) -> bool {
         self.latest_assistant
             .as_ref()
             .is_some_and(|snapshot| snapshot.is_final)
     }
 
-    fn process_event(&mut self, event: &Value) {
+    pub(crate) fn process_event(&mut self, event: &Value) {
         let seq = event.get("seq").and_then(Value::as_u64).unwrap_or(0);
         if seq >= self.next_from {
             self.next_from = seq + 1;
@@ -106,6 +165,7 @@ impl AskWaitState {
                 };
                 if matches_input {
                     self.saw_user_message = true;
+                    self.input_sent = true;
                     if let Some(tid) = event_turn {
                         self.our_turn_id = Some(tid.to_owned());
                     }
@@ -201,21 +261,23 @@ impl AskWaitState {
                     .get("recoverable")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let message = event
+                    .get("message")
+                    .and_then(|m| m.get("text"))
+                    .and_then(Value::as_str)
+                    .or_else(|| event.get("reason").and_then(Value::as_str))
+                    .unwrap_or("ChatGPT reported a blocking error");
                 if blocking && !recoverable {
-                    let message = event
-                        .get("message")
-                        .and_then(|m| m.get("text"))
-                        .and_then(Value::as_str)
-                        .or_else(|| event.get("reason").and_then(Value::as_str))
-                        .unwrap_or("ChatGPT reported a blocking error");
                     self.fatal_error = Some(message.to_owned());
+                } else {
+                    self.warnings.push(message.to_owned());
                 }
             }
             _ => {}
         }
     }
 
-    fn matches_turn(&self, event_turn: Option<&str>) -> bool {
+    pub(crate) fn matches_turn(&self, event_turn: Option<&str>) -> bool {
         match (&self.our_turn_id, event_turn) {
             (Some(ours), Some(theirs)) => ours == theirs,
             _ => true,
@@ -234,6 +296,13 @@ pub fn run_ask(opts: &AskOptions, stdout: &mut dyn Write) -> Result<i32> {
     }
     if opts.session_id.is_some() && opts.project_id.is_some() {
         bail!("--session-id and --project-id cannot be combined: a project belongs to a new chat");
+    }
+    if opts.use_chatgpt_default
+        && (opts.selection.tier.is_some()
+            || opts.selection.model.is_some()
+            || opts.selection.effort.is_some())
+    {
+        bail!("--use-chatgpt-default cannot be combined with --tier, --model, or --effort");
     }
     if let Some(sid) = opts.session_id.as_deref() {
         if !is_valid_session_id(sid) {
@@ -298,23 +367,43 @@ pub fn run_ask(opts: &AskOptions, stdout: &mut dyn Write) -> Result<i32> {
     let supports_models =
         routes.is_some_and(|list| list.iter().any(|r| r.as_str() == Some("/v1/models")));
 
-    // 2. Load fresh model catalog and resolve target model + effort.
-    let catalog = if supports_models {
-        match client.get_json("/v1/models", HTTP_TIMEOUT) {
-            Ok(val) => match parse_catalog(&val, CatalogSource::LiveApi) {
-                Ok(cat) if !cat.models.is_empty() => cat,
-                _ => load_local_catalog(&data_dir)?,
-            },
-            Err(_) => load_local_catalog(&data_dir)?,
+    // 2. Verify CoS browser extension bridge liveness before admitting any input.
+    if let Some(bridge_status) = probe_browser_bridge(&client, Duration::from_secs(3)) {
+        if bridge_status.is_disconnected() {
+            bail!(
+                "browser_bridge_disconnected: CoS browser extension is not connected ({}); open Chrome/Chromium with the CoS extension enabled, paired, and signed in to chatgpt.com before sending prompts",
+                bridge_status.describe()
+            );
         }
-    } else {
-        load_local_catalog(&data_dir)?
-    };
-    let now_ms = now_unix_ms()?;
-    evaluate_freshness(catalog.observed_at_ms, now_ms).require_fresh()?;
-    let target = resolve_target(&catalog, &opts.selection)?;
+    }
 
-    // 3. When continuing an existing session, capture its current tail cursor before sending.
+    // 3. Load fresh model catalog and resolve target model + effort (unless --use-chatgpt-default).
+    let target: Option<ResolvedTarget> = if opts.use_chatgpt_default {
+        None
+    } else {
+        let catalog =
+            load_catalog_prefer_live(Some(&client), supports_models, &data_dir, HTTP_TIMEOUT)?;
+        let now_ms = now_unix_ms()?;
+        evaluate_freshness(catalog.observed_at_ms, now_ms).require_fresh()?;
+        let resolved = resolve_target(&catalog, &opts.selection)?;
+        if let Some(note) = &resolved.note {
+            eprintln!("note: {note}");
+        }
+        Some(resolved)
+    };
+
+    let target_model_json = target.as_ref().map(|t| json!(t.id)).unwrap_or(Value::Null);
+    let target_label_json = target
+        .as_ref()
+        .map(|t| json!(t.label))
+        .unwrap_or(Value::Null);
+    let target_effort_json = target
+        .as_ref()
+        .map(|t| json!(t.effort))
+        .unwrap_or(Value::Null);
+    let target_is_pro = target.as_ref().is_some_and(|t| t.is_pro);
+
+    // 4. When continuing an existing session, capture its current tail cursor before sending.
     let start_from = if let Some(sid) = opts.session_id.as_deref() {
         let page = client
             .get_json(&format!("/v1/sessions/{sid}/events?limit=1"), HTTP_TIMEOUT)
@@ -324,12 +413,14 @@ pub fn run_ask(opts: &AskOptions, stdout: &mut dyn Write) -> Result<i32> {
         0
     };
 
-    // 4. Send message via POST /v1/inputs with explicit per-request model and reasoningEffort.
+    // 5. Send message via POST /v1/inputs.
     let mut payload = serde_json::Map::new();
     payload.insert("id".to_owned(), json!(input_id));
     payload.insert("text".to_owned(), json!(opts.prompt));
-    payload.insert("model".to_owned(), json!(target.id));
-    payload.insert("reasoningEffort".to_owned(), json!(target.effort));
+    if let Some(t) = &target {
+        payload.insert("model".to_owned(), json!(t.id));
+        payload.insert("reasoningEffort".to_owned(), json!(t.effort));
+    }
     if let Some(sid) = opts.session_id.as_deref() {
         payload.insert("sessionId".to_owned(), json!(sid));
     }
@@ -377,10 +468,11 @@ pub fn run_ask(opts: &AskOptions, stdout: &mut dyn Write) -> Result<i32> {
             "status": "admitted",
             "input_id": input_id,
             "session_id": session_id,
-            "model": target.id,
-            "model_label": target.label,
-            "reasoning_effort": target.effort,
-            "is_pro": target.is_pro,
+            "model": target_model_json,
+            "model_label": target_label_json,
+            "reasoning_effort": target_effort_json,
+            "is_pro": target_is_pro,
+            "use_chatgpt_default": opts.use_chatgpt_default,
             "replayed": replayed,
             "input": input_obj,
         });
@@ -388,43 +480,55 @@ pub fn run_ask(opts: &AskOptions, stdout: &mut dyn Write) -> Result<i32> {
         return Ok(0);
     }
 
-    // 5. Wait for the assistant turn to complete.
-    let timeout_secs = opts.timeout_secs.unwrap_or(if target.is_pro {
+    // 6. Wait for the assistant turn to complete with fail-fast watchdog.
+    let timeout_secs = opts.timeout_secs.unwrap_or(if target_is_pro {
         DEFAULT_PRO_TIMEOUT_SECS
     } else {
         DEFAULT_STANDARD_TIMEOUT_SECS
     });
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let delivery_timeout_secs = opts
+        .delivery_timeout_secs
+        .unwrap_or(DEFAULT_DELIVERY_TIMEOUT_SECS);
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(timeout_secs.max(1));
+    let delivery_deadline = start + Duration::from_secs(delivery_timeout_secs.max(1));
 
-    let mut state = AskWaitState {
-        input_id: input_id.clone(),
+    let mut state = AskWaitState::new(
+        input_id.clone(),
         session_id,
-        is_new_chat: opts.session_id.is_none(),
-        next_from: start_from,
-        saw_user_message: false,
-        our_turn_id: None,
-        latest_assistant: None,
-        turn_end_outcome: None,
-        fatal_error: None,
-    };
+        opts.session_id.is_none(),
+        start_from,
+    );
 
-    wait_for_answer(&client, supports_stream, deadline, &mut state)?;
+    wait_for_answer(
+        &client,
+        supports_stream,
+        deadline,
+        delivery_deadline,
+        delivery_timeout_secs.max(1),
+        opts.delivery_timeout_secs.is_some(),
+        &mut state,
+    )?;
 
-    // 6. Report error, timeout (exit 124), or completed answer.
+    // 7. Report error, timeout (exit 124), non-success turn_end (exit 1), or completed answer (exit 0).
     if let Some(error) = state.fatal_error {
+        let partial = state.latest_assistant.as_ref().map(|s| s.text.as_str());
         if opts.json {
-            let out = json!({
+            let mut out = json!({
                 "schema": "agent-delegate-cos-ask/1",
                 "status": "error",
                 "input_id": state.input_id,
                 "session_id": state.session_id,
-                "model": target.id,
-                "model_label": target.label,
-                "reasoning_effort": target.effort,
-                "is_pro": target.is_pro,
+                "model": target_model_json,
+                "model_label": target_label_json,
+                "reasoning_effort": target_effort_json,
+                "is_pro": target_is_pro,
                 "next_from": state.next_from,
                 "error": error,
             });
+            if let Some(partial_text) = partial {
+                out["partial_answer"] = json!(partial_text);
+            }
             writeln!(stdout, "{}", serde_json::to_string(&out)?)?;
             return Ok(1);
         }
@@ -447,10 +551,10 @@ pub fn run_ask(opts: &AskOptions, stdout: &mut dyn Write) -> Result<i32> {
                 "status": "timeout",
                 "input_id": state.input_id,
                 "session_id": state.session_id,
-                "model": target.id,
-                "model_label": target.label,
-                "reasoning_effort": target.effort,
-                "is_pro": target.is_pro,
+                "model": target_model_json,
+                "model_label": target_label_json,
+                "reasoning_effort": target_effort_json,
+                "is_pro": target_is_pro,
                 "next_from": state.next_from,
                 "partial_answer": partial,
                 "recovery": recovery,
@@ -465,6 +569,41 @@ pub fn run_ask(opts: &AskOptions, stdout: &mut dyn Write) -> Result<i32> {
         return Ok(124);
     };
 
+    if !is_success_outcome(&outcome) {
+        let partial = state.latest_assistant.as_ref().map(|s| s.text.as_str());
+        let resolved_model = state
+            .latest_assistant
+            .as_ref()
+            .and_then(|s| s.resolved_model.as_deref());
+        let err_msg = format!("turn ended with outcome {outcome:?}");
+        if opts.json {
+            let mut out = json!({
+                "schema": "agent-delegate-cos-ask/1",
+                "status": "error",
+                "input_id": state.input_id,
+                "session_id": state.session_id,
+                "model": target_model_json,
+                "model_label": target_label_json,
+                "resolved_model": resolved_model,
+                "reasoning_effort": target_effort_json,
+                "is_pro": target_is_pro,
+                "turn_id": state.our_turn_id,
+                "outcome": outcome,
+                "error": err_msg,
+            });
+            if let Some(partial_text) = partial {
+                out["partial_answer"] = json!(partial_text);
+            }
+            writeln!(stdout, "{}", serde_json::to_string(&out)?)?;
+            return Ok(1);
+        }
+        bail!(
+            "CoS session {} turn ended with non-success outcome {outcome:?} (input {})",
+            state.session_id,
+            state.input_id
+        );
+    }
+
     let Some(mut answer) = state.latest_assistant else {
         if opts.json {
             let out = json!({
@@ -472,10 +611,10 @@ pub fn run_ask(opts: &AskOptions, stdout: &mut dyn Write) -> Result<i32> {
                 "status": "error",
                 "input_id": state.input_id,
                 "session_id": state.session_id,
-                "model": target.id,
-                "model_label": target.label,
-                "reasoning_effort": target.effort,
-                "is_pro": target.is_pro,
+                "model": target_model_json,
+                "model_label": target_label_json,
+                "reasoning_effort": target_effort_json,
+                "is_pro": target_is_pro,
                 "outcome": outcome,
                 "error": format!("turn ended with outcome {outcome:?} without an assistant message"),
             });
@@ -511,11 +650,12 @@ pub fn run_ask(opts: &AskOptions, stdout: &mut dyn Write) -> Result<i32> {
             "status": "completed",
             "input_id": state.input_id,
             "session_id": state.session_id,
-            "model": target.id,
-            "model_label": target.label,
+            "model": target_model_json,
+            "model_label": target_label_json,
             "resolved_model": answer.resolved_model,
-            "reasoning_effort": target.effort,
-            "is_pro": target.is_pro,
+            "reasoning_effort": target_effort_json,
+            "is_pro": target_is_pro,
+            "use_chatgpt_default": opts.use_chatgpt_default,
             "turn_id": state.our_turn_id,
             "outcome": outcome,
             "answer": answer.text,
@@ -544,26 +684,104 @@ fn wait_for_answer(
     client: &ControlClient,
     supports_stream: bool,
     deadline: Instant,
+    delivery_deadline: Instant,
+    delivery_timeout_secs: u64,
+    explicit_delivery_timeout: bool,
     state: &mut AskWaitState,
+) -> Result<()> {
+    wait_for_answer_with_hooks(
+        client,
+        supports_stream,
+        EVENT_KINDS,
+        deadline,
+        delivery_deadline,
+        delivery_timeout_secs,
+        explicit_delivery_timeout,
+        state,
+        &mut || false,
+        &mut |_, _| {},
+    )
+}
+
+/// Shared SSE + polling watch loop with fail-fast outbox, redirect, delivery
+/// timeout, final-without-`turn_end`, and periodic liveness watchdogs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wait_for_answer_with_hooks(
+    client: &ControlClient,
+    supports_stream: bool,
+    event_kinds: &str,
+    deadline: Instant,
+    delivery_deadline: Instant,
+    delivery_timeout_secs: u64,
+    explicit_delivery_timeout: bool,
+    state: &mut AskWaitState,
+    is_cancelled: &mut impl FnMut() -> bool,
+    on_event: &mut impl FnMut(&Value, &AskWaitState),
 ) -> Result<()> {
     let mut backoff_ms = 150u64;
 
     while Instant::now() < deadline && !state.is_terminal() {
+        if is_cancelled() {
+            state.cancelled = true;
+            break;
+        }
         if supports_stream {
             let route = format!(
-                "/v1/sessions/{}/events/stream?from={}&kinds={EVENT_KINDS}",
+                "/v1/sessions/{}/events/stream?from={}&kinds={event_kinds}",
                 state.session_id, state.next_from
             );
-            match client.stream_sse(&route, deadline, |event| {
-                state.process_event(&event.data);
-                if state.is_terminal() {
-                    SseControl::Stop
-                } else {
-                    SseControl::Continue
-                }
-            }) {
+            let stream_result = {
+                let state_cell = RefCell::new(&mut *state);
+                let cancel_cell = RefCell::new(&mut *is_cancelled);
+                let event_cb_cell = RefCell::new(&mut *on_event);
+
+                client.stream_sse_with_tick(
+                    &route,
+                    deadline,
+                    |event| {
+                        let mut st = state_cell.borrow_mut();
+                        st.process_event(&event.data);
+                        (event_cb_cell.borrow_mut())(&event.data, &st);
+                        if (cancel_cell.borrow_mut())() {
+                            st.cancelled = true;
+                        }
+                        if st.is_terminal() {
+                            SseControl::Stop
+                        } else {
+                            SseControl::Continue
+                        }
+                    },
+                    || {
+                        let mut st = state_cell.borrow_mut();
+                        if (cancel_cell.borrow_mut())() {
+                            st.cancelled = true;
+                            return SseControl::Stop;
+                        }
+                        run_watchdog_tick(
+                            client,
+                            deadline,
+                            delivery_deadline,
+                            delivery_timeout_secs,
+                            explicit_delivery_timeout,
+                            &mut st,
+                        )
+                    },
+                )
+            };
+
+            match stream_result {
                 Ok(SseEnd::StoppedByCaller) => {
-                    catch_up_after_turn_end(client, deadline, state);
+                    if state.session_redirected {
+                        state.session_redirected = false;
+                        backoff_ms = 150;
+                        continue;
+                    }
+                    if state.turn_end_outcome.is_some()
+                        && state.fatal_error.is_none()
+                        && !state.cancelled
+                    {
+                        catch_up_after_turn_end(client, deadline, state, on_event);
+                    }
                     break;
                 }
                 Ok(SseEnd::Deadline) => break,
@@ -572,22 +790,40 @@ fn wait_for_answer(
                         state.fatal_error = Some(format!("CoS event stream ended with {reason}"));
                         break;
                     }
-                    if check_completed_via_live(client, deadline, state) {
+                    if run_watchdog_tick(
+                        client,
+                        deadline,
+                        delivery_deadline,
+                        delivery_timeout_secs,
+                        explicit_delivery_timeout,
+                        state,
+                    ) == SseControl::Stop
+                    {
+                        if state.session_redirected {
+                            state.session_redirected = false;
+                            continue;
+                        }
                         break;
-                    }
-                    if !state.saw_user_message {
-                        check_outbox_failure(client, deadline, state);
                     }
                     if !state.is_terminal() {
                         sleep_until(deadline, Duration::from_millis(100));
                     }
                 }
                 Ok(SseEnd::Eof) => {
-                    if check_completed_via_live(client, deadline, state) {
+                    if run_watchdog_tick(
+                        client,
+                        deadline,
+                        delivery_deadline,
+                        delivery_timeout_secs,
+                        explicit_delivery_timeout,
+                        state,
+                    ) == SseControl::Stop
+                    {
+                        if state.session_redirected {
+                            state.session_redirected = false;
+                            continue;
+                        }
                         break;
-                    }
-                    if !state.saw_user_message {
-                        check_outbox_failure(client, deadline, state);
                     }
                     if !state.is_terminal() {
                         sleep_until(deadline, Duration::from_millis(100));
@@ -595,8 +831,20 @@ fn wait_for_answer(
                 }
                 Err(error) if error.status == Some(404) || error.code == "session_not_found" => {
                     // New chat may still be opening in the browser; inspect outbox for redirect or fast failure.
-                    check_outbox_failure(client, deadline, state);
-                    if state.is_terminal() {
+                    let ctrl = run_watchdog_tick(
+                        client,
+                        deadline,
+                        delivery_deadline,
+                        delivery_timeout_secs,
+                        explicit_delivery_timeout,
+                        state,
+                    );
+                    if state.session_redirected {
+                        state.session_redirected = false;
+                        backoff_ms = 150;
+                        continue;
+                    }
+                    if ctrl == SseControl::Stop || state.is_terminal() {
                         break;
                     }
                     sleep_until(deadline, Duration::from_millis(backoff_ms));
@@ -604,6 +852,22 @@ fn wait_for_answer(
                     continue;
                 }
                 Err(error) if error.code == "busy" || error.code == "request_timeout" => {
+                    let ctrl = run_watchdog_tick(
+                        client,
+                        deadline,
+                        delivery_deadline,
+                        delivery_timeout_secs,
+                        explicit_delivery_timeout,
+                        state,
+                    );
+                    if state.session_redirected {
+                        state.session_redirected = false;
+                        backoff_ms = 150;
+                        continue;
+                    }
+                    if ctrl == SseControl::Stop || state.is_terminal() {
+                        break;
+                    }
                     sleep_until(deadline, Duration::from_millis(backoff_ms));
                     backoff_ms = (backoff_ms * 2).min(1_000);
                     continue;
@@ -618,7 +882,7 @@ fn wait_for_answer(
                 break;
             }
             let route = format!(
-                "/v1/sessions/{}/events?from={}&limit=100&kinds={EVENT_KINDS}",
+                "/v1/sessions/{}/events?from={}&limit=100&kinds={event_kinds}",
                 state.session_id, state.next_from
             );
             match client.get_json(&route, remaining.min(HTTP_TIMEOUT)) {
@@ -627,32 +891,73 @@ fn wait_for_answer(
                     if let Some(events) = page.get("events").and_then(Value::as_array) {
                         for event in events {
                             state.process_event(event);
+                            on_event(event, state);
                         }
                     }
                     if let Some(next_from) = page.get("nextFrom").and_then(Value::as_u64) {
                         state.next_from = state.next_from.max(next_from);
                     }
                     if state.turn_end_outcome.is_some() {
-                        catch_up_after_turn_end(client, deadline, state);
+                        catch_up_after_turn_end(client, deadline, state, on_event);
                         break;
                     }
-                    if state.fatal_error.is_some() {
+                    if state.fatal_error.is_some() || state.cancelled {
                         break;
                     }
-                    if check_completed_via_live(client, deadline, state) {
+                    let ctrl = run_watchdog_tick(
+                        client,
+                        deadline,
+                        delivery_deadline,
+                        delivery_timeout_secs,
+                        explicit_delivery_timeout,
+                        state,
+                    );
+                    if state.session_redirected {
+                        state.session_redirected = false;
+                        continue;
+                    }
+                    if ctrl == SseControl::Stop || state.is_terminal() {
                         break;
                     }
                     sleep_until(deadline, Duration::from_millis(400));
                 }
                 Err(error) if error.status == Some(404) || error.code == "session_not_found" => {
-                    check_outbox_failure(client, deadline, state);
-                    if state.is_terminal() {
+                    let ctrl = run_watchdog_tick(
+                        client,
+                        deadline,
+                        delivery_deadline,
+                        delivery_timeout_secs,
+                        explicit_delivery_timeout,
+                        state,
+                    );
+                    if state.session_redirected {
+                        state.session_redirected = false;
+                        backoff_ms = 150;
+                        continue;
+                    }
+                    if ctrl == SseControl::Stop || state.is_terminal() {
                         break;
                     }
                     sleep_until(deadline, Duration::from_millis(backoff_ms));
                     backoff_ms = (backoff_ms * 2).min(1_000);
                 }
                 Err(error) if error.code == "busy" || error.code == "request_timeout" => {
+                    let ctrl = run_watchdog_tick(
+                        client,
+                        deadline,
+                        delivery_deadline,
+                        delivery_timeout_secs,
+                        explicit_delivery_timeout,
+                        state,
+                    );
+                    if state.session_redirected {
+                        state.session_redirected = false;
+                        backoff_ms = 150;
+                        continue;
+                    }
+                    if ctrl == SseControl::Stop || state.is_terminal() {
+                        break;
+                    }
                     sleep_until(deadline, Duration::from_millis(backoff_ms));
                     backoff_ms = (backoff_ms * 2).min(1_000);
                 }
@@ -666,7 +971,100 @@ fn wait_for_answer(
     Ok(())
 }
 
-fn catch_up_after_turn_end(client: &ControlClient, deadline: Instant, state: &mut AskWaitState) {
+/// Periodic fail-fast watchdog invoked on every SSE tick/keepalive and every polling cycle.
+fn run_watchdog_tick(
+    client: &ControlClient,
+    deadline: Instant,
+    delivery_deadline: Instant,
+    delivery_timeout_secs: u64,
+    explicit_delivery_timeout: bool,
+    state: &mut AskWaitState,
+) -> SseControl {
+    if state.is_terminal() || state.session_redirected {
+        return SseControl::Stop;
+    }
+
+    let now = Instant::now();
+
+    // 1. Pre-delivery watchdog: detect outbox failures, cancellations, session redirects, and delivery timeouts.
+    if !state.saw_user_message {
+        let should_poll_outbox = state
+            .last_outbox_check
+            .is_none_or(|last| now.saturating_duration_since(last) >= OUTBOX_POLL_INTERVAL);
+        if should_poll_outbox {
+            state.last_outbox_check = Some(now);
+            check_outbox_failure(client, deadline, state);
+            if state.is_terminal() || state.session_redirected {
+                return SseControl::Stop;
+            }
+        }
+
+        let delivery_bound_active = explicit_delivery_timeout || delivery_deadline < deadline;
+        if delivery_bound_active && now >= delivery_deadline && !state.input_sent {
+            // Re-check outbox once right at the delivery deadline before cancelling.
+            state.last_outbox_check = Some(now);
+            check_outbox_failure(client, deadline, state);
+            if state.is_terminal() || state.session_redirected {
+                return SseControl::Stop;
+            }
+            if !state.saw_user_message && !state.input_sent {
+                // Best-effort cancel of the stuck pre-delivery input.
+                let cancel_path = format!("/v1/inputs/{}/cancel", state.input_id);
+                let _ = client.post_json(&cancel_path, &json!({}), Duration::from_secs(2));
+                let bridge_present = probe_browser_bridge(client, Duration::from_secs(2))
+                    .and_then(|b| b.present)
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "unknown".to_owned());
+                let last_state = state.last_input_state.as_deref().unwrap_or("unknown");
+                let last_delivery = state.last_input_delivery.as_deref().unwrap_or("unknown");
+                state.fatal_error = Some(format!(
+                    "delivery timeout after {delivery_timeout_secs}s: input {} never reached ChatGPT (state={last_state}, delivery={last_delivery}, bridge.present={bridge_present})",
+                    state.input_id
+                ));
+                return SseControl::Stop;
+            }
+        }
+    }
+
+    // 2. Final-answer-without-`turn_end` watchdog: CoS sessions can emit a final
+    // assistant_message and finish without ever sending `turn_end`.
+    if state.has_final_answer() && state.turn_end_outcome.is_none() {
+        let should_check = state
+            .last_final_live_check
+            .is_none_or(|last| now.saturating_duration_since(last) >= FINAL_LIVE_CHECK_INTERVAL);
+        if should_check {
+            state.last_final_live_check = Some(now);
+            if check_completed_via_live(client, deadline, state) {
+                return SseControl::Stop;
+            }
+        }
+    }
+
+    // 3. Periodic liveness watchdog during long-running turns (every ~15s).
+    if state.saw_user_message || state.our_turn_id.is_some() {
+        match state.last_liveness_check {
+            None => {
+                state.last_liveness_check = Some(now);
+            }
+            Some(last) if now.saturating_duration_since(last) >= LIVENESS_CHECK_INTERVAL => {
+                state.last_liveness_check = Some(now);
+                if check_session_liveness(client, deadline, state) {
+                    return SseControl::Stop;
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    SseControl::Continue
+}
+
+fn catch_up_after_turn_end(
+    client: &ControlClient,
+    deadline: Instant,
+    state: &mut AskWaitState,
+    on_event: &mut impl FnMut(&Value, &AskWaitState),
+) {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return;
@@ -679,12 +1077,22 @@ fn catch_up_after_turn_end(client: &ControlClient, deadline: Instant, state: &mu
         if let Some(events) = page.get("events").and_then(Value::as_array) {
             for event in events {
                 state.process_event(event);
+                on_event(event, state);
             }
         }
         if let Some(next_from) = page.get("nextFrom").and_then(Value::as_u64) {
             state.next_from = state.next_from.max(next_from);
         }
     }
+}
+
+fn extract_live_turn_outcome(detail: &Value) -> Option<&str> {
+    detail
+        .get("live")
+        .and_then(|live| live.get("lastTurnOutcome"))
+        .and_then(Value::as_str)
+        .or_else(|| detail.get("lastTurnOutcome").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
 }
 
 fn check_completed_via_live(
@@ -706,11 +1114,56 @@ fn check_completed_via_live(
             .and_then(|live| live.get("activeTurnId"))
             .and_then(Value::as_str);
         if active_turn.is_none() {
-            state.turn_end_outcome = Some("completed".to_owned());
+            let outcome = extract_live_turn_outcome(&detail).unwrap_or("completed");
+            state.turn_end_outcome = Some(outcome.to_owned());
             return true;
         }
     }
     false
+}
+
+fn check_session_liveness(
+    client: &ControlClient,
+    deadline: Instant,
+    state: &mut AskWaitState,
+) -> bool {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    let route = format!("/v1/sessions/{}?live=1", state.session_id);
+    match client.get_json(&route, remaining.min(Duration::from_secs(3))) {
+        Ok(detail) => {
+            let active_turn = detail
+                .get("live")
+                .and_then(|live| live.get("activeTurnId"))
+                .and_then(Value::as_str);
+            if active_turn.is_none() {
+                if let Some(outcome) = extract_live_turn_outcome(&detail) {
+                    if !is_success_outcome(outcome) || state.has_final_answer() {
+                        state.turn_end_outcome = Some(outcome.to_owned());
+                        return true;
+                    }
+                } else if state.has_final_answer() {
+                    state.turn_end_outcome = Some("completed".to_owned());
+                    return true;
+                }
+            }
+            false
+        }
+        Err(error)
+            if error.status == Some(404)
+                || error.code == "session_gone"
+                || error.code == "session_not_found" =>
+        {
+            state.fatal_error = Some(format!(
+                "CoS session {} disappeared ({})",
+                state.session_id, error.code
+            ));
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 fn check_outbox_failure(client: &ControlClient, deadline: Instant, state: &mut AskWaitState) {
@@ -733,6 +1186,21 @@ fn check_outbox_failure(client: &ControlClient, deadline: Instant, state: &mut A
     else {
         return;
     };
+    let row_state = row.get("state").and_then(Value::as_str).unwrap_or("");
+    let delivery = row
+        .get("delivery")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    if !row_state.is_empty() {
+        state.last_input_state = Some(row_state.to_owned());
+    }
+    if !delivery.is_empty() {
+        state.last_input_delivery = Some(delivery.to_owned());
+    }
+    if row_state == "sent" || delivery == "sent" {
+        state.input_sent = true;
+    }
+
     if let Some(delivered_sid) = row
         .get("deliveredSessionId")
         .and_then(Value::as_str)
@@ -740,18 +1208,17 @@ fn check_outbox_failure(client: &ControlClient, deadline: Instant, state: &mut A
     {
         if delivered_sid != state.session_id {
             state.session_id = delivered_sid.to_owned();
+            if state.is_new_chat {
+                state.next_from = 0;
+            }
+            state.session_redirected = true;
         }
     }
-    let row_state = row.get("state").and_then(Value::as_str).unwrap_or("");
     if matches!(row_state, "cancelled" | "failed") {
         let err_detail = row
             .get("error")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
-        let delivery = row
-            .get("delivery")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
         state.fatal_error = Some(match err_detail {
             Some(detail) => format!("input {row_state} (delivery={delivery}): {detail}"),
             None => format!("input {row_state} (delivery={delivery})"),
@@ -766,16 +1233,16 @@ fn sleep_until(deadline: Instant, duration: Duration) {
     }
 }
 
-struct RecoveredMessage {
-    text: String,
-    truncated: bool,
-    chars: usize,
+pub(crate) struct RecoveredMessage {
+    pub(crate) text: String,
+    pub(crate) truncated: bool,
+    pub(crate) chars: usize,
 }
 
 /// Read the untruncated assistant message stored by CoS under
 /// `<data-dir>/sessions/<session-id>/messages/*.json` when the Control API
 /// clipped its projected `message.text` at 4,000 characters.
-fn recover_untruncated_message(
+pub(crate) fn recover_untruncated_message(
     data_dir: &Path,
     session_id: &str,
     message_id: Option<&str>,
@@ -835,4 +1302,54 @@ fn recover_untruncated_message(
     }
 
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outcome_classification_treats_non_success_as_error() {
+        assert!(is_success_outcome("completed"));
+        assert!(is_success_outcome("success"));
+        assert!(is_success_outcome("ok"));
+        assert!(!is_success_outcome("error"));
+        assert!(!is_success_outcome("failed"));
+        assert!(!is_success_outcome("cancelled"));
+        assert!(!is_success_outcome("interrupted"));
+        assert!(!is_success_outcome("aborted"));
+    }
+
+    #[test]
+    fn blocking_chat_error_is_fatal_when_recoverable_absent_or_false() {
+        let mut s1 = AskWaitState::new("in-1".into(), "sess-1".into(), true, 0);
+        s1.process_event(&json!({
+            "seq": 1,
+            "kind": "chat_error",
+            "blocking": true,
+            "message": {"text": "session expired"}
+        }));
+        assert_eq!(s1.fatal_error.as_deref(), Some("session expired"));
+
+        let mut s2 = AskWaitState::new("in-2".into(), "sess-2".into(), true, 0);
+        s2.process_event(&json!({
+            "seq": 1,
+            "kind": "chat_error",
+            "blocking": true,
+            "recoverable": false,
+            "reason": "signed_out"
+        }));
+        assert_eq!(s2.fatal_error.as_deref(), Some("signed_out"));
+
+        let mut s3 = AskWaitState::new("in-3".into(), "sess-3".into(), true, 0);
+        s3.process_event(&json!({
+            "seq": 1,
+            "kind": "chat_error",
+            "blocking": true,
+            "recoverable": true,
+            "reason": "transient_retry"
+        }));
+        assert!(s3.fatal_error.is_none());
+        assert_eq!(s3.warnings, vec!["transient_retry"]);
+    }
 }
